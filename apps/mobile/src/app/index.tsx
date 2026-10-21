@@ -1,0 +1,384 @@
+import { StatusBar } from 'expo-status-bar';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { getApiHealth, type ApiHealth } from '../api/client';
+import { useGoogleOnboarding } from '../auth/use-google-onboarding';
+import { StatusCard } from '../components/StatusCard';
+import { WorkspacePanel } from '../components/WorkspacePanel';
+import { colors, radius, spacing } from '../theme';
+
+type LoadState =
+  | { kind: 'loading' }
+  | { kind: 'ready'; health: ApiHealth }
+  | { kind: 'error'; message: string };
+
+async function loadApiState(): Promise<LoadState> {
+  try {
+    return { kind: 'ready', health: await getApiHealth() };
+  } catch (error) {
+    return {
+      kind: 'error',
+      message: error instanceof Error ? error.message : 'The API could not be reached.',
+    };
+  }
+}
+
+export default function App() {
+  const [state, setState] = useState<LoadState>({ kind: 'loading' });
+  const google = useGoogleOnboarding(state.kind === 'ready');
+
+  const checkApi = useCallback(async () => {
+    setState({ kind: 'loading' });
+    setState(await loadApiState());
+  }, []);
+
+  useEffect(() => {
+    let isActive = true;
+    void loadApiState().then((nextState) => {
+      if (isActive) setState(nextState);
+    });
+    return () => {
+      isActive = false;
+    };
+  }, []);
+
+  return (
+    <SafeAreaView style={styles.safeArea}>
+      <StatusBar style="light" />
+      <ScrollView contentContainerStyle={styles.page}>
+        <View style={styles.hero}>
+          <View style={styles.brandRow}>
+            <View style={styles.brandMark}>
+              <Text style={styles.brandGlyph}>N</Text>
+            </View>
+            <Text style={styles.brand}>AI Notes</Text>
+            <View style={styles.stagePill}>
+              <Text style={styles.stageText}>NOTES + ORGANIZATION</Text>
+            </View>
+          </View>
+
+          <Text style={styles.eyebrow}>YOUR KNOWLEDGE, WITH YOU</Text>
+          <Text style={styles.title}>A calmer home for every idea.</Text>
+          <Text style={styles.subtitle}>
+            Capture notes on any device, keep the originals in your Google Drive,
+            and bring in AI only when it is useful.
+          </Text>
+
+          <View style={styles.actions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Connect Google Drive"
+              disabled={!google.canConnect || google.state.kind === 'complete'}
+              onPress={google.connect}
+              style={[
+                styles.primaryButton,
+                (!google.canConnect || google.state.kind === 'complete') && styles.buttonDisabled,
+              ]}
+            >
+              <Text style={styles.primaryButtonText}>
+                {google.state.kind === 'authorizing'
+                  ? 'Opening Google…'
+                  : google.state.kind === 'provisioning'
+                    ? 'Preparing your Drive…'
+                    : google.needsDriveRetry
+                      ? 'Retry Drive setup'
+                    : google.state.kind === 'complete'
+                      ? 'Google Drive connected'
+                      : 'Connect Google Drive'}
+              </Text>
+              <Text style={styles.buttonArrow}>→</Text>
+            </Pressable>
+            <Text style={styles.actionHint}>
+              {google.clientConfigured
+                ? 'Sign in securely; the app requests access only to files it creates or you select.'
+                : 'Add a Google OAuth client ID to apps/mobile/.env to enable sign-in.'}
+            </Text>
+            {google.state.kind === 'error' ? (
+              <Text accessibilityRole="alert" style={styles.authError}>
+                {google.state.message}
+              </Text>
+            ) : null}
+            {google.state.kind === 'complete' ? (
+              <View style={styles.connectedCard}>
+                <Text style={styles.connectedKicker}>CONNECTED</Text>
+                <Text style={styles.connectedTitle}>{google.state.signIn.user.email}</Text>
+                <Text style={styles.connectedDetail}>
+                  {google.state.root.name} is {google.state.root.status} and ready in Google Drive.
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        </View>
+
+        <View style={styles.content}>
+          {state.kind === 'loading' ? (
+            <View style={styles.loadingCard}>
+              <ActivityIndicator color={colors.ink} />
+              <Text style={styles.loadingText}>Checking your workspace…</Text>
+            </View>
+          ) : (
+            <StatusCard
+              isAvailable={state.kind === 'ready'}
+              environment={state.kind === 'ready' ? state.health.environment : undefined}
+              detail={
+                state.kind === 'ready'
+                  ? `${state.health.service} is ready for requests.`
+                  : state.message
+              }
+              onRetry={checkApi}
+            />
+          )}
+
+          {google.state.kind === 'complete' ? (
+            <View style={styles.workspacePanel}>
+              <WorkspacePanel sessionToken={google.state.signIn.session_token} />
+            </View>
+          ) : null}
+
+          <Text style={styles.sectionLabel}>BUILT FOR YOUR WORKFLOW</Text>
+          <View style={styles.featureGrid}>
+            <FeatureCard
+              number="01"
+              title="Write in your Drive"
+              body="Create, edit, move, trash, restore, and synchronize notes you own."
+            />
+            <FeatureCard
+              number="02"
+              title="One app, every screen"
+              body="A shared React Native experience for iOS, Android, and web."
+            />
+            <FeatureCard
+              number="03"
+              title="Organized your way"
+              body="Use folders, topics, tags, links, and deterministic workspace rules."
+            />
+          </View>
+        </View>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+function FeatureCard({ number, title, body }: { number: string; title: string; body: string }) {
+  return (
+    <View style={styles.featureCard}>
+      <Text style={styles.featureNumber}>{number}</Text>
+      <Text style={styles.featureTitle}>{title}</Text>
+      <Text style={styles.featureBody}>{body}</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: colors.ink,
+  },
+  page: {
+    flexGrow: 1,
+    backgroundColor: colors.paper,
+  },
+  hero: {
+    backgroundColor: colors.ink,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: 52,
+  },
+  brandRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    marginBottom: 64,
+  },
+  brandMark: {
+    alignItems: 'center',
+    backgroundColor: colors.accent,
+    borderRadius: 9,
+    height: 34,
+    justifyContent: 'center',
+    marginRight: spacing.sm,
+    transform: [{ rotate: '-5deg' }],
+    width: 34,
+  },
+  brandGlyph: {
+    color: colors.ink,
+    fontSize: 19,
+    fontWeight: '900',
+  },
+  brand: {
+    color: colors.white,
+    fontSize: 18,
+    fontWeight: '800',
+    letterSpacing: -0.4,
+  },
+  stagePill: {
+    borderColor: colors.inkMuted,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    marginLeft: 'auto',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  stageText: {
+    color: colors.muted,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 1.2,
+  },
+  eyebrow: {
+    color: colors.accent,
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 1.8,
+    marginBottom: spacing.md,
+  },
+  title: {
+    color: colors.white,
+    fontSize: 52,
+    fontWeight: '800',
+    letterSpacing: -2.2,
+    lineHeight: 54,
+    maxWidth: 650,
+  },
+  subtitle: {
+    color: colors.muted,
+    fontSize: 17,
+    lineHeight: 26,
+    marginTop: spacing.lg,
+    maxWidth: 590,
+  },
+  actions: {
+    alignItems: 'flex-start',
+    marginTop: 36,
+  },
+  primaryButton: {
+    alignItems: 'center',
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    maxWidth: 360,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 16,
+    width: '100%',
+  },
+  buttonDisabled: {
+    opacity: 0.55,
+  },
+  primaryButtonText: {
+    color: colors.ink,
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  buttonArrow: {
+    color: colors.ink,
+    fontSize: 20,
+  },
+  actionHint: {
+    color: colors.muted,
+    fontSize: 12,
+    marginTop: spacing.sm,
+  },
+  authError: {
+    color: '#FFAA98',
+    fontSize: 13,
+    lineHeight: 19,
+    marginTop: spacing.md,
+    maxWidth: 520,
+  },
+  connectedCard: {
+    backgroundColor: colors.inkMuted,
+    borderColor: '#66766D',
+    borderRadius: radius.md,
+    borderWidth: 1,
+    marginTop: spacing.lg,
+    maxWidth: 520,
+    padding: spacing.md,
+    width: '100%',
+  },
+  connectedKicker: {
+    color: colors.accent,
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 1.4,
+  },
+  connectedTitle: {
+    color: colors.white,
+    fontSize: 17,
+    fontWeight: '800',
+    marginTop: spacing.xs,
+  },
+  connectedDetail: {
+    color: colors.muted,
+    fontSize: 13,
+    lineHeight: 19,
+    marginTop: spacing.xs,
+  },
+  content: {
+    backgroundColor: colors.paper,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 40,
+  },
+  workspacePanel: {
+    marginTop: 40,
+  },
+  loadingCard: {
+    alignItems: 'center',
+    backgroundColor: colors.white,
+    borderColor: colors.line,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: spacing.sm,
+    padding: spacing.lg,
+  },
+  loadingText: {
+    color: colors.inkSoft,
+    fontSize: 14,
+  },
+  sectionLabel: {
+    color: colors.inkSoft,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.6,
+    marginBottom: spacing.md,
+    marginTop: 40,
+  },
+  featureGrid: {
+    gap: spacing.sm,
+  },
+  featureCard: {
+    backgroundColor: colors.white,
+    borderColor: colors.line,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    padding: spacing.lg,
+  },
+  featureNumber: {
+    color: colors.coral,
+    fontSize: 11,
+    fontWeight: '900',
+    letterSpacing: 1,
+    marginBottom: 28,
+  },
+  featureTitle: {
+    color: colors.ink,
+    fontSize: 20,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    marginBottom: spacing.sm,
+  },
+  featureBody: {
+    color: colors.inkSoft,
+    fontSize: 14,
+    lineHeight: 21,
+  },
+});

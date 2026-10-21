@@ -1,0 +1,20 @@
+import { Stack } from 'expo-router';
+import * as WebBrowser from 'expo-web-browser';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import { colors } from '../theme';
+
+WebBrowser.maybeCompleteAuthSession();
+
+export default function RootLayout() {
+  return (
+    <SafeAreaProvider>
+      <Stack
+        screenOptions={{
+          contentStyle: { backgroundColor: colors.paper },
+          headerShown: false,
+        }}
+      />
+    </SafeAreaProvider>
+  );
+}

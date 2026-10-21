@@ -1,0 +1,46 @@
+import httpx
+import pytest
+
+from ai_notes.main import app
+
+
+@pytest.mark.anyio
+async def test_health_returns_service_readiness() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/health", headers={"x-request-id": "test-request"})
+
+    assert response.status_code == 200
+    assert response.headers["x-request-id"] == "test-request"
+    assert response.json() == {
+        "status": "ok",
+        "service": "AI Notes API",
+        "environment": "development",
+    }
+
+
+@pytest.mark.anyio
+async def test_health_generates_request_id_when_missing() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/health")
+
+    assert response.status_code == 200
+    assert response.headers["x-request-id"]
+
+
+def test_workspace_feature_routes_are_registered() -> None:
+    paths = set(app.openapi()["paths"])
+
+    assert {
+        "/api/v1/notes",
+        "/api/v1/notes/{note_id}",
+        "/api/v1/notes/files/upload",
+        "/api/v1/notes/sync/manual",
+        "/api/v1/folders",
+        "/api/v1/topics",
+        "/api/v1/tags",
+        "/api/v1/rules",
+        "/api/v1/notes/{note_id}/links",
+        "/api/v1/notes/{note_id}/rules/{operation}",
+    } <= paths
