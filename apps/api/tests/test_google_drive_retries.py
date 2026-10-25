@@ -1,0 +1,44 @@
+import httpx
+import pytest
+
+from ai_notes.integrations.google_drive import GoogleDriveGateway
+
+
+@pytest.mark.anyio
+async def test_safe_drive_read_retries_transient_provider_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = [
+        httpx.Response(503, request=httpx.Request("GET", "https://example.test/files")),
+        httpx.Response(
+            200,
+            json={"files": []},
+            request=httpx.Request("GET", "https://example.test/files"),
+        ),
+    ]
+    calls = 0
+
+    class FakeClient:
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def request(self, *_: object, **__: object) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return responses.pop(0)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "ai_notes.integrations.google_drive.httpx.AsyncClient", lambda **_: FakeClient()
+    )
+    monkeypatch.setattr("ai_notes.integrations.google_drive.asyncio.sleep", no_sleep)
+
+    items = await GoogleDriveGateway().list_children("token", "root")
+
+    assert items == []
+    assert calls == 2

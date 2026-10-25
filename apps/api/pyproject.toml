@@ -13,6 +13,7 @@ dependencies = [
     "cryptography>=44,<47",
     "fastapi>=0.115,<1",
     "google-auth[requests]>=2.38,<3",
+    "httpx>=0.28,<1",
     "pyjwt>=2.10,<3",
     "pydantic-settings>=2.7,<3",
     "sqlalchemy[asyncio]>=2.0.38,<3",
@@ -22,9 +23,14 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "aiosqlite>=0.21,<1",
-    "httpx>=0.28,<1",
     "pytest>=8.3,<9",
     "ruff>=0.9,<1",
+]
+ml = [
+    "sentence-transformers>=3,<6",
+]
+document = [
+    "docling>=2,<3",
 ]
 
 [tool.hatch.build.targets.wheel]

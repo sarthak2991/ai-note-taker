@@ -1,7 +1,7 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
-from ai_notes.api.dependencies import CurrentAuth, DatabaseSession, Onboarding
+from ai_notes.api.dependencies import CurrentAuth, DatabaseSession, Onboarding, WorkspaceOperations
 from ai_notes.integrations.google_drive import GoogleDriveError
 from ai_notes.integrations.google_oauth import GoogleOAuthError
 from ai_notes.services.onboarding import DriveRootConflictError, OnboardingError
@@ -13,6 +13,10 @@ class DriveRootResponse(BaseModel):
     drive_file_id: str
     name: str
     status: str
+
+
+class DriveNotificationResponse(BaseModel):
+    active: bool
 
 
 @router.post("/root", response_model=DriveRootResponse)
@@ -38,3 +42,38 @@ async def provision_drive_root(
         name=result.name,
         status=result.status,
     )
+
+
+@router.post("/notifications/renew", response_model=DriveNotificationResponse)
+async def renew_drive_notifications(
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> DriveNotificationResponse:
+    try:
+        return DriveNotificationResponse(
+            active=await operations.ensure_drive_change_subscription(
+                session, user=auth.user, workspace=auth.workspace
+            )
+        )
+    except (GoogleDriveError, GoogleOAuthError) as error:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(error)) from error
+
+
+@router.post("/notifications", status_code=status.HTTP_204_NO_CONTENT)
+async def receive_drive_notification(
+    request: Request,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> Response:
+    try:
+        await operations.handle_drive_change_notification(
+            session,
+            channel_id=request.headers.get("x-goog-channel-id"),
+            channel_token=request.headers.get("x-goog-channel-token"),
+            resource_id=request.headers.get("x-goog-resource-id"),
+            message_number=request.headers.get("x-goog-message-number"),
+        )
+    except (GoogleDriveError, GoogleOAuthError):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE) from None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

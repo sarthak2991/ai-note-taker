@@ -100,7 +100,7 @@ export default function App() {
             <Text style={styles.actionHint}>
               {google.clientConfigured
                 ? 'Sign in securely; the app requests access only to files it creates or you select.'
-                : 'Add a Google OAuth client ID to apps/mobile/.env to enable sign-in.'}
+                : 'Google sign-in is not configured by the API yet.'}
             </Text>
             {google.state.kind === 'error' ? (
               <Text accessibilityRole="alert" style={styles.authError}>

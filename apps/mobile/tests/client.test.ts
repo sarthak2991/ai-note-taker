@@ -3,11 +3,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assignNoteTags,
   createNote,
+  decideApproval,
   exchangeGoogleCode,
   getApiBaseUrl,
   getApiHealth,
+  getGoogleOAuthPublicConfig,
   provisionDriveRoot,
   setNoteTrashed,
+  submitAssistantRequest,
   type Fetcher,
 } from '../src/api/client';
 
@@ -47,6 +50,27 @@ describe('API client', () => {
     await expect(getApiHealth(fetcher)).rejects.toThrow('The API returned status 503.');
   });
 
+  it('loads the public OAuth configuration from the API', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          client_id: 'web-client.apps.googleusercontent.com',
+          redirect_uri: 'http://localhost:8081/oauth/google',
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await expect(getGoogleOAuthPublicConfig('web', fetcher)).resolves.toEqual({
+      client_id: 'web-client.apps.googleusercontent.com',
+      redirect_uri: 'http://localhost:8081/oauth/google',
+    });
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/auth/google/config?platform=web',
+      expect.objectContaining({ headers: { Accept: 'application/json' } }),
+    );
+  });
+
   it('exchanges the PKCE code without exposing tokens in the URL', async () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(
       new Response(
@@ -54,7 +78,7 @@ describe('API client', () => {
           session_token: 'app-session',
           token_type: 'bearer',
           user: { id: 'user-1', email: 'person@example.com', display_name: null },
-          workspace: { id: 'workspace-1', name: 'Notes', operating_mode: 'manual' },
+          workspace: { id: 'workspace-1', name: 'Notes' },
         }),
         { status: 200 },
       ),
@@ -147,6 +171,61 @@ describe('API client', () => {
         method: 'PUT',
         body: JSON.stringify({ ids: ['tag-1', 'tag-2'] }),
       }),
+    );
+  });
+
+  it('submits grounded assistant requests through the authenticated API', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          conversation_id: 'conversation-1',
+          run_id: 'run-1',
+          route: 'summarize',
+          kind: 'answer',
+          answer: 'Summary',
+          citations: [],
+          approval_id: null,
+          proposal: null,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await submitAssistantRequest(
+      'app-session',
+      {
+        prompt: 'Summarize',
+        note_ids: ['note-1'],
+        route: 'summarize',
+        grounding_scope: 'workspace',
+      },
+      fetcher,
+    );
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/assistant/requests',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: 'Summarize',
+          note_ids: ['note-1'],
+          route: 'summarize',
+          grounding_scope: 'workspace',
+        }),
+      }),
+    );
+  });
+
+  it('sends explicit assistant approval decisions', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify({ id: 'approval-1', status: 'executed' }), { status: 200 }),
+    );
+
+    await decideApproval('app-session', 'approval-1', true, fetcher);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/assistant/approvals/approval-1/decision',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ approve: true }) }),
     );
   });
 });

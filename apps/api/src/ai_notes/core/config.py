@@ -1,7 +1,14 @@
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class GoogleOAuthClientSettings(BaseModel):
+    """Public OAuth values for one client platform; secrets remain separate."""
+
+    client_id: str = Field(min_length=8)
+    redirect_uri: str = Field(min_length=8)
 
 
 class Settings(BaseSettings):
@@ -20,12 +27,45 @@ class Settings(BaseSettings):
     auto_create_schema: bool = True
     token_encryption_key: SecretStr | None = None
     session_signing_key: SecretStr | None = None
-    google_client_ids: list[str] = Field(default_factory=list)
+    google_oauth_clients: dict[str, GoogleOAuthClientSettings] = Field(default_factory=dict)
     google_client_secrets: dict[str, SecretStr] = Field(default_factory=dict)
-    google_redirect_uris: list[str] = Field(default_factory=list)
+    groq_api_key: SecretStr | None = None
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_models: list[str] = Field(default_factory=lambda: ["openai/gpt-oss-20b"])
+    groq_timeout_seconds: float = 120.0
+    assistant_max_context_characters: int = 120_000
+    assistant_embedding_model_path: str = (
+        ".local/models/huggingface/BAAI-bge-small-en-v1.5"
+    )
+    assistant_embedding_artifact_path: str = ".local/embeddings/notes-assistant-router.json"
+    assistant_embedding_minimum_score: float = 0.68
+    assistant_embedding_minimum_margin: float = 0.04
+    content_embedding_model_name: str = "BAAI/bge-small-en-v1.5"
+    content_embedding_model_revision: str = "local-v1"
+    content_retrieval_limit: int = 8
+    drive_notification_callback_url: str | None = None
+    drive_notification_renewal_seconds: int = 86_400
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:8081", "http://localhost:19006"]
     )
+
+    @field_validator("drive_notification_callback_url")
+    @classmethod
+    def require_https_drive_notification_callback(cls, value: str | None) -> str | None:
+        if value and not value.startswith("https://"):
+            raise ValueError("drive_notification_callback_url must use HTTPS.")
+        return value
+
+    def google_oauth_client_for_platform(
+        self, platform: str
+    ) -> GoogleOAuthClientSettings | None:
+        return self.google_oauth_clients.get(platform)
+
+    def allows_google_oauth_client(self, *, client_id: str, redirect_uri: str) -> bool:
+        return any(
+            client.client_id == client_id and client.redirect_uri == redirect_uri
+            for client in self.google_oauth_clients.values()
+        )
 
 
 @lru_cache

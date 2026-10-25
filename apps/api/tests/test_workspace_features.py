@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -9,7 +10,9 @@ from sqlalchemy.pool import StaticPool
 from ai_notes.db.models import (
     Attachment,
     Base,
+    DriveChangeSubscription,
     DriveRoot,
+    ExtractionJob,
     Note,
     NoteTag,
     NoteTopic,
@@ -17,13 +20,18 @@ from ai_notes.db.models import (
     User,
     Workspace,
 )
-from ai_notes.integrations.google_drive import FOLDER_MIME_TYPE, DriveItem
+from ai_notes.integrations.google_drive import (
+    FOLDER_MIME_TYPE,
+    GOOGLE_DOCUMENT_MIME_TYPE,
+    DriveItem,
+)
 from ai_notes.services.workspace import WorkspaceService
 
 
 class FakeOnboarding:
     def __init__(self, drive: "FakeDrive") -> None:
         self.drive_gateway = drive
+        self.settings = SimpleNamespace(drive_notification_callback_url=None)
 
     async def get_drive_access_token(self, *_: object, **__: object) -> str:
         return "drive-token"
@@ -75,6 +83,26 @@ class FakeDrive:
         self.counter += 1
         item = self._item(f"folder-{self.counter}", name, FOLDER_MIME_TYPE, (parent_id,))
         self.items[item.id] = item
+        return item
+
+    async def create_google_document(
+        self, _: str, *, parent_id: str, name: str, content: str
+    ) -> DriveItem:
+        self.counter += 1
+        item = self._item(f"file-{self.counter}", name, GOOGLE_DOCUMENT_MIME_TYPE, (parent_id,))
+        self.items[item.id] = item
+        self.content[item.id] = content.encode("utf-8")
+        return item
+
+    async def get_google_document_markdown(self, _: str, file_id: str) -> str:
+        return self.content[file_id].decode("utf-8")
+
+    async def update_google_document(self, _: str, file_id: str, *, content: str) -> DriveItem:
+        self.counter += 1
+        current = self.items[file_id]
+        item = self._item(file_id, current.name, GOOGLE_DOCUMENT_MIME_TYPE, current.parent_ids)
+        self.items[file_id] = item
+        self.content[file_id] = content.encode("utf-8")
         return item
 
     async def get_item(self, _: str, file_id: str) -> DriveItem:
@@ -208,10 +236,19 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
         await db_session.scalars(select(NoteVersion).where(NoteVersion.note_id == created.id))
     )
     assert loaded.content == "# First"
+    assert created.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
+    assert created.name == "Plan"
     assert updated.name == "Roadmap.md"
     assert trashed.trashed is True
     assert restored.trashed is False
     assert len(versions) == 2
+    note_jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(ExtractionJob.note_version_id.is_not(None))
+        )
+    )
+    assert len(note_jobs) == 2
+    assert {job.status for job in note_jobs} == {"indexed"}
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == uploaded.id)
     )
@@ -246,6 +283,140 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
     assert result.notes_added == 1
     assert result.attachments_added == 1
     assert result.items_seen == 3
+
+
+@pytest.mark.anyio
+async def test_manual_sync_reindexes_changed_known_drive_items(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Fresh.md", content="Original"
+    )
+    attachment = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Source.txt",
+        mime_type="text/plain",
+        content=b"Original attachment",
+    )
+
+    await drive.update_google_document("drive-token", note.drive_file_id, content="Updated")
+    await drive.update_content(
+        "drive-token",
+        attachment.id,
+        content=b"Updated attachment",
+        mime_type="text/plain",
+    )
+    result = await service.sync(db_session, user=user, workspace=workspace)
+
+    versions = list(
+        await db_session.scalars(select(NoteVersion).where(NoteVersion.note_id == note.id))
+    )
+    attachment_record = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == attachment.id)
+    )
+    assert result.notes_updated == 1
+    assert result.attachments_updated == 1
+    assert len(versions) == 2
+    assert attachment_record is not None
+    attachment_jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(ExtractionJob.attachment_id == attachment_record.id)
+        )
+    )
+    assert len(attachment_jobs) == 2
+    assert {job.status for job in attachment_jobs} == {"indexed"}
+
+
+@pytest.mark.anyio
+async def test_reindex_controls_replace_current_derived_output(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Refresh.md", content="First"
+    )
+    attachment = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Refresh.txt",
+        mime_type="text/plain",
+        content=b"First attachment",
+    )
+
+    refreshed_note = await service.reindex_note(
+        db_session, user=user, workspace=workspace, note_id=note.id
+    )
+    attachment_record = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == attachment.id)
+    )
+    assert attachment_record is not None
+    refreshed_attachment = await service.reindex_attachment(
+        db_session,
+        user=user,
+        workspace=workspace,
+        attachment_id=attachment_record.id,
+    )
+
+    jobs = list(await db_session.scalars(select(ExtractionJob)))
+    assert refreshed_note.extraction_status == "indexed"
+    assert refreshed_attachment.extraction_status == "indexed"
+    assert len(jobs) == 2
+    assert {job.attempt_count for job in jobs} == {2}
+    jobs[0].status = "failed_retryable"
+    jobs[0].error_code = "converter_unavailable"
+    await db_session.commit()
+
+    metrics = await service.operation_metrics(db_session, user=user, workspace=workspace)
+
+    assert metrics.total_jobs == 2
+    assert metrics.indexed_jobs == 1
+    assert metrics.retryable_failures == 1
+    assert metrics.total_attempts == 4
+
+
+@pytest.mark.anyio
+async def test_drive_notification_triggers_reconciliation_once(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-1",
+        resource_id="resource-1",
+        channel_token="notification-token",
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    assert await service.handle_drive_change_notification(
+        db_session,
+        channel_id="channel-1",
+        channel_token="notification-token",
+        resource_id="resource-1",
+        message_number="2",
+    )
+    assert subscription.last_message_number == 2
+    assert await service.handle_drive_change_notification(
+        db_session,
+        channel_id="channel-1",
+        channel_token="notification-token",
+        resource_id="resource-1",
+        message_number="2",
+    )
 
 
 @pytest.mark.anyio

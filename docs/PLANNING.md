@@ -19,28 +19,33 @@ flowchart TD
 
 ## Quick Line Map
 
-- Status and assumptions — line 35
-- Implementation progress — line 45
-- Product scope — line 66
-- Storage and Google Drive ownership — line 94
-- Domain model — line 165
-- Rules and authorization — line 219
-- AI request flow — line 259
-- Router and provider adapter — line 309
-- Sync and content processing — line 336
-- MVP delivery plan — line 358
-- Open decisions — line 372
-- Deferred embedding plan — line 385
+- Status and assumptions — line 36
+- Implementation progress — line 50
+- Product scope — line 72
+- Storage and Google Drive ownership — line 100
+- Domain model — line 171
+- Rules and authorization — line 225
+- AI request flow — line 265
+- AI approval policy — line 295
+- Router and provider adapter — line 308
+- Sync and content processing — line 341
+- MVP delivery plan — line 365
+- Open decisions — line 385
+- Deferred embedding plan — line 398
 
 ## Status and Assumptions
 
-- Milestones 1 through 4 and 6 are implemented: the foundation, Google onboarding,
-  persistence, Drive-backed note/file lifecycle, and deterministic organization
-  and rules. See `docs/ARCHITECTURE.md` for the runtime map.
+- Milestones 1 through 4 and 6 through 9 are implemented: the foundation, Google
+  onboarding, persistence, Drive-backed note/file lifecycle, deterministic
+  organization/rules, assistant routing, selected-note AI, and approval-gated
+  changes. See `docs/ARCHITECTURE.md` for the runtime map.
 - The first release currently assumes one personal workspace per Google user.
-- Semantic embeddings and vector search are deliberately deferred. The design retains stable identifiers and extraction records so they can be added later without moving user files.
+- Native text plus PDF/image Markdown generated locally with Docling use BGE Small
+  embeddings and hybrid lexical/cosine retrieval; production pgvector indexing,
+  PDF page-level citation mapping remains deferred; selected attachments are retrieved
+  only from their current indexed Drive revision.
 - The product uses Expo/React Native for iOS, Android, and web, with Google Drive as user-owned file storage.
-- “Grok API” is assumed to mean xAI's Grok API. The existing household project uses a different provider, Groq; its routing pattern can be adapted but its provider implementation must not be copied as an xAI client.
+- The application uses Groq as its sole hosted LLM provider. The household project's local embedding-router and dispatcher patterns are adapted with Notes-specific routes and Groq Chat Completions configuration.
 
 ## Implementation Progress
 
@@ -49,19 +54,20 @@ flowchart TD
 | 1. Repository foundation | Complete | Expo/React Native client, FastAPI service, tests, local setup, architecture map, and state-flow diagrams. | No milestone work remains; keep documentation synchronized as behavior changes. |
 | 2. Google onboarding | Complete | PKCE sign-in, Google ID-token verification, encrypted OAuth storage, app sessions, token refresh/disconnect, personal workspaces, Drive root provisioning, visible conflict handling, and retry/session restoration. | Configure real Google OAuth credentials and perform live provider validation in each target environment. |
 | 3. Persistence and Drive integration | Complete | Async SQLAlchemy models, full Alembic migration chain, local SQLite support, PostgreSQL driver/configuration, app-owned content/organization/policy/audit tables, and minimal Drive ID references without a local Drive mirror. | Validate the migration against each target PostgreSQL deployment before release. |
-| 4. Note and file lifecycle | Complete | Drive-backed create/upload, view/edit, rename/move, trash/restore, recursive manual synchronization, typed APIs, mobile controls, and focused tests. | Perform live-provider validation against representative file types and target devices. |
-| 5. Extraction and lexical search | Not started | — | Markdown/text and PDF extraction plus PostgreSQL full-text search and citations. |
+| 4. Note and file lifecycle | Complete | Native Google Docs-backed note create/edit with Markdown heading-to-Docs-outline mapping, file upload, rename/move, trash/restore, recursive manual synchronization, typed APIs, mobile controls, and focused tests. | Perform live-provider validation against representative file types and target devices. |
+| 5. Extraction and hybrid retrieval | Complete | Native Markdown/text plus local Docling PDF/image-to-Markdown extraction, heading-aware citation chunks, local BGE Small embedding persistence, selected-source and workspace-wide lexical/cosine retrieval, and Drive-rechecked assistant grounding. | PDF page-level citation mapping, title/folder metadata ranking, and production PostgreSQL FTS/pgvector indexing remain future work. |
 | 6. Organization and rules | Complete | Live Drive-folder operations, hierarchical topics, tags, note assignments, links/backlinks, versioned global/topic/note rules, deterministic resolution, APIs, compact mobile controls, and focused tests. | Perform live-provider UX validation and expand mobile relationship editing as usage feedback warrants. |
-| 7. Assistant routing/provider | Not started | — | Typed assistant router contract and xAI Grok provider adapter. |
-| 8. Read-only AI | Not started | — | Summaries, task extraction, and grounded answers with citations. |
-| 9. Approval-gated AI changes | Not started | — | Structured proposals, confirmation controls, execution validation, and audit history. |
-| 10. Drive freshness and operations | Not started | — | On-demand freshness checks, operation retries, and monitoring where needed; no local Drive mirror. |
-| 11. Semantic embeddings | Deferred | Stable identifiers and extraction records are planned to preserve an additive path. | Reassess only after lexical search and citation quality are measured. |
+| 7. Assistant routing/provider | Complete | Typed conservative/local embedding intent router, provider-independent contract, and Groq Chat Completions adapter with structured outputs, model fallback, schema validation, and a test double. | Configure a real Groq key/model and perform live-provider evaluation. |
+| 8. Read-only AI | Complete | Answers, summaries, and task extraction use selected sources or opt-in workspace-wide current indexed chunks, with Drive-backed revision checks, validated citations, and persisted conversations/runs. | Title/folder metadata ranking remains future work. |
+| 9. Approval-gated AI changes | Complete | Allowlisted note/topic/tag proposals, persisted previews, approve/reject controls, Drive revision conflict checks, deterministic execution, and audit history. | Evaluate proposal quality with a live model and add operational recovery for approvals interrupted while executing. |
+| 10. Drive freshness and operations | Complete | Workspace open/manual Sync reconciliation, revision-scoped idempotent indexing, safe retries, status/re-index controls, durable operational metrics, and configured HTTPS Drive changes watches that prompt reconciliation. Interrupted approvals become safe user-dismissable recovery records rather than being replayed. | Configure and validate the public HTTPS callback in each deployment. |
+| 11. Semantic embeddings | Complete for supported extracted content | The bundled local BGE Small model creates durable chunk embeddings; hybrid retrieval scopes candidates to selected current revisions or workspace-wide current indexed revisions. | Evaluate retrieval quality and add a production vector index when scale requires it. |
 
-The next implementation target is milestone 5: extract Markdown/text and PDF
-content and add PostgreSQL lexical search with citations. Google Drive remains
-the canonical source for file content and Drive metadata; the application stores
-only stable references and app-owned relationships.
+Drive freshness is implemented as on-demand reconciliation: workspace entry and
+manual Sync query Drive, compare current revisions for known sources, and
+idempotently re-index changes. Google Drive remains the canonical source for file
+content and metadata; the application stores only stable references and
+app-owned relationships.
 
 ## Product Scope
 
@@ -106,7 +112,7 @@ download content from Drive when needed.
 | Markdown/text note body | Google Drive | Store a stable Drive file ID in the database. |
 | PDFs, images, audio, and other attachments | Google Drive | Preserve original bytes and MIME type. |
 | Folder hierarchy visible to users | Google Drive | Query Drive when needed; do not cache a local Drive hierarchy. |
-| Topics, tags, note links, and rule inheritance | PostgreSQL | These are many-to-many or graph-like relationships, not reliably represented by folders. |
+| Topics, tags, note links, and rule inheritance | PostgreSQL | These are many-to-many relationships, not reliably represented by folders. |
 | Extracted text and extraction status | PostgreSQL | Supports search, citations, retries, and future semantic indexing. |
 | Search index | PostgreSQL full-text search | Embeddings are deferred. |
 | OAuth refresh tokens | PostgreSQL secret store | Encrypt at rest; never store them in Drive. |
@@ -286,25 +292,18 @@ sequenceDiagram
 
 AI actions use structured proposals, not free-form direct database or Drive commands. A proposal identifies target IDs, expected revisions, intended operation, preview, and reasons. The backend validates the proposal against permissions, effective rules, and current Drive state before execution.
 
-### AI Operating Modes and Approval Policy
+### AI Approval Policy
 
-The user selects one workspace-level operating mode. Default new workspaces to **Manual**. A user can change the mode only through an explicit setting; the selected mode and the reason for each executed action are recorded in the audit trail.
+There is one approval-gated operating model. Read-only assistant requests execute after normal permission checks. Every create, edit, organize, or delete request is persisted as a structured proposal and requires explicit user approval before execution. The approval screen presents the action, an immutable before snapshot when a note is targeted, and the proposed result; the resulting execution is recorded in the audit trail.
 
-| Mode | Read-only requests | Create/edit/organize requests | Potentially harmful requests |
-| --- | --- | --- | --- |
-| Manual | Execute after normal permission checks. | Always show a preview and require approval before execution. | Always show a preview and require approval before execution. |
-| Auto | Execute after normal permission checks. | Execute only if classified as low-risk and reversible; preserve a prior version and audit the action. | Always show a preview and require approval before execution. |
-
-Potentially harmful requests always require confirmation in both modes. They include:
+Actions that always require confirmation include:
 
 - Trashing, deleting, or permanently deleting a note, attachment, folder, topic, tag, rule, or Drive item.
 - Replacing or overwriting existing note/file content, including destructive merge or bulk rewrite operations.
 - Bulk changes that affect multiple items, unless the user has separately approved that exact bounded batch.
 - Moving content outside the configured `AI Notes` root or changing a Drive item's owner, sharing state, permissions, or audience.
 - Sending content to a new external destination, publishing/exporting it, or changing retention settings.
-- Changing global/topic rules, OAuth connections, access controls, or the AI operating mode.
-
-In Auto mode, examples of permitted low-risk actions are creating a new note explicitly requested by the user, adding tags/topics, adding a note link, or moving a single item within the `AI Notes` root when the action does not overwrite content or alter sharing. The backend must reject any action it cannot confidently classify as low-risk and instead request approval.
+- Changing global/topic rules, OAuth connections, or access controls.
 
 ## Router and Provider Adapter
 
@@ -324,6 +323,7 @@ summarize
 extract_tasks
 create_note
 update_note
+trash_note
 organize_notes
 manage_topics
 unsupported
@@ -331,7 +331,12 @@ unsupported
 
 Before embeddings are introduced, start with explicit user actions and a conservative keyword/rule-based intent mapper. This is predictable, testable, and avoids coupling the first release to an embedding model.
 
-Implement an xAI Grok adapter only after confirming the target API, selected model, authentication method, context limits, expected response schema, data-retention requirements, and cost limits. It should support timeouts, retries, rate limits, schema validation, and a provider-independent test double.
+The implemented Groq adapter uses Chat Completions with bearer authentication,
+server-side or encrypted personal credentials, configurable model/base URL/timeouts,
+structured JSON outputs, bounded model fallback, local schema validation, and a
+provider-independent test double. It sends selected source content or bounded
+workspace-retrieved chunks after Drive-backed revision checks, plus applicable
+instructions. The local semantic router has no hosted API call.
 
 ## Sync and Content Processing
 
@@ -346,7 +351,9 @@ Implement an xAI Grok adapter only after confirming the target API, selected mod
 5. Index extracted text with PostgreSQL full-text search.
 6. Surface citations using Drive file ID plus a page/section range.
 
-For the first release, support Markdown/text, PDFs, and common image formats. Images require OCR before they become searchable. Google Docs should be exported for extraction; binary Drive files are downloaded as media.
+For the first release, support Markdown/text, PDFs, and common image formats.
+PDFs/images use local Docling conversion before chunking; Google Docs should be
+exported for extraction; binary Drive files are downloaded as media.
 
 ### Drive state
 
@@ -361,19 +368,25 @@ and retain only the derived extraction data required by the feature.
 2. **Complete:** Implement Google sign-in, encrypted OAuth connection storage, and scoped Drive root creation/discovery.
 3. **Complete:** Implement the PostgreSQL schema, migrations, deployment configuration, and minimal Drive integration (root/stable-ID references only; no local Drive mirror).
 4. **Complete:** Implement creation/upload, viewing, rename/move, trash/restore, and manual synchronization.
-5. **Not started:** Add Markdown/text and PDF extraction plus PostgreSQL full-text search.
+5. **Complete:** Add native Markdown/text plus local Docling PDF/image extraction,
+   citation chunks, local embeddings, selected-source and workspace-wide hybrid retrieval.
 6. **Complete:** Add Drive-folder operations, topics, tags, note links/backlinks, and deterministic rule resolution with focused tests.
-7. **Not started:** Extract/adapt the assistant router contract and add the xAI Grok provider adapter.
-8. **Not started:** Implement read-only AI operations with citations.
-9. **Not started:** Add approval-gated AI write/organize/delete proposals and audit history.
-10. **Not started:** Add on-demand Drive freshness checks and failure/retry monitoring where required; do not add a local Drive mirror.
+7. **Complete:** Added an explicit/local-embedding/keyword assistant router and Groq adapter behind a provider contract.
+8. **Complete:** Added selected-note and selected-attachment answers, summaries, and task extraction with validated Drive revision citations.
+9. **Complete:** Added allowlisted AI proposals, confirmation controls, stale-revision validation, deterministic execution, and audit history.
+10. **Complete:** Workspace-open/manual reconciliation compares Drive revisions and
+    re-indexes changed sources idempotently; safe Drive reads and updates retry
+    transient failures; the client shows extraction status and can re-index a current source.
+    configured Drive change notifications prompt the same reconciliation, and interrupted
+    approvals enter safe user-dismissable recovery rather than being replayed.
+    do not add a local Drive mirror.
 11. **Deferred:** Revisit embeddings only after the MVP’s lexical search and citation quality are validated.
 
 ## Open Decisions
 
 1. Is the first release personal-only, or do we need shared workspaces from the start?
 2. Can users freely reorganize and edit content directly in Drive? This plan assumes yes.
-3. Is xAI Grok confirmed as the provider, rather than Groq?
+3. Which Groq models and rate budgets should production configure?
 4. Is Markdown the canonical editable note format, or should notes be native Google Docs?
 5. Which uploads are in scope initially: PDFs/images only, or audio/video as well?
 6. Do topic rules only add constraints, or may they override global instructions when not conflicting with a denial?

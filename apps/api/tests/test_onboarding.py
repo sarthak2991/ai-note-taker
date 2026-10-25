@@ -87,8 +87,12 @@ def make_service(drive: FakeDriveGateway | None = None) -> OnboardingService:
         _env_file=None,
         token_encryption_key=Fernet.generate_key().decode(),
         session_signing_key="test-signing-key-that-is-at-least-32-characters",
-        google_client_ids=[CLIENT_ID],
-        google_redirect_uris=["ai-notes://oauth/google"],
+        google_oauth_clients={
+            "ios": {
+                "client_id": CLIENT_ID,
+                "redirect_uri": "ai-notes://oauth/google",
+            }
+        },
     )
     return OnboardingService(
         settings=settings,
@@ -119,7 +123,6 @@ async def test_sign_in_creates_personal_workspace_and_encrypts_tokens(
     connection = await db_session.scalar(select(OAuthConnection))
 
     assert result.user.email == "person@example.com"
-    assert result.workspace.operating_mode == "manual"
     assert result.session_token
     assert connection is not None
     assert connection.encrypted_access_token != "google-access-token"

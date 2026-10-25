@@ -1,0 +1,175 @@
+AI NOTES PROJECT TODO
+=====================
+
+Status basis
+------------
+This list reflects the current source code, docs/ARCHITECTURE.md,
+docs/PLANNING.md, README.md, and the existing test suites. The older
+docs/MILESTONE_REVIEW.md has stale status labels for extraction and embeddings;
+the current implementation includes native-text ingestion, local embeddings,
+and selected-note hybrid retrieval.
+
+
+IMPLEMENTED
+===========
+
+[x] Repository foundation
+    - Expo/React Native client for iOS, Android, and web.
+    - FastAPI backend with typed configuration, CORS, health checks, and
+      correlated operational logging.
+    - Local setup, migrations, tests, architecture map, and state-flow docs.
+
+[x] Google authentication and onboarding
+    - Google OAuth authorization-code PKCE flow.
+    - Google identity verification and application sessions.
+    - Encrypted OAuth credential storage, refresh, and disconnect.
+    - Personal workspace provisioning and Drive root creation/discovery.
+    - Root conflict handling and session restoration.
+
+[x] Persistence and Drive integration
+    - Async SQLAlchemy models and Alembic migrations.
+    - SQLite development support and PostgreSQL deployment configuration.
+    - Google Drive remains canonical; the app stores stable Drive IDs rather
+      than maintaining a full local Drive mirror.
+
+[x] Note and file lifecycle
+    - Create, edit, rename, move, upload, view, trash, and restore content.
+    - Recursive manual synchronization with Drive.
+    - Typed API client and mobile workspace controls.
+
+[x] Native text ingestion and retrieval
+    - Markdown/plain-text extraction and Unicode normalization.
+    - Heading-aware, citation-aware chunks and durable idempotent jobs.
+    - Local BGE Small embedding persistence when the bundled model is present.
+    - Revision-scoped lexical/cosine hybrid retrieval for selected notes.
+    - Assistant grounding with validated citations.
+
+[x] Local PDF and image ingestion
+    - Local Docling PDF/image-to-Markdown conversion for PDF and
+      PNG/JPEG/TIFF/BMP/WEBP uploads.
+    - Converted content reuses the normal Markdown chunking, embedding, and
+      retrieval pipeline; images receive a single-page locator.
+    - Safe retryable/permanent job failure states and focused conversion tests.
+
+[x] Attachment and image retrieval
+    - Users can select indexed attachments as assistant grounding sources.
+    - Hybrid retrieval filters attachment chunks to their current indexed Drive
+      revision and returns typed attachment citations.
+    - Manual Drive synchronization indexes supported discovered attachments.
+
+[x] Organization and rules
+    - Drive folders, hierarchical topics, tags, note assignments, and links.
+    - Backlinks and versioned global/topic/note rules.
+    - Deterministic rule resolution with API and mobile controls.
+
+[x] AI assistant
+    - Explicit, local-embedding, and conservative keyword intent routing.
+    - Provider-independent AI contract and Groq Chat Completions adapter.
+    - Structured output validation, model fallback, bounded retries, and
+      optional encrypted per-user Groq keys.
+    - Selected-note answers, summaries, and task extraction.
+
+[x] Approval-gated AI changes
+    - Allowlisted note/topic/tag proposals and persisted previews.
+    - Approve/reject controls, stale Drive revision checks, and audit history.
+
+[x] Test coverage
+    - Backend coverage for health, onboarding, persistence, Drive lifecycle,
+      organization, links, rules, ingestion, routing, citations, and approvals.
+    - Mobile client and rendered-state tests.
+
+
+PLANNED / REMAINING
+===================
+
+[ ] Attachment/image extraction quality and provenance
+    - Add PDF item-level page provenance and page-aware citations rather than
+      inferring pages from generated Markdown.
+    - Evaluate and configure OCR quality/languages for images and scanned PDFs.
+
+[ ] Google Docs rich extraction
+    - Improve beyond plain-text export to preserve headings, tables, layout,
+      and richer line/section citations.
+
+[x] Workspace-wide search and grounding
+    - Opt-in read-only assistant scope retrieves ranked chunks across locally
+      current, non-trashed workspace content.
+    - Every returned chunk is rechecked through the Drive-backed access layer
+      before it becomes model context, preserving revision-safe citations.
+
+[ ] Workspace search metadata ranking
+    - Add title, filename, folder, topic, and tag signals without introducing a
+      persistent Drive metadata mirror.
+
+[ ] Production search/indexing
+    - Add PostgreSQL full-text indexes and pgvector-backed vector search when
+      scale requires it.
+    - Evaluate retrieval quality, RRF ranking, and future model/versioned
+      re-embedding before enabling broader semantic search.
+
+[x] Drive freshness and operational resilience
+    - [x] Use Google Drive change notifications as a prompt to fetch current metadata,
+      compare revisions, and enqueue idempotent ingestion for changed documents.
+    - [x] Add on-demand reconciliation on workspace open and manual Sync without a
+      persistent Drive mirror or reconciliation worker.
+    - [x] Compare existing note and attachment revisions during synchronization and
+      re-index only the current derived revision.
+    - [x] Retry safe Drive reads/updates and retry a current revision's failed
+      ingestion on later synchronization.
+    - [x] Add current extraction status and explicit re-index controls without
+      retaining original file content locally.
+    - [x] Add durable workspace metrics and privacy-safe warnings for recoverable
+      extraction failures.
+    - [x] Add safe recovery for approvals interrupted during execution.
+
+[ ] Live provider and release validation
+    - Validate Google OAuth, Drive operations, representative file types, and
+      target devices in each deployment environment.
+    - Configure and evaluate a real Groq key/model with rate and token budgets.
+    - Validate Alembic migrations against target PostgreSQL deployments.
+
+[ ] User-selectable AI models
+    - Let users select from a server-approved list of models for their own
+      Groq key or the app-provided service.
+    - Store a per-user model preference without storing or exposing raw keys.
+    - Validate provider, model capability, context limits, and structured-output
+      support on the server; never accept arbitrary client model IDs.
+    - Clearly show whether a request uses the user's own key or app credits.
+
+[ ] Platform credits / pay-as-you-go AI
+    - Integrate a payment provider for users to purchase platform credits.
+    - Build an auditable credit ledger, balance display, transaction history,
+      refunds/adjustments, and spending limits.
+    - Estimate cost before each request; reserve credit before dispatch and
+      settle against actual provider usage afterward.
+    - Define model-specific pricing, rate limits, failed-request handling,
+      provider outages, tax/receipt requirements, and support workflows.
+    - Keep BYOK optional: requests using a personal Groq key must not deduct
+      app credits.
+
+[ ] Product decisions
+    - Decide whether the first release stays personal-only or adds shared
+      workspaces.
+    - Decide canonical editable format: Markdown or native Google Docs.
+    - Define supported uploads, retention rules, AI data boundary, default
+      assistant scope, file-size limits, and usage budgets.
+    - Decide how topic rules interact with global rules and denials.
+
+
+DEFERRED / OUT OF CURRENT MVP
+=============================
+
+[ ] Real-time collaborative editing and CRDTs.
+[ ] Broad indexing of an entire Google Drive.
+[ ] Local Drive metadata mirroring or a reconciliation worker.
+[ ] Unrestricted AI changes without user confirmation.
+[ ] Multilingual embeddings and future embedding-model migrations.
+[ ] Cross-encoder reranking until hybrid retrieval quality is evaluated.
+
+
+DOCUMENTATION FOLLOW-UP
+=======================
+
+[ ] Reconcile docs/MILESTONE_REVIEW.md with the current implementation status.
+[ ] Keep docs/ARCHITECTURE.md, docs/PLANNING.md, README.md, and this list
+    synchronized whenever runtime behavior changes.

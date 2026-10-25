@@ -7,16 +7,31 @@ import {
   createNote,
   createTag,
   createTopic,
+  decideApproval,
+  dismissInterruptedApproval,
+  deleteGroqCredential,
+  getGroqCredentialStatus,
+  getOperationMetrics,
   getNote,
+  listAttachments,
+  listApprovals,
   listNotes,
   listRules,
   listTags,
   listTopics,
+  reindexAttachment,
+  reindexNote,
   setNoteTrashed,
+  submitAssistantRequest,
   synchronizeNotes,
+  saveGroqCredential,
   updateNote,
   uploadFile,
+  type Approval,
+  type Attachment,
+  type AssistantResult,
   type Note,
+  type OperationMetrics,
   type Rule,
   type Tag,
   type Topic,
@@ -27,6 +42,8 @@ type Props = { sessionToken: string };
 
 export function WorkspacePanel({ sessionToken }: Props) {
   const [notes, setNotes] = useState<Note[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [topics, setTopics] = useState<Topic[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
@@ -36,6 +53,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [newTopic, setNewTopic] = useState('');
   const [newTag, setNewTag] = useState('');
   const [newRule, setNewRule] = useState('');
+  const [assistantPrompt, setAssistantPrompt] = useState('');
+  const [assistantGroundingScope, setAssistantGroundingScope] = useState<'selected' | 'workspace'>('selected');
+  const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [groqApiKey, setGroqApiKey] = useState('');
+  const [hasGroqCredential, setHasGroqCredential] = useState(false);
+  const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
   const [showTrash, setShowTrash] = useState(false);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
@@ -44,16 +68,25 @@ export function WorkspacePanel({ sessionToken }: Props) {
     await Promise.resolve();
     setBusy(true);
     try {
-      const [nextNotes, nextTopics, nextTags, nextRules] = await Promise.all([
+      await synchronizeNotes(sessionToken);
+      const [nextNotes, nextAttachments, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics] = await Promise.all([
         listNotes(sessionToken, showTrash),
+        listAttachments(sessionToken, showTrash),
         listTopics(sessionToken),
         listTags(sessionToken),
         listRules(sessionToken),
+        listApprovals(sessionToken),
+        getGroqCredentialStatus(sessionToken),
+        getOperationMetrics(sessionToken),
       ]);
       setNotes(nextNotes);
+      setAttachments(nextAttachments);
       setTopics(nextTopics);
       setTags(nextTags);
       setRules(nextRules);
+      setApprovals(nextApprovals);
+      setHasGroqCredential(credential.configured);
+      setOperationMetrics(metrics);
       setMessage(null);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Workspace could not be loaded.');
@@ -64,18 +97,26 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
   useEffect(() => {
     let active = true;
-    void Promise.all([
+    void synchronizeNotes(sessionToken).then(() => Promise.all([
       listNotes(sessionToken, showTrash),
+      listAttachments(sessionToken, showTrash),
       listTopics(sessionToken),
       listTags(sessionToken),
       listRules(sessionToken),
-    ])
-      .then(([nextNotes, nextTopics, nextTags, nextRules]) => {
+      listApprovals(sessionToken),
+      getGroqCredentialStatus(sessionToken),
+      getOperationMetrics(sessionToken),
+    ]))
+      .then(([nextNotes, nextAttachments, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics]) => {
         if (!active) return;
         setNotes(nextNotes);
+        setAttachments(nextAttachments);
         setTopics(nextTopics);
         setTags(nextTags);
         setRules(nextRules);
+        setApprovals(nextApprovals);
+        setHasGroqCredential(credential.configured);
+        setOperationMetrics(metrics);
         setMessage(null);
       })
       .catch((error: unknown) => {
@@ -149,10 +190,28 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       const result = await synchronizeNotes(sessionToken);
-      setMessage(`Sync found ${result.items_seen} items and added ${result.notes_added} notes.`);
+      setMessage(
+        `Sync found ${result.items_seen} items, added ${result.notes_added} notes, and refreshed ${result.notes_updated} changed notes.`,
+      );
       await refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Drive sync failed.');
+      setBusy(false);
+    }
+  };
+
+  const reindex = async (kind: 'note' | 'attachment', id: string) => {
+    setBusy(true);
+    try {
+      if (kind === 'note') {
+        await reindexNote(sessionToken, id);
+      } else {
+        await reindexAttachment(sessionToken, id);
+      }
+      setMessage(`${kind === 'note' ? 'Note' : 'Attachment'} re-indexed.`);
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Re-indexing failed.');
       setBusy(false);
     }
   };
@@ -199,6 +258,83 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
+  const askAssistant = async (route?: string) => {
+    if (!assistantPrompt.trim()) return;
+    const isReadOnly = ['answer_from_notes', 'summarize', 'extract_tasks', 'search_notes'].includes(route ?? '');
+    setBusy(true);
+    try {
+      const result = await submitAssistantRequest(sessionToken, {
+        prompt: assistantPrompt.trim(),
+        note_ids: selected ? [selected.id] : [],
+        attachment_ids: selectedAttachmentIds,
+        grounding_scope: isReadOnly ? assistantGroundingScope : 'selected',
+        ...(route ? { route } : {}),
+      });
+      setAssistantResult(result);
+      setMessage(
+        result.kind === 'proposal'
+          ? 'Review the assistant proposal before approving it.'
+          : 'Assistant response completed.',
+      );
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Assistant request failed.');
+      setBusy(false);
+    }
+  };
+
+  const reviewApproval = async (approvalId: string, approve: boolean) => {
+    setBusy(true);
+    try {
+      await decideApproval(sessionToken, approvalId, approve);
+      setMessage(approve ? 'Approved change applied.' : 'Assistant proposal rejected.');
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Approval decision failed.');
+      setBusy(false);
+    }
+  };
+
+  const dismissInterrupted = async (approvalId: string) => {
+    setBusy(true);
+    try {
+      await dismissInterruptedApproval(sessionToken, approvalId);
+      setMessage('Interrupted proposal dismissed. Submit a new proposal if needed.');
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Interrupted proposal could not be dismissed.');
+      setBusy(false);
+    }
+  };
+
+  const savePersonalGroqKey = async () => {
+    if (!groqApiKey.trim()) return;
+    setBusy(true);
+    try {
+      await saveGroqCredential(sessionToken, groqApiKey);
+      setGroqApiKey('');
+      setHasGroqCredential(true);
+      setMessage('Personal Groq key saved securely.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Groq key could not be saved.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removePersonalGroqKey = async () => {
+    setBusy(true);
+    try {
+      await deleteGroqCredential(sessionToken);
+      setHasGroqCredential(false);
+      setMessage('Personal Groq key removed.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Groq key could not be removed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <View style={styles.panel}>
       <View style={styles.headingRow}>
@@ -219,6 +355,14 @@ export function WorkspacePanel({ sessionToken }: Props) {
         />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
+      {operationMetrics ? (
+        <Text style={styles.operationSummary}>
+          Indexing: {operationMetrics.indexed_jobs}/{operationMetrics.total_jobs} complete
+          {operationMetrics.retryable_failures
+            ? ` · ${operationMetrics.retryable_failures} recoverable failure${operationMetrics.retryable_failures === 1 ? '' : 's'}`
+            : ''}
+        </Text>
+      ) : null}
 
       <View style={styles.noteList}>
         {notes.length === 0 && !busy ? <Text style={styles.empty}>No notes yet.</Text> : null}
@@ -226,14 +370,62 @@ export function WorkspacePanel({ sessionToken }: Props) {
           <Pressable key={note.id} onPress={() => void openNote(note)} style={styles.noteRow}>
             <View style={styles.noteCopy}>
               <Text style={styles.noteName}>{note.name}</Text>
-              <Text style={styles.noteMeta}>{note.trashed ? 'In trash' : 'Google Drive'}</Text>
+              <Text style={styles.noteMeta}>
+                {note.trashed ? 'In trash' : `Drive · ${note.extraction_status ?? 'pending'}`}
+              </Text>
             </View>
+            {!note.trashed && note.extraction_status !== 'unsupported' ? (
+              <Pressable onPress={() => void reindex('note', note.id)} style={styles.textButton}>
+                <Text style={styles.textButtonLabel}>Re-index</Text>
+              </Pressable>
+            ) : null}
             <Pressable onPress={() => void toggleTrash(note)} style={styles.textButton}>
               <Text style={styles.textButtonLabel}>{note.trashed ? 'Restore' : 'Trash'}</Text>
             </Pressable>
           </Pressable>
         ))}
       </View>
+
+      {attachments.length ? (
+        <View style={styles.noteList}>
+          <Text style={styles.subheading}>Attachments for assistant</Text>
+          {attachments.map((attachment) => {
+            const selectedForAssistant = selectedAttachmentIds.includes(attachment.id);
+            return (
+              <Pressable
+                key={attachment.id}
+                accessibilityLabel={`Select ${attachment.name} for assistant`}
+                onPress={() =>
+                  setSelectedAttachmentIds((ids) =>
+                    ids.includes(attachment.id)
+                      ? ids.filter((id) => id !== attachment.id)
+                      : [...ids, attachment.id],
+                  )
+                }
+                style={styles.noteRow}
+              >
+                <View style={styles.noteCopy}>
+                  <Text style={styles.noteName}>{attachment.name}</Text>
+                  <Text style={styles.noteMeta}>
+                    {attachment.mime_type} · {attachment.extraction_status ?? 'pending'}
+                  </Text>
+                </View>
+                <View style={styles.attachmentActions}>
+                  {attachment.extraction_status !== 'unsupported' ? (
+                    <Pressable
+                      onPress={() => void reindex('attachment', attachment.id)}
+                      style={styles.textButton}
+                    >
+                      <Text style={styles.textButtonLabel}>Re-index</Text>
+                    </Pressable>
+                  ) : null}
+                  <Text style={styles.textButtonLabel}>{selectedForAssistant ? 'Selected' : 'Select'}</Text>
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
 
       {selected ? (
         <View style={styles.editor}>
@@ -257,6 +449,98 @@ export function WorkspacePanel({ sessionToken }: Props) {
           <SmallButton label="Save to Drive" onPress={saveNote} />
         </View>
       ) : null}
+
+      <View style={styles.assistant}>
+        <Text style={styles.subheading}>Assistant</Text>
+        <Text style={styles.helper}>
+          {assistantGroundingScope === 'workspace'
+            ? 'Searching current indexed content across this workspace. Results are checked against Drive before use.'
+            : selected
+            ? `Grounding requests in ${selected.name}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`
+            : selectedAttachmentIds.length
+              ? 'Grounding read-only requests in selected attachments.'
+              : 'Select a note or attachment for grounded answers and summaries.'}
+        </Text>
+        <TextInput
+          accessibilityLabel="Assistant request"
+          multiline
+          onChangeText={setAssistantPrompt}
+          placeholder="Ask about the selected note or request a change…"
+          style={[styles.input, styles.assistantInput]}
+          textAlignVertical="top"
+          value={assistantPrompt}
+        />
+        <View style={styles.toolbar}>
+          <SmallButton
+            label={assistantGroundingScope === 'workspace' ? 'Workspace search on' : 'Search workspace'}
+            onPress={() => setAssistantGroundingScope((scope) => scope === 'selected' ? 'workspace' : 'selected')}
+            secondary={assistantGroundingScope !== 'workspace'}
+          />
+          <SmallButton label="Ask" onPress={() => void askAssistant('answer_from_notes')} />
+          <SmallButton
+            label="Summarize"
+            onPress={() => void askAssistant('summarize')}
+            secondary
+          />
+          <SmallButton
+            label="Extract tasks"
+            onPress={() => void askAssistant('extract_tasks')}
+            secondary
+          />
+          <SmallButton
+            label="Propose update"
+            onPress={() => void askAssistant('update_note')}
+            secondary
+          />
+        </View>
+        <Text style={styles.helper}>
+          {hasGroqCredential
+            ? 'A personal Groq key is active for your assistant requests.'
+            : 'Optional: add your own Groq key for your assistant requests.'}
+        </Text>
+        <TextInput
+          accessibilityLabel="Personal Groq API key"
+          autoCapitalize="none"
+          autoCorrect={false}
+          onChangeText={setGroqApiKey}
+          placeholder="Personal Groq API key"
+          secureTextEntry
+          style={styles.input}
+          value={groqApiKey}
+        />
+        <View style={styles.toolbar}>
+          <SmallButton label="Save Groq key" onPress={() => void savePersonalGroqKey()} secondary />
+          {hasGroqCredential ? (
+            <SmallButton label="Remove key" onPress={() => void removePersonalGroqKey()} secondary />
+          ) : null}
+        </View>
+        {assistantResult?.answer ? (
+          <View style={styles.assistantResult}>
+            <Text style={styles.resultText}>{assistantResult.answer}</Text>
+            {assistantResult.citations.length ? (
+              <Text style={styles.helper}>
+                Sources: {assistantResult.citations.map((value) => value.name).join(', ')}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+        {approvals.filter((value) => value.status === 'pending').map((approval) => (
+          <ApprovalReview
+            approval={approval}
+            key={approval.id}
+            onDecide={(approve) => void reviewApproval(approval.id, approve)}
+          />
+        ))}
+        {approvals.filter((value) => value.status === 'recovery_required').map((approval) => (
+          <View key={approval.id} style={styles.approvalCard}>
+            <Text style={styles.subheading}>Interrupted AI change</Text>
+            <Text style={styles.helper}>
+              This change may have been interrupted. It will not be retried automatically to avoid a duplicate Drive action.
+            </Text>
+            <SmallButton label="Dismiss safely" onPress={() => void dismissInterrupted(approval.id)} secondary />
+          </View>
+        ))}
+      </View>
 
       <View style={styles.organization}>
         <Text style={styles.subheading}>Organization</Text>
@@ -286,6 +570,59 @@ export function WorkspacePanel({ sessionToken }: Props) {
       </View>
     </View>
   );
+}
+
+function ApprovalReview({
+  approval,
+  onDecide,
+}: {
+  approval: Approval;
+  onDecide: (approve: boolean) => void;
+}) {
+  const before = recordValue(approval.proposal.before);
+  const action = approval.operation.replaceAll('_', ' ');
+  const proposedName = textValue(approval.proposal.name);
+  const proposedContent = textValue(approval.proposal.content);
+  const currentName = textValue(before?.name) ?? (approval.target_type === 'note' ? 'Selected note' : 'No existing item');
+  const currentContent = textValue(before?.content);
+
+  return (
+    <View style={styles.approvalCard}>
+      <Text style={styles.subheading}>Review AI change</Text>
+      <Text style={styles.noteName}>Action: {action}</Text>
+      <Text style={styles.helper}>
+        {typeof approval.proposal.preview === 'string'
+          ? approval.proposal.preview
+          : 'Review this proposed change.'}
+      </Text>
+      <View style={styles.comparisonRow}>
+        <View style={styles.comparisonColumn}>
+          <Text style={styles.comparisonLabel}>CURRENT</Text>
+          <Text style={styles.comparisonTitle}>{currentName}</Text>
+          <Text style={styles.comparisonBody}>{currentContent || 'No current content'}</Text>
+        </View>
+        <View style={styles.comparisonColumn}>
+          <Text style={styles.comparisonLabel}>PROPOSED</Text>
+          <Text style={styles.comparisonTitle}>{proposedName ?? currentName}</Text>
+          <Text style={styles.comparisonBody}>{proposedContent || 'No content change'}</Text>
+        </View>
+      </View>
+      <View style={styles.toolbar}>
+        <SmallButton label="Approve" onPress={() => onDecide(true)} />
+        <SmallButton label="Reject" onPress={() => onDecide(false)} secondary />
+      </View>
+    </View>
+  );
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function textValue(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
 }
 
 function SmallButton({
@@ -346,6 +683,7 @@ const styles = StyleSheet.create({
   smallButtonLabel: { color: colors.white, fontSize: 12, fontWeight: '800' },
   secondaryButtonLabel: { color: colors.ink },
   message: { color: colors.inkSoft, fontSize: 13 },
+  operationSummary: { color: colors.inkSoft, fontSize: 12 },
   noteList: { gap: spacing.sm },
   noteRow: {
     alignItems: 'center',
@@ -357,12 +695,18 @@ const styles = StyleSheet.create({
     padding: spacing.md,
   },
   noteCopy: { flex: 1 },
+  attachmentActions: { alignItems: 'center', flexDirection: 'row' },
   noteName: { color: colors.ink, fontSize: 16, fontWeight: '800' },
   noteMeta: { color: colors.inkSoft, fontSize: 11, marginTop: 3 },
   textButton: { padding: spacing.sm },
   textButtonLabel: { color: colors.coral, fontSize: 12, fontWeight: '800' },
   empty: { color: colors.inkSoft, fontSize: 14 },
-  editor: { backgroundColor: colors.white, borderRadius: radius.lg, gap: spacing.sm, padding: spacing.md },
+  editor: {
+    backgroundColor: colors.white,
+    borderRadius: radius.lg,
+    gap: spacing.sm,
+    padding: spacing.md,
+  },
   input: {
     backgroundColor: colors.paper,
     borderColor: colors.line,
@@ -374,7 +718,46 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   bodyInput: { minHeight: 180 },
-  organization: { borderTopColor: colors.line, borderTopWidth: 1, gap: spacing.sm, paddingTop: spacing.lg },
+  assistant: {
+    borderTopColor: colors.line,
+    borderTopWidth: 1,
+    gap: spacing.sm,
+    paddingTop: spacing.lg,
+  },
+  assistantInput: { minHeight: 96 },
+  assistantResult: {
+    backgroundColor: colors.white,
+    borderRadius: radius.md,
+    gap: spacing.sm,
+    padding: spacing.md,
+  },
+  approvalCard: {
+    backgroundColor: colors.white,
+    borderColor: colors.line,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    gap: spacing.sm,
+    padding: spacing.md,
+  },
+  comparisonRow: { flexDirection: 'row', gap: spacing.sm },
+  comparisonColumn: {
+    backgroundColor: colors.paper,
+    borderRadius: radius.md,
+    flex: 1,
+    gap: 4,
+    padding: spacing.sm,
+  },
+  comparisonLabel: { color: colors.inkSoft, fontSize: 10, fontWeight: '800' },
+  comparisonTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' },
+  comparisonBody: { color: colors.inkSoft, fontSize: 12, lineHeight: 17 },
+  helper: { color: colors.inkSoft, fontSize: 12, lineHeight: 18 },
+  resultText: { color: colors.ink, fontSize: 14, lineHeight: 21 },
+  organization: {
+    borderTopColor: colors.line,
+    borderTopWidth: 1,
+    gap: spacing.sm,
+    paddingTop: spacing.lg,
+  },
   composer: { alignItems: 'center', flexDirection: 'row', gap: spacing.sm },
   composerInput: { flex: 1 },
   chips: { color: colors.inkSoft, fontSize: 13, lineHeight: 20 },

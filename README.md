@@ -8,9 +8,10 @@ MVP persistence schema: PKCE sign-in, encrypted OAuth storage, personal
 workspaces, idempotent Drive-root provisioning, and PostgreSQL-backed app
 records. Google Drive remains canonical for file content and Drive metadata;
 the API stores stable Drive references rather than a local Drive mirror. Note
-and file lifecycle plus deterministic organization are implemented. Extraction,
-search, and AI workflows remain upcoming milestones in
-[`docs/PLANNING.md`](docs/PLANNING.md).
+and file lifecycle, deterministic organization, grounded Groq responses, and
+approval-gated AI changes are implemented. Native text plus local PDF/image
+extraction, attachment grounding, and opt-in workspace-wide grounded search are
+available. See [`docs/PLANNING.md`](docs/PLANNING.md) for remaining milestones.
 
 ## Prerequisites
 
@@ -25,7 +26,7 @@ Create and populate the backend environment:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e 'apps/api[dev]'
+.venv/bin/pip install -e 'apps/api[dev,document]'
 cp apps/api/.env.example apps/api/.env
 .venv/bin/alembic -c apps/api/alembic.ini upgrade head
 .venv/bin/uvicorn ai_notes.main:app --app-dir apps/api/src --reload
@@ -50,17 +51,18 @@ In Google Cloud Console, configure the OAuth consent screen, enable the Google
 Drive API, and create OAuth clients for the platforms you run. Request only
 `openid`, `email`, `profile`, and `drive.file`.
 
-Set the platform client IDs in `apps/mobile/.env`. Add the same IDs to
-`AI_NOTES_GOOGLE_CLIENT_IDS` in `apps/api/.env`, and register/add the exact
-redirect URIs to `AI_NOTES_GOOGLE_REDIRECT_URIS`. Web clients may also need
-their secret in `AI_NOTES_GOOGLE_CLIENT_SECRETS`; never put that secret in the
-Expo environment.
+Configure each platform's public client ID and exact redirect URI once in
+`AI_NOTES_GOOGLE_OAUTH_CLIENTS` in `apps/api/.env`; use the shape in
+`apps/api/.env.example`. The API provides the appropriate public values to the
+Expo client at runtime. Web clients may also need their secret in
+`AI_NOTES_GOOGLE_CLIENT_SECRETS`; never put an OAuth secret or Google client ID
+in the Expo environment.
 
 The starter native application ID is `com.ainotes.mobile`. Configure the iOS
 OAuth client for that bundle ID and the Android client for that package plus
 your development/release signing certificate. If Google supplies a platform
-redirect scheme, set it as `EXPO_PUBLIC_GOOGLE_REDIRECT_URI` and add the scheme
-to `apps/mobile/app.json` before generating the native development build.
+redirect scheme, record it in that platform's API configuration and add the
+scheme to `apps/mobile/app.json` before generating the native development build.
 
 Generate backend secrets before starting the API:
 
@@ -72,7 +74,13 @@ openssl rand -hex 32
 Use the first value for `AI_NOTES_TOKEN_ENCRYPTION_KEY` and the second for
 `AI_NOTES_SESSION_SIGNING_KEY`. Native OAuth should be tested in an Expo
 development build because Expo Go does not provide a stable production redirect
-identity:
+identity.
+
+For Drive freshness notifications in deployment, configure
+`AI_NOTES_DRIVE_NOTIFICATION_CALLBACK_URL` as the public HTTPS
+`/api/v1/drive/notifications` endpoint. The app renews its per-workspace changes
+watch during synchronization; notifications only prompt a current Drive fetch and
+never carry or persist file content.
 
 ```bash
 cd apps/mobile
@@ -80,9 +88,39 @@ npx expo run:ios
 # or: npx expo run:android
 ```
 
+Configure the server-side Groq integration in `apps/api/.env`:
+
+```bash
+AI_NOTES_GROQ_API_KEY=your-groq-api-key
+AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
+```
+
+New notes are native Google Docs. Markdown `#` through `######` headings are
+applied as native Docs heading styles, so they appear in the Google Docs outline.
+Assistant answers, summaries, and task extraction are grounded in notes the
+user explicitly selects. AI changes produce persisted previews and are applied
+only after approval; Drive revision checks reject stale proposals. The API key
+must never be placed in an Expo environment variable.
+
+The assistant uses Groq only. Users may optionally save a personal Groq key in
+the authenticated workspace; it is encrypted at rest and preferred for that
+user's assistant requests. Free-text routes can use a local Notes-specific
+embedding model when the local model and generated artifact exist; otherwise
+the conservative keyword router remains active. To build the artifact after
+placing the model in `.local`, install the optional ML dependencies and run:
+
+```bash
+.venv/bin/pip install -e 'apps/api[ml]'
+.venv/bin/python apps/api/scripts/build_notes_router_embeddings.py
+```
+
 SQLite is the local-development default. Set `AI_NOTES_DATABASE_URL` to an
 `postgresql+asyncpg://...` URL and `AI_NOTES_AUTO_CREATE_SCHEMA=false` outside
 local development, then apply Alembic migrations during deployment.
+
+PDF and PNG/JPEG/TIFF/BMP/WEBP uploads are converted locally to Markdown with
+Docling before entering the normal chunking and retrieval pipeline. The
+`document` extra above is required wherever those conversions run.
 
 For local PostgreSQL verification, start the repository service and run the
 migrations against it:

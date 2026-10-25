@@ -51,7 +51,6 @@ class Workspace(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(255))
-    operating_mode: Mapped[str] = mapped_column(String(20), default="manual")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -86,6 +85,22 @@ class OAuthConnection(Base):
     )
 
 
+class AiProviderCredential(Base):
+    """Optional user-owned provider credential, encrypted with the application key."""
+
+    __tablename__ = "ai_provider_credentials"
+    __table_args__ = (UniqueConstraint("user_id", "provider"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    provider: Mapped[str] = mapped_column(String(30))
+    encrypted_api_key: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
 class DriveRoot(Base):
     __tablename__ = "drive_roots"
 
@@ -96,6 +111,29 @@ class DriveRoot(Base):
     drive_file_id: Mapped[str] = mapped_column(String(255), unique=True)
     name: Mapped[str] = mapped_column(String(255), default="AI Notes")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class DriveChangeSubscription(Base):
+    """One durable Drive changes watch per workspace; never a metadata mirror."""
+
+    __tablename__ = "drive_change_subscriptions"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", name="uq_drive_change_subscriptions_workspace"),
+        UniqueConstraint("channel_id", name="uq_drive_change_subscriptions_channel"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    channel_id: Mapped[str] = mapped_column(String(64))
+    resource_id: Mapped[str] = mapped_column(String(255))
+    channel_token: Mapped[str] = mapped_column(String(255))
+    expiration_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_message_number: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class Note(Base):
@@ -173,6 +211,7 @@ class ContentExtraction(Base):
     attachment_id: Mapped[str | None] = mapped_column(
         ForeignKey("attachments.id", ondelete="CASCADE"), index=True
     )
+    source_revision_id: Mapped[str | None] = mapped_column(String(255), index=True)
     status: Mapped[str] = mapped_column(String(30), default="pending")
     extracted_text: Mapped[str | None] = mapped_column(Text)
     section_map: Mapped[list[dict[str, object]] | None] = mapped_column(JSON)
@@ -181,6 +220,121 @@ class ContentExtraction(Base):
     error_code: Mapped[str | None] = mapped_column(String(80))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class ExtractionJob(Base):
+    """Durable, idempotent request to derive searchable text from a Drive revision."""
+
+    __tablename__ = "extraction_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "(note_version_id IS NOT NULL AND attachment_id IS NULL) OR "
+            "(note_version_id IS NULL AND attachment_id IS NOT NULL)",
+            name="ck_extraction_jobs_one_source",
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "source_key",
+            "source_revision_id",
+            "extractor_version",
+            name="uq_extraction_jobs_source_revision_extractor",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
+    )
+    note_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("note_versions.id", ondelete="CASCADE"), index=True
+    )
+    attachment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("attachments.id", ondelete="CASCADE"), index=True
+    )
+    source_key: Mapped[str] = mapped_column(String(80))
+    source_revision_id: Mapped[str] = mapped_column(String(255))
+    mime_type: Mapped[str] = mapped_column(String(255))
+    extractor_version: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    attempt_count: Mapped[int] = mapped_column(default=0)
+    error_code: Mapped[str | None] = mapped_column(String(80))
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class ContentChunk(Base):
+    """Citation-aware, derived retrieval unit; it is never a Drive identifier."""
+
+    __tablename__ = "content_chunks"
+    __table_args__ = (
+        UniqueConstraint(
+            "content_extraction_id",
+            "ordinal",
+            "content_checksum",
+            name="uq_content_chunks_ordinal_checksum",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
+    )
+    content_extraction_id: Mapped[str] = mapped_column(
+        ForeignKey("content_extractions.id", ondelete="CASCADE"), index=True
+    )
+    ordinal: Mapped[int] = mapped_column()
+    text: Mapped[str] = mapped_column(Text)
+    section_path: Mapped[list[str] | None] = mapped_column(JSON)
+    page_start: Mapped[int | None] = mapped_column()
+    page_end: Mapped[int | None] = mapped_column()
+    line_start: Mapped[int | None] = mapped_column()
+    line_end: Mapped[int | None] = mapped_column()
+    character_start: Mapped[int] = mapped_column()
+    character_end: Mapped[int] = mapped_column()
+    content_checksum: Mapped[str] = mapped_column(String(128))
+    search_text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class ContentEmbedding(Base):
+    """Model-versioned embedding state. PostgreSQL migrations promote vector_data to pgvector."""
+
+    __tablename__ = "content_embeddings"
+    __table_args__ = (
+        UniqueConstraint(
+            "content_chunk_id",
+            "model_name",
+            "model_revision",
+            "input_checksum",
+            name="uq_content_embeddings_active_input",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
+    )
+    content_chunk_id: Mapped[str] = mapped_column(
+        ForeignKey("content_chunks.id", ondelete="CASCADE"), index=True
+    )
+    model_name: Mapped[str] = mapped_column(String(120))
+    model_revision: Mapped[str] = mapped_column(String(120))
+    input_checksum: Mapped[str] = mapped_column(String(128))
+    vector_data: Mapped[list[float] | None] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(30), default="pending")
+    error_code: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now

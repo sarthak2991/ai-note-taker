@@ -7,13 +7,18 @@ export type ApiHealth = {
   environment: string;
 };
 
+export type GoogleOAuthPublicConfig = {
+  client_id: string;
+  redirect_uri: string;
+};
+
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type SignInResult = {
   session_token: string;
   token_type: 'bearer';
   user: { id: string; email: string; display_name: string | null };
-  workspace: { id: string; name: string; operating_mode: string };
+  workspace: { id: string; name: string };
 };
 
 export type DriveRootResult = {
@@ -34,6 +39,19 @@ export type Note = {
   modified_at: string | null;
   revision_id: string | null;
   content: string | null;
+  extraction_status: string | null;
+  extraction_error_code: string | null;
+};
+export type Attachment = {
+  id: string;
+  drive_file_id: string;
+  name: string;
+  mime_type: string;
+  trashed: boolean;
+  modified_at: string | null;
+  revision_id: string | null;
+  extraction_status: string | null;
+  extraction_error_code: string | null;
 };
 
 export type Topic = { id: string; name: string; parent_topic_id: string | null };
@@ -74,6 +92,51 @@ export type UploadedFile = {
   modified_at: string | null;
 };
 
+export type AssistantCitation = {
+  source_ref: string;
+  note_id: string | null;
+  attachment_id: string | null;
+  source_type: 'note' | 'attachment';
+  drive_file_id: string;
+  name: string;
+  revision_id: string | null;
+};
+
+export type AssistantResult = {
+  conversation_id: string;
+  run_id: string;
+  route: string;
+  kind: 'answer' | 'proposal';
+  answer: string | null;
+  citations: AssistantCitation[];
+  approval_id: string | null;
+  proposal: Record<string, unknown> | null;
+};
+
+export type Approval = {
+  id: string;
+  status: string;
+  operation: string;
+  target_type: string;
+  target_id: string;
+  expected_drive_revision_id: string | null;
+  proposal: Record<string, unknown>;
+  created_at: string;
+  decided_at: string | null;
+};
+
+export type GroqCredentialStatus = { configured: boolean };
+export type OperationMetrics = {
+  total_jobs: number;
+  indexed_jobs: number;
+  pending_jobs: number;
+  extracting_jobs: number;
+  retryable_failures: number;
+  permanent_failures: number;
+  unsupported_jobs: number;
+  total_attempts: number;
+};
+
 function authorizedJson(method: string, sessionToken: string, body?: object): RequestInit {
   return {
     method,
@@ -112,6 +175,17 @@ export async function getApiHealth(fetcher: Fetcher = fetch): Promise<ApiHealth>
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export function getGoogleOAuthPublicConfig(
+  platform: 'ios' | 'android' | 'web',
+  fetcher: Fetcher = fetch,
+): Promise<GoogleOAuthPublicConfig> {
+  return requestJson<GoogleOAuthPublicConfig>(
+    `/api/v1/auth/google/config?platform=${encodeURIComponent(platform)}`,
+    { headers: { Accept: 'application/json' } },
+    fetcher,
+  );
 }
 
 export async function exchangeGoogleCode(
@@ -171,6 +245,29 @@ export function listNotes(
   );
 }
 
+export function listAttachments(
+  sessionToken: string,
+  includeTrashed = false,
+  fetcher: Fetcher = fetch,
+): Promise<Attachment[]> {
+  return requestJson<Attachment[]>(
+    `/api/v1/notes/attachments?include_trashed=${includeTrashed}`,
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function getOperationMetrics(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<OperationMetrics> {
+  return requestJson<OperationMetrics>(
+    '/api/v1/notes/operations/metrics',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
 export function createNote(
   sessionToken: string,
   payload: { name: string; content: string; parent_id?: string },
@@ -208,6 +305,30 @@ export function updateNote(
   );
 }
 
+export function reindexNote(
+  sessionToken: string,
+  noteId: string,
+  fetcher: Fetcher = fetch,
+): Promise<Note> {
+  return requestJson<Note>(
+    `/api/v1/notes/${noteId}/reindex`,
+    authorizedJson('POST', sessionToken),
+    fetcher,
+  );
+}
+
+export function reindexAttachment(
+  sessionToken: string,
+  attachmentId: string,
+  fetcher: Fetcher = fetch,
+): Promise<Attachment> {
+  return requestJson<Attachment>(
+    `/api/v1/notes/attachments/${attachmentId}/reindex`,
+    authorizedJson('POST', sessionToken),
+    fetcher,
+  );
+}
+
 export function setNoteTrashed(
   sessionToken: string,
   noteId: string,
@@ -224,8 +345,20 @@ export function setNoteTrashed(
 export function synchronizeNotes(
   sessionToken: string,
   fetcher: Fetcher = fetch,
-): Promise<{ notes_added: number; attachments_added: number; items_seen: number }> {
-  return requestJson<{ notes_added: number; attachments_added: number; items_seen: number }>(
+): Promise<{
+  notes_added: number;
+  attachments_added: number;
+  notes_updated: number;
+  attachments_updated: number;
+  items_seen: number;
+}> {
+  return requestJson<{
+    notes_added: number;
+    attachments_added: number;
+    notes_updated: number;
+    attachments_updated: number;
+    items_seen: number;
+  }>(
     '/api/v1/notes/sync/manual',
     authorizedJson('POST', sessionToken),
     fetcher,
@@ -442,6 +575,95 @@ export function deleteRule(
 ): Promise<void> {
   return requestEmpty(
     `/api/v1/rules/${ruleId}`,
+    authorizedJson('DELETE', sessionToken),
+    fetcher,
+  );
+}
+
+export function submitAssistantRequest(
+  sessionToken: string,
+  payload: {
+    prompt: string;
+    note_ids?: string[];
+    attachment_ids?: string[];
+    grounding_scope?: 'selected' | 'workspace';
+    route?: string;
+    conversation_id?: string;
+  },
+  fetcher: Fetcher = fetch,
+): Promise<AssistantResult> {
+  return requestJson<AssistantResult>(
+    '/api/v1/assistant/requests',
+    authorizedJson('POST', sessionToken, payload),
+    fetcher,
+  );
+}
+
+export function listApprovals(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<Approval[]> {
+  return requestJson<Approval[]>(
+    '/api/v1/assistant/approvals',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function decideApproval(
+  sessionToken: string,
+  approvalId: string,
+  approve: boolean,
+  fetcher: Fetcher = fetch,
+): Promise<Approval> {
+  return requestJson<Approval>(
+    `/api/v1/assistant/approvals/${approvalId}/decision`,
+    authorizedJson('POST', sessionToken, { approve }),
+    fetcher,
+  );
+}
+
+export function dismissInterruptedApproval(
+  sessionToken: string,
+  approvalId: string,
+  fetcher: Fetcher = fetch,
+): Promise<Approval> {
+  return requestJson<Approval>(
+    `/api/v1/assistant/approvals/${approvalId}/dismiss-interrupted`,
+    authorizedJson('POST', sessionToken),
+    fetcher,
+  );
+}
+
+export function getGroqCredentialStatus(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<GroqCredentialStatus> {
+  return requestJson<GroqCredentialStatus>(
+    '/api/v1/assistant/credentials/groq',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function saveGroqCredential(
+  sessionToken: string,
+  apiKey: string,
+  fetcher: Fetcher = fetch,
+): Promise<void> {
+  return requestEmpty(
+    '/api/v1/assistant/credentials/groq',
+    authorizedJson('PUT', sessionToken, { api_key: apiKey }),
+    fetcher,
+  );
+}
+
+export function deleteGroqCredential(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<void> {
+  return requestEmpty(
+    '/api/v1/assistant/credentials/groq',
     authorizedJson('DELETE', sessionToken),
     fetcher,
   );

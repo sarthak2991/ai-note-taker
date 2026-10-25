@@ -1,12 +1,14 @@
 import * as AuthSession from 'expo-auth-session';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Platform } from 'react-native';
 
 import {
   exchangeGoogleCode,
+  getGoogleOAuthPublicConfig,
   getCurrentSession,
   provisionDriveRoot,
   type DriveRootResult,
+  type GoogleOAuthPublicConfig,
   type SignInResult,
 } from '../api/client';
 import { clearSessionToken, getSessionToken, saveSessionToken } from './session-storage';
@@ -31,28 +33,22 @@ type OnboardingState =
   | { kind: 'complete'; signIn: SignInResult; root: DriveRootResult }
   | { kind: 'error'; message: string };
 
-function getClientId(): string | undefined {
-  const platformClientId = Platform.select({
-    ios: process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID,
-    android: process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID,
-    web: process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID,
-  });
-  return platformClientId?.trim() || process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID?.trim() || undefined;
+function getOAuthPlatform(): 'ios' | 'android' | 'web' | undefined {
+  return Platform.select({ ios: 'ios', android: 'android', web: 'web' });
 }
 
 export function useGoogleOnboarding(apiAvailable: boolean) {
   const [state, setState] = useState<OnboardingState>({ kind: 'idle' });
   const [signedIn, setSignedIn] = useState<SignInResult | null>(null);
-  const clientId = getClientId();
-  const redirectUri = useMemo(
-    () =>
-      process.env.EXPO_PUBLIC_GOOGLE_REDIRECT_URI ??
-      AuthSession.makeRedirectUri({ scheme: 'ai-notes', path: 'oauth/google' }),
-    [],
-  );
+  const [oauthConfig, setOauthConfig] = useState<GoogleOAuthPublicConfig | null>(null);
+  const oauthPlatform = getOAuthPlatform();
+  const redirectUri = oauthConfig?.redirect_uri ?? AuthSession.makeRedirectUri({
+    scheme: 'ai-notes',
+    path: 'oauth/google',
+  });
   const [request, , promptAsync] = AuthSession.useAuthRequest(
     {
-      clientId: clientId ?? 'google-client-not-configured',
+      clientId: oauthConfig?.client_id ?? 'google-client-not-configured',
       redirectUri,
       responseType: AuthSession.ResponseType.Code,
       scopes,
@@ -65,6 +61,21 @@ export function useGoogleOnboarding(apiAvailable: boolean) {
     },
     discovery,
   );
+
+  useEffect(() => {
+    if (!apiAvailable || !oauthPlatform) return;
+    let isActive = true;
+    void getGoogleOAuthPublicConfig(oauthPlatform)
+      .then((config) => {
+        if (isActive) setOauthConfig(config);
+      })
+      .catch(() => {
+        if (isActive) setOauthConfig(null);
+      });
+    return () => {
+      isActive = false;
+    };
+  }, [apiAvailable, oauthPlatform]);
 
   useEffect(() => {
     if (!apiAvailable) return;
@@ -118,7 +129,7 @@ export function useGoogleOnboarding(apiAvailable: boolean) {
       }
       return;
     }
-    if (!clientId || !request?.codeVerifier) {
+    if (!oauthConfig || !request?.codeVerifier) {
       setState({ kind: 'error', message: 'Google OAuth client ID is not configured.' });
       return;
     }
@@ -140,7 +151,7 @@ export function useGoogleOnboarding(apiAvailable: boolean) {
         authorization_code: result.params.code,
         code_verifier: request.codeVerifier,
         redirect_uri: redirectUri,
-        client_id: clientId,
+        client_id: oauthConfig.client_id,
       });
       setSignedIn(signIn);
       await saveSessionToken(signIn.session_token);
@@ -152,17 +163,17 @@ export function useGoogleOnboarding(apiAvailable: boolean) {
         message: error instanceof Error ? error.message : 'Google Drive setup failed.',
       });
     }
-  }, [clientId, promptAsync, redirectUri, request, signedIn]);
+  }, [oauthConfig, promptAsync, redirectUri, request, signedIn]);
 
   return {
     state,
     connect,
     canConnect:
       apiAvailable &&
-      Boolean(signedIn || (clientId && request)) &&
+      Boolean(signedIn || (oauthConfig && request)) &&
       state.kind !== 'provisioning' &&
       state.kind !== 'authorizing',
-    clientConfigured: Boolean(clientId),
+    clientConfigured: Boolean(oauthConfig),
     needsDriveRetry: Boolean(signedIn && state.kind === 'error'),
   };
 }

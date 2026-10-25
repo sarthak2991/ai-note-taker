@@ -8,7 +8,9 @@ from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.integrations.google_oauth import GoogleOAuthError
 from ai_notes.services.onboarding import OnboardingError
 from ai_notes.services.workspace import (
+    AttachmentView,
     NoteView,
+    OperationMetrics,
     WorkspaceConflictError,
     WorkspaceContentError,
     WorkspaceItemNotFoundError,
@@ -39,6 +41,8 @@ class NoteResponse(BaseModel):
     modified_at: datetime | None
     revision_id: str | None
     content: str | None = None
+    extraction_status: str | None = None
+    extraction_error_code: str | None = None
 
 
 class FileResponse(BaseModel):
@@ -50,10 +54,35 @@ class FileResponse(BaseModel):
     modified_at: datetime | None
 
 
+class AttachmentResponse(BaseModel):
+    id: str
+    drive_file_id: str
+    name: str
+    mime_type: str
+    trashed: bool
+    modified_at: datetime | None
+    revision_id: str | None
+    extraction_status: str | None = None
+    extraction_error_code: str | None = None
+
+
 class SyncResponse(BaseModel):
     notes_added: int
     attachments_added: int
+    notes_updated: int
+    attachments_updated: int
     items_seen: int
+
+
+class OperationMetricsResponse(BaseModel):
+    total_jobs: int
+    indexed_jobs: int
+    pending_jobs: int
+    extracting_jobs: int
+    retryable_failures: int
+    permanent_failures: int
+    unsupported_jobs: int
+    total_attempts: int
 
 
 def _note_response(note: NoteView) -> NoteResponse:
@@ -67,6 +96,8 @@ def _note_response(note: NoteView) -> NoteResponse:
         modified_at=note.modified_at,
         revision_id=note.revision_id,
         content=note.content,
+        extraction_status=note.extraction_status,
+        extraction_error_code=note.extraction_error_code,
     )
 
 
@@ -79,6 +110,10 @@ def _file_response(item: DriveItem) -> FileResponse:
         trashed=item.trashed,
         modified_at=item.modified_at,
     )
+
+
+def _attachment_response(attachment: AttachmentView) -> AttachmentResponse:
+    return AttachmentResponse.model_validate(attachment, from_attributes=True)
 
 
 def _raise_api_error(error: Exception) -> None:
@@ -129,6 +164,78 @@ async def list_notes(
             include_trashed=include_trashed,
         )
         return [_note_response(note) for note in notes]
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.get("/attachments", response_model=list[AttachmentResponse])
+async def list_attachments(
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+    include_trashed: bool = False,
+) -> list[AttachmentResponse]:
+    try:
+        attachments = await operations.list_attachments(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            include_trashed=include_trashed,
+        )
+        return [_attachment_response(attachment) for attachment in attachments]
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/attachments/{attachment_id}/reindex", response_model=AttachmentResponse)
+async def reindex_attachment(
+    attachment_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> AttachmentResponse:
+    try:
+        attachment = await operations.reindex_attachment(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            attachment_id=attachment_id,
+        )
+        return _attachment_response(attachment)
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.get("/operations/metrics", response_model=OperationMetricsResponse)
+async def get_operation_metrics(
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> OperationMetricsResponse:
+    try:
+        metrics: OperationMetrics = await operations.operation_metrics(
+            session, user=auth.user, workspace=auth.workspace
+        )
+        return OperationMetricsResponse.model_validate(metrics, from_attributes=True)
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/{note_id}/reindex", response_model=NoteResponse)
+async def reindex_note(
+    note_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> NoteResponse:
+    try:
+        note = await operations.reindex_note(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            note_id=note_id,
+        )
+        return _note_response(note)
     except Exception as error:
         _raise_api_error(error)
 
@@ -231,6 +338,8 @@ async def synchronize_notes(
         return SyncResponse(
             notes_added=result.notes_added,
             attachments_added=result.attachments_added,
+            notes_updated=result.notes_updated,
+            attachments_updated=result.attachments_updated,
             items_seen=result.items_seen,
         )
     except Exception as error:

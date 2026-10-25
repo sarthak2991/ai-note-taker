@@ -80,10 +80,11 @@ class OnboardingService:
         self._root_locks: dict[str, asyncio.Lock] = {}
 
     async def sign_in(self, session: AsyncSession, command: SignInCommand) -> SignInResult:
-        if command.client_id not in self.settings.google_client_ids:
-            raise OAuthConfigurationError("Google OAuth client is not allowed.")
-        if command.redirect_uri not in self.settings.google_redirect_uris:
-            raise OAuthConfigurationError("Google OAuth redirect URI is not allowed.")
+        if not self.settings.allows_google_oauth_client(
+            client_id=command.client_id,
+            redirect_uri=command.redirect_uri,
+        ):
+            raise OAuthConfigurationError("Google OAuth client or redirect URI is not allowed.")
         configured_secret = self.settings.google_client_secrets.get(command.client_id)
         tokens = await self.oauth_gateway.exchange_code(
             authorization_code=command.authorization_code,

@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
+from ai_notes.api.routes.assistant import router as assistant_router
 from ai_notes.api.routes.auth import router as auth_router
 from ai_notes.api.routes.drive import router as drive_router
 from ai_notes.api.routes.health import router as health_router
@@ -68,6 +69,7 @@ def create_app() -> FastAPI:
     app.include_router(drive_router, prefix="/api/v1/drive")
     app.include_router(notes_router, prefix="/api/v1/notes")
     app.include_router(organization_router, prefix="/api/v1")
+    app.include_router(assistant_router, prefix="/api/v1/assistant")
     return app
 
 

@@ -1,14 +1,18 @@
 import logging
+import secrets
 import unicodedata
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
     Attachment,
+    DriveChangeSubscription,
     DriveRoot,
+    ExtractionJob,
     Note,
     NoteLink,
     NoteTag,
@@ -20,11 +24,19 @@ from ai_notes.db.models import (
     User,
     Workspace,
 )
-from ai_notes.integrations.google_drive import DriveItem, GoogleDriveGateway
+from ai_notes.integrations.google_drive import (
+    GOOGLE_DOCUMENT_MIME_TYPE,
+    DriveItem,
+    GoogleDriveGateway,
+)
+from ai_notes.services.ingestion import (
+    IngestionService,
+    supports_ingestion_mime_type,
+)
 from ai_notes.services.onboarding import OnboardingService
 
 logger = logging.getLogger(__name__)
-TEXT_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown"}
+TEXT_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown", GOOGLE_DOCUMENT_MIME_TYPE}
 
 
 class WorkspaceContentError(RuntimeError):
@@ -50,13 +62,42 @@ class NoteView:
     modified_at: datetime | None
     revision_id: str | None
     content: str | None = None
+    extraction_status: str | None = None
+    extraction_error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class AttachmentView:
+    id: str
+    drive_file_id: str
+    name: str
+    mime_type: str
+    trashed: bool
+    modified_at: datetime | None
+    revision_id: str | None
+    extraction_status: str | None = None
+    extraction_error_code: str | None = None
 
 
 @dataclass(frozen=True)
 class SyncResult:
     notes_added: int
     attachments_added: int
+    notes_updated: int
+    attachments_updated: int
     items_seen: int
+
+
+@dataclass(frozen=True)
+class OperationMetrics:
+    total_jobs: int
+    indexed_jobs: int
+    pending_jobs: int
+    extracting_jobs: int
+    retryable_failures: int
+    permanent_failures: int
+    unsupported_jobs: int
+    total_attempts: int
 
 
 def normalize_name(value: str) -> str:
@@ -69,9 +110,11 @@ class WorkspaceService:
         *,
         onboarding: OnboardingService,
         drive_gateway: GoogleDriveGateway | None = None,
+        ingestion: IngestionService | None = None,
     ) -> None:
         self.onboarding = onboarding
         self.drive = drive_gateway or onboarding.drive_gateway
+        self.ingestion = ingestion or IngestionService()
 
     async def create_note(
         self,
@@ -86,12 +129,11 @@ class WorkspaceService:
         token, root = await self._drive_context(session, user, workspace)
         destination = parent_id or root.drive_file_id
         await self._require_folder_in_workspace(token, destination, root.drive_file_id)
-        item = await self.drive.create_file(
+        item = await self.drive.create_google_document(
             token,
             parent_id=destination,
-            name=self._clean_name(name, "Untitled.md"),
-            mime_type="text/markdown",
-            content=content.encode("utf-8"),
+            name=self._google_document_name(name),
+            content=content,
         )
         note = Note(
             workspace_id=workspace.id,
@@ -100,7 +142,24 @@ class WorkspaceService:
         )
         session.add(note)
         await session.flush()
-        self._record_version(session, note, item)
+        version = self._record_version(session, note, item)
+        await session.flush()
+        job = await self.ingestion.enqueue(
+            session,
+            workspace_id=workspace.id,
+            note_version_id=version.id,
+            attachment_id=None,
+            source_revision_id=version.drive_revision_id,
+            mime_type=item.mime_type,
+        )
+        await self._index_if_supported(
+            session,
+            job=job,
+            raw=content.encode("utf-8"),
+            filename=item.name,
+            workspace=workspace,
+            user=user,
+        )
         await session.commit()
         self._log("Note creation completed", workspace, user, note.id)
         return self._note_view(note, item, content)
@@ -126,12 +185,28 @@ class WorkspaceService:
             mime_type=mime_type or "application/octet-stream",
             content=content,
         )
-        session.add(
-            Attachment(
-                workspace_id=workspace.id,
-                drive_file_id=item.id,
-                created_by_user_id=user.id,
-            )
+        attachment = Attachment(
+            workspace_id=workspace.id,
+            drive_file_id=item.id,
+            created_by_user_id=user.id,
+        )
+        session.add(attachment)
+        await session.flush()
+        job = await self.ingestion.enqueue(
+            session,
+            workspace_id=workspace.id,
+            note_version_id=None,
+            attachment_id=attachment.id,
+            source_revision_id=item.revision_id or item.id,
+            mime_type=item.mime_type,
+        )
+        await self._index_if_supported(
+            session,
+            job=job,
+            raw=content,
+            filename=item.name,
+            workspace=workspace,
+            user=user,
         )
         await session.commit()
         self._log("File upload completed", workspace, user, item.id)
@@ -158,9 +233,59 @@ class WorkspaceService:
             item = await self.drive.get_item(token, note.drive_file_id)
             note.deleted_at = datetime.now(UTC) if item.trashed else None
             if include_trashed or not item.trashed:
-                result.append(self._note_view(note, item))
+                result.append(await self._note_with_extraction_status(session, note, item))
         await session.commit()
         return result
+
+    async def list_attachments(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        include_trashed: bool = False,
+    ) -> list[AttachmentView]:
+        token, _ = await self._drive_context(session, user, workspace)
+        attachments = list(
+            await session.scalars(
+                select(Attachment)
+                .where(Attachment.workspace_id == workspace.id)
+                .order_by(Attachment.created_at.desc())
+            )
+        )
+        result: list[AttachmentView] = []
+        for attachment in attachments:
+            item = await self.drive.get_item(token, attachment.drive_file_id)
+            attachment.deleted_at = datetime.now(UTC) if item.trashed else None
+            if include_trashed or not item.trashed:
+                result.append(
+                    await self._attachment_with_extraction_status(session, attachment, item)
+                )
+        await session.commit()
+        return result
+
+    async def get_attachment(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_id: str,
+    ) -> AttachmentView:
+        attachment = await session.scalar(
+            select(Attachment).where(
+                Attachment.id == attachment_id, Attachment.workspace_id == workspace.id
+            )
+        )
+        if attachment is None:
+            raise WorkspaceItemNotFoundError("Attachment not found.")
+        token, _ = await self._drive_context(session, user, workspace)
+        item = await self.drive.get_item(token, attachment.drive_file_id)
+        attachment.deleted_at = datetime.now(UTC) if item.trashed else None
+        await session.commit()
+        if item.trashed:
+            raise WorkspaceItemNotFoundError("Attachment is trashed.")
+        return await self._attachment_with_extraction_status(session, attachment, item)
 
     async def get_note(
         self,
@@ -173,12 +298,15 @@ class WorkspaceService:
         note = await self._note(session, workspace.id, note_id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, note.drive_file_id)
-        raw = await self.drive.download(token, note.drive_file_id)
-        try:
-            content = raw.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise WorkspaceContentError("This file is not editable text.") from error
-        return self._note_view(note, item, content)
+        if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
+            content = await self.drive.get_google_document_markdown(token, note.drive_file_id)
+        else:
+            raw = await self.drive.download(token, note.drive_file_id)
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise WorkspaceContentError("This file is not editable text.") from error
+        return await self._note_with_extraction_status(session, note, item, content)
 
     async def update_note(
         self,
@@ -205,13 +333,33 @@ class WorkspaceService:
                 previous_parent_ids=item.parent_ids,
             )
         if content is not None:
-            item = await self.drive.update_content(
-                token,
-                item.id,
-                content=content.encode("utf-8"),
-                mime_type="text/markdown",
+            if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
+                item = await self.drive.update_google_document(token, item.id, content=content)
+            else:
+                item = await self.drive.update_content(
+                    token,
+                    item.id,
+                    content=content.encode("utf-8"),
+                    mime_type="text/markdown",
+                )
+            version = self._record_version(session, note, item)
+            await session.flush()
+            job = await self.ingestion.enqueue(
+                session,
+                workspace_id=workspace.id,
+                note_version_id=version.id,
+                attachment_id=None,
+                source_revision_id=version.drive_revision_id,
+                mime_type=item.mime_type,
             )
-            self._record_version(session, note, item)
+            await self._index_if_supported(
+                session,
+                job=job,
+                raw=content.encode("utf-8"),
+                filename=item.name,
+                workspace=workspace,
+                user=user,
+            )
         note.updated_at = datetime.now(UTC)
         await session.commit()
         self._log("Note update completed", workspace, user, note.id)
@@ -234,9 +382,7 @@ class WorkspaceService:
         self._log("Note trash state changed", workspace, user, note.id)
         return self._note_view(note, item)
 
-    async def sync(
-        self, session: AsyncSession, *, user: User, workspace: Workspace
-    ) -> SyncResult:
+    async def sync(self, session: AsyncSession, *, user: User, workspace: Workspace) -> SyncResult:
         token, root = await self._drive_context(session, user, workspace)
         queue = [root.drive_file_id]
         items: list[DriveItem] = []
@@ -245,42 +391,303 @@ class WorkspaceService:
             items.extend(children)
             queue.extend(item.id for item in children if item.is_folder and not item.trashed)
         known_notes = {
-            note.drive_file_id
+            note.drive_file_id: note
             for note in await session.scalars(select(Note).where(Note.workspace_id == workspace.id))
         }
         known_attachments = {
-            item.drive_file_id
+            item.drive_file_id: item
             for item in await session.scalars(
                 select(Attachment).where(Attachment.workspace_id == workspace.id)
             )
         }
-        notes_added = attachments_added = 0
+        notes_added = attachments_added = notes_updated = attachments_updated = 0
+        notes_to_index: list[tuple[Note, DriveItem, NoteVersion | None]] = []
+        attachments_to_index: list[tuple[Attachment, DriveItem]] = []
         for item in items:
-            if item.is_folder or item.id in known_notes or item.id in known_attachments:
+            if item.is_folder:
+                continue
+            existing_note = known_notes.get(item.id)
+            if existing_note is not None:
+                existing_note.deleted_at = datetime.now(UTC) if item.trashed else None
+                if not item.trashed:
+                    version = await self._note_version(session, existing_note, item)
+                    if version is None:
+                        notes_to_index.append((existing_note, item, None))
+                        notes_updated += 1
+                    elif await self._job_needs_retry(session, note_version_id=version.id):
+                        notes_to_index.append((existing_note, item, version))
+                continue
+            existing_attachment = known_attachments.get(item.id)
+            if existing_attachment is not None:
+                existing_attachment.deleted_at = datetime.now(UTC) if item.trashed else None
+                if not item.trashed and await self._attachment_revision_is_new(
+                    session, existing_attachment, item
+                ):
+                    attachments_to_index.append((existing_attachment, item))
+                    attachments_updated += 1
                 continue
             if item.mime_type in TEXT_MIME_TYPES:
-                session.add(
-                    Note(
-                        workspace_id=workspace.id,
-                        drive_file_id=item.id,
-                        created_by_user_id=user.id,
-                        deleted_at=datetime.now(UTC) if item.trashed else None,
-                    )
+                note = Note(
+                    workspace_id=workspace.id,
+                    drive_file_id=item.id,
+                    created_by_user_id=user.id,
+                    deleted_at=datetime.now(UTC) if item.trashed else None,
                 )
+                session.add(note)
+                if not item.trashed:
+                    notes_to_index.append((note, item, None))
                 notes_added += 1
             else:
-                session.add(
-                    Attachment(
-                        workspace_id=workspace.id,
-                        drive_file_id=item.id,
-                        created_by_user_id=user.id,
-                        deleted_at=datetime.now(UTC) if item.trashed else None,
-                    )
+                attachment = Attachment(
+                    workspace_id=workspace.id,
+                    drive_file_id=item.id,
+                    created_by_user_id=user.id,
+                    deleted_at=datetime.now(UTC) if item.trashed else None,
                 )
+                session.add(attachment)
+                if not item.trashed:
+                    attachments_to_index.append((attachment, item))
                 attachments_added += 1
+        await session.flush()
+        for note, item, existing_version in notes_to_index:
+            version = existing_version or self._record_version(session, note, item)
+            await session.flush()
+            job = await self.ingestion.enqueue(
+                session,
+                workspace_id=workspace.id,
+                note_version_id=version.id,
+                attachment_id=None,
+                source_revision_id=version.drive_revision_id,
+                mime_type=item.mime_type,
+            )
+            if supports_ingestion_mime_type(item.mime_type):
+                raw = await self._drive_item_content(token, item)
+                await self._index_if_supported(
+                    session,
+                    job=job,
+                    raw=raw,
+                    filename=item.name,
+                    workspace=workspace,
+                    user=user,
+                )
+        for attachment, item in attachments_to_index:
+            job = await self.ingestion.enqueue(
+                session,
+                workspace_id=workspace.id,
+                note_version_id=None,
+                attachment_id=attachment.id,
+                source_revision_id=item.revision_id or item.id,
+                mime_type=item.mime_type,
+            )
+            if supports_ingestion_mime_type(item.mime_type):
+                await self._index_if_supported(
+                    session,
+                    job=job,
+                    raw=await self.drive.download(token, item.id),
+                    filename=item.name,
+                    workspace=workspace,
+                    user=user,
+                )
         await session.commit()
         self._log("Drive synchronization completed", workspace, user, root.drive_file_id)
-        return SyncResult(notes_added, attachments_added, len(items))
+        await self.ensure_drive_change_subscription(session, user=user, workspace=workspace)
+        return SyncResult(
+            notes_added,
+            attachments_added,
+            notes_updated,
+            attachments_updated,
+            len(items),
+        )
+
+    async def ensure_drive_change_subscription(
+        self, session: AsyncSession, *, user: User, workspace: Workspace
+    ) -> bool:
+        callback_url = self.onboarding.settings.drive_notification_callback_url
+        if not callback_url:
+            return False
+        existing = await session.scalar(
+            select(DriveChangeSubscription).where(
+                DriveChangeSubscription.workspace_id == workspace.id
+            )
+        )
+        now = datetime.now(UTC)
+        if (
+            existing
+            and existing.expiration_at
+            and existing.expiration_at > now + timedelta(hours=1)
+        ):
+            return True
+        token = await self.onboarding.get_drive_access_token(session, user=user)
+        requested_expiration = now + timedelta(
+            seconds=min(self.onboarding.settings.drive_notification_renewal_seconds, 604_800)
+        )
+        channel_id = str(uuid4())
+        channel_token = secrets.token_urlsafe(32)
+        watch = await self.drive.watch_changes(
+            token,
+            page_token=await self.drive.get_start_change_token(token),
+            channel_id=channel_id,
+            callback_url=callback_url,
+            channel_token=channel_token,
+            expiration_at=requested_expiration,
+        )
+        if existing is None:
+            existing = DriveChangeSubscription(
+                workspace_id=workspace.id,
+                user_id=user.id,
+                channel_id=watch.channel_id,
+                resource_id=watch.resource_id,
+                channel_token=channel_token,
+                expiration_at=watch.expiration_at,
+            )
+            session.add(existing)
+        else:
+            existing.user_id = user.id
+            existing.channel_id = watch.channel_id
+            existing.resource_id = watch.resource_id
+            existing.channel_token = channel_token
+            existing.expiration_at = watch.expiration_at
+            existing.last_message_number = 0
+        await session.commit()
+        self._log("Drive change watch renewed", workspace, user, existing.id)
+        return True
+
+    async def handle_drive_change_notification(
+        self,
+        session: AsyncSession,
+        *,
+        channel_id: str | None,
+        channel_token: str | None,
+        resource_id: str | None,
+        message_number: str | None,
+    ) -> bool:
+        if not channel_id or not channel_token or not resource_id:
+            return False
+        subscription = await session.scalar(
+            select(DriveChangeSubscription).where(DriveChangeSubscription.channel_id == channel_id)
+        )
+        if (
+            subscription is None
+            or not secrets.compare_digest(subscription.channel_token, channel_token)
+            or not secrets.compare_digest(subscription.resource_id, resource_id)
+        ):
+            return False
+        try:
+            message = int(message_number or "0")
+        except ValueError:
+            return False
+        if message <= subscription.last_message_number:
+            return True
+        user = await session.get(User, subscription.user_id)
+        workspace = await session.get(Workspace, subscription.workspace_id)
+        if user is None or workspace is None:
+            return False
+        await self.sync(session, user=user, workspace=workspace)
+        subscription.last_message_number = message
+        await session.commit()
+        self._log("Drive change notification processed", workspace, user, subscription.id)
+        return True
+
+    async def reindex_note(
+        self, session: AsyncSession, *, user: User, workspace: Workspace, note_id: str
+    ) -> NoteView:
+        note = await self._note(session, workspace.id, note_id)
+        token, _ = await self._drive_context(session, user, workspace)
+        item = await self.drive.get_item(token, note.drive_file_id)
+        if item.trashed:
+            raise WorkspaceItemNotFoundError("Note is trashed.")
+        if not supports_ingestion_mime_type(item.mime_type):
+            raise WorkspaceContentError("This note type does not support extraction.")
+        version = await self._note_version(session, note, item)
+        if version is None:
+            version = self._record_version(session, note, item)
+            await session.flush()
+        job = await self.ingestion.enqueue(
+            session,
+            workspace_id=workspace.id,
+            note_version_id=version.id,
+            attachment_id=None,
+            source_revision_id=version.drive_revision_id,
+            mime_type=item.mime_type,
+        )
+        await self.ingestion.requeue(session, job=job)
+        await self._index_if_supported(
+            session,
+            job=job,
+            raw=await self._drive_item_content(token, item),
+            filename=item.name,
+            workspace=workspace,
+            user=user,
+        )
+        await session.commit()
+        self._log("Note reindex completed", workspace, user, note.id)
+        return await self._note_with_extraction_status(session, note, item)
+
+    async def reindex_attachment(
+        self, session: AsyncSession, *, user: User, workspace: Workspace, attachment_id: str
+    ) -> AttachmentView:
+        attachment = await session.scalar(
+            select(Attachment).where(
+                Attachment.id == attachment_id, Attachment.workspace_id == workspace.id
+            )
+        )
+        if attachment is None:
+            raise WorkspaceItemNotFoundError("Attachment not found.")
+        token, _ = await self._drive_context(session, user, workspace)
+        item = await self.drive.get_item(token, attachment.drive_file_id)
+        if item.trashed:
+            raise WorkspaceItemNotFoundError("Attachment is trashed.")
+        if not supports_ingestion_mime_type(item.mime_type):
+            raise WorkspaceContentError("This attachment type does not support extraction.")
+        job = await self.ingestion.enqueue(
+            session,
+            workspace_id=workspace.id,
+            note_version_id=None,
+            attachment_id=attachment.id,
+            source_revision_id=self._item_revision(item, fallback=item.id),
+            mime_type=item.mime_type,
+        )
+        await self.ingestion.requeue(session, job=job)
+        await self._index_if_supported(
+            session,
+            job=job,
+            raw=await self._drive_item_content(token, item),
+            filename=item.name,
+            workspace=workspace,
+            user=user,
+        )
+        await session.commit()
+        self._log("Attachment reindex completed", workspace, user, attachment.id)
+        return await self._attachment_with_extraction_status(session, attachment, item)
+
+    async def operation_metrics(
+        self, session: AsyncSession, *, user: User, workspace: Workspace
+    ) -> OperationMetrics:
+        rows = list(
+            await session.execute(
+                select(
+                    ExtractionJob.status,
+                    func.count(ExtractionJob.id),
+                    func.coalesce(func.sum(ExtractionJob.attempt_count), 0),
+                )
+                .where(ExtractionJob.workspace_id == workspace.id)
+                .group_by(ExtractionJob.status)
+            )
+        )
+        counts = {str(status): int(count) for status, count, _ in rows}
+        total_attempts = sum(int(attempts) for _, _, attempts in rows)
+        metrics = OperationMetrics(
+            total_jobs=sum(counts.values()),
+            indexed_jobs=counts.get("indexed", 0),
+            pending_jobs=counts.get("pending", 0),
+            extracting_jobs=counts.get("extracting", 0),
+            retryable_failures=counts.get("failed_retryable", 0),
+            permanent_failures=counts.get("failed_permanent", 0),
+            unsupported_jobs=counts.get("unsupported", 0),
+            total_attempts=total_attempts,
+        )
+        self._log("Operation metrics inspected", workspace, user, workspace.id)
+        return metrics
 
     async def list_folders(
         self, session: AsyncSession, *, user: User, workspace: Workspace
@@ -527,9 +934,7 @@ class WorkspaceService:
         self, session: AsyncSession, *, user: User, workspace: Workspace, link_id: str
     ) -> None:
         link = await session.scalar(
-            select(NoteLink).where(
-                NoteLink.id == link_id, NoteLink.workspace_id == workspace.id
-            )
+            select(NoteLink).where(NoteLink.id == link_id, NoteLink.workspace_id == workspace.id)
         )
         if link is None:
             raise WorkspaceItemNotFoundError("Note link not found.")
@@ -627,9 +1032,7 @@ class WorkspaceService:
     ) -> list[Rule]:
         await self._note(session, workspace.id, note_id)
         direct_ids = list(
-            await session.scalars(
-                select(NoteTopic.topic_id).where(NoteTopic.note_id == note_id)
-            )
+            await session.scalars(select(NoteTopic.topic_id).where(NoteTopic.note_id == note_id))
         )
         ancestor_ids: list[str] = []
         for topic_id in direct_ids:
@@ -673,9 +1076,7 @@ class WorkspaceService:
     async def _drive_context(
         self, session: AsyncSession, user: User, workspace: Workspace
     ) -> tuple[str, DriveRoot]:
-        root = await session.scalar(
-            select(DriveRoot).where(DriveRoot.workspace_id == workspace.id)
-        )
+        root = await session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
         if root is None:
             raise WorkspaceContentError("Google Drive root is not provisioned.")
         token = await self.onboarding.get_drive_access_token(session, user=user)
@@ -758,11 +1159,116 @@ class WorkspaceService:
         raise WorkspaceContentError("Rule scope must be global, topic, or note.")
 
     @staticmethod
-    def _record_version(session: AsyncSession, note: Note, item: DriveItem) -> None:
-        revision = item.revision_id or (
-            item.modified_at.isoformat() if item.modified_at else f"created:{note.id}"
+    def _record_version(session: AsyncSession, note: Note, item: DriveItem) -> NoteVersion:
+        revision = WorkspaceService._item_revision(item, fallback=f"created:{note.id}")
+        version = NoteVersion(note_id=note.id, drive_revision_id=revision)
+        session.add(version)
+        return version
+
+    @staticmethod
+    def _item_revision(item: DriveItem, *, fallback: str) -> str:
+        return item.revision_id or (item.modified_at.isoformat() if item.modified_at else fallback)
+
+    async def _note_version(
+        self, session: AsyncSession, note: Note, item: DriveItem
+    ) -> NoteVersion | None:
+        revision = self._item_revision(item, fallback=f"unknown:{note.drive_file_id}")
+        return await session.scalar(
+            select(NoteVersion).where(
+                NoteVersion.note_id == note.id,
+                NoteVersion.drive_revision_id == revision,
+            )
         )
-        session.add(NoteVersion(note_id=note.id, drive_revision_id=revision))
+
+    async def _attachment_revision_is_new(
+        self, session: AsyncSession, attachment: Attachment, item: DriveItem
+    ) -> bool:
+        revision = self._item_revision(item, fallback=f"unknown:{attachment.drive_file_id}")
+        job = await session.scalar(
+            select(ExtractionJob).where(
+                ExtractionJob.attachment_id == attachment.id,
+                ExtractionJob.source_revision_id == revision,
+            )
+        )
+        return job is None or job.status != "indexed"
+
+    @staticmethod
+    async def _job_needs_retry(session: AsyncSession, *, note_version_id: str) -> bool:
+        job = await session.scalar(
+            select(ExtractionJob).where(ExtractionJob.note_version_id == note_version_id)
+        )
+        return job is None or job.status != "indexed"
+
+    async def _drive_item_content(self, token: str, item: DriveItem) -> bytes:
+        if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
+            return (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
+        return await self.drive.download(token, item.id)
+
+    async def _note_with_extraction_status(
+        self, session: AsyncSession, note: Note, item: DriveItem, content: str | None = None
+    ) -> NoteView:
+        version = await self._note_version(session, note, item)
+        job = (
+            await session.scalar(
+                select(ExtractionJob).where(ExtractionJob.note_version_id == version.id)
+            )
+            if version is not None
+            else None
+        )
+        return replace(
+            self._note_view(note, item, content),
+            extraction_status=self._extraction_status(item, job),
+            extraction_error_code=job.error_code if job else None,
+        )
+
+    async def _attachment_with_extraction_status(
+        self, session: AsyncSession, attachment: Attachment, item: DriveItem
+    ) -> AttachmentView:
+        revision = self._item_revision(item, fallback=item.id)
+        job = await session.scalar(
+            select(ExtractionJob).where(
+                ExtractionJob.attachment_id == attachment.id,
+                ExtractionJob.source_revision_id == revision,
+            )
+        )
+        return replace(
+            self._attachment_view(attachment, item),
+            extraction_status=self._extraction_status(item, job),
+            extraction_error_code=job.error_code if job else None,
+        )
+
+    @staticmethod
+    def _extraction_status(item: DriveItem, job: ExtractionJob | None) -> str:
+        if item.trashed:
+            return "trashed"
+        if not supports_ingestion_mime_type(item.mime_type):
+            return "unsupported"
+        return job.status if job else "pending"
+
+    async def _index_if_supported(
+        self,
+        session: AsyncSession,
+        *,
+        job: ExtractionJob,
+        raw: bytes,
+        filename: str,
+        workspace: Workspace,
+        user: User,
+    ) -> None:
+        if job.status == "indexed" or not supports_ingestion_mime_type(job.mime_type):
+            return
+        try:
+            await self.ingestion.index_job(session, job=job, raw=raw, filename=filename)
+        except ValueError:
+            logger.warning(
+                "Document extraction failure workspace_id=%s actor_email=%s "
+                "job_id=%s status=%s error_code=%s",
+                workspace.id,
+                user.email.strip().casefold(),
+                job.id,
+                job.status,
+                job.error_code,
+            )
 
     @staticmethod
     def _note_view(note: Note, item: DriveItem, content: str | None = None) -> NoteView:
@@ -779,6 +1285,18 @@ class WorkspaceService:
         )
 
     @staticmethod
+    def _attachment_view(attachment: Attachment, item: DriveItem) -> AttachmentView:
+        return AttachmentView(
+            id=attachment.id,
+            drive_file_id=attachment.drive_file_id,
+            name=item.name,
+            mime_type=item.mime_type,
+            trashed=item.trashed,
+            modified_at=item.modified_at,
+            revision_id=item.revision_id,
+        )
+
+    @staticmethod
     def _clean_name(value: str | None, fallback: str) -> str:
         clean = (value or "").strip()
         if not clean:
@@ -786,6 +1304,11 @@ class WorkspaceService:
         if "/" in clean or "\x00" in clean:
             raise WorkspaceContentError("Name contains unsupported characters.")
         return clean
+
+    @classmethod
+    def _google_document_name(cls, value: str) -> str:
+        name = cls._clean_name(value, "Untitled note")
+        return name[:-3] if name.casefold().endswith(".md") else name
 
     @staticmethod
     def _log(message: str, workspace: Workspace, user: User, item_id: str) -> None:
