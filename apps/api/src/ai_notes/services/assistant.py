@@ -1,7 +1,7 @@
 import hashlib
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -580,6 +580,7 @@ class AssistantService:
             return approval
 
         proposal = self._validated_stored_proposal(approval.proposal)
+        expected_revision_id = approval.expected_drive_revision_id
         if proposal.target_id and approval.expected_drive_revision_id:
             current = await self.workspace_service.get_note(
                 session,
@@ -588,9 +589,17 @@ class AssistantService:
                 note_id=proposal.target_id,
             )
             if current.revision_id != approval.expected_drive_revision_id:
-                raise AssistantConflictError(
-                    "The target note changed after this proposal was created."
+                if current.revision_id is None:
+                    raise AssistantConflictError(
+                        "Drive cannot verify the current note version; refresh before retrying."
+                    )
+                proposal = self._merge_stale_section_patch_proposal(
+                    proposal=proposal,
+                    stored_proposal=approval.proposal,
+                    current_content=current.content,
                 )
+                expected_revision_id = current.revision_id
+                self._log("Stale section proposal merged", workspace, user, approval.id)
 
         approval.status = "executing"
         approval.decided_by_user_id = user.id
@@ -598,7 +607,11 @@ class AssistantService:
         await session.commit()
         try:
             await self._execute(
-                session, user=user, workspace=workspace, proposal=proposal
+                session,
+                user=user,
+                workspace=workspace,
+                proposal=proposal,
+                expected_revision_id=expected_revision_id,
             )
         except Exception:
             approval.status = "failed"
@@ -1029,6 +1042,7 @@ class AssistantService:
         user: User,
         workspace: Workspace,
         proposal: GeneratedProposal,
+        expected_revision_id: str | None = None,
     ) -> None:
         if proposal.operation == "create_note":
             await self.workspace_service.create_note(
@@ -1052,6 +1066,7 @@ class AssistantService:
                 note_id=proposal.target_id,
                 name=proposal.name,
                 content=content,
+                expected_revision_id=expected_revision_id,
             )
         elif proposal.operation == "trash_note" and proposal.target_id:
             await self.workspace_service.set_note_trashed(
@@ -1167,6 +1182,8 @@ class AssistantService:
             pattern = re.compile(rf"(?ms)^(?P<header>#+\s+{heading}\s*)$.*?(?=^#\s|\Z)")
             match = pattern.search(result)
             if patch.operation == "add":
+                if match is not None:
+                    raise AssistantConflictError("A proposed target section already exists.")
                 suffix = "\n\n" if result.strip() else ""
                 title = patch.section.lstrip("#").strip()
                 result = f"{result.rstrip()}{suffix}# {title}\n{patch.content.strip()}\n"
@@ -1178,6 +1195,51 @@ class AssistantService:
                 replacement = f"{match.group('header')}\n{patch.content.strip()}\n"
                 result = result[: match.start()] + replacement + result[match.end() :]
         return result.strip() + "\n"
+
+    @staticmethod
+    def _merge_stale_section_patch_proposal(
+        *,
+        proposal: GeneratedProposal,
+        stored_proposal: dict[str, object],
+        current_content: str | None,
+    ) -> GeneratedProposal:
+        """Rebase only independent section patches onto a newer Drive revision."""
+        before = stored_proposal.get("before")
+        base_content = before.get("content") if isinstance(before, dict) else None
+        if (
+            proposal.operation != "update_note"
+            or not proposal.patches
+            or proposal.content is not None
+            or proposal.name is not None
+            or not isinstance(base_content, str)
+            or current_content is None
+        ):
+            raise AssistantConflictError(
+                "The target note changed after this proposal was created."
+            )
+        for patch in proposal.patches:
+            base_section = AssistantService._section_snapshot(base_content, patch.section)
+            current_section = AssistantService._section_snapshot(current_content, patch.section)
+            if patch.operation == "add":
+                unchanged = base_section is None and current_section is None
+            else:
+                unchanged = base_section is not None and current_section == base_section
+            if not unchanged:
+                raise AssistantConflictError(
+                    "A proposed target section changed after this proposal was created."
+                )
+        return replace(
+            proposal,
+            content=AssistantService._apply_section_patches(current_content, proposal.patches),
+            patches=(),
+        )
+
+    @staticmethod
+    def _section_snapshot(content: str, section: str) -> str | None:
+        heading = re.escape(section.strip().lstrip("#").strip())
+        pattern = re.compile(rf"(?ms)^#+\s+{heading}\s*$.*?(?=^#\s|\Z)")
+        match = pattern.search(content)
+        return match.group(0) if match else None
 
     @staticmethod
     def _log(message: str, workspace: Workspace, user: User, item_id: str) -> None:

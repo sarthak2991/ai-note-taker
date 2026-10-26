@@ -61,7 +61,9 @@ ai-note-taker/
   conservative keywords to typed routes. `services/assistant.py` loads
   selected Drive notes, resolves global/folder/note rules, uses local Qwen to
   combine update policy and produce section patches, persists AI audit records, validates
-  citations/proposals, and executes approved operations with revision checks.
+  citations/proposals, and executes approved operations with revision checks. Stale,
+  section-patch-only updates are rebased only when every targeted section is unchanged;
+  full-document or overlapping updates require a fresh proposal.
   Interrupted executions are recovered to an explicit safe-dismiss state rather
   than replayed automatically.
 - `apps/api/src/ai_notes/integrations/google_oauth.py` and `google_drive.py` are
@@ -248,7 +250,9 @@ stateDiagram-v2
     AddToNote --> Approval: update-note proposal and review
     AskAI --> RuleCombine: create/update resolves global, folder, and note rules
     RuleCombine --> Approval: local Qwen combines policy and creates cited section-patch proposal
-    Approval --> Sync: revision check, update, then re-ingest
+    Approval --> Sync: matching revision or safe section rebase, update, then re-ingest
+    Approval --> ApprovalConflict: stale full-document or overlapping section change
+    ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
     Sync --> Reconcile: workspace open or manual sync
     Reconcile --> Extract: changed current revision

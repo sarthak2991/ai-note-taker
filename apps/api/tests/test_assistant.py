@@ -40,6 +40,7 @@ from ai_notes.services.workspace import AttachmentView, NoteView
 class FakeWorkspaceService:
     def __init__(self) -> None:
         self.revision = "revision-1"
+        self.content = "# Plan\nShip the assistant."
         self.executed: list[tuple[str, object]] = []
         self.rules: list[object] = []
 
@@ -53,7 +54,7 @@ class FakeWorkspaceService:
             trashed=False,
             modified_at=datetime.now(UTC),
             revision_id=self.revision,
-            content="# Plan\nShip the assistant.",
+            content=self.content,
         )
 
     async def get_attachment(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
@@ -617,6 +618,109 @@ async def test_approval_detects_changed_drive_revision(db_session: AsyncSession)
         )
     approval = await db_session.get(ApprovalRequest, result.approval_id)
     assert approval is not None and approval.status == "pending"
+
+
+@pytest.mark.anyio
+async def test_stale_section_patch_merges_when_another_section_changed(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.content = "# Plan\nOriginal plan.\n\n# Timeline\nOriginal timeline.\n"
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="update_note",
+                    target_id="note-1",
+                    name=None,
+                    content=None,
+                    tag_ids=(),
+                    preview="Update the timeline.",
+                    reason="Requested by the user.",
+                    source_refs=("source-1",),
+                    patches=(SectionPatch("Timeline", "replace", "New timeline."),),
+                ),
+            )
+        ),
+    )
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the timeline",
+        note_ids=["note-1"],
+        explicit_route="update_note",
+    )
+    workspace_service.revision = "revision-2"
+    workspace_service.content = (
+        "# Plan\nEdited by another user.\n\n# Timeline\nOriginal timeline.\n"
+    )
+
+    approval = await service.decide_approval(
+        db_session,
+        user=user,
+        workspace=workspace,
+        approval_id=result.approval_id or "",
+        approve=True,
+    )
+
+    assert approval.status == "executed"
+    assert workspace_service.executed == [
+        (
+            "update_note",
+            ("note-1", "# Plan\nEdited by another user.\n\n# Timeline\nNew timeline.\n"),
+        )
+    ]
+
+
+@pytest.mark.anyio
+async def test_stale_section_patch_conflicts_when_its_section_changed(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.content = "# Plan\nOriginal plan.\n\n# Timeline\nOriginal timeline.\n"
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="update_note",
+                    target_id="note-1",
+                    name=None,
+                    content=None,
+                    tag_ids=(),
+                    preview="Update the timeline.",
+                    reason="Requested by the user.",
+                    source_refs=("source-1",),
+                    patches=(SectionPatch("Timeline", "replace", "New timeline."),),
+                ),
+            )
+        ),
+    )
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the timeline",
+        note_ids=["note-1"],
+        explicit_route="update_note",
+    )
+    workspace_service.revision = "revision-2"
+    workspace_service.content = "# Plan\nOriginal plan.\n\n# Timeline\nEdited by another user.\n"
+
+    with pytest.raises(AssistantConflictError, match="target section changed"):
+        await service.decide_approval(
+            db_session,
+            user=user,
+            workspace=workspace,
+            approval_id=result.approval_id or "",
+            approve=True,
+        )
 
 
 @pytest.mark.anyio
