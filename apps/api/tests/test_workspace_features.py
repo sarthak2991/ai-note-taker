@@ -13,19 +13,26 @@ from ai_notes.db.models import (
     DriveChangeSubscription,
     DriveRoot,
     ExtractionJob,
+    KnowledgeScopeFolder,
     Note,
     NoteTag,
     NoteTopic,
     NoteVersion,
     User,
     Workspace,
+    WorkspaceMember,
 )
 from ai_notes.integrations.google_drive import (
     FOLDER_MIME_TYPE,
     GOOGLE_DOCUMENT_MIME_TYPE,
     DriveItem,
+    DriveRevision,
 )
-from ai_notes.services.workspace import WorkspaceService
+from ai_notes.services.workspace import (
+    WorkspaceConflictError,
+    WorkspaceItemNotFoundError,
+    WorkspaceService,
+)
 
 
 class FakeOnboarding:
@@ -44,6 +51,11 @@ class FakeDrive:
             "root": self._item("root", "AI Notes", FOLDER_MIME_TYPE, ()),
         }
         self.content: dict[str, bytes] = {}
+        self.revisions: dict[str, list[tuple[str, bytes, datetime]]] = {}
+
+    def _record_content_revision(self, item: DriveItem, content: bytes) -> None:
+        revision = (item.revision_id or "unknown", content, item.modified_at or datetime.now(UTC))
+        self.revisions.setdefault(item.id, []).insert(0, revision)
 
     def _item(
         self,
@@ -77,6 +89,7 @@ class FakeDrive:
         item = self._item(f"file-{self.counter}", name, mime_type, (parent_id,))
         self.items[item.id] = item
         self.content[item.id] = content
+        self._record_content_revision(item, content)
         return item
 
     async def create_folder(self, _: str, *, parent_id: str, name: str) -> DriveItem:
@@ -92,6 +105,7 @@ class FakeDrive:
         item = self._item(f"file-{self.counter}", name, GOOGLE_DOCUMENT_MIME_TYPE, (parent_id,))
         self.items[item.id] = item
         self.content[item.id] = content.encode("utf-8")
+        self._record_content_revision(item, self.content[item.id])
         return item
 
     async def get_google_document_markdown(self, _: str, file_id: str) -> str:
@@ -103,6 +117,7 @@ class FakeDrive:
         item = self._item(file_id, current.name, GOOGLE_DOCUMENT_MIME_TYPE, current.parent_ids)
         self.items[file_id] = item
         self.content[file_id] = content.encode("utf-8")
+        self._record_content_revision(item, self.content[file_id])
         return item
 
     async def get_item(self, _: str, file_id: str) -> DriveItem:
@@ -110,6 +125,20 @@ class FakeDrive:
 
     async def download(self, _: str, file_id: str) -> bytes:
         return self.content[file_id]
+
+    async def list_revisions(self, _: str, file_id: str) -> list[DriveRevision]:
+        return [
+            DriveRevision(id=revision_id, modified_at=modified_at)
+            for revision_id, _, modified_at in self.revisions[file_id]
+        ]
+
+    async def download_revision(
+        self, _: str, file_id: str, revision_id: str, *, mime_type: str
+    ) -> bytes:
+        for candidate_id, content, _ in self.revisions[file_id]:
+            if candidate_id == revision_id:
+                return content
+        raise AssertionError("missing fake Drive revision")
 
     async def list_children(
         self, _: str, parent_id: str, *, include_trashed: bool = False
@@ -128,6 +157,7 @@ class FakeDrive:
         item = self._item(file_id, current.name, mime_type, current.parent_ids)
         self.items[file_id] = item
         self.content[file_id] = content
+        self._record_content_revision(item, content)
         return item
 
     async def update_metadata(
@@ -252,6 +282,171 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == uploaded.id)
     )
+
+
+@pytest.mark.anyio
+async def test_note_content_can_be_restored_from_a_previous_drive_revision(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Plan.md", content="# Original"
+    )
+    await service.update_note(
+        db_session, user=user, workspace=workspace, note_id=note.id, content="# Changed"
+    )
+
+    revisions = await service.list_note_revisions(
+        db_session, user=user, workspace=workspace, note_id=note.id
+    )
+
+    assert len(revisions) == 1
+    restored = await service.revert_note_revision(
+        db_session,
+        user=user,
+        workspace=workspace,
+        note_id=note.id,
+        revision_id=revisions[0].id,
+        expected_revision_id=revisions[0].expected_revision_id or "",
+    )
+
+    assert restored.content == "# Original"
+    assert drive.content[note.drive_file_id] == b"# Original"
+
+
+@pytest.mark.anyio
+async def test_note_revert_rejects_a_stale_drive_version(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Plan.md", content="# Original"
+    )
+    await service.update_note(
+        db_session, user=user, workspace=workspace, note_id=note.id, content="# Changed"
+    )
+    revisions = await service.list_note_revisions(
+        db_session, user=user, workspace=workspace, note_id=note.id
+    )
+    await service.update_note(
+        db_session, user=user, workspace=workspace, note_id=note.id, content="# Newer"
+    )
+
+    with pytest.raises(WorkspaceConflictError):
+        await service.revert_note_revision(
+            db_session,
+            user=user,
+            workspace=workspace,
+            note_id=note.id,
+            revision_id=revisions[0].id,
+            expected_revision_id=revisions[0].expected_revision_id or "",
+        )
+
+
+@pytest.mark.anyio
+async def test_default_content_is_personal_and_hidden_from_other_members(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    other = User(google_subject="other-user", email="other@example.com")
+    db_session.add(other)
+    await db_session.flush()
+    db_session.add(
+        WorkspaceMember(workspace_id=workspace.id, user_id=other.id, role="editor")
+    )
+    await db_session.commit()
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Private.md", content="Private"
+    )
+    await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Private.txt",
+        mime_type="text/plain",
+        content=b"Private",
+    )
+
+    stored_note = await db_session.get(Note, note.id)
+    scope_folder = await db_session.scalar(
+        select(KnowledgeScopeFolder).where(
+            KnowledgeScopeFolder.workspace_id == workspace.id,
+            KnowledgeScopeFolder.scope_key == f"personal:{user.id}",
+        )
+    )
+    assert stored_note is not None and stored_note.knowledge_scope == "personal"
+    assert scope_folder is not None
+    assert note.parent_ids == (scope_folder.drive_folder_id,)
+    assert await service.list_notes(db_session, user=other, workspace=workspace) == []
+    assert await service.list_attachments(db_session, user=other, workspace=workspace) == []
+    with pytest.raises(WorkspaceItemNotFoundError):
+        await service.get_note(
+            db_session, user=other, workspace=workspace, note_id=note.id
+        )
+
+
+@pytest.mark.anyio
+async def test_folder_and_global_notes_record_their_update_scope(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    db_session.add(
+        WorkspaceMember(workspace_id=workspace.id, user_id=user.id, role="editor")
+    )
+    await db_session.commit()
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    folder = await service.create_folder(
+        db_session, user=user, workspace=workspace, name="Project"
+    )
+    folder_note = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Project.md",
+        content="Folder knowledge",
+        parent_id=folder.id,
+    )
+    global_note = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Standards.md",
+        content="Global knowledge",
+        knowledge_scope="global",
+    )
+
+    assert folder_note.knowledge_scope == "folder"
+    assert folder_note.scope_folder_id == folder.id
+    assert global_note.knowledge_scope == "global"
+    assert global_note.scope_folder_id != folder.id
+    moved = await service.update_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        note_id=folder_note.id,
+        parent_id=global_note.scope_folder_id,
+    )
+    assert moved.knowledge_scope == "global"
+    assert moved.scope_folder_id == global_note.scope_folder_id
 
 
 @pytest.mark.anyio
@@ -429,8 +624,16 @@ async def test_organization_and_rule_resolution_are_workspace_scoped(
         onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
         drive_gateway=drive,  # type: ignore[arg-type]
     )
+    folder = await service.create_folder(
+        db_session, user=user, workspace=workspace, name="Rules folder"
+    )
     note = await service.create_note(
-        db_session, user=user, workspace=workspace, name="Rules.md", content="Rules"
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Rules.md",
+        content="Rules",
+        parent_id=folder.id,
     )
     parent = await service.create_topic(
         db_session, user=user, workspace=workspace, name="Work"
@@ -473,8 +676,8 @@ async def test_organization_and_rule_resolution_are_workspace_scoped(
         db_session,
         user=user,
         workspace=workspace,
-        scope_type="topic",
-        scope_id=parent.id,
+        scope_type="folder",
+        scope_id=folder.id,
         operation="summarize",
         effect="instruction",
         instruction="Mention deadlines.",
@@ -496,7 +699,7 @@ async def test_organization_and_rule_resolution_are_workspace_scoped(
     note_topics = list(await db_session.scalars(select(NoteTopic)))
     note_tags = list(await db_session.scalars(select(NoteTag)))
 
-    assert resolved[0].id == deny.id
+    assert resolved[-1].id == deny.id
     assert global_rule.id in [rule.id for rule in resolved]
     assert len(note_topics) == 1
     assert len(note_tags) == 1

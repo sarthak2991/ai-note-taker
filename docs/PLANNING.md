@@ -57,7 +57,7 @@ flowchart TD
 | 4. Note and file lifecycle | Complete | Native Google Docs-backed note create/edit with Markdown heading-to-Docs-outline mapping, file upload, rename/move, trash/restore, recursive manual synchronization, typed APIs, mobile controls, and focused tests. | Perform live-provider validation against representative file types and target devices. |
 | 5. Extraction and hybrid retrieval | Complete | Native Markdown/text plus local Docling PDF/image-to-Markdown extraction, heading-aware citation chunks, local BGE Small embedding persistence, selected-source and workspace-wide lexical/cosine retrieval, and Drive-rechecked assistant grounding. | PDF page-level citation mapping, title/folder metadata ranking, and production PostgreSQL FTS/pgvector indexing remain future work. |
 | 6. Organization and rules | Complete | Live Drive-folder operations, hierarchical topics, tags, note assignments, links/backlinks, versioned global/topic/note rules, deterministic resolution, APIs, compact mobile controls, and focused tests. | Perform live-provider UX validation and expand mobile relationship editing as usage feedback warrants. |
-| 7. Assistant routing/provider | Complete | Typed conservative/local embedding intent router, provider-independent contract, and Groq Chat Completions adapter with structured outputs, model fallback, schema validation, and a test double. | Configure a real Groq key/model and perform live-provider evaluation. |
+| 7. Assistant routing/provider | Complete | Typed explicit-action/keyword intent router, provider-independent contract, and Groq Chat Completions adapter with structured outputs, model fallback, schema validation, and a test double. | Configure a real Groq key/model and perform live-provider evaluation. |
 | 8. Read-only AI | Complete | Answers, summaries, and task extraction use selected sources or opt-in workspace-wide current indexed chunks, with Drive-backed revision checks, validated citations, and persisted conversations/runs. | Title/folder metadata ranking remains future work. |
 | 9. Approval-gated AI changes | Complete | Allowlisted note/topic/tag proposals, persisted previews, approve/reject controls, Drive revision conflict checks, deterministic execution, and audit history. | Evaluate proposal quality with a live model and add operational recovery for approvals interrupted while executing. |
 | 10. Drive freshness and operations | Complete | Workspace open/manual Sync reconciliation, revision-scoped idempotent indexing, safe retries, status/re-index controls, durable operational metrics, and configured HTTPS Drive changes watches that prompt reconciliation. Interrupted approvals become safe user-dismissable recovery records rather than being replayed. | Configure and validate the public HTTPS callback in each deployment. |
@@ -329,7 +329,7 @@ manage_topics
 unsupported
 ```
 
-Before embeddings are introduced, start with explicit user actions and a conservative keyword/rule-based intent mapper. This is predictable, testable, and avoids coupling the first release to an embedding model.
+Assistant intent routing uses explicit user actions and a conservative keyword mapper. This is predictable, testable, and avoids coupling user actions to a separate embedding model.
 
 The implemented Groq adapter uses Chat Completions with bearer authentication,
 server-side or encrypted personal credentials, configurable model/base URL/timeouts,
@@ -371,7 +371,7 @@ and retain only the derived extraction data required by the feature.
 5. **Complete:** Add native Markdown/text plus local Docling PDF/image extraction,
    citation chunks, local embeddings, selected-source and workspace-wide hybrid retrieval.
 6. **Complete:** Add Drive-folder operations, topics, tags, note links/backlinks, and deterministic rule resolution with focused tests.
-7. **Complete:** Added an explicit/local-embedding/keyword assistant router and Groq adapter behind a provider contract.
+7. **Complete:** Added an explicit-action/keyword assistant router and Groq adapter behind a provider contract.
 8. **Complete:** Added selected-note and selected-attachment answers, summaries, and task extraction with validated Drive revision citations.
 9. **Complete:** Added allowlisted AI proposals, confirmation controls, stale-revision validation, deterministic execution, and audit history.
 10. **Complete:** Workspace-open/manual reconciliation compares Drive revisions and

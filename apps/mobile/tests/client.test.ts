@@ -8,9 +8,13 @@ import {
   getApiBaseUrl,
   getApiHealth,
   getGoogleOAuthPublicConfig,
+  listNoteRevisions,
   provisionDriveRoot,
+  revertNoteRevision,
   setNoteTrashed,
+  suggestAttachmentNoteUpdate,
   submitAssistantRequest,
+  uploadFile,
   type Fetcher,
 } from '../src/api/client';
 
@@ -118,6 +122,50 @@ describe('API client', () => {
     );
   });
 
+  it('passes the selected knowledge scope and folder when uploading', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          drive_file_id: 'drive-file',
+          name: 'brief.txt',
+          mime_type: 'text/plain',
+          parent_ids: ['folder-1'],
+          trashed: false,
+          modified_at: null,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await uploadFile(
+      'app-session',
+      {
+        name: 'brief.txt',
+        mimeType: 'text/plain',
+        content: new ArrayBuffer(2),
+        parentId: 'folder-1',
+        knowledgeScope: 'folder',
+      },
+      fetcher,
+    );
+
+    expect(fetcher.mock.calls[0]?.[0]).toBe(
+      'http://localhost:8000/api/v1/notes/files/upload?parent_id=folder-1&knowledge_scope=folder',
+    );
+  });
+
+  it('requests global candidates only after the explicit folder action', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify({ match_found: false, results: [] }), { status: 200 }),
+    );
+
+    await suggestAttachmentNoteUpdate('app-session', 'attachment-1', true, fetcher);
+
+    expect(fetcher.mock.calls[0]?.[0]).toBe(
+      'http://localhost:8000/api/v1/assistant/attachments/attachment-1/suggest-note-update?include_global=true',
+    );
+  });
+
   it('creates a Drive-backed note through the authenticated API', async () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(
       new Response(
@@ -157,6 +205,41 @@ describe('API client', () => {
     expect(fetcher).toHaveBeenCalledWith(
       'http://localhost:8000/api/v1/notes/note-1',
       expect.objectContaining({ method: 'DELETE' }),
+    );
+  });
+
+  it('lists and restores prior Drive content revisions', async () => {
+    const fetcher = vi.fn<Fetcher>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 'revision-1',
+              modified_at: '2026-10-26T10:00:00Z',
+              expected_revision_id: 'version-2',
+            },
+          ]),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'note-1', revision_id: 'version-3' }), { status: 200 }),
+      );
+
+    const revisions = await listNoteRevisions('app-session', 'note-1', fetcher);
+    await revertNoteRevision('app-session', 'note-1', revisions[0], fetcher);
+
+    expect(fetcher.mock.calls[0]?.[0]).toBe(
+      'http://localhost:8000/api/v1/notes/note-1/revisions',
+    );
+    expect(fetcher.mock.calls[1]?.[0]).toBe(
+      'http://localhost:8000/api/v1/notes/note-1/revisions/revision-1/revert',
+    );
+    expect(fetcher.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ expected_revision_id: 'version-2' }),
+      }),
     );
   });
 

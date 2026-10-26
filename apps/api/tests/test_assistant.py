@@ -1,8 +1,6 @@
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
@@ -17,7 +15,10 @@ from ai_notes.db.models import (
     AiProviderCredential,
     AiRun,
     ApprovalRequest,
+    Attachment,
     Base,
+    ContentExtraction,
+    Rule,
     User,
     Workspace,
 )
@@ -27,19 +28,20 @@ from ai_notes.integrations.generative_ai import (
     GeneratedResult,
     GroqChatProvider,
     GroundingSource,
+    SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantConflictError, AssistantService
 from ai_notes.services.assistant_router import AssistantQueryRouter, AssistantRoute
-from ai_notes.services.embedding_router import EmbeddingRouteDecision, LocalNotesEmbeddingRouter
 from ai_notes.services.retrieval import RetrievedChunk
-from ai_notes.services.workspace import NoteView
+from ai_notes.services.workspace import AttachmentView, NoteView
 
 
 class FakeWorkspaceService:
     def __init__(self) -> None:
         self.revision = "revision-1"
         self.executed: list[tuple[str, object]] = []
+        self.rules: list[object] = []
 
     async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
         return NoteView(
@@ -54,8 +56,20 @@ class FakeWorkspaceService:
             content="# Plan\nShip the assistant.",
         )
 
+    async def get_attachment(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
+        return AttachmentView(
+            id=attachment_id,
+            drive_file_id=f"drive-{attachment_id}",
+            name="Meeting notes.pdf",
+            mime_type="application/pdf",
+            trashed=False,
+            modified_at=datetime.now(UTC),
+            revision_id="attachment-revision-1",
+            extraction_status="indexed",
+        )
+
     async def resolve_rules(self, *_: object, **__: object) -> list[object]:
-        return []
+        return self.rules
 
     async def update_note(
         self, *_: object, note_id: str, content: str | None, **__: object
@@ -84,10 +98,24 @@ class FakeProvider:
     def __init__(self, result: GeneratedResult) -> None:
         self.result = result
         self.sources: list[GroundingSource] = []
+        self.calls: list[dict[str, object]] = []
 
     async def generate(self, **values: object) -> GeneratedResult:
         self.sources = values["sources"]  # type: ignore[assignment]
+        self.calls.append(values)
         return self.result
+
+
+class FakeRuleCombiner:
+    provider_name = "local_qwen"
+    model = "test-qwen"
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def combine_rules(self, **values: object) -> list[str]:
+        self.calls.append(values)
+        return ["Use the effective local policy."]
 
 
 class FakeWorkspaceRetrievalService:
@@ -105,6 +133,32 @@ class FakeWorkspaceRetrievalService:
                 section_path=("Plan",),
                 line_start=2,
                 line_end=2,
+            )
+        ]
+
+
+class FakeUploadSuggestionRetrievalService(FakeWorkspaceRetrievalService):
+    def __init__(self) -> None:
+        self.workspace_kwargs: dict[str, object] = {}
+
+    async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+        self.workspace_kwargs = kwargs
+        return await super().retrieve_workspace()
+
+    async def retrieve(self, *_: object, **__: object) -> list[RetrievedChunk]:
+        return [
+            RetrievedChunk(
+                chunk_id="upload-chunk",
+                note_id=None,
+                attachment_id="attachment-1",
+                source_type="attachment",
+                drive_file_id="drive-attachment-1",
+                name="Meeting notes.pdf",
+                revision_id="attachment-revision-1",
+                text="The launch date is Friday.",
+                section_path=(),
+                line_start=1,
+                line_end=1,
             )
         ]
 
@@ -138,51 +192,19 @@ def test_router_prefers_explicit_routes_and_conservative_keywords() -> None:
     assert router.route("Anything", "summarize") == AssistantRoute.SUMMARIZE
     assert router.route("Please create a note for this") == AssistantRoute.CREATE_NOTE
     assert router.route("What does this mean?") == AssistantRoute.ANSWER_FROM_NOTES
+    assert router.route("Anything", "general_answer") == AssistantRoute.GENERAL_ANSWER
     assert router.route("Anything", "invalid") == AssistantRoute.UNSUPPORTED
 
 
-class FakeSemanticRouter:
-    def route(self, _: str) -> EmbeddingRouteDecision:
-        return EmbeddingRouteDecision(AssistantRoute.UPDATE_NOTE, 0.92, 0.22)
+def test_section_patches_change_only_the_named_markdown_section() -> None:
+    updated = AssistantService._apply_section_patches(
+        "# Plan\nKeep this.\n\n# Timeline\nOld date.\n",
+        (
+            SectionPatch("Timeline", "replace", "New date."),
+        ),
+    )
 
-
-def test_router_uses_semantic_decision_only_without_an_explicit_route() -> None:
-    router = AssistantQueryRouter(FakeSemanticRouter())
-
-    assert router.route("Please improve the prose") == AssistantRoute.UPDATE_NOTE
-    assert router.route("Please improve the prose", "summarize") == AssistantRoute.SUMMARIZE
-
-
-class FakeEmbeddingEncoder:
-    def encode(self, _: str) -> tuple[float, ...]:
-        return (1.0, 0.0)
-
-
-def test_local_notes_embedding_router_requires_a_clear_match() -> None:
-    with TemporaryDirectory() as directory:
-        artifact = Path(directory) / "notes-router.json"
-        artifact.write_text(
-            json.dumps(
-                {
-                    "records": [
-                        {"route": "summarize", "embedding": [1.0, 0.0]},
-                        {"route": "update_note", "embedding": [0.1, 0.9]},
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
-        router = LocalNotesEmbeddingRouter(
-            artifact_path=artifact,
-            encoder=FakeEmbeddingEncoder(),
-            minimum_score=0.8,
-            minimum_margin=0.2,
-        )
-
-        decision = router.route("make this brief")
-
-    assert decision is not None
-    assert decision.route == AssistantRoute.SUMMARIZE
+    assert updated == "# Plan\nKeep this.\n\n# Timeline\nNew date.\n"
 
 
 @pytest.mark.anyio
@@ -270,6 +292,89 @@ async def test_workspace_grounding_searches_ranked_current_chunks_without_select
 
 
 @pytest.mark.anyio
+async def test_notes_mode_implicitly_searches_workspace_without_selection(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer", answer="Ship it.", citations=(GeneratedCitation("chunk-chunk-1"),)
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="What is the plan?",
+        note_ids=[],
+        response_mode="notes",
+    )
+
+    assert result.response_mode == "notes"
+    assert provider.sources[0].ref == "chunk-chunk-1"
+
+
+@pytest.mark.anyio
+async def test_general_mode_uses_no_note_sources_and_records_mode(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(GeneratedResult(kind="answer", answer="A general explanation."))
+    service = AssistantService(workspace_service=FakeWorkspaceService(), provider=provider)  # type: ignore[arg-type]
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Explain OAuth",
+        note_ids=[],
+        response_mode="general",
+    )
+
+    assert result.response_mode == "general"
+    assert provider.sources == []
+    assert provider.calls[0]["allow_general_knowledge"] is True
+
+
+@pytest.mark.anyio
+async def test_combined_mode_runs_note_general_and_synthesis_paths(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer",
+            answer="Combined answer.",
+            citations=(GeneratedCitation("chunk-chunk-1"),),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Explain the plan",
+        note_ids=[],
+        response_mode="combined",
+    )
+
+    assert result.response_mode == "combined"
+    assert len(provider.calls) == 3
+    assert provider.calls[1]["allow_general_knowledge"] is True
+
+
+@pytest.mark.anyio
 async def test_write_proposal_requires_approval_then_executes(
     db_session: AsyncSession,
 ) -> None:
@@ -323,6 +428,152 @@ async def test_write_proposal_requires_approval_then_executes(
     )
     assert approval.status == "executed"
     assert workspace_service.executed == [("update_note", ("note-1", "# Updated plan"))]
+
+
+@pytest.mark.anyio
+async def test_update_combines_all_resolved_rule_text_with_local_qwen_before_groq(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.rules = [
+        Rule(
+            id="global-rule",
+            workspace_id=workspace.id,
+            scope_type="global",
+            scope_id=None,
+            operation="update_note",
+            effect="allow",
+            instruction="Use US English.",
+            priority=0,
+            version=1,
+            created_by_user_id=user.id,
+        ),
+        Rule(
+            id="note-rule",
+            workspace_id=workspace.id,
+            scope_type="note",
+            scope_id="note-1",
+            operation="update_note",
+            effect="deny",
+            instruction="Use British spelling for this note.",
+            priority=0,
+            version=1,
+            created_by_user_id=user.id,
+        ),
+    ]
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content="# Updated plan",
+                tag_ids=(),
+                preview="Replace the selected note body.",
+                reason="Requested update.",
+                source_refs=("source-1",),
+            ),
+        )
+    )
+    update_provider = FakeProvider(provider.result)
+    combiner = FakeRuleCombiner()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=provider,
+        rule_combiner=combiner,  # type: ignore[arg-type]
+        update_provider=update_provider,
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update this note",
+        note_ids=["note-1"],
+        explicit_route="update_note",
+    )
+
+    combined = combiner.calls[0]["rules"]
+    assert [rule.instruction for rule in combined] == [  # type: ignore[union-attr]
+        "Use US English.",
+        "Use British spelling for this note.",
+    ]
+    assert provider.calls == []
+    assert update_provider.calls[0]["instructions"] == ["Use the effective local policy."]
+    run = await db_session.scalar(select(AiRun).order_by(AiRun.created_at.desc()))
+    assert run is not None
+    assert {"rule_id": "global-rule", "rule_version": 1} in run.input_references
+    assert any("rule_combiner" in value for value in run.input_references)
+
+
+@pytest.mark.anyio
+async def test_upload_suggestion_proposes_only_an_approval_gated_note_update(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    attachment = Attachment(
+        id="attachment-1",
+        workspace_id=workspace.id,
+        drive_file_id="drive-attachment-1",
+        created_by_user_id=user.id,
+    )
+    db_session.add(attachment)
+    await db_session.flush()
+    db_session.add(
+        ContentExtraction(
+            attachment_id=attachment.id,
+            source_revision_id="attachment-revision-1",
+            status="indexed",
+            extracted_text="The launch date is Friday.",
+            section_map=[],
+            content_checksum="test-checksum",
+            extractor_version="test",
+            completed_at=datetime.now(UTC),
+        )
+    )
+    await db_session.commit()
+    workspace_service = FakeWorkspaceService()
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content="# Plan\nShip the assistant on Friday.",
+                tag_ids=(),
+                preview="Add the launch date to the plan.",
+                reason="The indexed upload supplies the date.",
+                source_refs=("source-1", "chunk-upload-chunk"),
+            ),
+        )
+    )
+    retrieval = FakeUploadSuggestionRetrievalService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+
+    result = await service.suggest_attachment_update(
+        db_session,
+        user=user,
+        workspace=workspace,
+        attachment_id=attachment.id,
+    )
+
+    assert result is not None and result.kind == "proposal"
+    assert result.approval_id is not None
+    assert workspace_service.executed == []
+    approval = await db_session.get(ApprovalRequest, result.approval_id)
+    assert approval is not None
+    assert approval.expected_drive_revision_id == "revision-1"
+    assert "chunk-upload-chunk" in approval.proposal["source_refs"]
+    assert retrieval.workspace_kwargs["viewer_user_id"] == user.id
+    assert retrieval.workspace_kwargs["candidate_scope"] == "personal"
+    assert retrieval.workspace_kwargs["note_only"] is True
 
 
 @pytest.mark.anyio

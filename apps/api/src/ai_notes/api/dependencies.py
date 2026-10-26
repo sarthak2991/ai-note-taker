@@ -16,14 +16,10 @@ from ai_notes.core.security import (
 )
 from ai_notes.db.models import User, Workspace, WorkspaceMember
 from ai_notes.db.session import get_session
-from ai_notes.integrations.generative_ai import GroqChatProvider
+from ai_notes.integrations.generative_ai import GroqChatProvider, LocalQwenChatProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
-from ai_notes.services.assistant_router import AssistantQueryRouter
-from ai_notes.services.embedding_router import (
-    LocalNotesEmbeddingRouter,
-    SentenceTransformerEmbeddingEncoder,
-)
+from ai_notes.services.embeddings import SentenceTransformerEmbeddingEncoder
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
@@ -54,7 +50,7 @@ def get_workspace_service() -> WorkspaceService:
     settings = get_settings()
     try:
         embeddings = ChunkEmbeddingService(
-            encoder=SentenceTransformerEmbeddingEncoder(settings.assistant_embedding_model_path),
+            encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
         )
@@ -70,7 +66,7 @@ def get_retrieval_service() -> RetrievalService | None:
     settings = get_settings()
     try:
         return RetrievalService(
-            encoder=SentenceTransformerEmbeddingEncoder(settings.assistant_embedding_model_path),
+            encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
         )
@@ -89,20 +85,6 @@ def get_ai_credential_service() -> AiCredentialService:
     return AiCredentialService(cipher=TokenCipher(key))
 
 
-def get_assistant_router() -> AssistantQueryRouter:
-    settings = get_settings()
-    try:
-        semantic_router = LocalNotesEmbeddingRouter(
-            artifact_path=settings.assistant_embedding_artifact_path,
-            encoder=SentenceTransformerEmbeddingEncoder(settings.assistant_embedding_model_path),
-            minimum_score=settings.assistant_embedding_minimum_score,
-            minimum_margin=settings.assistant_embedding_minimum_margin,
-        )
-    except (FileNotFoundError, RuntimeError, ValueError):
-        semantic_router = None
-    return AssistantQueryRouter(semantic_router)
-
-
 @lru_cache
 def get_assistant_service() -> AssistantService:
     settings = get_settings()
@@ -114,11 +96,21 @@ def get_assistant_service() -> AssistantService:
             base_url=settings.groq_base_url,
             timeout_seconds=settings.groq_timeout_seconds,
         ),
-        router=get_assistant_router(),
         credential_service=get_ai_credential_service(),
         max_context_characters=settings.assistant_max_context_characters,
         retrieval_service=get_retrieval_service(),
         retrieval_limit=settings.content_retrieval_limit,
+        rule_combiner=LocalQwenChatProvider(
+            base_url=settings.local_qwen_base_url,
+            model=settings.local_qwen_model,
+            timeout_seconds=settings.local_qwen_timeout_seconds,
+        ),
+        rule_context_characters=settings.local_qwen_rule_context_characters,
+        update_provider=LocalQwenChatProvider(
+            base_url=settings.local_qwen_base_url,
+            model=settings.local_qwen_model,
+            timeout_seconds=settings.local_qwen_timeout_seconds,
+        ),
     )
 
 

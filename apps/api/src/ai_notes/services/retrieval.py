@@ -7,7 +7,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
@@ -19,7 +19,7 @@ from ai_notes.db.models import (
     Note,
     NoteVersion,
 )
-from ai_notes.services.embedding_router import EmbeddingEncoder
+from ai_notes.services.embeddings import EmbeddingEncoder
 
 logger = logging.getLogger(__name__)
 RRF_K = 60
@@ -156,6 +156,10 @@ class RetrievalService:
         workspace_id: str,
         prompt: str,
         limit: int = 8,
+        viewer_user_id: str | None = None,
+        candidate_scope: str | None = None,
+        scope_folder_id: str | None = None,
+        note_only: bool = False,
     ) -> list[RetrievedChunk]:
         """Return locally current, non-trashed indexed sources across one workspace.
 
@@ -170,6 +174,35 @@ class RetrievalService:
             .group_by(NoteVersion.note_id)
             .subquery()
         )
+        note_filters = [
+            ContentChunk.workspace_id == workspace_id,
+            Note.workspace_id == workspace_id,
+            Note.deleted_at.is_(None),
+            ContentExtraction.status == "indexed",
+            ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
+        ]
+        if viewer_user_id is not None:
+            note_filters.append(
+                or_(Note.knowledge_scope != "personal", Note.created_by_user_id == viewer_user_id)
+            )
+        if candidate_scope == "personal":
+            note_filters.append(Note.knowledge_scope == "personal")
+        elif candidate_scope == "folder":
+            note_filters.append(
+                or_(
+                    Note.knowledge_scope == "global",
+                    and_(
+                        Note.knowledge_scope == "folder",
+                        Note.scope_folder_id == scope_folder_id,
+                    ),
+                )
+            )
+        elif candidate_scope == "folder_only":
+            note_filters.append(
+                and_(Note.knowledge_scope == "folder", Note.scope_folder_id == scope_folder_id)
+            )
+        elif candidate_scope == "global":
+            note_filters.append(Note.knowledge_scope == "global")
         note_rows = list(
             await session.execute(
                 select(ContentChunk, ContentEmbedding, Note, NoteVersion)
@@ -189,13 +222,7 @@ class RetrievalService:
                     & (ContentEmbedding.input_checksum == ContentChunk.content_checksum)
                     & (ContentEmbedding.status == "indexed"),
                 )
-                .where(
-                    ContentChunk.workspace_id == workspace_id,
-                    Note.workspace_id == workspace_id,
-                    Note.deleted_at.is_(None),
-                    ContentExtraction.status == "indexed",
-                    ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
-                )
+                .where(*note_filters)
             )
         )
         latest_attachment_jobs = (
@@ -209,7 +236,20 @@ class RetrievalService:
             .group_by(ExtractionJob.attachment_id)
             .subquery()
         )
-        attachment_rows = list(
+        attachment_filters = [
+            ContentChunk.workspace_id == workspace_id,
+            Attachment.workspace_id == workspace_id,
+            Attachment.deleted_at.is_(None),
+            ContentExtraction.status == "indexed",
+        ]
+        if viewer_user_id is not None:
+            attachment_filters.append(
+                or_(
+                    Attachment.knowledge_scope != "personal",
+                    Attachment.created_by_user_id == viewer_user_id,
+                )
+            )
+        attachment_rows = [] if note_only else list(
             await session.execute(
                 select(ContentChunk, ContentEmbedding, Attachment, ExtractionJob)
                 .join(ContentExtraction, ContentExtraction.id == ContentChunk.content_extraction_id)
@@ -233,12 +273,7 @@ class RetrievalService:
                     & (ContentEmbedding.input_checksum == ContentChunk.content_checksum)
                     & (ContentEmbedding.status == "indexed"),
                 )
-                .where(
-                    ContentChunk.workspace_id == workspace_id,
-                    Attachment.workspace_id == workspace_id,
-                    Attachment.deleted_at.is_(None),
-                    ContentExtraction.status == "indexed",
-                )
+                .where(*attachment_filters)
             )
         )
         results = self._rank(

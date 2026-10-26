@@ -66,10 +66,11 @@ class LinkResponse(BaseModel):
 
 
 class RuleCreateRequest(BaseModel):
-    scope_type: str = Field(pattern="^(global|topic|note)$")
+    scope_type: str = Field(pattern="^(global|folder|note)$")
     scope_id: str | None = None
     operation: str = Field(min_length=1, max_length=30)
-    effect: str = Field(pattern="^(instruction|allow|deny)$")
+    # Retained for backward compatibility; rule text is always combined for AI writes.
+    effect: str = Field(default="instruction", pattern="^(instruction|allow|deny)$")
     instruction: str = Field(min_length=1, max_length=10_000)
     priority: int = Field(default=0, ge=-10_000, le=10_000)
 

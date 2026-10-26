@@ -8,6 +8,7 @@ from sqlalchemy.pool import StaticPool
 from ai_notes.db.models import (
     Base,
     ContentExtraction,
+    KnowledgeScopeFolder,
     Note,
     NoteTag,
     NoteTopic,
@@ -43,6 +44,7 @@ def test_schema_contains_app_records_without_drive_mirror_tables() -> None:
         "note_versions",
         "attachments",
         "content_extractions",
+        "knowledge_scope_folders",
         "topics",
         "note_topics",
         "tags",
@@ -55,6 +57,21 @@ def test_schema_contains_app_records_without_drive_mirror_tables() -> None:
         "approval_requests",
     } <= table_names
     assert {"drive_files", "folders", "drive_sync_checkpoints"}.isdisjoint(table_names)
+
+
+def test_knowledge_scope_schema_keeps_only_policy_metadata() -> None:
+    assert {column.name for column in KnowledgeScopeFolder.__table__.columns} == {
+        "id",
+        "workspace_id",
+        "scope_key",
+        "scope_type",
+        "drive_folder_id",
+        "owner_user_id",
+        "created_at",
+    }
+    assert {"knowledge_scope", "scope_folder_id"} <= {
+        column.name for column in Note.__table__.columns
+    }
 
 
 @pytest.mark.anyio

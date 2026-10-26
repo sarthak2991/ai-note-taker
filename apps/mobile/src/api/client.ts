@@ -38,9 +38,16 @@ export type Note = {
   trashed: boolean;
   modified_at: string | null;
   revision_id: string | null;
+  knowledge_scope: 'personal' | 'folder' | 'global';
+  scope_folder_id: string | null;
   content: string | null;
   extraction_status: string | null;
   extraction_error_code: string | null;
+};
+export type NoteRevision = {
+  id: string;
+  modified_at: string | null;
+  expected_revision_id: string;
 };
 export type Attachment = {
   id: string;
@@ -50,6 +57,8 @@ export type Attachment = {
   trashed: boolean;
   modified_at: string | null;
   revision_id: string | null;
+  knowledge_scope: 'personal' | 'folder' | 'global';
+  scope_folder_id: string | null;
   extraction_status: string | null;
   extraction_error_code: string | null;
 };
@@ -111,6 +120,12 @@ export type AssistantResult = {
   citations: AssistantCitation[];
   approval_id: string | null;
   proposal: Record<string, unknown> | null;
+  response_mode: 'notes' | 'general' | 'combined';
+};
+
+export type AttachmentSuggestion = {
+  match_found: boolean;
+  results: AssistantResult[];
 };
 
 export type Approval = {
@@ -270,7 +285,12 @@ export function getOperationMetrics(
 
 export function createNote(
   sessionToken: string,
-  payload: { name: string; content: string; parent_id?: string },
+  payload: {
+    name: string;
+    content: string;
+    parent_id?: string;
+    knowledge_scope?: 'personal' | 'folder' | 'global';
+  },
   fetcher: Fetcher = fetch,
 ): Promise<Note> {
   return requestJson<Note>(
@@ -301,6 +321,33 @@ export function updateNote(
   return requestJson<Note>(
     `/api/v1/notes/${noteId}`,
     authorizedJson('PATCH', sessionToken, payload),
+    fetcher,
+  );
+}
+
+export function listNoteRevisions(
+  sessionToken: string,
+  noteId: string,
+  fetcher: Fetcher = fetch,
+): Promise<NoteRevision[]> {
+  return requestJson<NoteRevision[]>(
+    `/api/v1/notes/${noteId}/revisions`,
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function revertNoteRevision(
+  sessionToken: string,
+  noteId: string,
+  revision: NoteRevision,
+  fetcher: Fetcher = fetch,
+): Promise<Note> {
+  return requestJson<Note>(
+    `/api/v1/notes/${noteId}/revisions/${revision.id}/revert`,
+    authorizedJson('POST', sessionToken, {
+      expected_revision_id: revision.expected_revision_id,
+    }),
     fetcher,
   );
 }
@@ -367,11 +414,21 @@ export function synchronizeNotes(
 
 export function uploadFile(
   sessionToken: string,
-  file: { name: string; mimeType: string; content: ArrayBuffer },
+  file: {
+    name: string;
+    mimeType: string;
+    content: ArrayBuffer;
+    parentId?: string;
+    knowledgeScope?: 'personal' | 'folder' | 'global';
+  },
   fetcher: Fetcher = fetch,
 ): Promise<UploadedFile> {
+  const parameters = new URLSearchParams();
+  if (file.parentId) parameters.set('parent_id', file.parentId);
+  if (file.knowledgeScope) parameters.set('knowledge_scope', file.knowledgeScope);
+  const query = parameters.size ? `?${parameters.toString()}` : '';
   return requestJson<UploadedFile>(
-    '/api/v1/notes/files/upload',
+    `/api/v1/notes/files/upload${query}`,
     {
       method: 'POST',
       headers: {
@@ -588,6 +645,7 @@ export function submitAssistantRequest(
     attachment_ids?: string[];
     grounding_scope?: 'selected' | 'workspace';
     route?: string;
+    response_mode?: 'notes' | 'general' | 'combined';
     conversation_id?: string;
   },
   fetcher: Fetcher = fetch,
@@ -595,6 +653,19 @@ export function submitAssistantRequest(
   return requestJson<AssistantResult>(
     '/api/v1/assistant/requests',
     authorizedJson('POST', sessionToken, payload),
+    fetcher,
+  );
+}
+
+export function suggestAttachmentNoteUpdate(
+  sessionToken: string,
+  attachmentId: string,
+  includeGlobal = false,
+  fetcher: Fetcher = fetch,
+): Promise<AttachmentSuggestion> {
+  return requestJson<AttachmentSuggestion>(
+    `/api/v1/assistant/attachments/${attachmentId}/suggest-note-update${includeGlobal ? '?include_global=true' : ''}`,
+    authorizedJson('POST', sessionToken),
     fetcher,
   );
 }

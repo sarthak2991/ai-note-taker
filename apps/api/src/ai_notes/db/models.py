@@ -113,6 +113,34 @@ class DriveRoot(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class KnowledgeScopeFolder(Base):
+    """App-owned scope metadata for a Drive folder, without mirroring its contents."""
+
+    __tablename__ = "knowledge_scope_folders"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "scope_key", name="uq_scope_folders_workspace_key"),
+        UniqueConstraint(
+            "workspace_id", "drive_folder_id", name="uq_scope_folders_workspace_drive"
+        ),
+        CheckConstraint(
+            "scope_type IN ('personal', 'folder', 'global')",
+            name="ck_scope_folders_type",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
+    )
+    scope_key: Mapped[str] = mapped_column(String(255))
+    scope_type: Mapped[str] = mapped_column(String(20))
+    drive_folder_id: Mapped[str] = mapped_column(String(255))
+    owner_user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class DriveChangeSubscription(Base):
     """One durable Drive changes watch per workspace; never a metadata mirror."""
 
@@ -142,12 +170,18 @@ class Note(Base):
     __tablename__ = "notes"
     __table_args__ = (
         UniqueConstraint("workspace_id", "drive_file_id", name="uq_notes_workspace_drive_file"),
+        CheckConstraint(
+            "knowledge_scope IN ('personal', 'folder', 'global')",
+            name="ck_notes_knowledge_scope",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
     drive_file_id: Mapped[str] = mapped_column(String(255))
     created_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    knowledge_scope: Mapped[str] = mapped_column(String(20), default="personal", index=True)
+    scope_folder_id: Mapped[str | None] = mapped_column(String(255), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -179,6 +213,10 @@ class Attachment(Base):
         UniqueConstraint(
             "workspace_id", "drive_file_id", name="uq_attachments_workspace_drive_file"
         ),
+        CheckConstraint(
+            "knowledge_scope IN ('personal', 'folder', 'global')",
+            name="ck_attachments_knowledge_scope",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -188,6 +226,8 @@ class Attachment(Base):
     )
     drive_file_id: Mapped[str] = mapped_column(String(255))
     created_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    knowledge_scope: Mapped[str] = mapped_column(String(20), default="personal", index=True)
+    scope_folder_id: Mapped[str | None] = mapped_column(String(255), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

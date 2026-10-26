@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -11,6 +12,8 @@ from ai_notes.db.models import (
     AiMessage,
     AiRun,
     ApprovalRequest,
+    ContentChunk,
+    ContentExtraction,
     Rule,
     User,
     Workspace,
@@ -21,6 +24,9 @@ from ai_notes.integrations.generative_ai import (
     GenerativeAiError,
     GenerativeAiProvider,
     GroundingSource,
+    LocalQwenChatProvider,
+    RuleForCombination,
+    SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant_router import AssistantQueryRouter, AssistantRoute
@@ -37,6 +43,8 @@ logger = logging.getLogger(__name__)
 READ_ROUTES = {
     AssistantRoute.SEARCH_NOTES,
     AssistantRoute.ANSWER_FROM_NOTES,
+    AssistantRoute.GENERAL_ANSWER,
+    AssistantRoute.COMBINED_ANSWER,
     AssistantRoute.SUMMARIZE,
     AssistantRoute.EXTRACT_TASKS,
 }
@@ -89,6 +97,7 @@ class AssistantReply:
     citations: tuple[Citation, ...]
     approval_id: str | None
     proposal: dict[str, object] | None
+    response_mode: str = "notes"
 
 
 class AssistantService:
@@ -102,6 +111,9 @@ class AssistantService:
         max_context_characters: int = 120_000,
         retrieval_service: RetrievalService | None = None,
         retrieval_limit: int = 8,
+        rule_combiner: LocalQwenChatProvider | None = None,
+        rule_context_characters: int = 10_000,
+        update_provider: GenerativeAiProvider | None = None,
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
@@ -110,6 +122,9 @@ class AssistantService:
         self.max_context_characters = max_context_characters
         self.retrieval_service = retrieval_service
         self.retrieval_limit = retrieval_limit
+        self.rule_combiner = rule_combiner
+        self.rule_context_characters = rule_context_characters
+        self.update_provider = update_provider or provider
 
     async def submit(
         self,
@@ -123,10 +138,31 @@ class AssistantService:
         grounding_scope: str = "selected",
         explicit_route: str | None = None,
         conversation_id: str | None = None,
+        response_mode: str | None = None,
+        provider: GenerativeAiProvider | None = None,
+        allow_no_change: bool = False,
     ) -> AssistantReply:
         route = self.router.route(prompt, explicit_route)
+        if response_mode:
+            mode_routes = {
+                "notes": AssistantRoute.ANSWER_FROM_NOTES,
+                "general": AssistantRoute.GENERAL_ANSWER,
+                "combined": AssistantRoute.COMBINED_ANSWER,
+            }
+            if response_mode not in mode_routes:
+                raise AssistantError("Response mode is not supported.")
+            if explicit_route and route not in {
+                AssistantRoute.ANSWER_FROM_NOTES,
+                AssistantRoute.GENERAL_ANSWER,
+                AssistantRoute.COMBINED_ANSWER,
+            }:
+                raise AssistantError("Response modes are available only for answers.")
+            route = mode_routes[response_mode]
         if route == AssistantRoute.UNSUPPORTED:
             raise AssistantError("This assistant action is not supported.")
+        active_provider = provider or (
+            self.update_provider if route == AssistantRoute.UPDATE_NOTE else self.provider
+        )
         if grounding_scope not in {"selected", "workspace"}:
             raise AssistantError("Grounding scope must be selected or workspace.")
         if grounding_scope == "workspace" and route not in READ_ROUTES:
@@ -135,14 +171,13 @@ class AssistantService:
         unique_attachment_ids = list(dict.fromkeys(attachment_ids or []))
         if len(unique_note_ids) + len(unique_attachment_ids) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
-        if (
-            grounding_scope == "selected"
-            and route in READ_ROUTES
-            and not (unique_note_ids or unique_attachment_ids)
-        ):
-            raise AssistantError(
-                "Select at least one note or attachment for this assistant action."
+        if route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}:
+            # Note context is implicit: selected sources win, otherwise search the workspace.
+            grounding_scope = (
+                "selected" if (unique_note_ids or unique_attachment_ids) else "workspace"
             )
+        elif route == AssistantRoute.GENERAL_ANSWER:
+            grounding_scope = "general"
         if route in {
             AssistantRoute.UPDATE_NOTE,
             AssistantRoute.TRASH_NOTE,
@@ -157,6 +192,7 @@ class AssistantService:
             conversation_id=conversation_id,
             prompt=prompt,
         )
+        conversation_context = await self._conversation_context(session, conversation.id)
         sources = await self._sources(
             session,
             user=user,
@@ -169,10 +205,6 @@ class AssistantService:
         rules = await self._rules(
             session, workspace=workspace, note_ids=unique_note_ids, operation=route.value
         )
-        denied = [rule for rule in rules if rule.effect == "deny"]
-        if denied:
-            raise AssistantError("This action is denied by an applicable workspace rule.")
-
         references = [
             {
                 "source_ref": source.ref,
@@ -188,14 +220,15 @@ class AssistantService:
             {"rule_id": rule.id, "rule_version": rule.version} for rule in rules
         )
         references.append({"grounding_scope": grounding_scope})
+        references.append({"response_mode": response_mode or route.value})
         run = AiRun(
             workspace_id=workspace.id,
             conversation_id=conversation.id,
             requested_by_user_id=user.id,
             operation=route.value,
             status="running",
-            provider=self.provider.provider_name,
-            model=self.provider.model,
+            provider=active_provider.provider_name,
+            model=active_provider.model,
             input_references=references,
         )
         session.add_all(
@@ -207,18 +240,65 @@ class AssistantService:
         await session.commit()
 
         try:
-            generated = await self.provider.generate(
-                prompt=prompt,
-                route=route,
-                sources=sources,
-                instructions=[rule.instruction for rule in rules if rule.effect != "allow"],
-                safety_identifier=hashlib.sha256(user.id.encode()).hexdigest(),
-                api_key=(
-                    await self.credential_service.groq_key(session, user=user)
-                    if self.credential_service
-                    else None
-                ),
+            instructions = await self._combined_instructions(
+                route=route, rules=rules
             )
+            if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
+                run.input_references = [
+                    *references,
+                    {
+                        "rule_combiner": self.rule_combiner.provider_name
+                        if self.rule_combiner
+                        else "unconfigured",
+                        "rule_combiner_model": self.rule_combiner.model
+                        if self.rule_combiner
+                        else "unconfigured",
+                        "effective_instruction_count": len(instructions),
+                    },
+                ]
+                await session.commit()
+            api_key = (
+                await self.credential_service.groq_key(session, user=user)
+                if self.credential_service
+                else None
+            )
+            provider_api_key = api_key if active_provider.provider_name == "groq" else None
+            safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
+            if route == AssistantRoute.COMBINED_ANSWER:
+                note_answer = await active_provider.generate(
+                    prompt=prompt, route=AssistantRoute.ANSWER_FROM_NOTES, sources=sources,
+                    instructions=instructions, safety_identifier=safety_identifier,
+                    api_key=provider_api_key,
+                    conversation_context=conversation_context,
+                )
+                general_answer = await active_provider.generate(
+                    prompt=prompt, route=AssistantRoute.GENERAL_ANSWER, sources=[],
+                    instructions=instructions, safety_identifier=safety_identifier,
+                    api_key=provider_api_key,
+                    conversation_context=conversation_context, allow_general_knowledge=True,
+                )
+                synthesis_prompt = (
+                    "Answer the request by combining these drafts. Prefer cited note facts when "
+                    "they conflict. "
+                    f"Label any general explanation or example as general AI context.\n\n"
+                    f"NOTE DRAFT:\n{note_answer.answer or ''}\n\n"
+                    f"GENERAL DRAFT:\n{general_answer.answer or ''}\n\nREQUEST:\n{prompt}"
+                )
+                generated = await active_provider.generate(
+                    prompt=synthesis_prompt,
+                    route=route,
+                    sources=sources,
+                    instructions=instructions,
+                    safety_identifier=safety_identifier, api_key=provider_api_key,
+                    conversation_context=conversation_context, allow_general_knowledge=True,
+                )
+            else:
+                generated = await active_provider.generate(
+                    prompt=prompt, route=route, sources=sources, instructions=instructions,
+                    safety_identifier=safety_identifier, api_key=provider_api_key,
+                    conversation_context=conversation_context,
+                    allow_general_knowledge=route == AssistantRoute.GENERAL_ANSWER,
+                )
             reply = await self._persist_result(
                 session,
                 user=user,
@@ -228,6 +308,13 @@ class AssistantService:
                 route=route,
                 sources=sources,
                 generated=generated,
+                allow_no_change=allow_no_change,
+                response_mode=response_mode
+                or (
+                    "general"
+                    if route == AssistantRoute.GENERAL_ANSWER
+                    else "combined" if route == AssistantRoute.COMBINED_ANSWER else "notes"
+                ),
             )
         except GenerativeAiError:
             run.status = "failed"
@@ -245,6 +332,169 @@ class AssistantService:
             raise
         self._log("Assistant request processing completed", workspace, user, run.id)
         return reply
+
+    async def suggest_attachment_update(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_id: str,
+    ) -> AssistantReply | None:
+        """Propose an approval-gated update from an indexed upload to relevant notes."""
+        if self.retrieval_service is None:
+            raise AssistantUnavailableError("Upload suggestions require the local retrieval model.")
+        attachment = await self.workspace_service.get_attachment(
+            session, user=user, workspace=workspace, attachment_id=attachment_id
+        )
+        if attachment.extraction_status != "indexed" or not attachment.revision_id:
+            raise AssistantError(
+                "Wait for this upload to finish indexing before requesting suggestions."
+            )
+        extraction = await session.scalar(
+            select(ContentExtraction)
+            .where(
+                ContentExtraction.attachment_id == attachment.id,
+                ContentExtraction.source_revision_id == attachment.revision_id,
+                ContentExtraction.status == "indexed",
+            )
+            .order_by(ContentExtraction.completed_at.desc())
+        )
+        if extraction is None or not extraction.extracted_text.strip():
+            raise AssistantError("This upload has no indexed text available for suggestions.")
+        matches = await self.retrieval_service.retrieve_workspace(
+            session,
+            workspace_id=workspace.id,
+            prompt=extraction.extracted_text[:12_000],
+            limit=max(self.retrieval_limit * 3, 12),
+            viewer_user_id=user.id,
+            candidate_scope=attachment.knowledge_scope,
+            scope_folder_id=attachment.scope_folder_id,
+            note_only=True,
+        )
+        candidate_ids = list(
+            dict.fromkeys(match.note_id for match in matches if match.note_id is not None)
+        )[:3]
+        if not candidate_ids:
+            self._log("Upload suggestion found no match", workspace, user, attachment.id)
+            return None
+        prompt = (
+            f"Review the uploaded file '{attachment.name}' against the candidate notes. "
+            "Classify overlap as new, duplicate, supersedes, or conflict. Propose a complete "
+            "updated version of exactly one candidate note only for new or superseding "
+            "information. For duplicate or conflicting information, explain that in the "
+            "proposal reason without silently choosing a winner. Cite the upload and target note."
+        )
+        self._log("Upload suggestion candidates selected", workspace, user, attachment.id)
+        return await self.submit(
+            session,
+            user=user,
+            workspace=workspace,
+            prompt=prompt,
+            note_ids=candidate_ids,
+            attachment_ids=[attachment.id],
+            grounding_scope="selected",
+            explicit_route=AssistantRoute.UPDATE_NOTE.value,
+        )
+
+    async def suggest_attachment_updates(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_id: str,
+        include_global: bool = False,
+    ) -> list[AssistantReply]:
+        """Create independent local-Qwen patch proposals for qualified note candidates."""
+        if self.retrieval_service is None:
+            raise AssistantUnavailableError("Upload suggestions require the local retrieval model.")
+        attachment = await self.workspace_service.get_attachment(
+            session, user=user, workspace=workspace, attachment_id=attachment_id
+        )
+        if attachment.extraction_status != "indexed" or not attachment.revision_id:
+            raise AssistantError(
+                "Wait for this upload to finish indexing before requesting suggestions."
+            )
+        extraction = await session.scalar(
+            select(ContentExtraction)
+            .where(
+                ContentExtraction.attachment_id == attachment.id,
+                ContentExtraction.source_revision_id == attachment.revision_id,
+                ContentExtraction.status == "indexed",
+            )
+            .order_by(ContentExtraction.completed_at.desc())
+        )
+        if extraction is None:
+            raise AssistantError("This upload has no indexed text available for suggestions.")
+        upload_chunks = list(
+            await session.scalars(
+                select(ContentChunk)
+                .where(ContentChunk.content_extraction_id == extraction.id)
+                .order_by(ContentChunk.ordinal)
+            )
+        )
+        if not upload_chunks:
+            raise AssistantError("This upload has no indexed chunks available for suggestions.")
+        candidate_scope = attachment.knowledge_scope
+        scope_folder_id = attachment.scope_folder_id
+        # Folder uploads are folder-only until the user explicitly asks to include global knowledge.
+        if candidate_scope == "folder" and not include_global:
+            candidate_scope = "folder_only"
+        scores: dict[str, tuple[float, set[int]]] = {}
+        for ordinal, chunk in enumerate(upload_chunks):
+            matches = await self.retrieval_service.retrieve_workspace(
+                session,
+                workspace_id=workspace.id,
+                prompt=chunk.search_text,
+                limit=5,
+                viewer_user_id=user.id,
+                candidate_scope=candidate_scope,
+                scope_folder_id=scope_folder_id,
+                note_only=True,
+            )
+            for rank, match in enumerate(matches, start=1):
+                if match.note_id is None:
+                    continue
+                score, coverage = scores.get(match.note_id, (0.0, set()))
+                coverage.add(ordinal)
+                scores[match.note_id] = (score + 1 / rank, coverage)
+        # Evidence coverage prevents one generic phrase from proposing broad updates.
+        candidates = [
+            note_id for note_id, (_, coverage) in scores.items()
+            if len(coverage) >= 2 or len(upload_chunks) == 1
+        ]
+        candidates.sort(
+            key=lambda note_id: (len(scores[note_id][1]), scores[note_id][0]), reverse=True
+        )
+        candidates = candidates[:5]
+        if not candidates:
+            self._log("Upload chunk matching found no candidates", workspace, user, attachment.id)
+            return []
+        replies: list[AssistantReply] = []
+        for note_id in candidates:
+            prompt = (
+                f"Judge whether '{attachment.name}' updates this one candidate note. Return no "
+                "proposal for duplicate, conflict, or no_match. For an update, return exactly one "
+                "update_note proposal with section-level patches, cited upload and note "
+                "source_refs, "
+                "and no full rewrite."
+            )
+            reply = await self.submit(
+                session,
+                user=user,
+                workspace=workspace,
+                prompt=prompt,
+                note_ids=[note_id],
+                attachment_ids=[attachment.id],
+                grounding_scope="selected",
+                explicit_route=AssistantRoute.UPDATE_NOTE.value,
+                allow_no_change=True,
+            )
+            if reply.kind == "proposal":
+                replies.append(reply)
+        self._log("Upload chunk proposals created", workspace, user, attachment.id)
+        return replies
 
     async def list_approvals(
         self, session: AsyncSession, *, workspace: Workspace
@@ -371,6 +621,8 @@ class AssistantService:
         route: AssistantRoute,
         sources: list[GroundingSource],
         generated: GeneratedResult,
+        response_mode: str = "notes",
+        allow_no_change: bool = False,
     ) -> AssistantReply:
         run.status = "completed"
         run.completed_at = datetime.now(UTC)
@@ -410,6 +662,7 @@ class AssistantService:
                 **(run.result_metadata or {}),
                 "citation_count": len(citations),
                 "answer_characters": len(generated.answer),
+                "response_mode": response_mode,
             }
             session.add(
                 AiMessage(
@@ -428,10 +681,24 @@ class AssistantService:
                 tuple(citations),
                 None,
                 None,
+                response_mode,
             )
 
         expected_operation = PROPOSAL_OPERATIONS.get(route)
         proposal = generated.proposal
+        if allow_no_change and generated.kind == "answer" and not proposal:
+            run.result_metadata = {**(run.result_metadata or {}), "judge_decision": "no_change"}
+            session.add(
+                AiMessage(
+                    conversation_id=conversation.id,
+                    role="assistant",
+                    content=generated.answer or "",
+                )
+            )
+            await session.commit()
+            return AssistantReply(
+                conversation.id, run.id, route.value, "no_match", generated.answer, (), None, None
+            )
         if generated.kind != "proposal" or proposal is None or not expected_operation:
             raise GenerativeAiError("Groq did not return the requested proposal.")
         if proposal.operation != expected_operation:
@@ -489,6 +756,7 @@ class AssistantService:
             (),
             approval.id,
             stored,
+            response_mode,
         )
 
     async def _conversation(
@@ -519,6 +787,26 @@ class AssistantService:
         session.add(conversation)
         await session.flush()
         return conversation
+
+    async def _conversation_context(self, session: AsyncSession, conversation_id: str) -> list[str]:
+        """Return a bounded, user-visible history for general and combined answers."""
+        messages = list(
+            await session.scalars(
+                select(AiMessage)
+                .where(AiMessage.conversation_id == conversation_id)
+                .order_by(AiMessage.created_at.desc())
+                .limit(8)
+            )
+        )
+        result: list[str] = []
+        used = 0
+        for message in reversed(messages):
+            text = f"{message.role}: {message.content}"
+            if used + len(text) > 12_000:
+                continue
+            result.append(text)
+            used += len(text)
+        return result
 
     async def _sources(
         self,
@@ -618,6 +906,7 @@ class AssistantService:
             workspace_id=workspace.id,
             prompt=prompt,
             limit=self.retrieval_limit,
+            viewer_user_id=user.id,
         )
         sources: list[GroundingSource] = []
         note_cache: dict[str, NoteView] = {}
@@ -696,10 +985,42 @@ class AssistantService:
                     Rule.enabled.is_(True),
                     Rule.scope_type == "global",
                     Rule.operation.in_([operation, "*"]),
-                )
+                ).order_by(Rule.priority, Rule.created_at)
             )
             collected = {rule.id: rule for rule in rules}
         return list(collected.values())
+
+    async def _combined_instructions(
+        self, *, route: AssistantRoute, rules: list[Rule]
+    ) -> list[str]:
+        """Return model-ready policy for proposal generation.
+
+        The database resolver establishes applicability and precedence.  The
+        local model only consolidates the already ordered text for Groq.
+        """
+        if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
+            return [rule.instruction for rule in rules if rule.instruction.strip()]
+        if not rules:
+            return []
+        if self.rule_combiner is None:
+            raise AssistantUnavailableError("Local Qwen rule combiner is not configured.")
+        candidates = [
+            RuleForCombination(
+                id=rule.id,
+                version=rule.version,
+                scope_type=rule.scope_type,
+                priority=rule.priority,
+                instruction=rule.instruction,
+            )
+            for rule in rules
+            if rule.instruction.strip()
+        ]
+        character_count = sum(len(candidate.instruction) for candidate in candidates)
+        if character_count > self.rule_context_characters:
+            raise AssistantError("Applicable rules exceed the local Qwen context limit.")
+        return await self.rule_combiner.combine_rules(
+            operation=route.value, rules=candidates
+        )
 
     async def _execute(
         self,
@@ -718,13 +1039,19 @@ class AssistantService:
                 content=proposal.content or "",
             )
         elif proposal.operation == "update_note" and proposal.target_id:
+            content = proposal.content
+            if proposal.patches:
+                current = await self.workspace_service.get_note(
+                    session, user=user, workspace=workspace, note_id=proposal.target_id
+                )
+                content = self._apply_section_patches(current.content or "", proposal.patches)
             await self.workspace_service.update_note(
                 session,
                 user=user,
                 workspace=workspace,
                 note_id=proposal.target_id,
                 name=proposal.name,
-                content=proposal.content,
+                content=content,
             )
         elif proposal.operation == "trash_note" and proposal.target_id:
             await self.workspace_service.set_note_trashed(
@@ -767,6 +1094,7 @@ class AssistantService:
             proposal.operation == "update_note"
             and proposal.name is None
             and proposal.content is None
+            and not proposal.patches
         ):
             raise GenerativeAiError("A note update proposal requires a change.")
         if proposal.operation == "create_topic" and not proposal.name:
@@ -789,6 +1117,10 @@ class AssistantService:
             "preview": proposal.preview,
             "reason": proposal.reason,
             "source_refs": list(proposal.source_refs),
+            "patches": [
+                {"section": patch.section, "operation": patch.operation, "content": patch.content}
+                for patch in proposal.patches
+            ],
         }
 
     @staticmethod
@@ -811,10 +1143,41 @@ class AssistantService:
             source_refs=tuple(
                 item for item in value.get("source_refs", []) if isinstance(item, str)
             ),
+            patches=tuple(
+                SectionPatch(
+                    str(item["section"]), str(item["operation"]), str(item.get("content", ""))
+                )
+                for item in value.get("patches", [])
+                if isinstance(item, dict)
+                and isinstance(item.get("section"), str)
+                and item.get("operation") in {"add", "replace", "remove"}
+                and isinstance(item.get("content", ""), str)
+            ),
         )
         selected_ids = {proposal.target_id} if proposal.target_id else set()
         AssistantService._validate_proposal(proposal, selected_ids)
         return proposal
+
+    @staticmethod
+    def _apply_section_patches(content: str, patches: tuple[SectionPatch, ...]) -> str:
+        """Apply validated Markdown heading patches without allowing arbitrary document edits."""
+        result = content
+        for patch in patches:
+            heading = re.escape(patch.section.strip().lstrip("#").strip())
+            pattern = re.compile(rf"(?ms)^(?P<header>#+\s+{heading}\s*)$.*?(?=^#\s|\Z)")
+            match = pattern.search(result)
+            if patch.operation == "add":
+                suffix = "\n\n" if result.strip() else ""
+                title = patch.section.lstrip("#").strip()
+                result = f"{result.rstrip()}{suffix}# {title}\n{patch.content.strip()}\n"
+            elif match is None:
+                raise AssistantConflictError("A proposed target section no longer exists.")
+            elif patch.operation == "remove":
+                result = result[: match.start()] + result[match.end() :]
+            else:
+                replacement = f"{match.group('header')}\n{patch.content.strip()}\n"
+                result = result[: match.start()] + replacement + result[match.end() :]
+        return result.strip() + "\n"
 
     @staticmethod
     def _log(message: str, workspace: Workspace, user: User, item_id: str) -> None:

@@ -13,7 +13,7 @@ DRIVE_CHANNELS_STOP_ENDPOINT = "https://www.googleapis.com/drive/v3/channels/sto
 GOOGLE_DOCS_ENDPOINT = "https://docs.googleapis.com/v1/documents"
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 GOOGLE_DOCUMENT_MIME_TYPE = "application/vnd.google-apps.document"
-ITEM_FIELDS = "id,name,mimeType,parents,trashed,modifiedTime,headRevisionId,appProperties"
+ITEM_FIELDS = "id,name,mimeType,parents,trashed,modifiedTime,headRevisionId,version,appProperties"
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
@@ -48,6 +48,14 @@ class DriveItem:
 
 
 @dataclass(frozen=True)
+class DriveRevision:
+    """A content revision made available by Drive for an editable file."""
+
+    id: str
+    modified_at: datetime | None
+
+
+@dataclass(frozen=True)
 class DriveChangeWatch:
     channel_id: str
     resource_id: str
@@ -65,7 +73,13 @@ def _item_from_json(item: dict[str, object]) -> DriveItem:
         modified_at=(
             datetime.fromisoformat(str(modified).replace("Z", "+00:00")) if modified else None
         ),
-        revision_id=str(item["headRevisionId"]) if item.get("headRevisionId") else None,
+        # Google Workspace editor files do not always expose headRevisionId, but their
+        # monotonically increasing Drive version is sufficient for a stale-write check.
+        revision_id=(
+            str(item["headRevisionId"])
+            if item.get("headRevisionId")
+            else (str(item["version"]) if item.get("version") else None)
+        ),
     )
 
 
@@ -315,6 +329,58 @@ class GoogleDriveGateway:
             access_token,
             params={"alt": "media"},
         )
+        return response.content
+
+    async def list_revisions(self, access_token: str, file_id: str) -> list[DriveRevision]:
+        """List Drive's available content revisions, newest first."""
+        response = await self._request(
+            "GET",
+            f"{DRIVE_FILES_ENDPOINT}/{file_id}/revisions",
+            access_token,
+            params={"fields": "revisions(id,modifiedTime)", "pageSize": 1000},
+        )
+        revisions: list[DriveRevision] = []
+        for value in response.json().get("revisions", []):
+            if not isinstance(value, dict) or not value.get("id"):
+                continue
+            modified = value.get("modifiedTime")
+            revisions.append(
+                DriveRevision(
+                    id=str(value["id"]),
+                    modified_at=(
+                        datetime.fromisoformat(str(modified).replace("Z", "+00:00"))
+                        if modified
+                        else None
+                    ),
+                )
+            )
+        return sorted(
+            revisions,
+            key=lambda revision: revision.modified_at or datetime.min.replace(tzinfo=UTC),
+            reverse=True,
+        )
+
+    async def download_revision(
+        self, access_token: str, file_id: str, revision_id: str, *, mime_type: str
+    ) -> bytes:
+        """Fetch a historical editable revision without storing a second copy in the app."""
+        revision_url = f"{DRIVE_FILES_ENDPOINT}/{file_id}/revisions/{revision_id}"
+        if mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
+            metadata = await self._request(
+                "GET",
+                revision_url,
+                access_token,
+                params={"fields": "exportLinks"},
+            )
+            export_links = metadata.json().get("exportLinks", {})
+            export_url = (
+                export_links.get("text/markdown") if isinstance(export_links, dict) else None
+            )
+            if not export_url:
+                raise GoogleDriveError("This Drive revision cannot be exported as editable text.")
+            response = await self._request("GET", str(export_url), access_token)
+            return response.content
+        response = await self._request("GET", revision_url, access_token, params={"alt": "media"})
         return response.content
 
     async def create_file(

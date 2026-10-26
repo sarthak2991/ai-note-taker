@@ -93,6 +93,7 @@ Configure the server-side Groq integration in `apps/api/.env`:
 ```bash
 AI_NOTES_GROQ_API_KEY=your-groq-api-key
 AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
+AI_NOTES_LOCAL_QWEN_BASE_URL=http://127.0.0.1:8080/v1
 ```
 
 New notes are native Google Docs. Markdown `#` through `######` headings are
@@ -102,18 +103,12 @@ user explicitly selects. AI changes produce persisted previews and are applied
 only after approval; Drive revision checks reject stale proposals. The API key
 must never be placed in an Expo environment variable.
 
-The assistant uses Groq only. Users may optionally save a personal Groq key in
-the authenticated workspace; it is encrypted at rest and preferred for that
-user's assistant requests. Free-text routes can use a local Notes-specific
-embedding model when the local model and generated artifact exist; otherwise
-the conservative keyword router remains active. To build the artifact after
-placing the model in `.local`, install the optional ML dependencies and run:
-
-```bash
-.venv/bin/pip install -e 'apps/api[ml]'
-.venv/bin/python apps/api/scripts/build_notes_router_embeddings.py
-```
-
+Groq generates assistant answers and new-note proposals. A locally hosted Qwen
+server consolidates ordered global, folder, and note rules, then generates
+cited section-patch proposals for AI note updates, including upload enrichment.
+Qwen is required for those policy-bearing update requests.
+Users may optionally save a personal Groq key in the authenticated workspace;
+it is encrypted at rest and preferred for that user's assistant requests.
 SQLite is the local-development default. Set `AI_NOTES_DATABASE_URL` to an
 `postgresql+asyncpg://...` URL and `AI_NOTES_AUTO_CREATE_SCHEMA=false` outside
 local development, then apply Alembic migrations during deployment.

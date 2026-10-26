@@ -29,6 +29,7 @@ class AssistantRequest(BaseModel):
     note_ids: list[str] = Field(default_factory=list, max_length=10)
     attachment_ids: list[str] = Field(default_factory=list, max_length=10)
     grounding_scope: str = Field(default="selected", pattern="^(selected|workspace)$")
+    response_mode: str | None = Field(default=None, pattern="^(notes|general|combined)$")
     route: str | None = Field(default=None, max_length=40)
     conversation_id: str | None = None
 
@@ -55,6 +56,12 @@ class AssistantResponse(BaseModel):
     citations: list[CitationResponse]
     approval_id: str | None
     proposal: dict[str, object] | None
+    response_mode: str = "notes"
+
+
+class AttachmentSuggestionResponse(BaseModel):
+    match_found: bool
+    results: list[AssistantResponse] = Field(default_factory=list)
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -133,6 +140,7 @@ async def submit_assistant_request(
             attachment_ids=payload.attachment_ids,
             grounding_scope=payload.grounding_scope,
             explicit_route=payload.route,
+            response_mode=payload.response_mode,
             conversation_id=payload.conversation_id,
         )
         return AssistantResponse(
@@ -144,6 +152,49 @@ async def submit_assistant_request(
             citations=[_citation(value) for value in result.citations],
             approval_id=result.approval_id,
             proposal=result.proposal,
+            response_mode=result.response_mode,
+        )
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post(
+    "/attachments/{attachment_id}/suggest-note-update",
+    response_model=AttachmentSuggestionResponse,
+)
+async def suggest_attachment_note_update(
+    attachment_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+    include_global: bool = False,
+) -> AttachmentSuggestionResponse:
+    try:
+        results = await operations.suggest_attachment_updates(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            attachment_id=attachment_id,
+            include_global=include_global,
+        )
+        if not results:
+            return AttachmentSuggestionResponse(match_found=False)
+        return AttachmentSuggestionResponse(
+            match_found=True,
+            results=[
+                AssistantResponse(
+                    conversation_id=result.conversation_id,
+                    run_id=result.run_id,
+                    route=result.route,
+                    kind=result.kind,
+                    answer=result.answer,
+                    citations=[_citation(value) for value in result.citations],
+                    approval_id=result.approval_id,
+                    proposal=result.proposal,
+                    response_mode=result.response_mode,
+                )
+                for result in results
+            ],
         )
     except Exception as error:
         _raise_api_error(error)

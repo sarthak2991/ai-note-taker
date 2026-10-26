@@ -33,13 +33,15 @@ class Settings(BaseSettings):
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_models: list[str] = Field(default_factory=lambda: ["openai/gpt-oss-20b"])
     groq_timeout_seconds: float = 120.0
+    local_qwen_base_url: str | None = None
+    local_qwen_model: str = "qwen3-1.7b"
+    local_qwen_timeout_seconds: float = 120.0
+    local_qwen_context_tokens: int = 3072
+    local_qwen_rule_context_characters: int = 10_000
     assistant_max_context_characters: int = 120_000
-    assistant_embedding_model_path: str = (
+    content_embedding_model_path: str = (
         ".local/models/huggingface/BAAI-bge-small-en-v1.5"
     )
-    assistant_embedding_artifact_path: str = ".local/embeddings/notes-assistant-router.json"
-    assistant_embedding_minimum_score: float = 0.68
-    assistant_embedding_minimum_margin: float = 0.04
     content_embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     content_embedding_model_revision: str = "local-v1"
     content_retrieval_limit: int = 8

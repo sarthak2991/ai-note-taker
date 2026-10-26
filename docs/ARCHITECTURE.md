@@ -30,8 +30,9 @@ ai-note-taker/
   Fernet and issues short-lived, versioned application-session JWTs.
 - `apps/api/src/ai_notes/core/logging.py` configures operational logging.
   Request logs carry `scope=system` and a request or operation identifier.
-- `apps/api/src/ai_notes/db/models.py` defines onboarding records plus app-owned
-  note references, versions/extractions, idempotent ingestion jobs,
+- `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
+  records plus personal/folder/global Drive scope metadata, app-owned note references,
+  versions/extractions, idempotent ingestion jobs,
   citation-aware chunks, embedding state, topics/tags/links, rules, AI audit
   records, and approvals. It intentionally has no Drive file/folder mirror;
   `db/session.py` owns the async SQLAlchemy engine and session factory.
@@ -40,8 +41,9 @@ ai-note-taker/
   `routes/auth.py` serves platform-specific public OAuth configuration from API
   settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows.
 - `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note CRUD,
-  raw file upload, trash/restore, manual synchronization, current extraction
-  status, explicit re-index controls, and workspace-scoped operational metrics.
+  content-only Drive revision history and conflict-safe reversion, raw file upload,
+  trash/restore, manual synchronization, current extraction status, explicit re-index
+  controls, and workspace-scoped operational metrics.
   `organization.py`
   exposes folder, topic, tag, link/backlink, and rule operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
@@ -52,11 +54,13 @@ ai-note-taker/
   performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
-  `services/workspace.py` enforces lifecycle behavior, organization ownership,
-  relationships, and deterministic rule resolution.
-- `apps/api/src/ai_notes/services/assistant_router.py` maps explicit, local
-  embedding-scored, or conservative keyword intents to typed routes. `services/assistant.py` loads
-  selected Drive notes, resolves rules, persists AI audit records, validates
+  `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
+  global knowledge, folder inheritance, organization ownership, relationships, and
+  deterministic rule resolution.
+- `apps/api/src/ai_notes/services/assistant_router.py` maps explicit actions or
+  conservative keywords to typed routes. `services/assistant.py` loads
+  selected Drive notes, resolves global/folder/note rules, uses local Qwen to
+  combine update policy and produce section patches, persists AI audit records, validates
   citations/proposals, and executes approved operations with revision checks.
   Interrupted executions are recovered to an explicit safe-dismiss state rather
   than replayed automatically.
@@ -98,8 +102,8 @@ ai-note-taker/
   session-only storage for the application token.
 - `apps/mobile/src/components/StatusCard.tsx` presents API availability with
   accessible text and native controls shared by mobile and web.
-- `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing,
-  file upload, trash/restore, manual sync, extraction status/re-index controls,
+- `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
+  Drive-backed content reversion, file upload, trash/restore, manual sync, extraction status/re-index controls,
   an operational summary, and compact topic, tag, and rule
   controls plus selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace.
@@ -127,8 +131,9 @@ The Expo client is a replaceable delivery layer. FastAPI owns validation and
 orchestration; application services own business rules; PostgreSQL owns
 application data and encrypted connections; Google Drive remains canonical for
 user-visible content and Drive metadata. The application does not maintain a
-local Drive file/folder mirror. Provider-specific Google and Groq code remains
-behind gateway contracts.
+local Drive file/folder mirror. It stores only stable IDs and policy metadata for
+managed personal, folder, and global scopes. Provider-specific Google and Groq
+code remains behind gateway contracts.
 
 ## Application State Flow
 
@@ -157,10 +162,18 @@ flowchart TD
     M -->|workspace open or manual Sync| API
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
+    S --> K{Knowledge scope}
+    K -->|default| P[Personal Drive folder]
+    K -->|selected folder| F[Shared folder scope]
+    K -->|editor approved| G[Global Knowledge folder]
+    P --> D
+    F --> D
+    G --> D
     S -->|native Docs with outline headings; files and folders| D
     D -->|current revisions| S
-    S --> R[Deterministic rule resolution]
-    R --> PG
+    S --> R[Deterministic global/folder/note rule resolution]
+    R --> C[Local Qwen policy combiner]
+    C -->|update policy and cited section patches| A
     S --> J[Idempotent extraction job]
     S -->|renew changes watch when configured| D
     J --> PG
@@ -168,10 +181,15 @@ flowchart TD
     W -->|normalize, chunk, and locally embed text or Docling Markdown| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Hybrid lexical and cosine retrieval]
-    H -->|selected or workspace-current chunks| Q
-    S --> Q[Explicit or local embedding intent router]
-    Q -->|original notes plus retrieved chunks| X[Groq provider dispatcher]
+    PG --> H[Permission and scope-filtered hybrid retrieval]
+    H -->|chunk evidence and candidate notes| C
+    M -->|explicit folder action| H
+    S --> Q[Explicit action and keyword intent router]
+    Q -->|create note| X[Groq provider dispatcher]
+    Q -->|update note| C
+    Q -->|Notes: selected sources or implicit workspace retrieval| X
+    Q -->|General: bounded conversation context| X
+    Q -->|Combined: grounded and general drafts, then cited synthesis| X
     X -->|structured proposal or answer| S
     S -->|answer, citations, or preview| M
     M -->|approve or reject| A[Approval service]
@@ -194,19 +212,42 @@ stateDiagram-v2
     Reconcile --> Library: current Drive tree and revisions checked
     Library --> EditNote: create or open note
     Library --> Upload: add PDF/image
+    Upload --> PersonalScope: no destination selected
+    Upload --> FolderScope: shared folder selected
+    Upload --> GlobalScope: editor selects global
+    PersonalScope --> Extract
+    FolderScope --> Extract
+    GlobalScope --> Extract
     Library --> Organize: folder/topic/tag/link/rule
     EditNote --> Sync: save as native Docs heading styles
+    EditNote --> VersionHistory: prior Drive content revision available
+    VersionHistory --> Revert: user selects earlier Drive version
+    Revert --> Sync: current revision check, restore content as new revision
+    Revert --> VersionHistory: note changed; refresh before retrying
     Organize --> Sync: persist relation or Drive folder
-    Upload --> Extract: durable ingestion job
+    Extract --> UploadSuggestion: indexed attachment
+    UploadSuggestion --> ScopeFilter: personal, folder-only, or global-only candidates
+    UploadSuggestion --> IncludeGlobal: folder user selects Include global notes
+    IncludeGlobal --> ScopeFilter: folder plus global candidates
+    ScopeFilter --> ChunkMatch: aggregate chunk evidence by note
+    ChunkMatch --> LocalJudge: local Qwen emits cited section patches
+    LocalJudge --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: native text or Docling Markdown normalized, cited, and embedded
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected sources or workspace-current revisions
-    Library --> AskAI: select permitted sources or enable workspace search
-    AskAI --> Answer: read-only response with citations
-    AskAI --> Approval: cited write/organize proposal
+    Library --> AskAI: choose Notes, General, or Combined
+    AskAI --> Answer: selected sources, or implicit workspace retrieval when none selected
+    AskAI --> GeneralAnswer: bounded conversation-aware general response
+    AskAI --> CombinedAnswer: synthesize cited notes with clearly labeled general context
+    Answer --> AddToNote: optionally add answer to an open target note
+    GeneralAnswer --> AddToNote
+    CombinedAnswer --> AddToNote
+    AddToNote --> Approval: update-note proposal and review
+    AskAI --> RuleCombine: create/update resolves global, folder, and note rules
+    RuleCombine --> Approval: local Qwen combines policy and creates cited section-patch proposal
     Approval --> Sync: revision check, update, then re-ingest
     Approval --> Library: cancel
     Sync --> Reconcile: workspace open or manual sync

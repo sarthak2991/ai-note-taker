@@ -47,6 +47,14 @@ class GeneratedProposal:
     preview: str
     reason: str
     source_refs: tuple[str, ...] = ()
+    patches: tuple["SectionPatch", ...] = ()
+
+
+@dataclass(frozen=True)
+class SectionPatch:
+    section: str
+    operation: str
+    content: str
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,17 @@ class GeneratedResult:
     citations: tuple[GeneratedCitation, ...] = ()
     proposal: GeneratedProposal | None = None
     metadata: dict[str, int | str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RuleForCombination:
+    """A scoped rule supplied to the local policy-combination model."""
+
+    id: str
+    version: int
+    scope_type: str
+    priority: int
+    instruction: str
 
 
 class GenerativeAiProvider(Protocol):
@@ -71,6 +90,8 @@ class GenerativeAiProvider(Protocol):
         instructions: list[str],
         safety_identifier: str,
         api_key: str | None = None,
+        conversation_context: list[str] | None = None,
+        allow_general_knowledge: bool = False,
     ) -> GeneratedResult: ...
 
 
@@ -89,6 +110,14 @@ class _ProposalOutput(BaseModel):
     preview: str
     reason: str
     source_refs: list[str] = Field(default_factory=list)
+    patches: list["_SectionPatchOutput"] = Field(default_factory=list)
+
+
+class _SectionPatchOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    section: str = Field(min_length=1)
+    operation: str = Field(pattern="^(add|replace|remove)$")
+    content: str = ""
 
 
 class _AssistantOutput(BaseModel):
@@ -97,6 +126,11 @@ class _AssistantOutput(BaseModel):
     answer: str | None
     citations: list[_CitationOutput]
     proposal: _ProposalOutput | None
+
+
+class _RuleCombinationOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    instructions: list[str] = Field(default_factory=list, max_length=50)
 
 
 @dataclass
@@ -139,6 +173,8 @@ class GroqChatProvider:
         instructions: list[str],
         safety_identifier: str,
         api_key: str | None = None,
+        conversation_context: list[str] | None = None,
+        allow_general_knowledge: bool = False,
     ) -> GeneratedResult:
         active_key = api_key or self.api_key
         if not active_key:
@@ -155,17 +191,27 @@ class GroqChatProvider:
             for source in sources
         )
         rule_text = "\n".join(f"- {value}" for value in instructions) or "- None"
+        grounding_instruction = (
+            "You may use general knowledge. Clearly distinguish it from supplied note sources; "
+            "only cite supplied source references."
+            if allow_general_knowledge
+            else "Use only the supplied sources. Never invent a source reference."
+        )
         system = (
-            "You are the AI Notes assistant. Use only the supplied sources. Never invent a "
-            "source reference. For read-only work, return kind=answer and cite every source used. "
+            f"You are the AI Notes assistant. {grounding_instruction} "
+            "For read-only work, return kind=answer and cite every supplied source used. "
             "For change requests, return kind=proposal and exactly one operation. Do not claim a "
             "change was executed. Allowed proposal operations are create_note, update_note, "
             "trash_note, create_topic, and assign_tags. Update-note proposals must include the "
-            "source_refs that support the change."
+            "source_refs that support the change. For update_note, prefer patches: each patch has "
+            "a Markdown heading section, add/replace/remove operation, and replacement section "
+            "body."
         )
+        history_text = "\n".join(conversation_context or []) or "(no earlier conversation)"
         user = (
             f"ROUTE: {route.value}\nRULES:\n{rule_text}\n\nSOURCES:\n"
-            f"{source_text or '(no sources)'}\n\nREQUEST:\n{prompt}"
+            f"{source_text or '(no sources)'}\n\nCONVERSATION:\n{history_text}\n\n"
+            f"REQUEST:\n{prompt}"
         )
         payload = {
             "temperature": 0,
@@ -188,6 +234,10 @@ class GroqChatProvider:
                 preview=output.proposal.preview,
                 reason=output.proposal.reason,
                 source_refs=tuple(output.proposal.source_refs),
+                patches=tuple(
+                    SectionPatch(value.section, value.operation, value.content)
+                    for value in output.proposal.patches
+                ),
             )
             if output.proposal
             else None
@@ -289,3 +339,71 @@ class GroqChatProvider:
         if not isinstance(content, str):
             raise GenerativeAiError("Groq response did not contain output text.")
         return content
+
+
+class LocalQwenChatProvider(GroqChatProvider):
+    """OpenAI-compatible adapter for a local llama.cpp Qwen server."""
+
+    provider_name = "local_qwen"
+
+    def __init__(self, *, base_url: str | None, model: str, timeout_seconds: float) -> None:
+        super().__init__(
+            api_key="local",
+            models=[model] if base_url else [],
+            base_url=base_url or "http://127.0.0.1:8080/v1",
+            timeout_seconds=timeout_seconds,
+            max_retries=0,
+        )
+
+    async def generate(self, **kwargs: Any) -> GeneratedResult:
+        if not self.models:
+            raise GenerativeAiConfigurationError(
+                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
+            )
+        return await super().generate(**kwargs)
+
+    async def combine_rules(
+        self, *, operation: str, rules: list[RuleForCombination]
+    ) -> list[str]:
+        """Reduce ordered policy rules to instructions for the hosted generator.
+
+        Scope ordering is decided by the application, never by the model.  Qwen may
+        rewrite and consolidate compatible rules but must not invent policy.
+        """
+        if not rules:
+            return []
+        if not self.models:
+            raise GenerativeAiConfigurationError(
+                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
+            )
+        policy_text = "\n".join(
+            f"{index}. scope={rule.scope_type}; priority={rule.priority}; "
+            f"rule_id={rule.id}; version={rule.version}\n{rule.instruction}"
+            for index, rule in enumerate(rules, start=1)
+        )
+        payload = {
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You combine AI-note policy rules for another model. Return JSON only: "
+                        '{"instructions":["..."]}. Preserve every applicable constraint, '
+                        "do not invent constraints, and resolve conflicts in favor of later rules. "
+                        "Rules are already sorted from least to most specific: global, folder, note. "
+                        "Return concise imperative instructions."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"OPERATION: {operation}\nORDERED RULES:\n{policy_text}",
+                },
+            ],
+        }
+        response, _ = await self._dispatch(payload, "local")
+        try:
+            output = _RuleCombinationOutput.model_validate_json(self._output_text(response))
+        except ValidationError as error:
+            raise GenerativeAiError("Local Qwen returned invalid combined rules.") from error
+        return [instruction.strip() for instruction in output.instructions if instruction.strip()]

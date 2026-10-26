@@ -13,6 +13,7 @@ from ai_notes.db.models import (
     DriveChangeSubscription,
     DriveRoot,
     ExtractionJob,
+    KnowledgeScopeFolder,
     Note,
     NoteLink,
     NoteTag,
@@ -23,6 +24,7 @@ from ai_notes.db.models import (
     Topic,
     User,
     Workspace,
+    WorkspaceMember,
 )
 from ai_notes.integrations.google_drive import (
     GOOGLE_DOCUMENT_MIME_TYPE,
@@ -37,6 +39,7 @@ from ai_notes.services.onboarding import OnboardingService
 
 logger = logging.getLogger(__name__)
 TEXT_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown", GOOGLE_DOCUMENT_MIME_TYPE}
+KNOWLEDGE_SCOPES = {"personal", "folder", "global"}
 
 
 class WorkspaceContentError(RuntimeError):
@@ -61,9 +64,18 @@ class NoteView:
     trashed: bool
     modified_at: datetime | None
     revision_id: str | None
+    knowledge_scope: str = "personal"
+    scope_folder_id: str | None = None
     content: str | None = None
     extraction_status: str | None = None
     extraction_error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class NoteRevisionView:
+    id: str
+    modified_at: datetime | None
+    expected_revision_id: str | None
 
 
 @dataclass(frozen=True)
@@ -75,6 +87,8 @@ class AttachmentView:
     trashed: bool
     modified_at: datetime | None
     revision_id: str | None
+    knowledge_scope: str = "personal"
+    scope_folder_id: str | None = None
     extraction_status: str | None = None
     extraction_error_code: str | None = None
 
@@ -125,10 +139,18 @@ class WorkspaceService:
         name: str,
         content: str,
         parent_id: str | None = None,
+        knowledge_scope: str | None = None,
     ) -> NoteView:
         token, root = await self._drive_context(session, user, workspace)
-        destination = parent_id or root.drive_file_id
-        await self._require_folder_in_workspace(token, destination, root.drive_file_id)
+        destination, resolved_scope = await self._scope_destination(
+            session,
+            token=token,
+            root=root,
+            user=user,
+            workspace=workspace,
+            parent_id=parent_id,
+            requested_scope=knowledge_scope,
+        )
         item = await self.drive.create_google_document(
             token,
             parent_id=destination,
@@ -139,6 +161,8 @@ class WorkspaceService:
             workspace_id=workspace.id,
             drive_file_id=item.id,
             created_by_user_id=user.id,
+            knowledge_scope=resolved_scope,
+            scope_folder_id=destination,
         )
         session.add(note)
         await session.flush()
@@ -174,10 +198,18 @@ class WorkspaceService:
         mime_type: str,
         content: bytes,
         parent_id: str | None = None,
+        knowledge_scope: str | None = None,
     ) -> DriveItem:
         token, root = await self._drive_context(session, user, workspace)
-        destination = parent_id or root.drive_file_id
-        await self._require_folder_in_workspace(token, destination, root.drive_file_id)
+        destination, resolved_scope = await self._scope_destination(
+            session,
+            token=token,
+            root=root,
+            user=user,
+            workspace=workspace,
+            parent_id=parent_id,
+            requested_scope=knowledge_scope,
+        )
         item = await self.drive.create_file(
             token,
             parent_id=destination,
@@ -189,6 +221,8 @@ class WorkspaceService:
             workspace_id=workspace.id,
             drive_file_id=item.id,
             created_by_user_id=user.id,
+            knowledge_scope=resolved_scope,
+            scope_folder_id=destination,
         )
         session.add(attachment)
         await session.flush()
@@ -224,7 +258,10 @@ class WorkspaceService:
         notes = list(
             await session.scalars(
                 select(Note)
-                .where(Note.workspace_id == workspace.id)
+                .where(
+                    Note.workspace_id == workspace.id,
+                    or_(Note.knowledge_scope != "personal", Note.created_by_user_id == user.id),
+                )
                 .order_by(Note.updated_at.desc())
             )
         )
@@ -249,7 +286,13 @@ class WorkspaceService:
         attachments = list(
             await session.scalars(
                 select(Attachment)
-                .where(Attachment.workspace_id == workspace.id)
+                .where(
+                    Attachment.workspace_id == workspace.id,
+                    or_(
+                        Attachment.knowledge_scope != "personal",
+                        Attachment.created_by_user_id == user.id,
+                    ),
+                )
                 .order_by(Attachment.created_at.desc())
             )
         )
@@ -274,7 +317,12 @@ class WorkspaceService:
     ) -> AttachmentView:
         attachment = await session.scalar(
             select(Attachment).where(
-                Attachment.id == attachment_id, Attachment.workspace_id == workspace.id
+                Attachment.id == attachment_id,
+                Attachment.workspace_id == workspace.id,
+                or_(
+                    Attachment.knowledge_scope != "personal",
+                    Attachment.created_by_user_id == user.id,
+                ),
             )
         )
         if attachment is None:
@@ -295,7 +343,7 @@ class WorkspaceService:
         workspace: Workspace,
         note_id: str,
     ) -> NoteView:
-        note = await self._note(session, workspace.id, note_id)
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, note.drive_file_id)
         if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
@@ -308,6 +356,68 @@ class WorkspaceService:
                 raise WorkspaceContentError("This file is not editable text.") from error
         return await self._note_with_extraction_status(session, note, item, content)
 
+    async def list_note_revisions(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        note_id: str,
+    ) -> list[NoteRevisionView]:
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
+        token, _ = await self._drive_context(session, user, workspace)
+        item = await self.drive.get_item(token, note.drive_file_id)
+        self._require_revertable_note(item)
+        revisions = await self.drive.list_revisions(token, note.drive_file_id)
+        # Drive returns the current content revision as well. It is not a revert target.
+        return [
+            NoteRevisionView(
+                id=revision.id,
+                modified_at=revision.modified_at,
+                expected_revision_id=item.revision_id,
+            )
+            for revision in revisions[1:]
+        ]
+
+    async def revert_note_revision(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        note_id: str,
+        revision_id: str,
+        expected_revision_id: str,
+    ) -> NoteView:
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
+        token, _ = await self._drive_context(session, user, workspace)
+        item = await self.drive.get_item(token, note.drive_file_id)
+        self._require_revertable_note(item)
+        if item.revision_id != expected_revision_id:
+            raise WorkspaceConflictError(
+                "The note changed; refresh Drive history before reverting."
+            )
+        revisions = await self.drive.list_revisions(token, note.drive_file_id)
+        if revision_id not in {revision.id for revision in revisions[1:]}:
+            raise WorkspaceContentError("That Drive revision is not available to restore.")
+        raw = await self.drive.download_revision(
+            token, note.drive_file_id, revision_id, mime_type=item.mime_type
+        )
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise WorkspaceContentError("That Drive revision is not editable text.") from error
+        result = await self.update_note(
+            session,
+            user=user,
+            workspace=workspace,
+            note_id=note_id,
+            content=content,
+            expected_revision_id=expected_revision_id,
+        )
+        self._log("Note revision reverted", workspace, user, note.id)
+        return result
+
     async def update_note(
         self,
         session: AsyncSession,
@@ -318,12 +428,26 @@ class WorkspaceService:
         content: str | None = None,
         name: str | None = None,
         parent_id: str | None = None,
+        expected_revision_id: str | None = None,
     ) -> NoteView:
-        note = await self._note(session, workspace.id, note_id)
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, root = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, note.drive_file_id)
+        if expected_revision_id is not None and item.revision_id != expected_revision_id:
+            raise WorkspaceConflictError(
+                "The note changed; refresh Drive history before reverting."
+            )
         if parent_id is not None:
             await self._require_folder_in_workspace(token, parent_id, root.drive_file_id)
+            moved_scope, moved_scope_folder_id = await self._folder_scope(
+                session,
+                token=token,
+                workspace_id=workspace.id,
+                root_id=root.drive_file_id,
+                folder_id=parent_id,
+            )
+            if moved_scope == "global":
+                await self._require_global_editor(session, workspace=workspace, user=user)
         if name is not None or parent_id is not None:
             item = await self.drive.update_metadata(
                 token,
@@ -332,6 +456,9 @@ class WorkspaceService:
                 parent_id=parent_id,
                 previous_parent_ids=item.parent_ids,
             )
+            if parent_id is not None:
+                note.knowledge_scope = moved_scope
+                note.scope_folder_id = moved_scope_folder_id
         if content is not None:
             if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
                 item = await self.drive.update_google_document(token, item.id, content=content)
@@ -374,7 +501,7 @@ class WorkspaceService:
         note_id: str,
         trashed: bool,
     ) -> NoteView:
-        note = await self._note(session, workspace.id, note_id)
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.update_metadata(token, note.drive_file_id, trashed=trashed)
         note.deleted_at = datetime.now(UTC) if trashed else None
@@ -384,12 +511,47 @@ class WorkspaceService:
 
     async def sync(self, session: AsyncSession, *, user: User, workspace: Workspace) -> SyncResult:
         token, root = await self._drive_context(session, user, workspace)
-        queue = [root.drive_file_id]
+        registered_scopes = {
+            value.drive_folder_id: value
+            for value in await session.scalars(
+                select(KnowledgeScopeFolder).where(
+                    KnowledgeScopeFolder.workspace_id == workspace.id
+                )
+            )
+        }
+        queue: list[tuple[str, str, str, str | None]] = [
+            (root.drive_file_id, "global", root.drive_file_id, None)
+        ]
         items: list[DriveItem] = []
+        item_scopes: dict[str, tuple[str, str, str | None]] = {}
         while queue:
-            children = await self.drive.list_children(token, queue.pop(0), include_trashed=True)
+            parent_id, inherited_scope, inherited_folder_id, inherited_owner_id = queue.pop(0)
+            children = await self.drive.list_children(token, parent_id, include_trashed=True)
             items.extend(children)
-            queue.extend(item.id for item in children if item.is_folder and not item.trashed)
+            for item in children:
+                configured = registered_scopes.get(item.id) if item.is_folder else None
+                scope = (
+                    configured.scope_type
+                    if configured
+                    else (
+                        "folder"
+                        if item.is_folder and parent_id == root.drive_file_id
+                        else inherited_scope
+                    )
+                )
+                folder_id = (
+                    configured.drive_folder_id
+                    if configured
+                    else (
+                        item.id
+                        if item.is_folder and parent_id == root.drive_file_id
+                        else inherited_folder_id
+                    )
+                )
+                owner_id = configured.owner_user_id if configured else inherited_owner_id
+                item_scopes[item.id] = (scope, folder_id, owner_id)
+                if item.is_folder and not item.trashed:
+                    queue.append((item.id, scope, folder_id, owner_id))
         known_notes = {
             note.drive_file_id: note
             for note in await session.scalars(select(Note).where(Note.workspace_id == workspace.id))
@@ -408,6 +570,9 @@ class WorkspaceService:
                 continue
             existing_note = known_notes.get(item.id)
             if existing_note is not None:
+                scope, folder_id, _ = item_scopes[item.id]
+                existing_note.knowledge_scope = scope
+                existing_note.scope_folder_id = folder_id
                 existing_note.deleted_at = datetime.now(UTC) if item.trashed else None
                 if not item.trashed:
                     version = await self._note_version(session, existing_note, item)
@@ -419,6 +584,9 @@ class WorkspaceService:
                 continue
             existing_attachment = known_attachments.get(item.id)
             if existing_attachment is not None:
+                scope, folder_id, _ = item_scopes[item.id]
+                existing_attachment.knowledge_scope = scope
+                existing_attachment.scope_folder_id = folder_id
                 existing_attachment.deleted_at = datetime.now(UTC) if item.trashed else None
                 if not item.trashed and await self._attachment_revision_is_new(
                     session, existing_attachment, item
@@ -427,10 +595,13 @@ class WorkspaceService:
                     attachments_updated += 1
                 continue
             if item.mime_type in TEXT_MIME_TYPES:
+                scope, folder_id, owner_id = item_scopes[item.id]
                 note = Note(
                     workspace_id=workspace.id,
                     drive_file_id=item.id,
-                    created_by_user_id=user.id,
+                    created_by_user_id=owner_id or user.id,
+                    knowledge_scope=scope,
+                    scope_folder_id=folder_id,
                     deleted_at=datetime.now(UTC) if item.trashed else None,
                 )
                 session.add(note)
@@ -438,10 +609,13 @@ class WorkspaceService:
                     notes_to_index.append((note, item, None))
                 notes_added += 1
             else:
+                scope, folder_id, owner_id = item_scopes[item.id]
                 attachment = Attachment(
                     workspace_id=workspace.id,
                     drive_file_id=item.id,
-                    created_by_user_id=user.id,
+                    created_by_user_id=owner_id or user.id,
+                    knowledge_scope=scope,
+                    scope_folder_id=folder_id,
                     deleted_at=datetime.now(UTC) if item.trashed else None,
                 )
                 session.add(attachment)
@@ -591,7 +765,7 @@ class WorkspaceService:
     async def reindex_note(
         self, session: AsyncSession, *, user: User, workspace: Workspace, note_id: str
     ) -> NoteView:
-        note = await self._note(session, workspace.id, note_id)
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, note.drive_file_id)
         if item.trashed:
@@ -628,7 +802,12 @@ class WorkspaceService:
     ) -> AttachmentView:
         attachment = await session.scalar(
             select(Attachment).where(
-                Attachment.id == attachment_id, Attachment.workspace_id == workspace.id
+                Attachment.id == attachment_id,
+                Attachment.workspace_id == workspace.id,
+                or_(
+                    Attachment.knowledge_scope != "personal",
+                    Attachment.created_by_user_id == user.id,
+                ),
             )
         )
         if attachment is None:
@@ -717,6 +896,15 @@ class WorkspaceService:
         item = await self.drive.create_folder(
             token, parent_id=destination, name=self._clean_name(name, "Untitled folder")
         )
+        session.add(
+            KnowledgeScopeFolder(
+                workspace_id=workspace.id,
+                scope_key=f"folder:{item.id}",
+                scope_type="folder",
+                drive_folder_id=item.id,
+            )
+        )
+        await session.commit()
         self._log("Drive folder creation completed", workspace, user, item.id)
         return item
 
@@ -951,8 +1139,8 @@ class WorkspaceService:
         scope_type: str,
         scope_id: str | None,
         operation: str,
-        effect: str,
         instruction: str,
+        effect: str = "instruction",
         priority: int = 0,
     ) -> Rule:
         await self._validate_rule_scope(session, workspace.id, scope_type, scope_id)
@@ -1030,20 +1218,7 @@ class WorkspaceService:
         note_id: str,
         operation: str,
     ) -> list[Rule]:
-        await self._note(session, workspace.id, note_id)
-        direct_ids = list(
-            await session.scalars(select(NoteTopic.topic_id).where(NoteTopic.note_id == note_id))
-        )
-        ancestor_ids: list[str] = []
-        for topic_id in direct_ids:
-            current = await self._topic(session, workspace.id, topic_id)
-            chain: list[str] = []
-            seen = {topic_id}
-            while current.parent_topic_id and current.parent_topic_id not in seen:
-                seen.add(current.parent_topic_id)
-                chain.append(current.parent_topic_id)
-                current = await self._topic(session, workspace.id, current.parent_topic_id)
-            ancestor_ids.extend(reversed(chain))
+        note = await self._note(session, workspace.id, note_id)
         rules = list(
             await session.scalars(
                 select(Rule).where(
@@ -1053,25 +1228,24 @@ class WorkspaceService:
                 )
             )
         )
-        scope_order = {value: index for index, value in enumerate(dict.fromkeys(ancestor_ids))}
-
         def rank(rule: Rule) -> tuple[int, int, int, datetime]:
             if rule.scope_type == "global":
-                specificity, topic_order = 0, 0
-            elif rule.scope_type == "topic" and rule.scope_id in ancestor_ids:
-                specificity, topic_order = 1, scope_order.get(rule.scope_id or "", 0)
-            elif rule.scope_type == "topic" and rule.scope_id in direct_ids:
-                specificity, topic_order = 2, 0
+                specificity = 0
+            elif (
+                rule.scope_type == "folder"
+                and note.knowledge_scope == "folder"
+                and rule.scope_id == note.scope_folder_id
+            ):
+                specificity = 1
             elif rule.scope_type == "note" and rule.scope_id == note_id:
-                specificity, topic_order = 3, 0
+                specificity = 2
             else:
-                specificity, topic_order = 99, 0
-            return specificity, topic_order, rule.priority, rule.created_at
+                specificity = 99
+            return specificity, 0, rule.priority, rule.created_at
 
         applicable = [rule for rule in rules if rank(rule)[0] != 99]
         applicable.sort(key=rank)
-        denies = [rule for rule in applicable if rule.effect == "deny"]
-        return denies + [rule for rule in applicable if rule.effect != "deny"]
+        return applicable
 
     async def _drive_context(
         self, session: AsyncSession, user: User, workspace: Workspace
@@ -1110,10 +1284,121 @@ class WorkspaceService:
             current = await self.drive.get_item(token, parent_id)
         raise WorkspaceContentError("Folder is outside this workspace.")
 
+    async def _scope_destination(
+        self,
+        session: AsyncSession,
+        *,
+        token: str,
+        root: DriveRoot,
+        user: User,
+        workspace: Workspace,
+        parent_id: str | None,
+        requested_scope: str | None,
+    ) -> tuple[str, str]:
+        if requested_scope is not None and requested_scope not in KNOWLEDGE_SCOPES:
+            raise WorkspaceContentError("Knowledge scope must be personal, folder, or global.")
+        if parent_id is not None:
+            await self._require_folder_in_workspace(token, parent_id, root.drive_file_id)
+            inherited_scope, _ = await self._folder_scope(
+                session,
+                token=token,
+                workspace_id=workspace.id,
+                root_id=root.drive_file_id,
+                folder_id=parent_id,
+            )
+            scope = requested_scope or inherited_scope
+            if scope == "global":
+                await self._require_global_editor(session, workspace=workspace, user=user)
+            return parent_id, scope
+        scope = requested_scope or "personal"
+        if scope == "folder":
+            raise WorkspaceContentError("Folder-scoped content requires a destination folder.")
+        if scope == "global":
+            await self._require_global_editor(session, workspace=workspace, user=user)
+            key, owner_id, name = "global", None, "Global Knowledge"
+        else:
+            key, owner_id, name = f"personal:{user.id}", user.id, "My Notes"
+        existing = await session.scalar(
+            select(KnowledgeScopeFolder).where(
+                KnowledgeScopeFolder.workspace_id == workspace.id,
+                KnowledgeScopeFolder.scope_key == key,
+            )
+        )
+        if existing is not None:
+            return existing.drive_folder_id, scope
+        folder = await self.drive.create_folder(
+            token, parent_id=root.drive_file_id, name=name
+        )
+        session.add(
+            KnowledgeScopeFolder(
+                workspace_id=workspace.id,
+                scope_key=key,
+                scope_type=scope,
+                drive_folder_id=folder.id,
+                owner_user_id=owner_id,
+            )
+        )
+        await session.flush()
+        self._log("Knowledge scope folder created", workspace, user, folder.id)
+        return folder.id, scope
+
+    async def _folder_scope(
+        self,
+        session: AsyncSession,
+        *,
+        token: str,
+        workspace_id: str,
+        root_id: str,
+        folder_id: str,
+    ) -> tuple[str, str]:
+        if folder_id == root_id:
+            return "global", root_id
+        current_id = folder_id
+        visited: set[str] = set()
+        while current_id != root_id and current_id not in visited:
+            visited.add(current_id)
+            configured = await session.scalar(
+                select(KnowledgeScopeFolder).where(
+                    KnowledgeScopeFolder.workspace_id == workspace_id,
+                    KnowledgeScopeFolder.drive_folder_id == current_id,
+                )
+            )
+            if configured is not None:
+                return configured.scope_type, configured.drive_folder_id
+            item = await self.drive.get_item(token, current_id)
+            if not item.parent_ids:
+                break
+            current_id = item.parent_ids[0]
+        return "folder", folder_id
+
     @staticmethod
-    async def _note(session: AsyncSession, workspace_id: str, note_id: str) -> Note:
+    async def _require_global_editor(
+        session: AsyncSession, *, workspace: Workspace, user: User
+    ) -> None:
+        role = await session.scalar(
+            select(WorkspaceMember.role).where(
+                WorkspaceMember.workspace_id == workspace.id,
+                WorkspaceMember.user_id == user.id,
+            )
+        )
+        if role not in {"owner", "editor", "moderator"}:
+            raise WorkspaceContentError("Global knowledge requires editor permission.")
+
+    @staticmethod
+    async def _note(
+        session: AsyncSession,
+        workspace_id: str,
+        note_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> Note:
+        filters = [Note.id == note_id, Note.workspace_id == workspace_id]
+        if user_id is not None:
+            filters.append(
+                or_(Note.knowledge_scope != "personal", Note.created_by_user_id == user_id)
+            )
         note = await session.scalar(
-            select(Note).where(Note.id == note_id, Note.workspace_id == workspace_id)
+            select(Note).where(*filters)
         )
         if note is None:
             raise WorkspaceItemNotFoundError("Note not found.")
@@ -1150,13 +1435,21 @@ class WorkspaceService:
     ) -> None:
         if scope_type == "global" and scope_id is None:
             return
-        if scope_type == "topic" and scope_id:
-            await self._topic(session, workspace_id, scope_id)
-            return
+        if scope_type == "folder" and scope_id:
+            folder = await session.scalar(
+                select(KnowledgeScopeFolder).where(
+                    KnowledgeScopeFolder.workspace_id == workspace_id,
+                    KnowledgeScopeFolder.drive_folder_id == scope_id,
+                    KnowledgeScopeFolder.scope_type == "folder",
+                )
+            )
+            if folder is not None:
+                return
+            raise WorkspaceItemNotFoundError("Folder scope not found.")
         if scope_type == "note" and scope_id:
             await self._note(session, workspace_id, scope_id)
             return
-        raise WorkspaceContentError("Rule scope must be global, topic, or note.")
+        raise WorkspaceContentError("Rule scope must be global, folder, or note.")
 
     @staticmethod
     def _record_version(session: AsyncSession, note: Note, item: DriveItem) -> NoteVersion:
@@ -1168,6 +1461,17 @@ class WorkspaceService:
     @staticmethod
     def _item_revision(item: DriveItem, *, fallback: str) -> str:
         return item.revision_id or (item.modified_at.isoformat() if item.modified_at else fallback)
+
+    @staticmethod
+    def _require_revertable_note(item: DriveItem) -> None:
+        if item.trashed:
+            raise WorkspaceContentError("Restore the note before viewing Drive version history.")
+        if item.mime_type not in TEXT_MIME_TYPES:
+            raise WorkspaceContentError(
+                "Drive version history is available only for editable text notes."
+            )
+        if item.revision_id is None:
+            raise WorkspaceContentError("Drive cannot verify the current note version.")
 
     async def _note_version(
         self, session: AsyncSession, note: Note, item: DriveItem
@@ -1281,6 +1585,8 @@ class WorkspaceService:
             trashed=item.trashed,
             modified_at=item.modified_at,
             revision_id=item.revision_id,
+            knowledge_scope=note.knowledge_scope,
+            scope_folder_id=note.scope_folder_id,
             content=content,
         )
 
@@ -1294,6 +1600,8 @@ class WorkspaceService:
             trashed=item.trashed,
             modified_at=item.modified_at,
             revision_id=item.revision_id,
+            knowledge_scope=attachment.knowledge_scope,
+            scope_folder_id=attachment.scope_folder_id,
         )
 
     @staticmethod

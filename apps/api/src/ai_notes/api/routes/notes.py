@@ -9,6 +9,7 @@ from ai_notes.integrations.google_oauth import GoogleOAuthError
 from ai_notes.services.onboarding import OnboardingError
 from ai_notes.services.workspace import (
     AttachmentView,
+    NoteRevisionView,
     NoteView,
     OperationMetrics,
     WorkspaceConflictError,
@@ -23,6 +24,7 @@ class NoteCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     content: str = Field(default="", max_length=5_000_000)
     parent_id: str | None = Field(default=None, max_length=255)
+    knowledge_scope: str | None = Field(default=None, pattern="^(personal|folder|global)$")
 
 
 class NoteUpdateRequest(BaseModel):
@@ -40,9 +42,21 @@ class NoteResponse(BaseModel):
     trashed: bool
     modified_at: datetime | None
     revision_id: str | None
+    knowledge_scope: str
+    scope_folder_id: str | None
     content: str | None = None
     extraction_status: str | None = None
     extraction_error_code: str | None = None
+
+
+class NoteRevisionResponse(BaseModel):
+    id: str
+    modified_at: datetime | None
+    expected_revision_id: str
+
+
+class NoteRevertRequest(BaseModel):
+    expected_revision_id: str = Field(min_length=1, max_length=255)
 
 
 class FileResponse(BaseModel):
@@ -62,6 +76,8 @@ class AttachmentResponse(BaseModel):
     trashed: bool
     modified_at: datetime | None
     revision_id: str | None
+    knowledge_scope: str
+    scope_folder_id: str | None
     extraction_status: str | None = None
     extraction_error_code: str | None = None
 
@@ -95,9 +111,21 @@ def _note_response(note: NoteView) -> NoteResponse:
         trashed=note.trashed,
         modified_at=note.modified_at,
         revision_id=note.revision_id,
+        knowledge_scope=note.knowledge_scope,
+        scope_folder_id=note.scope_folder_id,
         content=note.content,
         extraction_status=note.extraction_status,
         extraction_error_code=note.extraction_error_code,
+    )
+
+
+def _note_revision_response(revision: NoteRevisionView) -> NoteRevisionResponse:
+    if revision.expected_revision_id is None:
+        raise ValueError("Drive revision history requires a current revision ID.")
+    return NoteRevisionResponse(
+        id=revision.id,
+        modified_at=revision.modified_at,
+        expected_revision_id=revision.expected_revision_id,
     )
 
 
@@ -143,6 +171,7 @@ async def create_note(
             name=payload.name,
             content=payload.content,
             parent_id=payload.parent_id,
+            knowledge_scope=payload.knowledge_scope,
         )
         return _note_response(note)
     except Exception as error:
@@ -257,6 +286,46 @@ async def get_note(
         _raise_api_error(error)
 
 
+@router.get("/{note_id}/revisions", response_model=list[NoteRevisionResponse])
+async def list_note_revisions(
+    note_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> list[NoteRevisionResponse]:
+    try:
+        revisions = await operations.list_note_revisions(
+            session, user=auth.user, workspace=auth.workspace, note_id=note_id
+        )
+        return [_note_revision_response(revision) for revision in revisions]
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/{note_id}/revisions/{revision_id}/revert", response_model=NoteResponse)
+async def revert_note_revision(
+    note_id: str,
+    revision_id: str,
+    payload: NoteRevertRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> NoteResponse:
+    try:
+        return _note_response(
+            await operations.revert_note_revision(
+                session,
+                user=auth.user,
+                workspace=auth.workspace,
+                note_id=note_id,
+                revision_id=revision_id,
+                expected_revision_id=payload.expected_revision_id,
+            )
+        )
+    except Exception as error:
+        _raise_api_error(error)
+
+
 @router.patch("/{note_id}", response_model=NoteResponse)
 async def update_note(
     note_id: str,
@@ -354,6 +423,9 @@ async def upload_file(
     operations: WorkspaceOperations,
     x_file_name: str = Header(min_length=1, max_length=255),
     parent_id: str | None = Query(default=None, max_length=255),
+    knowledge_scope: str | None = Query(
+        default=None, pattern="^(personal|folder|global)$"
+    ),
 ) -> FileResponse:
     content = await request.body()
     if not content:
@@ -369,6 +441,7 @@ async def upload_file(
             mime_type=request.headers.get("content-type", "application/octet-stream"),
             content=content,
             parent_id=parent_id,
+            knowledge_scope=knowledge_scope,
         )
         return _file_response(item)
     except Exception as error:

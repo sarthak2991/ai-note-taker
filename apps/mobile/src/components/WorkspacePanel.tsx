@@ -15,22 +15,28 @@ import {
   getNote,
   listAttachments,
   listApprovals,
+  listFolders,
   listNotes,
+  listNoteRevisions,
   listRules,
   listTags,
   listTopics,
   reindexAttachment,
   reindexNote,
+  revertNoteRevision,
   setNoteTrashed,
   submitAssistantRequest,
   synchronizeNotes,
   saveGroqCredential,
+  suggestAttachmentNoteUpdate,
   updateNote,
   uploadFile,
   type Approval,
   type Attachment,
   type AssistantResult,
+  type DriveFolder,
   type Note,
+  type NoteRevision,
   type OperationMetrics,
   type Rule,
   type Tag,
@@ -43,11 +49,13 @@ type Props = { sessionToken: string };
 export function WorkspacePanel({ sessionToken }: Props) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [folders, setFolders] = useState<DriveFolder[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [topics, setTopics] = useState<Topic[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
   const [selected, setSelected] = useState<Note | null>(null);
+  const [noteRevisions, setNoteRevisions] = useState<NoteRevision[]>([]);
   const [name, setName] = useState('');
   const [content, setContent] = useState('');
   const [newTopic, setNewTopic] = useState('');
@@ -55,6 +63,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [newRule, setNewRule] = useState('');
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantGroundingScope, setAssistantGroundingScope] = useState<'selected' | 'workspace'>('selected');
+  const [assistantResponseMode, setAssistantResponseMode] = useState<'notes' | 'general' | 'combined'>('notes');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [groqApiKey, setGroqApiKey] = useState('');
@@ -69,9 +78,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics] = await Promise.all([
         listNotes(sessionToken, showTrash),
         listAttachments(sessionToken, showTrash),
+        listFolders(sessionToken),
         listTopics(sessionToken),
         listTags(sessionToken),
         listRules(sessionToken),
@@ -81,6 +91,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       ]);
       setNotes(nextNotes);
       setAttachments(nextAttachments);
+      setFolders(nextFolders);
       setTopics(nextTopics);
       setTags(nextTags);
       setRules(nextRules);
@@ -100,6 +111,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     void synchronizeNotes(sessionToken).then(() => Promise.all([
       listNotes(sessionToken, showTrash),
       listAttachments(sessionToken, showTrash),
+      listFolders(sessionToken),
       listTopics(sessionToken),
       listTags(sessionToken),
       listRules(sessionToken),
@@ -107,10 +119,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
       getGroqCredentialStatus(sessionToken),
       getOperationMetrics(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
+        setFolders(nextFolders);
         setTopics(nextTopics);
         setTags(nextTags);
         setRules(nextRules);
@@ -139,6 +152,12 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setSelected(loaded);
       setName(loaded.name);
       setContent(loaded.content ?? '');
+      try {
+        setNoteRevisions(await listNoteRevisions(sessionToken, note.id));
+      } catch {
+        // History is optional: Drive may not expose a prior readable revision.
+        setNoteRevisions([]);
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Note could not be opened.');
     } finally {
@@ -146,10 +165,18 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const addNote = async () => {
+  const addNote = async (
+    knowledgeScope?: 'personal' | 'folder' | 'global',
+    parentId?: string,
+  ) => {
     setBusy(true);
     try {
-      const note = await createNote(sessionToken, { name: 'Untitled.md', content: '' });
+      const note = await createNote(sessionToken, {
+        name: 'Untitled.md',
+        content: '',
+        knowledge_scope: knowledgeScope,
+        parent_id: parentId,
+      });
       setSelected(note);
       setName(note.name);
       setContent('');
@@ -166,10 +193,37 @@ export function WorkspacePanel({ sessionToken }: Props) {
     try {
       const note = await updateNote(sessionToken, selected.id, { name, content });
       setSelected({ ...note, content });
+      try {
+        setNoteRevisions(await listNoteRevisions(sessionToken, selected.id));
+      } catch {
+        setNoteRevisions([]);
+      }
       setMessage('Saved to Google Drive.');
       await refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Note could not be saved.');
+      setBusy(false);
+    }
+  };
+
+  const revertNote = async (revision: NoteRevision) => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const note = await revertNoteRevision(sessionToken, selected.id, revision);
+      const restored = await getNote(sessionToken, selected.id);
+      setSelected(restored);
+      setName(restored.name);
+      setContent(restored.content ?? '');
+      try {
+        setNoteRevisions(await listNoteRevisions(sessionToken, selected.id));
+      } catch {
+        setNoteRevisions([]);
+      }
+      setMessage(`Restored Drive version ${note.revision_id ?? revision.id}.`);
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Drive version could not be restored.');
       setBusy(false);
     }
   };
@@ -216,7 +270,27 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const upload = async () => {
+  const suggestAttachmentUpdate = async (attachment: Attachment, includeGlobal = false) => {
+    setBusy(true);
+    try {
+      const suggestion = await suggestAttachmentNoteUpdate(sessionToken, attachment.id, includeGlobal);
+      if (!suggestion.match_found || !suggestion.results.length) {
+        setMessage('No suitable indexed note was found; the upload remains standalone.');
+      } else {
+        setAssistantResult(suggestion.results[0]);
+        setMessage(`${suggestion.results.length} proposed note update(s) are ready for review.`);
+      }
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Upload suggestion failed.');
+      setBusy(false);
+    }
+  };
+
+  const upload = async (
+    knowledgeScope?: 'personal' | 'folder' | 'global',
+    parentId?: string,
+  ) => {
     const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true });
     if (result.canceled) return;
     setBusy(true);
@@ -227,8 +301,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
         name: asset.name,
         mimeType: asset.mimeType ?? 'application/octet-stream',
         content: await response.arrayBuffer(),
+        knowledgeScope,
+        parentId,
       });
-      setMessage(`${asset.name} uploaded to Google Drive.`);
+      setMessage(`${asset.name} uploaded to ${knowledgeScope ?? 'folder'} knowledge.`);
       await sync();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'File upload failed.');
@@ -258,17 +334,23 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const askAssistant = async (route?: string) => {
-    if (!assistantPrompt.trim()) return;
-    const isReadOnly = ['answer_from_notes', 'summarize', 'extract_tasks', 'search_notes'].includes(route ?? '');
+  const askAssistant = async (
+    route?: string,
+    responseMode?: 'notes' | 'general' | 'combined',
+    promptOverride?: string,
+  ) => {
+    const requestPrompt = promptOverride ?? assistantPrompt;
+    if (!requestPrompt.trim()) return;
+    const isReadOnly = ['answer_from_notes', 'general_answer', 'combined_answer', 'summarize', 'extract_tasks', 'search_notes'].includes(route ?? '');
     setBusy(true);
     try {
       const result = await submitAssistantRequest(sessionToken, {
-        prompt: assistantPrompt.trim(),
+        prompt: requestPrompt.trim(),
         note_ids: selected ? [selected.id] : [],
         attachment_ids: selectedAttachmentIds,
         grounding_scope: isReadOnly ? assistantGroundingScope : 'selected',
         ...(route ? { route } : {}),
+        ...(responseMode ? { response_mode: responseMode } : {}),
       });
       setAssistantResult(result);
       setMessage(
@@ -281,6 +363,18 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(error instanceof Error ? error.message : 'Assistant request failed.');
       setBusy(false);
     }
+  };
+
+  const addAnswerToSelectedNote = async () => {
+    if (!assistantResult?.answer || !selected) {
+      setMessage('Open a target note before adding an answer to it.');
+      return;
+    }
+    const enrichmentPrompt = `Incorporate this assistant answer into the selected note where it improves the document. `
+      + `Preserve accurate existing content and return a complete proposed revision.\n\n`
+      + `ANSWER TO INCORPORATE:\n${assistantResult.answer}`;
+    setAssistantPrompt(enrichmentPrompt);
+    await askAssistant('update_note', undefined, enrichmentPrompt);
   };
 
   const reviewApproval = async (approvalId: string, approve: boolean) => {
@@ -345,8 +439,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
       <View style={styles.toolbar}>
-        <SmallButton label="New note" onPress={addNote} />
-        <SmallButton label="Upload file" onPress={() => void upload()} secondary />
+        <SmallButton label="New private note" onPress={() => void addNote('personal')} />
+        <SmallButton label="Upload private file" onPress={() => void upload('personal')} secondary />
+        <SmallButton label="New global note" onPress={() => void addNote('global')} secondary />
+        <SmallButton label="Upload global file" onPress={() => void upload('global')} secondary />
         <SmallButton label="Sync Drive" onPress={sync} secondary />
         <SmallButton
           label={showTrash ? 'Hide trash' : 'Show trash'}
@@ -371,7 +467,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <View style={styles.noteCopy}>
               <Text style={styles.noteName}>{note.name}</Text>
               <Text style={styles.noteMeta}>
-                {note.trashed ? 'In trash' : `Drive · ${note.extraction_status ?? 'pending'}`}
+                {note.trashed
+                  ? 'In trash'
+                  : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
               </Text>
             </View>
             {!note.trashed && note.extraction_status !== 'unsupported' ? (
@@ -407,10 +505,26 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 <View style={styles.noteCopy}>
                   <Text style={styles.noteName}>{attachment.name}</Text>
                   <Text style={styles.noteMeta}>
-                    {attachment.mime_type} · {attachment.extraction_status ?? 'pending'}
+                    {attachment.knowledge_scope} · {attachment.mime_type} · {attachment.extraction_status ?? 'pending'}
                   </Text>
                 </View>
                 <View style={styles.attachmentActions}>
+                  {attachment.extraction_status === 'indexed' ? (
+                    <Pressable
+                      onPress={() => void suggestAttachmentUpdate(attachment)}
+                      style={styles.textButton}
+                    >
+                      <Text style={styles.textButtonLabel}>Suggest update</Text>
+                    </Pressable>
+                  ) : null}
+                  {attachment.extraction_status === 'indexed' && attachment.knowledge_scope === 'folder' ? (
+                    <Pressable
+                      onPress={() => void suggestAttachmentUpdate(attachment, true)}
+                      style={styles.textButton}
+                    >
+                      <Text style={styles.textButtonLabel}>Include global notes</Text>
+                    </Pressable>
+                  ) : null}
                   {attachment.extraction_status !== 'unsupported' ? (
                     <Pressable
                       onPress={() => void reindex('attachment', attachment.id)}
@@ -447,6 +561,19 @@ export function WorkspacePanel({ sessionToken }: Props) {
             value={content}
           />
           <SmallButton label="Save to Drive" onPress={saveNote} />
+          {noteRevisions.length ? (
+            <View style={styles.versionHistory}>
+              <Text style={styles.helper}>Drive version history</Text>
+              {noteRevisions.map((revision) => (
+                <SmallButton
+                  key={revision.id}
+                  label={`Revert to ${revision.modified_at ? new Date(revision.modified_at).toLocaleString() : 'earlier version'}`}
+                  onPress={() => void revertNote(revision)}
+                  secondary
+                />
+              ))}
+            </View>
+          ) : null}
         </View>
       ) : null}
 
@@ -471,12 +598,17 @@ export function WorkspacePanel({ sessionToken }: Props) {
           value={assistantPrompt}
         />
         <View style={styles.toolbar}>
+          <SmallButton label="From notes" onPress={() => setAssistantResponseMode('notes')} secondary={assistantResponseMode !== 'notes'} />
+          <SmallButton label="General" onPress={() => setAssistantResponseMode('general')} secondary={assistantResponseMode !== 'general'} />
+          <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
+        </View>
+        <View style={styles.toolbar}>
           <SmallButton
             label={assistantGroundingScope === 'workspace' ? 'Workspace search on' : 'Search workspace'}
             onPress={() => setAssistantGroundingScope((scope) => scope === 'selected' ? 'workspace' : 'selected')}
             secondary={assistantGroundingScope !== 'workspace'}
           />
-          <SmallButton label="Ask" onPress={() => void askAssistant('answer_from_notes')} />
+          <SmallButton label="Ask" onPress={() => void askAssistant('answer_from_notes', assistantResponseMode)} />
           <SmallButton
             label="Summarize"
             onPress={() => void askAssistant('summarize')}
@@ -516,7 +648,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
         </View>
         {assistantResult?.answer ? (
           <View style={styles.assistantResult}>
+            <Text style={styles.helper}>
+              {assistantResult.response_mode === 'notes' ? 'From your notes' : assistantResult.response_mode === 'general' ? 'General AI answer' : 'Combined notes and general AI answer'}
+            </Text>
             <Text style={styles.resultText}>{assistantResult.answer}</Text>
+            <SmallButton label="Add to note" onPress={() => void addAnswerToSelectedNote()} secondary />
             {assistantResult.citations.length ? (
               <Text style={styles.helper}>
                 Sources: {assistantResult.citations.map((value) => value.name).join(', ')}
@@ -544,6 +680,30 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
       <View style={styles.organization}>
         <Text style={styles.subheading}>Organization</Text>
+        {folders.length ? (
+          <View style={styles.noteList}>
+            <Text style={styles.helper}>Folder actions</Text>
+            {folders.map((folder) => (
+              <View key={folder.drive_file_id} style={styles.noteRow}>
+                <Text style={styles.noteName}>{folder.name}</Text>
+                <View style={styles.attachmentActions}>
+                  <Pressable
+                    onPress={() => void addNote(undefined, folder.drive_file_id)}
+                    style={styles.textButton}
+                  >
+                    <Text style={styles.textButtonLabel}>New note</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void upload(undefined, folder.drive_file_id)}
+                    style={styles.textButton}
+                  >
+                    <Text style={styles.textButtonLabel}>Upload</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
+          </View>
+        ) : null}
         <Composer
           label="Topic"
           value={newTopic}
@@ -718,6 +878,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   bodyInput: { minHeight: 180 },
+  versionHistory: { gap: spacing.sm },
   assistant: {
     borderTopColor: colors.line,
     borderTopWidth: 1,

@@ -341,6 +341,102 @@ async def test_workspace_retrieval_excludes_stale_note_revisions(
 
 
 @pytest.mark.anyio
+async def test_update_candidate_retrieval_respects_personal_folder_and_global_scopes(
+    db_session: AsyncSession,
+) -> None:
+    first = User(google_subject="scope-first", email="first@example.com")
+    second = User(google_subject="scope-second", email="second@example.com")
+    workspace = Workspace(name="Scoped retrieval")
+    db_session.add_all((first, second, workspace))
+    await db_session.flush()
+    notes = [
+        Note(
+            workspace_id=workspace.id,
+            drive_file_id="personal-first",
+            created_by_user_id=first.id,
+            knowledge_scope="personal",
+            scope_folder_id="personal-first-folder",
+        ),
+        Note(
+            workspace_id=workspace.id,
+            drive_file_id="personal-second",
+            created_by_user_id=second.id,
+            knowledge_scope="personal",
+            scope_folder_id="personal-second-folder",
+        ),
+        Note(
+            workspace_id=workspace.id,
+            drive_file_id="folder-a",
+            created_by_user_id=first.id,
+            knowledge_scope="folder",
+            scope_folder_id="folder-a",
+        ),
+        Note(
+            workspace_id=workspace.id,
+            drive_file_id="folder-b",
+            created_by_user_id=second.id,
+            knowledge_scope="folder",
+            scope_folder_id="folder-b",
+        ),
+        Note(
+            workspace_id=workspace.id,
+            drive_file_id="global",
+            created_by_user_id=first.id,
+            knowledge_scope="global",
+            scope_folder_id="global-folder",
+        ),
+    ]
+    db_session.add_all(notes)
+    await db_session.flush()
+    encoder = FakeEmbeddingEncoder()
+    ingestion = IngestionService(
+        embeddings=ChunkEmbeddingService(
+            encoder=encoder, model_name="test-model", model_revision="test-v1"
+        )
+    )
+    for index, note in enumerate(notes):
+        version = NoteVersion(note_id=note.id, drive_revision_id=f"scope-revision-{index}")
+        db_session.add(version)
+        await db_session.flush()
+        job = await ingestion.enqueue(
+            db_session,
+            workspace_id=workspace.id,
+            note_version_id=version.id,
+            attachment_id=None,
+            source_revision_id=version.drive_revision_id,
+            mime_type="text/markdown",
+        )
+        await ingestion.index_native_job(
+            db_session, job=job, raw=b"# Policy\n\nShared launch policy."
+        )
+    await db_session.commit()
+    retrieval = RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    )
+
+    personal = await retrieval.retrieve_workspace(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="launch policy",
+        viewer_user_id=first.id,
+        candidate_scope="personal",
+        note_only=True,
+    )
+    folder = await retrieval.retrieve_workspace(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="launch policy",
+        viewer_user_id=first.id,
+        candidate_scope="folder",
+        scope_folder_id="folder-a",
+        note_only=True,
+    )
+
+    assert {result.note_id for result in personal} == {notes[0].id}
+    assert {result.note_id for result in folder} == {notes[2].id, notes[4].id}
+
+
+@pytest.mark.anyio
 async def test_hybrid_retrieval_returns_only_the_requested_attachment_revision(
     db_session: AsyncSession,
 ) -> None:

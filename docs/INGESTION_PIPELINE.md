@@ -106,6 +106,14 @@ flowchart LR
    search or exposes a partially indexed source.
 7. A new Drive revision marks earlier extraction data stale; retrieval excludes
    stale, deleted, failed, and unauthorized sources.
+8. Update suggestions match every indexed upload chunk against permitted note
+   chunks and aggregate compact cited evidence for local Qwen to produce a
+   section-level patch proposal. Personal uploads retrieve
+   only the uploader's personal notes; folder uploads retrieve folder notes by
+   default and add global notes only after an explicit user action; global uploads
+   retrieve global notes. Each qualifying target note becomes an independent,
+   approval-gated proposal; duplicate, conflict, and no-match decisions create no
+   write proposal.
 
 The initial worker may use a PostgreSQL-backed `extraction_jobs` table and
 `FOR UPDATE SKIP LOCKED` claiming. This supplies durable retry state without
