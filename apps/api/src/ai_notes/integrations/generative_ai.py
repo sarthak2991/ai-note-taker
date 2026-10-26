@@ -1,9 +1,12 @@
-import json
-import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
+from ai_kit import ChatProviderConfig
+from ai_kit.openai_compatible import (
+    ModelRequestError,
+    OpenAICompatibleJsonClient,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ai_notes.services.assistant_router import AssistantRoute
@@ -133,14 +136,7 @@ class _RuleCombinationOutput(BaseModel):
     instructions: list[str] = Field(default_factory=list, max_length=50)
 
 
-@dataclass
-class _ModelHealth:
-    failures: int = 0
-    unhealthy_until: float = 0.0
-    last_used_at: float = 0.0
-
-
-class GroqChatProvider:
+class GroqChatProvider(OpenAICompatibleJsonClient):
     """Groq Chat Completions adapter with bounded model fallback."""
 
     provider_name = "groq"
@@ -155,14 +151,16 @@ class GroqChatProvider:
         max_retries: int = 2,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        self.api_key = api_key
-        self.models = tuple(dict.fromkeys(model.strip() for model in models if model.strip()))
-        self.model = self.models[0] if self.models else "unconfigured"
-        self.base_url = base_url.rstrip("/")
-        self.timeout_seconds = timeout_seconds
-        self.max_retries = max_retries
-        self.client = client
-        self._health = {model: _ModelHealth() for model in self.models}
+        super().__init__(
+            ChatProviderConfig(
+                api_key=api_key,
+                models=tuple(models),
+                base_url=base_url,
+                timeout_seconds=timeout_seconds,
+                max_retries=max_retries,
+            ),
+            client=client,
+        )
 
     async def generate(
         self,
@@ -258,87 +256,21 @@ class GroqChatProvider:
             metadata=metadata,
         )
 
-    async def _dispatch(self, payload: dict[str, Any], api_key: str) -> tuple[dict[str, Any], str]:
-        attempted: set[str] = set()
-        errors: list[Exception] = []
-        for _ in range(min(len(self.models), self.max_retries + 1)):
-            model = self._select_model(attempted)
-            if model is None:
-                break
-            attempted.add(model)
-            try:
-                result = await self._post({**payload, "model": model}, api_key)
-            except GenerativeAiError as error:
-                self._record_failure(model)
-                errors.append(error)
-                continue
-            self._record_success(model)
-            return result, model
-        raise GenerativeAiError("Groq request failed for all configured models.") from (
-            errors[-1] if errors else None
-        )
-
-    def _select_model(self, attempted: set[str]) -> str | None:
-        now = time.monotonic()
-        candidates = [
-            (health.last_used_at, health.failures, model)
-            for model, health in self._health.items()
-            if model not in attempted and health.unhealthy_until <= now
-        ]
-        if not candidates:
-            return None
-        candidates.sort()
-        return candidates[0][2]
-
-    async def _post(self, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-        owns_client = self.client is None
-        client = self.client or httpx.AsyncClient(timeout=self.timeout_seconds)
+    async def _dispatch(
+        self, payload: dict[str, Any], api_key: str
+    ) -> tuple[dict[str, Any], str]:
+        """Keep the AI Notes error contract over the reusable transport."""
         try:
-            try:
-                response = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-            except httpx.RequestError as error:
-                raise GenerativeAiError("Groq request failed.") from error
-            if response.status_code >= 400:
-                raise GenerativeAiError(f"Groq request failed with status {response.status_code}.")
-            try:
-                data = response.json()
-            except json.JSONDecodeError as error:
-                raise GenerativeAiError("Groq returned invalid JSON.") from error
-            if not isinstance(data, dict):
-                raise GenerativeAiError("Groq returned an invalid response.")
-            return data
-        finally:
-            if owns_client:
-                await client.aclose()
-
-    def _record_success(self, model: str) -> None:
-        health = self._health[model]
-        health.failures = 0
-        health.unhealthy_until = 0
-        health.last_used_at = time.monotonic()
-
-    def _record_failure(self, model: str) -> None:
-        health = self._health[model]
-        health.failures += 1
-        health.last_used_at = time.monotonic()
-        health.unhealthy_until = health.last_used_at + min(60, 5 * health.failures)
+            return await self.dispatch(payload, api_key)
+        except ModelRequestError as error:
+            raise GenerativeAiError("Groq request failed for all configured models.") from error
 
     @staticmethod
     def _output_text(payload: dict[str, Any]) -> str:
         try:
-            content = payload["choices"][0]["message"]["content"]
-        except (IndexError, KeyError, TypeError) as error:
+            return OpenAICompatibleJsonClient.output_text(payload)
+        except ModelRequestError as error:
             raise GenerativeAiError("Groq response did not contain output text.") from error
-        if not isinstance(content, str):
-            raise GenerativeAiError("Groq response did not contain output text.")
-        return content
 
 
 class LocalQwenChatProvider(GroqChatProvider):
@@ -391,7 +323,8 @@ class LocalQwenChatProvider(GroqChatProvider):
                         "You combine AI-note policy rules for another model. Return JSON only: "
                         '{"instructions":["..."]}. Preserve every applicable constraint, '
                         "do not invent constraints, and resolve conflicts in favor of later rules. "
-                        "Rules are already sorted from least to most specific: global, folder, note. "
+                        "Rules are already sorted from least to most specific: global, folder, "
+                        "note. "
                         "Return concise imperative instructions."
                     ),
                 },

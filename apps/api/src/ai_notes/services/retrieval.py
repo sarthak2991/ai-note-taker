@@ -7,6 +7,7 @@ import math
 import re
 from dataclasses import dataclass
 
+from ai_kit.embeddings import EmbeddingEncoder
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +20,6 @@ from ai_notes.db.models import (
     Note,
     NoteVersion,
 )
-from ai_notes.services.embeddings import EmbeddingEncoder
 
 logger = logging.getLogger(__name__)
 RRF_K = 60

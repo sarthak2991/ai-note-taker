@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-kit"
+version = "0.1.0"
+description = "Configurable OpenAI-compatible model transport and local embeddings"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28,<1",
+]
+
+[project.optional-dependencies]
+ml = [
+    "sentence-transformers>=3,<6",
+]
+document = [
+    "docling>=2,<3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_kit"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

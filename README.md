@@ -26,7 +26,7 @@ Create and populate the backend environment:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e 'apps/api[dev,document]'
+.venv/bin/pip install -e 'packages/ai_kit[ml]' -e 'apps/api[dev,document]'
 cp apps/api/.env.example apps/api/.env
 .venv/bin/alembic -c apps/api/alembic.ini upgrade head
 .venv/bin/uvicorn ai_notes.main:app --app-dir apps/api/src --reload
@@ -109,6 +109,12 @@ cited section-patch proposals for AI note updates, including upload enrichment.
 Qwen is required for those policy-bearing update requests.
 Users may optionally save a personal Groq key in the authenticated workspace;
 it is encrypted at rest and preferred for that user's assistant requests.
+The application-neutral document extraction/chunking, OpenAI-compatible
+transport, bounded model fallback, configuration objects, and local embedding
+encoder live in the independently installable `packages/ai_kit`
+package. Other Python applications can install that directory and supply their
+own prompts, response validation, persistence, and authorization. See
+[`packages/ai_kit/README.md`](packages/ai_kit/README.md).
 SQLite is the local-development default. Set `AI_NOTES_DATABASE_URL` to an
 `postgresql+asyncpg://...` URL and `AI_NOTES_AUTO_CREATE_SCHEMA=false` outside
 local development, then apply Alembic migrations during deployment.

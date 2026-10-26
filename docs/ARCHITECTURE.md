@@ -7,6 +7,8 @@ ai-note-taker/
 ├── apps/
 │   ├── api/                       # FastAPI service and backend tests
 │   └── mobile/                    # Expo React Native client for iOS/Android/web
+├── packages/
+│   └── ai_kit/                    # Reusable model, embedding, and document primitives
 ├── docs/
 │   ├── ARCHITECTURE.md            # Runtime design, file map, and state flow
 │   └── PLANNING.md                # Product plan and delivery milestones
@@ -74,6 +76,12 @@ ai-note-taker/
   contract and Groq Chat Completions adapter with structured output validation,
   per-model cooldown fallback, and bounded retries. `ai_credentials.py` encrypts
   optional per-user Groq API keys and prefers them to the server key.
+- `packages/ai_kit/` is an independently installable Python package
+  containing application-neutral document extraction/chunking, configuration,
+  OpenAI-compatible JSON chat transport with bounded model fallback, and local
+  sentence-transformer loading.
+  It has no FastAPI, SQLAlchemy, Google Drive, or AI Notes domain dependency;
+  the API integration owns note prompts and proposal validation.
 - `apps/api/alembic/` contains the migration environment, onboarding schema, and
   complete MVP persistence migration. Local SQLite may auto-create tables;
   deployed PostgreSQL uses Alembic.
@@ -134,8 +142,10 @@ orchestration; application services own business rules; PostgreSQL owns
 application data and encrypted connections; Google Drive remains canonical for
 user-visible content and Drive metadata. The application does not maintain a
 local Drive file/folder mirror. It stores only stable IDs and policy metadata for
-managed personal, folder, and global scopes. Provider-specific Google and Groq
-code remains behind gateway contracts.
+managed personal, folder, and global scopes. Provider-specific Google code stays
+behind gateway contracts. Shared model transport and embedding primitives come
+from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
+permissions, audit records, and approvals.
 
 ## Application State Flow
 
@@ -174,7 +184,8 @@ flowchart TD
     S -->|native Docs with outline headings; files and folders| D
     D -->|current revisions| S
     S --> R[Deterministic global/folder/note rule resolution]
-    R --> C[Local Qwen policy combiner]
+    R --> AK[ai_kit configurable model transport]
+    AK --> C[Local Qwen policy combiner]
     C -->|update policy and cited section patches| A
     S --> J[Idempotent extraction job]
     S -->|renew changes watch when configured| D
@@ -187,7 +198,8 @@ flowchart TD
     H -->|chunk evidence and candidate notes| C
     M -->|explicit folder action| H
     S --> Q[Explicit action and keyword intent router]
-    Q -->|create note| X[Groq provider dispatcher]
+    Q -->|create note| AK
+    AK --> X[Groq or compatible provider dispatcher]
     Q -->|update note| C
     Q -->|Notes: selected sources or implicit workspace retrieval| X
     Q -->|General: bounded conversation context| X

@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Annotated
 
+from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
@@ -19,7 +20,6 @@ from ai_notes.db.session import get_session
 from ai_notes.integrations.generative_ai import GroqChatProvider, LocalQwenChatProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
-from ai_notes.services.embeddings import SentenceTransformerEmbeddingEncoder
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
