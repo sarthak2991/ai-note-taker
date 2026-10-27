@@ -32,6 +32,18 @@ cp apps/api/.env.example apps/api/.env
 .venv/bin/uvicorn ai_notes.main:app --app-dir apps/api/src --reload
 ```
 
+In a second terminal, run the durable ingestion worker with the same environment
+and database configuration:
+
+```bash
+.venv/bin/python -m ai_notes.worker
+```
+
+The API only enqueues extraction jobs. The worker claims them, downloads the
+current Drive revision with the stored backend credential, and runs extraction,
+chunking, and optional local embeddings. Run exactly one worker with SQLite;
+PostgreSQL supports multiple workers through row-level job locking.
+
 In another terminal, start the Expo client:
 
 ```bash

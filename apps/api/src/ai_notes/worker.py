@@ -1,0 +1,260 @@
+"""Durable polling worker for Drive-backed ingestion jobs.
+
+Run separately from the HTTP API with ``python -m ai_notes.worker``. The worker
+reads only durable job references, obtains a backend-only OAuth token, and never
+stores source file bytes in the database.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from ai_kit.documents import (
+    GOOGLE_DOCUMENT_MIME_TYPE,
+    DocumentConversionError,
+    DocumentConversionRetryableError,
+    DocumentConversionUnavailableError,
+)
+from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ai_notes.core.config import Settings, get_settings
+from ai_notes.core.logging import configure_logging
+from ai_notes.db.models import Attachment, ExtractionJob, Note, NoteVersion, User
+from ai_notes.db.session import session_factory
+from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
+from ai_notes.services.ingestion import IngestionService
+from ai_notes.services.onboarding import OnboardingError, OnboardingService
+from ai_notes.services.retrieval import ChunkEmbeddingService
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _JobSource:
+    user: User
+    drive_file_id: str
+
+
+class ExtractionWorker:
+    """Claim and process one idempotent extraction job at a time."""
+
+    def __init__(
+        self,
+        *,
+        sessions: async_sessionmaker[AsyncSession],
+        onboarding: OnboardingService,
+        ingestion: IngestionService,
+        drive: GoogleDriveGateway | None = None,
+        poll_seconds: float = 2.0,
+        lease_seconds: int = 900,
+        max_attempts: int = 5,
+    ) -> None:
+        self.sessions = sessions
+        self.onboarding = onboarding
+        self.ingestion = ingestion
+        self.drive = drive or onboarding.drive_gateway
+        self.poll_seconds = poll_seconds
+        self.lease_seconds = lease_seconds
+        self.max_attempts = max_attempts
+        self._stopping = False
+
+    async def run_once(self) -> bool:
+        """Process one available job, returning whether a job was claimed."""
+        job_id = await self._claim_next()
+        if job_id is None:
+            return False
+        await self._process(job_id)
+        return True
+
+    async def run_forever(self) -> None:
+        """Run until cancelled, using polling so no broker is required."""
+        logger.info("Ingestion worker started scope=system operation_id=worker")
+        while not self._stopping:
+            processed = await self.run_once()
+            if not processed:
+                await asyncio.sleep(self.poll_seconds)
+
+    def stop(self) -> None:
+        self._stopping = True
+
+    async def _claim_next(self) -> str | None:
+        now = datetime.now(UTC)
+        lease_expired = now - timedelta(seconds=self.lease_seconds)
+        async with self.sessions() as session:
+            job = await session.scalar(
+                select(ExtractionJob)
+                .where(
+                    or_(
+                        and_(
+                            ExtractionJob.status.in_(("pending", "failed_retryable")),
+                            ExtractionJob.available_at <= now,
+                        ),
+                        and_(
+                            ExtractionJob.status == "extracting",
+                            ExtractionJob.claimed_at.is_not(None),
+                            ExtractionJob.claimed_at <= lease_expired,
+                        ),
+                    )
+                )
+                .order_by(ExtractionJob.available_at, ExtractionJob.created_at)
+                .with_for_update(skip_locked=True)
+                .limit(1)
+            )
+            if job is None:
+                return None
+            if job.attempt_count >= self.max_attempts:
+                job.status = "failed_permanent"
+                job.error_code = "retry_exhausted"
+                job.completed_at = now
+                await session.commit()
+                logger.warning(
+                    "Extraction retries exhausted scope=system operation_id=%s", job.id
+                )
+                return None
+            job.status = "extracting"
+            job.claimed_at = now
+            job.attempt_count += 1
+            job.error_code = None
+            await session.commit()
+            logger.info("Extraction job claimed scope=system operation_id=%s", job.id)
+            return job.id
+
+    async def _process(self, job_id: str) -> None:
+        async with self.sessions() as session:
+            job = await session.get(ExtractionJob, job_id)
+            if job is None or job.status != "extracting":
+                return
+            source = await self._source(session, job)
+            if source is None:
+                await self._fail_permanently(session, job, "source_not_found", actor_email=None)
+                return
+            actor_email = source.user.email.strip().casefold()
+            try:
+                token = await self.onboarding.get_drive_access_token(session, user=source.user)
+                item = await self.drive.get_item(token, source.drive_file_id)
+                if item.trashed:
+                    await self._fail_permanently(
+                        session, job, "source_trashed", actor_email=actor_email
+                    )
+                    return
+                revision = item.revision_id or item.id
+                if revision != job.source_revision_id or item.mime_type != job.mime_type:
+                    await self._fail_permanently(
+                        session, job, "source_revision_changed", actor_email=actor_email
+                    )
+                    return
+                raw = (
+                    (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
+                    if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
+                    else await self.drive.download(token, item.id)
+                )
+                await self.ingestion.index_job(
+                    session,
+                    job=job,
+                    raw=raw,
+                    filename=item.name,
+                    actor_email=actor_email,
+                )
+                await session.commit()
+                logger.info(
+                    "Extraction job completed workspace_id=%s actor_email=%s job_id=%s",
+                    job.workspace_id,
+                    actor_email,
+                    job.id,
+                )
+            except (DocumentConversionUnavailableError, DocumentConversionRetryableError):
+                await self._retry(session, job, "conversion_retryable", actor_email)
+            except DocumentConversionError:
+                await self._fail_permanently(session, job, "conversion_failed", actor_email)
+            except ValueError:
+                await self._fail_permanently(session, job, "invalid_source", actor_email)
+            except (GoogleDriveError, OnboardingError):
+                await self._retry(session, job, "drive_unavailable", actor_email)
+            except Exception:
+                logger.exception(
+                    "Extraction job unexpected failure workspace_id=%s actor_email=%s job_id=%s",
+                    job.workspace_id,
+                    actor_email,
+                    job.id,
+                )
+                await self._retry(session, job, "worker_unexpected_error", actor_email)
+
+    async def _source(self, session: AsyncSession, job: ExtractionJob) -> _JobSource | None:
+        if job.note_version_id:
+            version = await session.get(NoteVersion, job.note_version_id)
+            note = await session.get(Note, version.note_id) if version else None
+            user = await session.get(User, note.created_by_user_id) if note else None
+            return _JobSource(user, note.drive_file_id) if user and note else None
+        attachment = await session.get(Attachment, job.attachment_id) if job.attachment_id else None
+        user = await session.get(User, attachment.created_by_user_id) if attachment else None
+        return _JobSource(user, attachment.drive_file_id) if user and attachment else None
+
+    async def _retry(
+        self, session: AsyncSession, job: ExtractionJob, error_code: str, actor_email: str
+    ) -> None:
+        now = datetime.now(UTC)
+        if job.attempt_count >= self.max_attempts:
+            await self._fail_permanently(session, job, "retry_exhausted", actor_email)
+            return
+        delay = min(300, 2 ** max(0, job.attempt_count - 1))
+        job.status = "failed_retryable"
+        job.error_code = error_code
+        job.available_at = now + timedelta(seconds=delay)
+        job.claimed_at = None
+        job.completed_at = now
+        await session.commit()
+        logger.warning(
+            "Extraction retry scheduled workspace_id=%s actor_email=%s job_id=%s delay_seconds=%s",
+            job.workspace_id,
+            actor_email,
+            job.id,
+            delay,
+        )
+
+    async def _fail_permanently(
+        self, session: AsyncSession, job: ExtractionJob, error_code: str, actor_email: str | None
+    ) -> None:
+        job.status = "failed_permanent"
+        job.error_code = error_code
+        job.completed_at = datetime.now(UTC)
+        await session.commit()
+        fields = f"workspace_id={job.workspace_id} job_id={job.id} error_code={error_code}"
+        if actor_email:
+            fields = f"{fields} actor_email={actor_email}"
+        logger.warning("Extraction job permanently failed %s", fields)
+
+
+def build_worker(settings: Settings) -> ExtractionWorker:
+    try:
+        embeddings = ChunkEmbeddingService(
+            encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
+            model_name=settings.content_embedding_model_name,
+            model_revision=settings.content_embedding_model_revision,
+        )
+    except (FileNotFoundError, RuntimeError):
+        embeddings = None
+        logger.warning("Embedding model unavailable scope=system operation_id=worker_startup")
+    onboarding = OnboardingService(settings=settings)
+    return ExtractionWorker(
+        sessions=session_factory,
+        onboarding=onboarding,
+        ingestion=IngestionService(embeddings=embeddings),
+        poll_seconds=settings.ingestion_worker_poll_seconds,
+        lease_seconds=settings.ingestion_worker_lease_seconds,
+        max_attempts=settings.ingestion_worker_max_attempts,
+    )
+
+
+async def main() -> None:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    await build_worker(settings).run_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

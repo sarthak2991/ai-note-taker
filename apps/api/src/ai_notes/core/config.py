@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     content_embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     content_embedding_model_revision: str = "local-v1"
     content_retrieval_limit: int = 8
+    ingestion_worker_poll_seconds: float = 2.0
+    ingestion_worker_lease_seconds: int = 900
+    ingestion_worker_max_attempts: int = 5
     drive_notification_callback_url: str | None = None
     drive_notification_renewal_seconds: int = 86_400
     cors_origins: list[str] = Field(

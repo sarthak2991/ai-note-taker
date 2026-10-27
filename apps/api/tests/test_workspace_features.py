@@ -278,7 +278,7 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
         )
     )
     assert len(note_jobs) == 2
-    assert {job.status for job in note_jobs} == {"indexed"}
+    assert {job.status for job in note_jobs} == {"pending"}
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == uploaded.id)
     )
@@ -525,7 +525,7 @@ async def test_manual_sync_reindexes_changed_known_drive_items(db_session: Async
         )
     )
     assert len(attachment_jobs) == 2
-    assert {job.status for job in attachment_jobs} == {"indexed"}
+    assert {job.status for job in attachment_jobs} == {"pending"}
 
 
 @pytest.mark.anyio
@@ -563,10 +563,10 @@ async def test_reindex_controls_replace_current_derived_output(db_session: Async
     )
 
     jobs = list(await db_session.scalars(select(ExtractionJob)))
-    assert refreshed_note.extraction_status == "indexed"
-    assert refreshed_attachment.extraction_status == "indexed"
+    assert refreshed_note.extraction_status == "pending"
+    assert refreshed_attachment.extraction_status == "pending"
     assert len(jobs) == 2
-    assert {job.attempt_count for job in jobs} == {2}
+    assert {job.attempt_count for job in jobs} == {0}
     jobs[0].status = "failed_retryable"
     jobs[0].error_code = "converter_unavailable"
     await db_session.commit()
@@ -574,9 +574,10 @@ async def test_reindex_controls_replace_current_derived_output(db_session: Async
     metrics = await service.operation_metrics(db_session, user=user, workspace=workspace)
 
     assert metrics.total_jobs == 2
-    assert metrics.indexed_jobs == 1
+    assert metrics.indexed_jobs == 0
+    assert metrics.pending_jobs == 1
     assert metrics.retryable_failures == 1
-    assert metrics.total_attempts == 4
+    assert metrics.total_attempts == 0
 
 
 @pytest.mark.anyio

@@ -168,21 +168,13 @@ class WorkspaceService:
         await session.flush()
         version = self._record_version(session, note, item)
         await session.flush()
-        job = await self.ingestion.enqueue(
+        await self.ingestion.enqueue(
             session,
             workspace_id=workspace.id,
             note_version_id=version.id,
             attachment_id=None,
             source_revision_id=version.drive_revision_id,
             mime_type=item.mime_type,
-        )
-        await self._index_if_supported(
-            session,
-            job=job,
-            raw=content.encode("utf-8"),
-            filename=item.name,
-            workspace=workspace,
-            user=user,
         )
         await session.commit()
         self._log("Note creation completed", workspace, user, note.id)
@@ -226,21 +218,13 @@ class WorkspaceService:
         )
         session.add(attachment)
         await session.flush()
-        job = await self.ingestion.enqueue(
+        await self.ingestion.enqueue(
             session,
             workspace_id=workspace.id,
             note_version_id=None,
             attachment_id=attachment.id,
             source_revision_id=item.revision_id or item.id,
             mime_type=item.mime_type,
-        )
-        await self._index_if_supported(
-            session,
-            job=job,
-            raw=content,
-            filename=item.name,
-            workspace=workspace,
-            user=user,
         )
         await session.commit()
         self._log("File upload completed", workspace, user, item.id)
@@ -471,21 +455,13 @@ class WorkspaceService:
                 )
             version = self._record_version(session, note, item)
             await session.flush()
-            job = await self.ingestion.enqueue(
+            await self.ingestion.enqueue(
                 session,
                 workspace_id=workspace.id,
                 note_version_id=version.id,
                 attachment_id=None,
                 source_revision_id=version.drive_revision_id,
                 mime_type=item.mime_type,
-            )
-            await self._index_if_supported(
-                session,
-                job=job,
-                raw=content.encode("utf-8"),
-                filename=item.name,
-                workspace=workspace,
-                user=user,
             )
         note.updated_at = datetime.now(UTC)
         await session.commit()
@@ -626,7 +602,7 @@ class WorkspaceService:
         for note, item, existing_version in notes_to_index:
             version = existing_version or self._record_version(session, note, item)
             await session.flush()
-            job = await self.ingestion.enqueue(
+            await self.ingestion.enqueue(
                 session,
                 workspace_id=workspace.id,
                 note_version_id=version.id,
@@ -634,18 +610,8 @@ class WorkspaceService:
                 source_revision_id=version.drive_revision_id,
                 mime_type=item.mime_type,
             )
-            if supports_ingestion_mime_type(item.mime_type):
-                raw = await self._drive_item_content(token, item)
-                await self._index_if_supported(
-                    session,
-                    job=job,
-                    raw=raw,
-                    filename=item.name,
-                    workspace=workspace,
-                    user=user,
-                )
         for attachment, item in attachments_to_index:
-            job = await self.ingestion.enqueue(
+            await self.ingestion.enqueue(
                 session,
                 workspace_id=workspace.id,
                 note_version_id=None,
@@ -653,15 +619,6 @@ class WorkspaceService:
                 source_revision_id=item.revision_id or item.id,
                 mime_type=item.mime_type,
             )
-            if supports_ingestion_mime_type(item.mime_type):
-                await self._index_if_supported(
-                    session,
-                    job=job,
-                    raw=await self.drive.download(token, item.id),
-                    filename=item.name,
-                    workspace=workspace,
-                    user=user,
-                )
         await session.commit()
         self._log("Drive synchronization completed", workspace, user, root.drive_file_id)
         await self.ensure_drive_change_subscription(session, user=user, workspace=workspace)
@@ -785,14 +742,6 @@ class WorkspaceService:
             mime_type=item.mime_type,
         )
         await self.ingestion.requeue(session, job=job)
-        await self._index_if_supported(
-            session,
-            job=job,
-            raw=await self._drive_item_content(token, item),
-            filename=item.name,
-            workspace=workspace,
-            user=user,
-        )
         await session.commit()
         self._log("Note reindex completed", workspace, user, note.id)
         return await self._note_with_extraction_status(session, note, item)
@@ -827,14 +776,6 @@ class WorkspaceService:
             mime_type=item.mime_type,
         )
         await self.ingestion.requeue(session, job=job)
-        await self._index_if_supported(
-            session,
-            job=job,
-            raw=await self._drive_item_content(token, item),
-            filename=item.name,
-            workspace=workspace,
-            user=user,
-        )
         await session.commit()
         self._log("Attachment reindex completed", workspace, user, attachment.id)
         return await self._attachment_with_extraction_status(session, attachment, item)
@@ -1548,31 +1489,6 @@ class WorkspaceService:
         if not supports_ingestion_mime_type(item.mime_type):
             return "unsupported"
         return job.status if job else "pending"
-
-    async def _index_if_supported(
-        self,
-        session: AsyncSession,
-        *,
-        job: ExtractionJob,
-        raw: bytes,
-        filename: str,
-        workspace: Workspace,
-        user: User,
-    ) -> None:
-        if job.status == "indexed" or not supports_ingestion_mime_type(job.mime_type):
-            return
-        try:
-            await self.ingestion.index_job(session, job=job, raw=raw, filename=filename)
-        except ValueError:
-            logger.warning(
-                "Document extraction failure workspace_id=%s actor_email=%s "
-                "job_id=%s status=%s error_code=%s",
-                workspace.id,
-                user.email.strip().casefold(),
-                job.id,
-                job.status,
-                job.error_code,
-            )
 
     @staticmethod
     def _note_view(note: Note, item: DriveItem, content: str | None = None) -> NoteView:

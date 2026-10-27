@@ -119,13 +119,15 @@ class IngestionService:
         job: ExtractionJob,
         raw: bytes,
         filename: str = "source",
+        actor_email: str | None = None,
     ) -> ContentExtraction:
         """Persist one completed revision atomically; lexical chunks appear together."""
-        job.status, job.claimed_at, job.attempt_count = (
-            "extracting",
-            datetime.now(UTC),
-            job.attempt_count + 1,
-        )
+        if job.status != "extracting":
+            job.status, job.claimed_at, job.attempt_count = (
+                "extracting",
+                datetime.now(UTC),
+                job.attempt_count + 1,
+            )
         try:
             if job.mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=job.mime_type)
@@ -223,9 +225,15 @@ class IngestionService:
         now = datetime.now(UTC)
         extraction.status, extraction.completed_at = "indexed", now
         job.status, job.completed_at, job.error_code = "indexed", now, None
-        logger.info(
-            "Document extraction indexed workspace_id=%s job_id=%s", job.workspace_id, job.id
-        )
+        if actor_email:
+            logger.info(
+                "Document extraction indexed workspace_id=%s actor_email=%s job_id=%s",
+                job.workspace_id,
+                actor_email.strip().casefold(),
+                job.id,
+            )
+        else:
+            logger.info("Document extraction indexed scope=system operation_id=%s", job.id)
         return extraction
 
     async def index_native_job(

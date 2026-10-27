@@ -283,6 +283,7 @@ class ExtractionJob(Base):
             "extractor_version",
             name="uq_extraction_jobs_source_revision_extractor",
         ),
+        Index("ix_extraction_jobs_status_available_at", "status", "available_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)

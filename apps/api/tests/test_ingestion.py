@@ -17,6 +17,7 @@ from ai_notes.db.models import (
     User,
     Workspace,
 )
+from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.services.ingestion import (
     DOCLING_EXTRACTOR_VERSION,
     DocumentConversionUnavailableError,
@@ -26,6 +27,7 @@ from ai_notes.services.ingestion import (
     extract_native_text,
 )
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
+from ai_notes.worker import ExtractionWorker
 
 
 @pytest.fixture
@@ -66,6 +68,95 @@ class FakeDoclingConverter:
 class UnavailableDoclingConverter:
     def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
         raise DocumentConversionUnavailableError("docling_unavailable")
+
+
+class FakeWorkerOnboarding:
+    async def get_drive_access_token(self, session: AsyncSession, *, user: User) -> str:
+        return "worker-token"
+
+
+class FakeWorkerDrive:
+    def __init__(self, *, raw: bytes, revision_id: str = "revision-1", fails: bool = False) -> None:
+        self.raw = raw
+        self.revision_id = revision_id
+        self.fails = fails
+
+    async def get_item(self, token: str, file_id: str) -> DriveItem:
+        if self.fails:
+            raise GoogleDriveError("unavailable")
+        return DriveItem(
+            id=file_id,
+            name="source.md",
+            mime_type="text/markdown",
+            parent_ids=(),
+            trashed=False,
+            modified_at=None,
+            revision_id=self.revision_id,
+        )
+
+    async def download(self, token: str, file_id: str) -> bytes:
+        return self.raw
+
+
+async def _worker_job(db_session: AsyncSession) -> ExtractionJob:
+    user = User(google_subject="worker-user", email="worker@example.com")
+    workspace = Workspace(name="Worker")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(workspace_id=workspace.id, drive_file_id="drive-worker", created_by_user_id=user.id)
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="revision-1")
+    db_session.add(version)
+    await db_session.flush()
+    job = await IngestionService().enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id="revision-1",
+        mime_type="text/markdown",
+    )
+    await db_session.commit()
+    return job
+
+
+@pytest.mark.anyio
+async def test_worker_claims_and_indexes_pending_job(db_session: AsyncSession) -> None:
+    job = await _worker_job(db_session)
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=FakeWorkerDrive(raw=b"# Worker\n\nIndexed asynchronously."),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    extraction = await db_session.scalar(
+        select(ContentExtraction).where(ContentExtraction.note_version_id == job.note_version_id)
+    )
+    assert job.status == "indexed"
+    assert job.attempt_count == 1
+    assert extraction is not None
+    assert extraction.extracted_text == "# Worker\n\nIndexed asynchronously."
+
+
+@pytest.mark.anyio
+async def test_worker_retries_transient_drive_failure(db_session: AsyncSession) -> None:
+    job = await _worker_job(db_session)
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=FakeWorkerDrive(raw=b"", fails=True),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "failed_retryable"
+    assert job.error_code == "drive_unavailable"
+    assert job.attempt_count == 1
 
 
 def test_docling_image_extraction_uses_markdown_chunks_and_single_page_locator() -> None:

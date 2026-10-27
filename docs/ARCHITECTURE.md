@@ -52,7 +52,10 @@ ai-note-taker/
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus local Docling PDF/image-to-Markdown extraction, Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
-  idempotent jobs, and local embedding persistence. `services/retrieval.py`
+  idempotent jobs, and local embedding persistence. `worker.py` is the separately
+  deployed polling worker: it claims jobs with a lease, fetches the current Drive
+  revision using backend-only OAuth credentials, and retries transient failures
+  with bounded exponential backoff. `services/retrieval.py`
   performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
@@ -187,10 +190,12 @@ flowchart TD
     R --> AK[ai_kit configurable model transport]
     AK --> C[Local Qwen policy combiner]
     C -->|update policy and cited section patches| A
-    S --> J[Idempotent extraction job]
+    S -->|enqueue job| J[(Idempotent extraction job)]
     S -->|renew changes watch when configured| D
     J --> PG
-    J --> W[Idempotent ingestion and retry]
+    W[Separate ingestion worker] -->|claim with lease and retry| J
+    W -->|backend OAuth token| D
+    D -->|current source bytes| W
     W -->|normalize, chunk, and locally embed text or Docling Markdown| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
