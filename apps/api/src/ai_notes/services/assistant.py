@@ -795,30 +795,38 @@ class AssistantService:
             )
             if source is None:
                 raise GenerativeAiError("Groq targeted a note outside the selected context.")
-        stored = self._proposal_dict(proposal)
-        if source:
-            stored["before"] = {
-                "name": source.name,
-                "content": source.content,
-                "revision_id": source.revision_id,
-            }
+        proposals = self._independently_approvable_proposals(proposal)
         run.result_metadata = {
             **(run.result_metadata or {}),
             "proposal_operation": proposal.operation,
+            "approval_count": len(proposals),
         }
-        approval = ApprovalRequest(
-            workspace_id=workspace.id,
-            ai_run_id=run.id,
-            requested_by_user_id=user.id,
-            operation=proposal.operation,
-            target_type="note" if proposal.target_id else "workspace",
-            target_id=proposal.target_id or workspace.id,
-            expected_drive_revision_id=source.revision_id if source else None,
-            proposal=stored,
-        )
+        approvals: list[ApprovalRequest] = []
+        stored_proposals: list[dict[str, object]] = []
+        for individual_proposal in proposals:
+            stored = self._proposal_dict(individual_proposal)
+            if source:
+                stored["before"] = {
+                    "name": source.name,
+                    "content": source.content,
+                    "revision_id": source.revision_id,
+                }
+            approvals.append(
+                ApprovalRequest(
+                    workspace_id=workspace.id,
+                    ai_run_id=run.id,
+                    requested_by_user_id=user.id,
+                    operation=individual_proposal.operation,
+                    target_type="note" if individual_proposal.target_id else "workspace",
+                    target_id=individual_proposal.target_id or workspace.id,
+                    expected_drive_revision_id=source.revision_id if source else None,
+                    proposal=stored,
+                )
+            )
+            stored_proposals.append(stored)
         session.add_all(
             [
-                approval,
+                *approvals,
                 AiMessage(
                     conversation_id=conversation.id,
                     role="assistant",
@@ -834,8 +842,8 @@ class AssistantService:
             "proposal",
             None,
             (),
-            approval.id,
-            stored,
+            approvals[0].id,
+            stored_proposals[0],
             response_mode,
         )
 
@@ -1223,6 +1231,30 @@ class AssistantService:
                 for patch in proposal.patches
             ],
         }
+
+    @staticmethod
+    def _independently_approvable_proposals(
+        proposal: GeneratedProposal,
+    ) -> list[GeneratedProposal]:
+        """Split section-only note edits so each section can be approved independently."""
+        if (
+            proposal.operation != "update_note"
+            or not proposal.patches
+            or proposal.content is not None
+            or proposal.name is not None
+        ):
+            return [proposal]
+        grouped: dict[str, list[SectionPatch]] = {}
+        for patch in proposal.patches:
+            grouped.setdefault(patch.section.casefold(), []).append(patch)
+        return [
+            replace(
+                proposal,
+                patches=tuple(patches),
+                preview=f"{proposal.preview} ({patches[0].section})",
+            )
+            for patches in grouped.values()
+        ]
 
     @staticmethod
     def _validated_stored_proposal(value: dict[str, object]) -> GeneratedProposal:

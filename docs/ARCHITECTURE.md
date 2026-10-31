@@ -69,7 +69,8 @@ ai-note-taker/
   client-selected Notes, General, or Combined response mode determines the answer path.
   It loads selected Drive notes, resolves global/folder/note rules, uses local Qwen to
   combine update policy and produce section patches, persists AI audit records, validates
-  citations/proposals, and executes approved operations with revision checks. Stale,
+  citations/proposals, and creates separately approvable proposals per changed section.
+  It executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
   full-document or overlapping updates require a fresh proposal.
   General-answer prompts omit note sources and policy rules, use concise,
@@ -279,7 +280,7 @@ stateDiagram-v2
     AddToNote --> RuleCombine: /update generates one proposal per selected note
     AskAI --> ActionSelection: choose /create or /update, then select notes
     ActionSelection --> RuleCombine: create context or one update proposal per note
-    RuleCombine --> Approval: local Qwen combines policy and creates cited section-patch proposal
+    RuleCombine --> Approval: one cited approval per changed section
     Approval --> Sync: matching revision or safe section rebase, update, then re-ingest
     Approval --> ApprovalConflict: stale full-document or overlapping section change
     ApprovalConflict --> Library: submit a fresh proposal

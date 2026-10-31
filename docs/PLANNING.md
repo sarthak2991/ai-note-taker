@@ -28,10 +28,10 @@ flowchart TD
 - AI request flow — line 265
 - AI approval policy — line 295
 - Commands and provider adapter — line 308
-- Sync and content processing — line 344
-- MVP delivery plan — line 368
-- Open decisions — line 388
-- Deferred embedding plan — line 401
+- Sync and content processing — line 345
+- MVP delivery plan — line 369
+- Open decisions — line 389
+- Deferred embedding plan — line 402
 
 ## Status and Assumptions
 
@@ -333,6 +333,7 @@ The client supplies an explicit `/create` or `/update` command for note changes 
 selects up to ten notes first: create uses them as context, while update generates one
 independently approvable proposal per selected note. All other prompts use the selected Notes, General, or Combined
 response mode; no write action is inferred from prompt keywords.
+Section-only updates are further split into independently approvable section changes.
 
 The implemented Groq adapter uses Chat Completions with bearer authentication,
 server-side or encrypted personal credentials, configurable model/base URL/timeouts,

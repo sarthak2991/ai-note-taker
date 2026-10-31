@@ -878,8 +878,16 @@ function ApprovalReview({
   const action = approval.operation.replaceAll('_', ' ');
   const proposedName = textValue(approval.proposal.name);
   const proposedContent = textValue(approval.proposal.content);
+  const patches = Array.isArray(approval.proposal.patches) ? approval.proposal.patches : [];
+  const patch = recordValue(patches[0]);
+  const patchSection = textValue(patch?.section);
+  const patchOperation = textValue(patch?.operation);
+  const patchContent = textValue(patch?.content);
   const currentName = textValue(before?.name) ?? (approval.target_type === 'note' ? 'Selected note' : 'No existing item');
   const currentContent = textValue(before?.content);
+  const proposedTitle = patchSection ? `${currentName} · ${patchSection}` : proposedName ?? currentName;
+  const proposedBody = proposedContent ?? patchContent
+    ?? (patchOperation === 'remove' ? 'This section will be removed.' : 'No content change');
 
   return (
     <View style={styles.approvalCard}>
@@ -898,8 +906,8 @@ function ApprovalReview({
         </View>
         <View style={styles.comparisonColumn}>
           <Text style={styles.comparisonLabel}>PROPOSED</Text>
-          <Text style={styles.comparisonTitle}>{proposedName ?? currentName}</Text>
-          <Text style={styles.comparisonBody}>{proposedContent || 'No content change'}</Text>
+          <Text style={styles.comparisonTitle}>{proposedTitle}</Text>
+          <Text style={styles.comparisonBody}>{proposedBody}</Text>
         </View>
       </View>
       <View style={styles.toolbar}>

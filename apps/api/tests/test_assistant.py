@@ -575,6 +575,71 @@ async def test_write_proposal_requires_approval_then_executes(
 
 
 @pytest.mark.anyio
+async def test_section_patches_create_independent_approvals_for_one_note(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="update_note",
+                    target_id="note-1",
+                    name=None,
+                    content=None,
+                    tag_ids=(),
+                    preview="Update the plan and timeline.",
+                    reason="Requested update.",
+                    source_refs=("source-1",),
+                    patches=(
+                        SectionPatch("Plan", "replace", "Updated plan."),
+                        SectionPatch("Timeline", "replace", "Updated timeline."),
+                    ),
+                ),
+            )
+        ),
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the plan and timeline.",
+        note_ids=["note-1"],
+        explicit_route="/update",
+    )
+
+    approvals = list(await db_session.scalars(select(ApprovalRequest)))
+    assert len(approvals) == 2
+    assert {approval.proposal["patches"][0]["section"] for approval in approvals} == {
+        "Plan",
+        "Timeline",
+    }
+    accepted = next(
+        approval for approval in approvals if approval.proposal["patches"][0]["section"] == "Plan"
+    )
+    rejected = next(
+        approval
+        for approval in approvals
+        if approval.proposal["patches"][0]["section"] == "Timeline"
+    )
+    await service.decide_approval(
+        db_session, user=user, workspace=workspace, approval_id=accepted.id, approve=True
+    )
+    await service.decide_approval(
+        db_session, user=user, workspace=workspace, approval_id=rejected.id, approve=False
+    )
+    accepted_after = await db_session.get(ApprovalRequest, accepted.id)
+    rejected_after = await db_session.get(ApprovalRequest, rejected.id)
+    assert accepted_after is not None and accepted_after.status == "executed"
+    assert rejected_after is not None and rejected_after.status == "rejected"
+    assert workspace_service.executed == [("update_note", ("note-1", "# Plan\nUpdated plan.\n"))]
+
+
+@pytest.mark.anyio
 async def test_update_combines_all_resolved_rule_text_with_local_qwen_before_groq(
     db_session: AsyncSession,
 ) -> None:
