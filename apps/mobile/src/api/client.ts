@@ -442,6 +442,26 @@ export function uploadFile(
   );
 }
 
+export function importDriveFile(
+  sessionToken: string,
+  file: {
+    driveFileId: string;
+    parentId?: string;
+    knowledgeScope?: 'personal' | 'folder' | 'global';
+  },
+  fetcher: Fetcher = fetch,
+): Promise<Attachment> {
+  return requestJson<Attachment>(
+    '/api/v1/notes/files/import',
+    authorizedJson('POST', sessionToken, {
+      drive_file_id: file.driveFileId,
+      parent_id: file.parentId,
+      knowledge_scope: file.knowledgeScope,
+    }),
+    fetcher,
+  );
+}
+
 export function listTopics(sessionToken: string, fetcher: Fetcher = fetch): Promise<Topic[]> {
   return requestJson<Topic[]>(
     '/api/v1/topics',

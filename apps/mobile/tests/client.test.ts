@@ -14,6 +14,7 @@ import {
   setNoteTrashed,
   suggestAttachmentNoteUpdate,
   submitAssistantRequest,
+  importDriveFile,
   uploadFile,
   type Fetcher,
 } from '../src/api/client';
@@ -151,6 +152,33 @@ describe('API client', () => {
 
     expect(fetcher.mock.calls[0]?.[0]).toBe(
       'http://localhost:8000/api/v1/notes/files/upload?parent_id=folder-1&knowledge_scope=folder',
+    );
+  });
+
+  it('registers a file selected from Google Drive for ingestion', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 'attachment-1', drive_file_id: 'drive-file', name: 'brief.pdf',
+          mime_type: 'application/pdf', trashed: false, modified_at: null,
+          revision_id: 'revision-1', knowledge_scope: 'personal', scope_folder_id: 'personal-folder',
+          extraction_status: 'pending', extraction_error_code: null,
+        }),
+        { status: 201 },
+      ),
+    );
+
+    await importDriveFile(
+      'app-session', { driveFileId: 'drive-file', knowledgeScope: 'personal' }, fetcher,
+    );
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/notes/files/import',
+      expect.objectContaining({
+        body: JSON.stringify({
+          drive_file_id: 'drive-file', parent_id: undefined, knowledge_scope: 'personal',
+        }),
+      }),
     );
   });
 

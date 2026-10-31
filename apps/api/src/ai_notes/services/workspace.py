@@ -230,6 +230,67 @@ class WorkspaceService:
         self._log("File upload completed", workspace, user, item.id)
         return item
 
+    async def import_drive_file(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        drive_file_id: str,
+        parent_id: str | None = None,
+        knowledge_scope: str | None = None,
+    ) -> AttachmentView:
+        """Register one file explicitly selected through the Google Picker."""
+        token, root = await self._drive_context(session, user, workspace)
+        destination, resolved_scope = await self._scope_destination(
+            session,
+            token=token,
+            root=root,
+            user=user,
+            workspace=workspace,
+            parent_id=parent_id,
+            requested_scope=knowledge_scope,
+        )
+        item = await self.drive.get_item(token, drive_file_id)
+        if item.is_folder:
+            raise WorkspaceContentError("Drive folders cannot be imported for extraction.")
+        if item.trashed:
+            raise WorkspaceItemNotFoundError("Drive file is trashed.")
+        if not supports_ingestion_mime_type(item.mime_type):
+            raise WorkspaceContentError("This Drive file type does not support extraction.")
+
+        attachment = await session.scalar(
+            select(Attachment).where(
+                Attachment.workspace_id == workspace.id,
+                Attachment.drive_file_id == item.id,
+            )
+        )
+        if attachment is None:
+            attachment = Attachment(
+                workspace_id=workspace.id,
+                drive_file_id=item.id,
+                created_by_user_id=user.id,
+                knowledge_scope=resolved_scope,
+                scope_folder_id=destination,
+            )
+            session.add(attachment)
+            await session.flush()
+        elif attachment.knowledge_scope == "personal" and attachment.created_by_user_id != user.id:
+            raise WorkspaceItemNotFoundError("Drive file is not available in your personal knowledge.")
+
+        if await self._attachment_revision_is_new(session, attachment, item):
+            await self.ingestion.enqueue(
+                session,
+                workspace_id=workspace.id,
+                note_version_id=None,
+                attachment_id=attachment.id,
+                source_revision_id=self._item_revision(item, fallback=item.id),
+                mime_type=item.mime_type,
+            )
+        await session.commit()
+        self._log("Drive file import queued", workspace, user, attachment.id)
+        return await self._attachment_with_extraction_status(session, attachment, item)
+
     async def list_notes(
         self,
         session: AsyncSession,

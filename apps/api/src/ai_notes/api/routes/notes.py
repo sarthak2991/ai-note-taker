@@ -82,6 +82,12 @@ class AttachmentResponse(BaseModel):
     extraction_error_code: str | None = None
 
 
+class DriveImportRequest(BaseModel):
+    drive_file_id: str = Field(min_length=1, max_length=255)
+    parent_id: str | None = Field(default=None, max_length=255)
+    knowledge_scope: str | None = Field(default=None, pattern="^(personal|folder|global)$")
+
+
 class SyncResponse(BaseModel):
     notes_added: int
     attachments_added: int
@@ -444,5 +450,26 @@ async def upload_file(
             knowledge_scope=knowledge_scope,
         )
         return _file_response(item)
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/files/import", response_model=AttachmentResponse, status_code=status.HTTP_201_CREATED)
+async def import_drive_file(
+    payload: DriveImportRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> AttachmentResponse:
+    try:
+        attachment = await operations.import_drive_file(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            drive_file_id=payload.drive_file_id,
+            parent_id=payload.parent_id,
+            knowledge_scope=payload.knowledge_scope,
+        )
+        return _attachment_response(attachment)
     except Exception as error:
         _raise_api_error(error)

@@ -230,7 +230,11 @@ stateDiagram-v2
     Conflict --> DriveSetup: user resolves name conflict
     Reconcile --> Library: current Drive tree and revisions checked
     Library --> EditNote: create or open note
-    Library --> Upload: add PDF/image
+    Library --> Upload: add file from device
+    Library --> DriveImport: select existing Drive file
+    DriveImport --> PersonalScope: picker file access granted
+    DriveImport --> FolderScope: picker file access granted
+    DriveImport --> GlobalScope: picker file access granted
     Upload --> PersonalScope: no destination selected
     Upload --> FolderScope: shared folder selected
     Upload --> GlobalScope: editor selects global

@@ -285,6 +285,38 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
 
 
 @pytest.mark.anyio
+async def test_selected_drive_file_is_registered_and_queued_for_ingestion(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    drive.items['picked-pdf'] = drive._item(
+        'picked-pdf', 'Shared brief.pdf', 'application/pdf', ('outside-folder',)
+    )
+    drive.content['picked-pdf'] = b'PDF'
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    imported = await service.import_drive_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        drive_file_id='picked-pdf',
+        knowledge_scope='personal',
+    )
+
+    assert imported.drive_file_id == 'picked-pdf'
+    assert imported.extraction_status == 'pending'
+    job = await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.attachment_id == imported.id)
+    )
+    assert job is not None
+    assert job.mime_type == 'application/pdf'
+
+
+@pytest.mark.anyio
 async def test_note_content_can_be_restored_from_a_previous_drive_revision(
     db_session: AsyncSession,
 ) -> None:

@@ -13,6 +13,7 @@ import {
   getGroqCredentialStatus,
   getOperationMetrics,
   getNote,
+  importDriveFile,
   listAttachments,
   listApprovals,
   listFolders,
@@ -44,9 +45,13 @@ import {
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
 
-type Props = { sessionToken: string };
+type Props = {
+  sessionToken: string;
+  pickDriveFiles: () => Promise<string[]>;
+  drivePickerReady: boolean;
+};
 
-export function WorkspacePanel({ sessionToken }: Props) {
+export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady }: Props) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [folders, setFolders] = useState<DriveFolder[]>([]);
@@ -312,6 +317,30 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
+  const importFromDrive = async (
+    knowledgeScope?: 'personal' | 'folder' | 'global',
+    parentId?: string,
+  ) => {
+    setBusy(true);
+    try {
+      const driveFileIds = await pickDriveFiles();
+      if (!driveFileIds.length) return;
+      await Promise.all(
+        driveFileIds.map((driveFileId) =>
+          importDriveFile(sessionToken, { driveFileId, knowledgeScope, parentId }),
+        ),
+      );
+      setMessage(
+        `${driveFileIds.length} Drive file${driveFileIds.length === 1 ? '' : 's'} queued for indexing.`,
+      );
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Drive file import failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const addOrganizationItem = async (kind: 'topic' | 'tag' | 'rule') => {
     const value = kind === 'topic' ? newTopic : kind === 'tag' ? newTag : newRule;
     if (!value.trim()) return;
@@ -441,6 +470,12 @@ export function WorkspacePanel({ sessionToken }: Props) {
       <View style={styles.toolbar}>
         <SmallButton label="New private note" onPress={() => void addNote('personal')} />
         <SmallButton label="Upload private file" onPress={() => void upload('personal')} secondary />
+        <SmallButton
+          label="Import from Drive"
+          onPress={() => void importFromDrive('personal')}
+          disabled={!drivePickerReady}
+          secondary
+        />
         <SmallButton label="New global note" onPress={() => void addNote('global')} secondary />
         <SmallButton label="Upload global file" onPress={() => void upload('global')} secondary />
         <SmallButton label="Sync Drive" onPress={sync} secondary />
@@ -699,6 +734,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
                   >
                     <Text style={styles.textButtonLabel}>Upload</Text>
                   </Pressable>
+                  <Pressable
+                    disabled={!drivePickerReady}
+                    onPress={() => void importFromDrive(undefined, folder.drive_file_id)}
+                    style={[styles.textButton, !drivePickerReady && styles.buttonDisabled]}
+                  >
+                    <Text style={styles.textButtonLabel}>Import Drive</Text>
+                  </Pressable>
                 </View>
               </View>
             ))}
@@ -789,13 +831,19 @@ function SmallButton({
   label,
   onPress,
   secondary = false,
+  disabled = false,
 }: {
   label: string;
   onPress: () => void;
   secondary?: boolean;
+  disabled?: boolean;
 }) {
   return (
-    <Pressable onPress={onPress} style={[styles.smallButton, secondary && styles.secondaryButton]}>
+    <Pressable
+      disabled={disabled}
+      onPress={onPress}
+      style={[styles.smallButton, secondary && styles.secondaryButton, disabled && styles.buttonDisabled]}
+    >
       <Text style={[styles.smallButtonLabel, secondary && styles.secondaryButtonLabel]}>{label}</Text>
     </Pressable>
   );
@@ -839,6 +887,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 11,
   },
+  buttonDisabled: { opacity: 0.45 },
   secondaryButton: { backgroundColor: colors.white, borderColor: colors.line, borderWidth: 1 },
   smallButtonLabel: { color: colors.white, fontSize: 12, fontWeight: '800' },
   secondaryButtonLabel: { color: colors.ink },
