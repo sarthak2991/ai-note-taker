@@ -62,9 +62,12 @@ ai-note-taker/
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
   global knowledge, folder inheritance, organization ownership, relationships, and
   deterministic rule resolution.
-- `apps/api/src/ai_notes/services/assistant_router.py` maps explicit actions or
-  conservative keywords to typed routes. `services/assistant.py` loads
-  selected Drive notes, resolves global/folder/note rules, uses local Qwen to
+- `apps/api/src/ai_notes/services/assistant_routes.py` defines typed assistant
+  operations. `services/assistant.py` accepts only explicit `/create` and `/update`
+  commands for note changes; the mobile UI has users select up to ten notes before an
+  action, using them as independent update targets or create context. Otherwise the
+  client-selected Notes, General, or Combined response mode determines the answer path.
+  It loads selected Drive notes, resolves global/folder/note rules, uses local Qwen to
   combine update policy and produce section patches, persists AI audit records, validates
   citations/proposals, and executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
@@ -96,7 +99,7 @@ ai-note-taker/
   touching user data or external services.
 - `apps/api/tests/` verifies health, request correlation, encrypted credentials,
   onboarding, persistence, Drive-backed lifecycle/sync, organization assignments,
-  links/backlinks, rule resolution, assistant routing, grounded citations, and
+  links/backlinks, rule resolution, explicit assistant commands, grounded citations, and
   approval execution without Drive mirror tables.
 
 ### Frontend files
@@ -205,11 +208,12 @@ flowchart TD
     O -->|status and recoverable failures| M
     PG --> H[Permission and scope-filtered hybrid retrieval]
     H -->|chunk evidence and candidate notes| C
-    M -->|explicit folder action| H
-    S --> Q[Explicit action and keyword intent router]
-    Q -->|create note| AK
+    M --> AS[Action note selector: up to ten notes]
+    AS --> S
+    S --> Q[Explicit command and response-mode resolver]
+    Q -->|/create note| AK
     AK --> X[Groq or compatible provider dispatcher]
-    Q -->|update note| C
+    Q -->|/update note| C
     Q -->|Notes: selected sources or implicit workspace retrieval| X
     Q -->|General: bounded conversation context| X
     Q -->|Combined: grounded and general drafts, then cited synthesis| X
@@ -269,11 +273,12 @@ stateDiagram-v2
     AskAI --> Answer: selected sources, or implicit workspace retrieval when none selected
     AskAI --> GeneralAnswer: bounded conversation-aware general response
     AskAI --> CombinedAnswer: synthesize cited notes with clearly labeled general context
-    Answer --> AddToNote: optionally add answer to an open target note
+    Answer --> AddToNote: select candidate note targets
     GeneralAnswer --> AddToNote
     CombinedAnswer --> AddToNote
-    AddToNote --> Approval: update-note proposal and review
-    AskAI --> RuleCombine: create/update resolves global, folder, and note rules
+    AddToNote --> RuleCombine: /update generates one proposal per selected note
+    AskAI --> ActionSelection: choose /create or /update, then select notes
+    ActionSelection --> RuleCombine: create context or one update proposal per note
     RuleCombine --> Approval: local Qwen combines policy and creates cited section-patch proposal
     Approval --> Sync: matching revision or safe section rebase, update, then re-ingest
     Approval --> ApprovalConflict: stale full-document or overlapping section change

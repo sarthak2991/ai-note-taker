@@ -27,6 +27,7 @@ import {
   revertNoteRevision,
   setNoteTrashed,
   submitAssistantRequest,
+  submitSelectedNoteUpdates,
   synchronizeNotes,
   saveGroqCredential,
   suggestAttachmentNoteUpdate,
@@ -51,6 +52,11 @@ type Props = {
   drivePickerReady: boolean;
 };
 
+type PendingNoteAction = {
+  route: '/create' | '/update';
+  prompt: string;
+};
+
 export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady }: Props) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -70,6 +76,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [assistantGroundingScope, setAssistantGroundingScope] = useState<'selected' | 'workspace'>('selected');
   const [assistantResponseMode, setAssistantResponseMode] = useState<'notes' | 'general' | 'combined'>('notes');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
+  const [pendingNoteAction, setPendingNoteAction] = useState<PendingNoteAction | null>(null);
+  const [actionNoteIds, setActionNoteIds] = useState<string[]>([]);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [groqApiKey, setGroqApiKey] = useState('');
   const [hasGroqCredential, setHasGroqCredential] = useState(false);
@@ -367,15 +375,16 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     route?: string,
     responseMode?: 'notes' | 'general' | 'combined',
     promptOverride?: string,
+    noteIds?: string[],
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
-    if (!requestPrompt.trim()) return;
+    if (!requestPrompt.trim()) return false;
     const isReadOnly = ['answer_from_notes', 'general_answer', 'combined_answer', 'summarize', 'extract_tasks', 'search_notes'].includes(route ?? '');
     setBusy(true);
     try {
       const result = await submitAssistantRequest(sessionToken, {
         prompt: requestPrompt.trim(),
-        note_ids: selected ? [selected.id] : [],
+        note_ids: noteIds ?? (selected ? [selected.id] : []),
         attachment_ids: selectedAttachmentIds,
         grounding_scope: isReadOnly ? assistantGroundingScope : 'selected',
         ...(route ? { route } : {}),
@@ -388,22 +397,74 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           : 'Assistant response completed.',
       );
       await refresh();
+      return true;
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Assistant request failed.');
       setBusy(false);
+      return false;
     }
   };
 
-  const addAnswerToSelectedNote = async () => {
-    if (!assistantResult?.answer || !selected) {
-      setMessage('Open a target note before adding an answer to it.');
+  const beginNoteAction = (route: PendingNoteAction['route'], promptOverride?: string) => {
+    const requestPrompt = promptOverride ?? assistantPrompt;
+    if (!requestPrompt.trim()) {
+      setMessage('Describe the note change before choosing notes.');
       return;
     }
+    setActionNoteIds(selected ? [selected.id] : []);
+    setPendingNoteAction({ route, prompt: requestPrompt.trim() });
+  };
+
+  const toggleActionNote = (noteId: string) => {
+    setActionNoteIds((ids) => {
+      if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
+      if (ids.length >= 10) {
+        setMessage('Select at most 10 notes for an action.');
+        return ids;
+      }
+      return [...ids, noteId];
+    });
+  };
+
+  const submitNoteAction = async () => {
+    if (!pendingNoteAction) return;
+    if (pendingNoteAction.route === '/update' && actionNoteIds.length === 0) {
+      setMessage('Select at least one note to update.');
+      return;
+    }
+    if (pendingNoteAction.route === '/update' && actionNoteIds.length > 1) {
+      setBusy(true);
+      try {
+        const result = await submitSelectedNoteUpdates(sessionToken, {
+          prompt: pendingNoteAction.prompt,
+          note_ids: actionNoteIds,
+          attachment_ids: selectedAttachmentIds,
+        });
+        setMessage(`Review ${result.results.length} update proposals before approving them.`);
+        setPendingNoteAction(null);
+        await refresh();
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Update proposals could not be created.');
+        setBusy(false);
+      }
+      return;
+    }
+    const submitted = await askAssistant(
+      pendingNoteAction.route,
+      undefined,
+      pendingNoteAction.prompt,
+      actionNoteIds,
+    );
+    if (submitted) setPendingNoteAction(null);
+  };
+
+  const addAnswerToNote = () => {
+    if (!assistantResult?.answer) return;
     const enrichmentPrompt = `Incorporate this assistant answer into the selected note where it improves the document. `
       + `Preserve accurate existing content and return a complete proposed revision.\n\n`
       + `ANSWER TO INCORPORATE:\n${assistantResult.answer}`;
     setAssistantPrompt(enrichmentPrompt);
-    await askAssistant('update_note', undefined, enrichmentPrompt);
+    beginNoteAction('/update', enrichmentPrompt);
   };
 
   const reviewApproval = async (approvalId: string, approve: boolean) => {
@@ -654,12 +715,44 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             onPress={() => void askAssistant('extract_tasks')}
             secondary
           />
-          <SmallButton
-            label="Propose update"
-            onPress={() => void askAssistant('update_note')}
-            secondary
-          />
+          <SmallButton label="Propose update" onPress={() => beginNoteAction('/update')} secondary />
+          <SmallButton label="Create note" onPress={() => beginNoteAction('/create')} secondary />
         </View>
+        {pendingNoteAction ? (
+          <View style={styles.actionSelection}>
+            <Text style={styles.subheading}>
+              {pendingNoteAction.route === '/update' ? 'Select notes to update' : 'Select notes for context'}
+            </Text>
+            <Text style={styles.helper}>
+              {pendingNoteAction.route === '/update'
+                ? 'Choose notes to update. Each selected note receives its own proposal and approval.'
+                : 'Choose notes the new-note proposal should use as context. Existing notes will not be changed.'}
+            </Text>
+            {notes.length ? notes.filter((note) => !note.trashed).map((note) => {
+              const selectedForAction = actionNoteIds.includes(note.id);
+              return (
+                <Pressable
+                  accessibilityLabel={`Select ${note.name} for ${pendingNoteAction.route === '/update' ? 'update' : 'create'}`}
+                  key={note.id}
+                  onPress={() => toggleActionNote(note.id)}
+                  style={styles.noteRow}
+                >
+                  <View style={styles.noteCopy}>
+                    <Text style={styles.noteName}>{note.name}</Text>
+                    <Text style={styles.noteMeta}>{selectedForAction ? 'Selected' : 'Select for this action'}</Text>
+                  </View>
+                </Pressable>
+              );
+            }) : <Text style={styles.empty}>No notes are available to select.</Text>}
+            <View style={styles.toolbar}>
+              <SmallButton
+                label={pendingNoteAction.route === '/update' ? 'Propose selected update' : 'Propose new note'}
+                onPress={() => void submitNoteAction()}
+              />
+              <SmallButton label="Cancel" onPress={() => setPendingNoteAction(null)} secondary />
+            </View>
+          </View>
+        ) : null}
         <Text style={styles.helper}>
           {hasGroqCredential
             ? 'A personal Groq key is active for your assistant requests.'
@@ -687,7 +780,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
               {assistantResult.response_mode === 'notes' ? 'From your notes' : assistantResult.response_mode === 'general' ? 'General AI answer' : 'Combined notes and general AI answer'}
             </Text>
             <Text style={styles.resultText}>{assistantResult.answer}</Text>
-            <SmallButton label="Add to note" onPress={() => void addAnswerToSelectedNote()} secondary />
+            <SmallButton label="Add to note" onPress={addAnswerToNote} secondary />
             {assistantResult.citations.length ? (
               <Text style={styles.helper}>
                 Sources: {assistantResult.citations.map((value) => value.name).join(', ')}
@@ -935,6 +1028,14 @@ const styles = StyleSheet.create({
     paddingTop: spacing.lg,
   },
   assistantInput: { minHeight: 96 },
+  actionSelection: {
+    backgroundColor: colors.white,
+    borderColor: colors.line,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    gap: spacing.sm,
+    padding: spacing.md,
+  },
   assistantResult: {
     backgroundColor: colors.white,
     borderRadius: radius.md,

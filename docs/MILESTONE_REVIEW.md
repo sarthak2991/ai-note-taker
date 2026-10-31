@@ -312,7 +312,7 @@ It must not require moving user files or replacing the lexical search baseline.
   workspace panel exposes their primary flows.
 - **Test evidence:** backend tests cover health/correlation, onboarding,
   persistence, Drive-backed lifecycle/sync, organization and rule resolution,
-  assistant routing/citations, approvals, stale revisions, auto-mode safeguards,
+  explicit assistant commands/citations, approvals, stale revisions, auto-mode safeguards,
   and the Groq adapter contract. Mobile client tests cover key client behavior.
 - **Release validation still needed:** real Google OAuth/Drive credentials,
   target-device UX, target PostgreSQL migration, and live Groq evaluation remain

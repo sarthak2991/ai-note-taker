@@ -64,6 +64,10 @@ class AttachmentSuggestionResponse(BaseModel):
     results: list[AssistantResponse] = Field(default_factory=list)
 
 
+class AssistantBatchResponse(BaseModel):
+    results: list[AssistantResponse] = Field(default_factory=list)
+
+
 class ApprovalDecisionRequest(BaseModel):
     approve: bool
 
@@ -153,6 +157,42 @@ async def submit_assistant_request(
             approval_id=result.approval_id,
             proposal=result.proposal,
             response_mode=result.response_mode,
+        )
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/requests/updates", response_model=AssistantBatchResponse)
+async def submit_selected_note_updates(
+    payload: AssistantRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+) -> AssistantBatchResponse:
+    try:
+        results = await operations.submit_note_updates(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            prompt=payload.prompt,
+            note_ids=payload.note_ids,
+            attachment_ids=payload.attachment_ids,
+        )
+        return AssistantBatchResponse(
+            results=[
+                AssistantResponse(
+                    conversation_id=result.conversation_id,
+                    run_id=result.run_id,
+                    route=result.route,
+                    kind=result.kind,
+                    answer=result.answer,
+                    citations=[_citation(value) for value in result.citations],
+                    approval_id=result.approval_id,
+                    proposal=result.proposal,
+                    response_mode=result.response_mode,
+                )
+                for result in results
+            ]
         )
     except Exception as error:
         _raise_api_error(error)

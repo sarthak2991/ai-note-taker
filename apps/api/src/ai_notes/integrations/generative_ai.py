@@ -9,7 +9,7 @@ from ai_kit.openai_compatible import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ai_notes.services.assistant_router import AssistantRoute
+from ai_notes.services.assistant_routes import AssistantRoute
 
 
 class GenerativeAiError(RuntimeError):

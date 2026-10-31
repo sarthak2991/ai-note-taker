@@ -29,7 +29,7 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
-from ai_notes.services.assistant_router import AssistantQueryRouter, AssistantRoute
+from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.retrieval import RetrievalService
 from ai_notes.services.workspace import (
     AttachmentView,
@@ -54,6 +54,15 @@ PROPOSAL_OPERATIONS = {
     AssistantRoute.TRASH_NOTE: "trash_note",
     AssistantRoute.ORGANIZE_NOTES: "assign_tags",
     AssistantRoute.MANAGE_TOPICS: "create_topic",
+}
+ACTION_COMMAND_ROUTES = {
+    "/create": AssistantRoute.CREATE_NOTE,
+    "/update": AssistantRoute.UPDATE_NOTE,
+}
+ANSWER_MODE_ROUTES = {
+    "notes": AssistantRoute.ANSWER_FROM_NOTES,
+    "general": AssistantRoute.GENERAL_ANSWER,
+    "combined": AssistantRoute.COMBINED_ANSWER,
 }
 
 
@@ -106,7 +115,6 @@ class AssistantService:
         *,
         workspace_service: WorkspaceService,
         provider: GenerativeAiProvider,
-        router: AssistantQueryRouter | None = None,
         credential_service: AiCredentialService | None = None,
         max_context_characters: int = 120_000,
         retrieval_service: RetrievalService | None = None,
@@ -117,7 +125,6 @@ class AssistantService:
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
-        self.router = router or AssistantQueryRouter()
         self.credential_service = credential_service
         self.max_context_characters = max_context_characters
         self.retrieval_service = retrieval_service
@@ -142,24 +149,9 @@ class AssistantService:
         provider: GenerativeAiProvider | None = None,
         allow_no_change: bool = False,
     ) -> AssistantReply:
-        route = self.router.route(prompt, explicit_route)
-        if response_mode:
-            mode_routes = {
-                "notes": AssistantRoute.ANSWER_FROM_NOTES,
-                "general": AssistantRoute.GENERAL_ANSWER,
-                "combined": AssistantRoute.COMBINED_ANSWER,
-            }
-            if response_mode not in mode_routes:
-                raise AssistantError("Response mode is not supported.")
-            if explicit_route and route not in {
-                AssistantRoute.ANSWER_FROM_NOTES,
-                AssistantRoute.GENERAL_ANSWER,
-                AssistantRoute.COMBINED_ANSWER,
-            }:
-                raise AssistantError("Response modes are available only for answers.")
-            route = mode_routes[response_mode]
-        if route == AssistantRoute.UNSUPPORTED:
-            raise AssistantError("This assistant action is not supported.")
+        route, prompt, effective_response_mode = self._resolve_request(
+            prompt=prompt, explicit_route=explicit_route, response_mode=response_mode
+        )
         active_provider = provider or (
             self.update_provider if route == AssistantRoute.UPDATE_NOTE else self.provider
         )
@@ -315,7 +307,7 @@ class AssistantService:
                 sources=sources,
                 generated=generated,
                 allow_no_change=allow_no_change,
-                response_mode=response_mode
+                response_mode=effective_response_mode
                 or (
                     "general"
                     if route == AssistantRoute.GENERAL_ANSWER
@@ -338,6 +330,41 @@ class AssistantService:
             raise
         self._log("Assistant request processing completed", workspace, user, run.id)
         return reply
+
+    @staticmethod
+    def _resolve_request(
+        *, prompt: str, explicit_route: str | None, response_mode: str | None
+    ) -> tuple[AssistantRoute, str, str | None]:
+        """Resolve only explicit commands; answer mode controls all other prompts."""
+        normalized_prompt = prompt.strip()
+        command, separator, command_prompt = normalized_prompt.partition(" ")
+        command_route = ACTION_COMMAND_ROUTES.get(command.casefold())
+        if command_route:
+            resolved_prompt = command_prompt.strip() if separator else ""
+            if not resolved_prompt:
+                raise AssistantError(f"Add a request after {command.casefold()}.")
+            return command_route, resolved_prompt, None
+
+        if explicit_route:
+            route = ACTION_COMMAND_ROUTES.get(explicit_route.casefold())
+            if route is None:
+                try:
+                    route = AssistantRoute(explicit_route)
+                except ValueError as error:
+                    raise AssistantError("This assistant action is not supported.") from error
+            if route in PROPOSAL_OPERATIONS:
+                return route, normalized_prompt, None
+            if route not in READ_ROUTES:
+                raise AssistantError("This assistant action is not supported.")
+            if response_mode is None:
+                return route, normalized_prompt, None
+
+        if response_mode is not None:
+            route = ANSWER_MODE_ROUTES.get(response_mode)
+            if route is None:
+                raise AssistantError("Response mode is not supported.")
+            return route, normalized_prompt, response_mode
+        return AssistantRoute.ANSWER_FROM_NOTES, normalized_prompt, "notes"
 
     async def suggest_attachment_update(
         self,
@@ -500,6 +527,40 @@ class AssistantService:
             if reply.kind == "proposal":
                 replies.append(reply)
         self._log("Upload chunk proposals created", workspace, user, attachment.id)
+        return replies
+
+    async def submit_note_updates(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        prompt: str,
+        note_ids: list[str],
+        attachment_ids: list[str] | None = None,
+    ) -> list[AssistantReply]:
+        """Create one independently approvable update proposal for each selected note."""
+        unique_note_ids = list(dict.fromkeys(note_ids))
+        if not unique_note_ids:
+            raise AssistantError("Select at least one note for this assistant action.")
+        if len(unique_note_ids) + len(attachment_ids or []) > 10:
+            raise AssistantError("Select at most 10 sources per assistant request.")
+
+        replies: list[AssistantReply] = []
+        for note_id in unique_note_ids:
+            replies.append(
+                await self.submit(
+                    session,
+                    user=user,
+                    workspace=workspace,
+                    prompt=prompt,
+                    note_ids=[note_id],
+                    attachment_ids=attachment_ids,
+                    grounding_scope="selected",
+                    explicit_route=AssistantRoute.UPDATE_NOTE.value,
+                )
+            )
+        self._log("Selected note updates proposed", workspace, user, workspace.id)
         return replies
 
     async def list_approvals(

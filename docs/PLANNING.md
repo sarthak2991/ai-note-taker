@@ -10,7 +10,7 @@ flowchart TD
     B --> C[Domain model]
     C --> D[Rules and authorization]
     D --> E[AI request flow]
-    E --> F[Router and provider adapter]
+    E --> F[Commands and provider adapter]
     F --> G[Sync and content processing]
     G --> H[MVP delivery plan]
     H --> I[Open decisions]
@@ -27,17 +27,17 @@ flowchart TD
 - Rules and authorization — line 225
 - AI request flow — line 265
 - AI approval policy — line 295
-- Router and provider adapter — line 308
-- Sync and content processing — line 341
-- MVP delivery plan — line 365
-- Open decisions — line 385
-- Deferred embedding plan — line 398
+- Commands and provider adapter — line 308
+- Sync and content processing — line 344
+- MVP delivery plan — line 368
+- Open decisions — line 388
+- Deferred embedding plan — line 401
 
 ## Status and Assumptions
 
 - Milestones 1 through 4 and 6 through 9 are implemented: the foundation, Google
   onboarding, persistence, Drive-backed note/file lifecycle, deterministic
-  organization/rules, assistant routing, selected-note AI, and approval-gated
+  organization/rules, explicit assistant commands, selected-note AI, and approval-gated
   changes. See `docs/ARCHITECTURE.md` for the runtime map.
 - The first release currently assumes one personal workspace per Google user.
 - Native text plus PDF/image Markdown generated locally with Docling use BGE Small
@@ -57,7 +57,7 @@ flowchart TD
 | 4. Note and file lifecycle | Complete | Native Google Docs-backed note create/edit with Markdown heading-to-Docs-outline mapping, file upload, rename/move, trash/restore, recursive manual synchronization, typed APIs, mobile controls, and focused tests. | Perform live-provider validation against representative file types and target devices. |
 | 5. Extraction and hybrid retrieval | Complete | Native Markdown/text plus local Docling PDF/image-to-Markdown extraction, heading-aware citation chunks, local BGE Small embedding persistence, selected-source and workspace-wide lexical/cosine retrieval, and Drive-rechecked assistant grounding. | PDF page-level citation mapping, title/folder metadata ranking, and production PostgreSQL FTS/pgvector indexing remain future work. |
 | 6. Organization and rules | Complete | Live Drive-folder operations, hierarchical topics, tags, note assignments, links/backlinks, versioned global/topic/note rules, deterministic resolution, APIs, compact mobile controls, and focused tests. | Perform live-provider UX validation and expand mobile relationship editing as usage feedback warrants. |
-| 7. Assistant routing/provider | Complete | Typed explicit-action/keyword intent router, provider-independent contract, and Groq Chat Completions adapter with structured outputs, model fallback, schema validation, and a test double. | Configure a real Groq key/model and perform live-provider evaluation. |
+| 7. Assistant commands/provider | Complete | Typed explicit `/create` and `/update` commands, response-mode answer selection, provider-independent contract, and Groq Chat Completions adapter with structured outputs, model fallback, schema validation, and a test double. | Configure a real Groq key/model and perform live-provider evaluation. |
 | 8. Read-only AI | Complete | Answers, summaries, and task extraction use selected sources or opt-in workspace-wide current indexed chunks, with Drive-backed revision checks, validated citations, and persisted conversations/runs. | Title/folder metadata ranking remains future work. |
 | 9. Approval-gated AI changes | Complete | Allowlisted note/topic/tag proposals, persisted previews, approve/reject controls, Drive revision conflict checks, deterministic execution, and audit history. | Evaluate proposal quality with a live model and add operational recovery for approvals interrupted while executing. |
 | 10. Drive freshness and operations | Complete | Workspace open/manual Sync reconciliation, revision-scoped idempotent indexing, safe retries, status/re-index controls, durable operational metrics, and configured HTTPS Drive changes watches that prompt reconciliation. Interrupted approvals become safe user-dismissable recovery records rather than being replayed. | Configure and validate the public HTTPS callback in each deployment. |
@@ -305,11 +305,11 @@ Actions that always require confirmation include:
 - Sending content to a new external destination, publishing/exporting it, or changing retention settings.
 - Changing global/topic rules, OAuth connections, or access controls.
 
-## Router and Provider Adapter
+## Commands and Provider Adapter
 
 Reuse the household project's architectural pattern, not its household-specific routes or Groq client:
 
-- Keep a small `AssistantQueryRouter` interface that produces a typed route/intent decision.
+- Keep explicit assistant commands (`/create`, `/update`) separate from response-mode answer selection; do not infer write actions from prompt keywords.
 - Keep provider calls behind a `GenerativeAiProvider` interface.
 - Keep the API layer thin; services validate inputs and execute deterministic domain operations.
 - Log only scoped, privacy-safe operational data. Do not log tokens, credentials, full note bodies, attachment contents, or raw provider payloads by default.
@@ -329,7 +329,10 @@ manage_topics
 unsupported
 ```
 
-Assistant intent routing uses explicit user actions and a conservative keyword mapper. This is predictable, testable, and avoids coupling user actions to a separate embedding model.
+The client supplies an explicit `/create` or `/update` command for note changes and
+selects up to ten notes first: create uses them as context, while update generates one
+independently approvable proposal per selected note. All other prompts use the selected Notes, General, or Combined
+response mode; no write action is inferred from prompt keywords.
 
 The implemented Groq adapter uses Chat Completions with bearer authentication,
 server-side or encrypted personal credentials, configurable model/base URL/timeouts,

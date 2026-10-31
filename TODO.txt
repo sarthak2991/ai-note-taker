@@ -63,7 +63,7 @@ IMPLEMENTED
     - Deterministic rule resolution with API and mobile controls.
 
 [x] AI assistant
-    - Explicit, local-embedding, and conservative keyword intent routing.
+    - Explicit `/create` and `/update` commands plus response-mode answer selection.
     - Provider-independent AI contract and Groq Chat Completions adapter.
     - Structured output validation, model fallback, bounded retries, and
       optional encrypted per-user Groq keys.

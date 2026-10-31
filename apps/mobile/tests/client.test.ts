@@ -14,6 +14,7 @@ import {
   setNoteTrashed,
   suggestAttachmentNoteUpdate,
   submitAssistantRequest,
+  submitSelectedNoteUpdates,
   importDriveFile,
   uploadFile,
   type Fetcher,
@@ -322,6 +323,34 @@ describe('API client', () => {
           note_ids: ['note-1'],
           route: 'summarize',
           grounding_scope: 'workspace',
+        }),
+      }),
+    );
+  });
+
+  it('submits one update request for each selected note', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify({ results: [] }), { status: 200 }),
+    );
+
+    await submitSelectedNoteUpdates(
+      'app-session',
+      {
+        prompt: 'Add the new deadline.',
+        note_ids: ['note-1', 'note-2'],
+        attachment_ids: ['attachment-1'],
+      },
+      fetcher,
+    );
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/assistant/requests/updates',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: 'Add the new deadline.',
+          note_ids: ['note-1', 'note-2'],
+          attachment_ids: ['attachment-1'],
         }),
       }),
     );

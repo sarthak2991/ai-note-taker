@@ -32,8 +32,8 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
-from ai_notes.services.assistant import AssistantConflictError, AssistantService
-from ai_notes.services.assistant_router import AssistantQueryRouter, AssistantRoute
+from ai_notes.services.assistant import AssistantConflictError, AssistantError, AssistantService
+from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
 
@@ -120,6 +120,28 @@ class FakeRuleCombiner:
         return ["Use the effective local policy."]
 
 
+class PerSelectedNoteUpdateProvider(FakeProvider):
+    async def generate(self, **values: object) -> GeneratedResult:
+        sources = values["sources"]
+        assert isinstance(sources, list) and len(sources) == 1
+        source = sources[0]
+        assert isinstance(source, GroundingSource) and source.note_id is not None
+        self.result = GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id=source.note_id,
+                name=source.name,
+                content="# Updated\nSelected note changed.",
+                tag_ids=(),
+                preview=f"Update {source.name}.",
+                reason="Requested update.",
+                source_refs=(source.ref,),
+            ),
+        )
+        return await super().generate(**values)
+
+
 class FakeWorkspaceRetrievalService:
     async def retrieve_workspace(self, *_: object, **__: object) -> list[RetrievedChunk]:
         return [
@@ -188,14 +210,49 @@ async def context(session: AsyncSession) -> tuple[User, Workspace]:
     return user, workspace
 
 
-def test_router_prefers_explicit_routes_and_conservative_keywords() -> None:
-    router = AssistantQueryRouter()
+def test_explicit_action_commands_override_response_mode() -> None:
+    route, prompt, response_mode = AssistantService._resolve_request(
+        prompt="/update Change the deadline.",
+        explicit_route=None,
+        response_mode="combined",
+    )
 
-    assert router.route("Anything", "summarize") == AssistantRoute.SUMMARIZE
-    assert router.route("Please create a note for this") == AssistantRoute.CREATE_NOTE
-    assert router.route("What does this mean?") == AssistantRoute.ANSWER_FROM_NOTES
-    assert router.route("Anything", "general_answer") == AssistantRoute.GENERAL_ANSWER
-    assert router.route("Anything", "invalid") == AssistantRoute.UNSUPPORTED
+    assert route == AssistantRoute.UPDATE_NOTE
+    assert prompt == "Change the deadline."
+    assert response_mode is None
+
+
+def test_explicit_action_route_alias_overrides_response_mode() -> None:
+    route, prompt, response_mode = AssistantService._resolve_request(
+        prompt="Change the deadline.",
+        explicit_route="/update",
+        response_mode="combined",
+    )
+
+    assert route == AssistantRoute.UPDATE_NOTE
+    assert prompt == "Change the deadline."
+    assert response_mode is None
+
+
+def test_response_mode_controls_requests_without_an_action_command() -> None:
+    route, prompt, response_mode = AssistantService._resolve_request(
+        prompt="Please create a note about the meeting.",
+        explicit_route=None,
+        response_mode="general",
+    )
+
+    assert route == AssistantRoute.GENERAL_ANSWER
+    assert prompt == "Please create a note about the meeting."
+    assert response_mode == "general"
+
+
+def test_action_command_requires_a_request() -> None:
+    with pytest.raises(AssistantError, match="Add a request after /create"):
+        AssistantService._resolve_request(
+            prompt="/create",
+            explicit_route=None,
+            response_mode="notes",
+        )
 
 
 def test_section_patches_change_only_the_named_markdown_section() -> None:
@@ -291,6 +348,31 @@ async def test_workspace_grounding_searches_ranked_current_chunks_without_select
     assert result.answer == "Ship the assistant this week."
     assert provider.sources[0].ref == "chunk-chunk-1"
     assert provider.sources[0].content == "Ship the assistant this week."
+
+
+@pytest.mark.anyio
+async def test_selected_note_updates_create_independent_approvals(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = PerSelectedNoteUpdateProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    results = await service.submit_note_updates(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Add the new deadline.",
+        note_ids=["note-1", "note-2"],
+    )
+
+    assert [result.route for result in results] == ["update_note", "update_note"]
+    assert len({result.approval_id for result in results}) == 2
+    approvals = list(await db_session.scalars(select(ApprovalRequest)))
+    assert {approval.target_id for approval in approvals} == {"note-1", "note-2"}
 
 
 @pytest.mark.anyio

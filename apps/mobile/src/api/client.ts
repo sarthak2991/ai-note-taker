@@ -123,6 +123,10 @@ export type AssistantResult = {
   response_mode: 'notes' | 'general' | 'combined';
 };
 
+export type AssistantBatchResult = {
+  results: AssistantResult[];
+};
+
 export type AttachmentSuggestion = {
   match_found: boolean;
   results: AssistantResult[];
@@ -672,6 +676,22 @@ export function submitAssistantRequest(
 ): Promise<AssistantResult> {
   return requestJson<AssistantResult>(
     '/api/v1/assistant/requests',
+    authorizedJson('POST', sessionToken, payload),
+    fetcher,
+  );
+}
+
+export function submitSelectedNoteUpdates(
+  sessionToken: string,
+  payload: {
+    prompt: string;
+    note_ids: string[];
+    attachment_ids?: string[];
+  },
+  fetcher: Fetcher = fetch,
+): Promise<AssistantBatchResult> {
+  return requestJson<AssistantBatchResult>(
+    '/api/v1/assistant/requests/updates',
     authorizedJson('POST', sessionToken, payload),
     fetcher,
   );
