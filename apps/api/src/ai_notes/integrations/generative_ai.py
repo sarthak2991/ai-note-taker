@@ -188,7 +188,9 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             f"content:\n{source.content}"
             for source in sources
         )
-        rule_text = "\n".join(f"- {value}" for value in instructions) or "- None"
+        sections: list[str] = [f"ROUTE: {route.value}"]
+        if instructions:
+            sections.append("RULES:\n" + "\n".join(f"- {value}" for value in instructions))
         grounding_instruction = (
             "You may use general knowledge. Clearly distinguish it from supplied note sources; "
             "only cite supplied source references."
@@ -197,6 +199,8 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         )
         system = (
             f"You are the AI Notes assistant. {grounding_instruction} "
+            "Keep every response short, precise, and organized into readable topics; use concise "
+            "bullet points when they improve clarity. "
             "For read-only work, return kind=answer and cite every supplied source used. "
             "For change requests, return kind=proposal and exactly one operation. Do not claim a "
             "change was executed. Allowed proposal operations are create_note, update_note, "
@@ -206,11 +210,12 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             "body."
         )
         history_text = "\n".join(conversation_context or []) or "(no earlier conversation)"
-        user = (
-            f"ROUTE: {route.value}\nRULES:\n{rule_text}\n\nSOURCES:\n"
-            f"{source_text or '(no sources)'}\n\nCONVERSATION:\n{history_text}\n\n"
-            f"REQUEST:\n{prompt}"
-        )
+        if sources:
+            sections.append(f"SOURCES:\n{source_text}")
+        if conversation_context:
+            sections.append(f"CONVERSATION:\n{history_text}")
+        sections.append(f"REQUEST:\n{prompt}")
+        user = "\n\n".join(sections)
         payload = {
             "temperature": 0,
             "response_format": {"type": "json_object"},

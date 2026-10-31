@@ -192,7 +192,9 @@ class AssistantService:
             conversation_id=conversation_id,
             prompt=prompt,
         )
-        conversation_context = await self._conversation_context(session, conversation.id)
+        conversation_context = await self._conversation_context(
+            session, conversation.id, route=route
+        )
         sources = await self._sources(
             session,
             user=user,
@@ -202,8 +204,12 @@ class AssistantService:
             prompt=prompt,
             grounding_scope=grounding_scope,
         )
-        rules = await self._rules(
-            session, workspace=workspace, note_ids=unique_note_ids, operation=route.value
+        rules = (
+            await self._rules(
+                session, workspace=workspace, note_ids=unique_note_ids, operation=route.value
+            )
+            if route != AssistantRoute.GENERAL_ANSWER
+            else []
         )
         references = [
             {
@@ -801,14 +807,33 @@ class AssistantService:
         await session.flush()
         return conversation
 
-    async def _conversation_context(self, session: AsyncSession, conversation_id: str) -> list[str]:
-        """Return a bounded, user-visible history for general and combined answers."""
+    async def _conversation_context(
+        self, session: AsyncSession, conversation_id: str, *, route: AssistantRoute
+    ) -> list[str]:
+        """Return only route-compatible, bounded prior conversation context."""
+        if route in {AssistantRoute.GENERAL_ANSWER, AssistantRoute.ANSWER_FROM_NOTES}:
+            message_limit = 8  # Four user/assistant exchanges.
+        elif route in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
+            latest_run = await session.scalar(
+                select(AiRun)
+                .where(AiRun.conversation_id == conversation_id)
+                .order_by(AiRun.created_at.desc())
+                .limit(1)
+            )
+            if latest_run is None or latest_run.operation not in {
+                AssistantRoute.CREATE_NOTE.value,
+                AssistantRoute.UPDATE_NOTE.value,
+            }:
+                return []
+            message_limit = 2  # The immediately preceding create/update exchange.
+        else:
+            return []
         messages = list(
             await session.scalars(
                 select(AiMessage)
                 .where(AiMessage.conversation_id == conversation_id)
                 .order_by(AiMessage.created_at.desc())
-                .limit(8)
+                .limit(message_limit)
             )
         )
         result: list[str] = []

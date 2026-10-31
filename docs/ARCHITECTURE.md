@@ -69,6 +69,10 @@ ai-note-taker/
   citations/proposals, and executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
   full-document or overlapping updates require a fresh proposal.
+  General-answer prompts omit note sources and policy rules, use concise,
+  topic-oriented response guidance, and include the four latest ask/general
+  exchanges. Create/update prompts include only the immediately prior compatible
+  create/update exchange.
   Interrupted executions are recovered to an explicit safe-dismiss state rather
   than replayed automatically.
 - `apps/api/src/ai_notes/integrations/google_oauth.py` and `google_drive.py` are

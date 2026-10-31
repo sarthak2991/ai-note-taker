@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from ai_notes.core.security import TokenCipher
 from ai_notes.db.models import (
+    AiConversation,
     AiMessage,
     AiProviderCredential,
     AiRun,
@@ -340,7 +341,67 @@ async def test_general_mode_uses_no_note_sources_and_records_mode(
 
     assert result.response_mode == "general"
     assert provider.sources == []
+    assert provider.calls[0]["instructions"] == []
     assert provider.calls[0]["allow_general_knowledge"] is True
+
+
+@pytest.mark.anyio
+async def test_conversation_context_is_limited_by_route_and_prior_operation(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    conversation = AiConversation(workspace_id=workspace.id, created_by_user_id=user.id)
+    db_session.add(conversation)
+    await db_session.flush()
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    for index in range(5):
+        db_session.add_all(
+            [
+                AiMessage(
+                    conversation_id=conversation.id,
+                    role="user",
+                    content=f"Question {index}",
+                    created_at=start + timedelta(minutes=index * 2),
+                ),
+                AiMessage(
+                    conversation_id=conversation.id,
+                    role="assistant",
+                    content=f"Answer {index}",
+                    created_at=start + timedelta(minutes=index * 2 + 1),
+                ),
+            ]
+        )
+    await db_session.commit()
+    service = AssistantService(workspace_service=FakeWorkspaceService(), provider=FakeProvider(  # type: ignore[arg-type]
+        GeneratedResult(kind="answer", answer="Unused.")
+    ))
+
+    answer_context = await service._conversation_context(
+        db_session, conversation.id, route=AssistantRoute.GENERAL_ANSWER
+    )
+    assert len(answer_context) == 8
+    assert answer_context[0] == "user: Question 1"
+    assert answer_context[-1] == "assistant: Answer 4"
+
+    assert await service._conversation_context(
+        db_session, conversation.id, route=AssistantRoute.UPDATE_NOTE
+    ) == []
+
+    db_session.add(
+        AiRun(
+            workspace_id=workspace.id,
+            conversation_id=conversation.id,
+            requested_by_user_id=user.id,
+            operation="update_note",
+            status="completed",
+            created_at=start + timedelta(minutes=20),
+        )
+    )
+    await db_session.commit()
+    update_context = await service._conversation_context(
+        db_session, conversation.id, route=AssistantRoute.UPDATE_NOTE
+    )
+    assert update_context == ["user: Question 4", "assistant: Answer 4"]
 
 
 @pytest.mark.anyio
