@@ -25,9 +25,12 @@ router = APIRouter(tags=["assistant"])
 
 
 class AssistantRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=20_000)
+    prompt: str = Field(default="", max_length=20_000)
     note_ids: list[str] = Field(default_factory=list, max_length=10)
+    source_note_ids: list[str] = Field(default_factory=list, max_length=10)
     attachment_ids: list[str] = Field(default_factory=list, max_length=10)
+    parent_id: str | None = Field(default=None, max_length=255)
+    knowledge_scope: str | None = Field(default=None, pattern="^(personal|global)$")
     grounding_scope: str = Field(default="selected", pattern="^(selected|workspace)$")
     response_mode: str | None = Field(default=None, pattern="^(notes|general|combined)$")
     route: str | None = Field(default=None, max_length=40)
@@ -141,7 +144,10 @@ async def submit_assistant_request(
             workspace=auth.workspace,
             prompt=payload.prompt,
             note_ids=payload.note_ids,
+            source_note_ids=payload.source_note_ids,
             attachment_ids=payload.attachment_ids,
+            create_parent_id=payload.parent_id,
+            create_knowledge_scope=payload.knowledge_scope,
             grounding_scope=payload.grounding_scope,
             explicit_route=payload.route,
             response_mode=payload.response_mode,
@@ -176,6 +182,7 @@ async def submit_selected_note_updates(
             workspace=auth.workspace,
             prompt=payload.prompt,
             note_ids=payload.note_ids,
+            source_note_ids=payload.source_note_ids,
             attachment_ids=payload.attachment_ids,
         )
         return AssistantBatchResponse(

@@ -59,6 +59,16 @@ ACTION_COMMAND_ROUTES = {
     "/create": AssistantRoute.CREATE_NOTE,
     "/update": AssistantRoute.UPDATE_NOTE,
 }
+DEFAULT_ACTION_PROMPTS = {
+    AssistantRoute.CREATE_NOTE: (
+        "Create a clear, well-structured note from the selected context. "
+        "If no context is selected, create a useful note appropriate to the workspace."
+    ),
+    AssistantRoute.UPDATE_NOTE: (
+        "Update the selected note using the selected context. Preserve accurate existing "
+        "content and make only well-supported improvements."
+    ),
+}
 ANSWER_MODE_ROUTES = {
     "notes": AssistantRoute.ANSWER_FROM_NOTES,
     "general": AssistantRoute.GENERAL_ANSWER,
@@ -141,7 +151,10 @@ class AssistantService:
         workspace: Workspace,
         prompt: str,
         note_ids: list[str],
+        source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
+        create_parent_id: str | None = None,
+        create_knowledge_scope: str | None = None,
         grounding_scope: str = "selected",
         explicit_route: str | None = None,
         conversation_id: str | None = None,
@@ -152,6 +165,11 @@ class AssistantService:
         route, prompt, effective_response_mode = self._resolve_request(
             prompt=prompt, explicit_route=explicit_route, response_mode=response_mode
         )
+        if (
+            (create_parent_id is not None or create_knowledge_scope is not None)
+            and route != AssistantRoute.CREATE_NOTE
+        ):
+            raise AssistantError("A destination can only be selected when creating a note.")
         active_provider = provider or (
             self.update_provider if route == AssistantRoute.UPDATE_NOTE else self.provider
         )
@@ -160,8 +178,13 @@ class AssistantService:
         if grounding_scope == "workspace" and route not in READ_ROUTES:
             raise AssistantError("Workspace grounding is available only for read-only requests.")
         unique_note_ids = list(dict.fromkeys(note_ids))
+        unique_source_note_ids = list(dict.fromkeys(source_note_ids or unique_note_ids))
+        if route == AssistantRoute.UPDATE_NOTE:
+            unique_source_note_ids = list(
+                dict.fromkeys([*unique_note_ids, *unique_source_note_ids])
+            )
         unique_attachment_ids = list(dict.fromkeys(attachment_ids or []))
-        if len(unique_note_ids) + len(unique_attachment_ids) > 10:
+        if len(unique_source_note_ids) + len(unique_attachment_ids) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
         if route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}:
             # Note context is implicit: selected sources win, otherwise search the workspace.
@@ -191,7 +214,7 @@ class AssistantService:
             session,
             user=user,
             workspace=workspace,
-            note_ids=unique_note_ids,
+            note_ids=unique_source_note_ids,
             attachment_ids=unique_attachment_ids,
             prompt=prompt,
             grounding_scope=grounding_scope,
@@ -307,6 +330,8 @@ class AssistantService:
                 sources=sources,
                 generated=generated,
                 allow_no_change=allow_no_change,
+                create_parent_id=create_parent_id,
+                create_knowledge_scope=create_knowledge_scope,
                 response_mode=effective_response_mode
                 or (
                     "general"
@@ -341,9 +366,7 @@ class AssistantService:
         command_route = ACTION_COMMAND_ROUTES.get(command.casefold())
         if command_route:
             resolved_prompt = command_prompt.strip() if separator else ""
-            if not resolved_prompt:
-                raise AssistantError(f"Add a request after {command.casefold()}.")
-            return command_route, resolved_prompt, None
+            return command_route, resolved_prompt or DEFAULT_ACTION_PROMPTS[command_route], None
 
         if explicit_route:
             route = ACTION_COMMAND_ROUTES.get(explicit_route.casefold())
@@ -353,7 +376,8 @@ class AssistantService:
                 except ValueError as error:
                     raise AssistantError("This assistant action is not supported.") from error
             if route in PROPOSAL_OPERATIONS:
-                return route, normalized_prompt, None
+                default_prompt = DEFAULT_ACTION_PROMPTS.get(route)
+                return route, normalized_prompt or default_prompt or normalized_prompt, None
             if route not in READ_ROUTES:
                 raise AssistantError("This assistant action is not supported.")
             if response_mode is None:
@@ -537,13 +561,15 @@ class AssistantService:
         workspace: Workspace,
         prompt: str,
         note_ids: list[str],
+        source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
     ) -> list[AssistantReply]:
         """Create one independently approvable update proposal for each selected note."""
         unique_note_ids = list(dict.fromkeys(note_ids))
         if not unique_note_ids:
             raise AssistantError("Select at least one note for this assistant action.")
-        if len(unique_note_ids) + len(attachment_ids or []) > 10:
+        unique_source_note_ids = list(dict.fromkeys(source_note_ids or []))
+        if len(unique_note_ids) + len(unique_source_note_ids) + len(attachment_ids or []) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
 
         replies: list[AssistantReply] = []
@@ -555,6 +581,7 @@ class AssistantService:
                     workspace=workspace,
                     prompt=prompt,
                     note_ids=[note_id],
+                    source_note_ids=unique_source_note_ids,
                     attachment_ids=attachment_ids,
                     grounding_scope="selected",
                     explicit_route=AssistantRoute.UPDATE_NOTE.value,
@@ -647,6 +674,16 @@ class AssistantService:
             return approval
 
         proposal = self._validated_stored_proposal(approval.proposal)
+        create_parent_id = (
+            approval.proposal.get("parent_id")
+            if isinstance(approval.proposal.get("parent_id"), str)
+            else None
+        )
+        create_knowledge_scope = (
+            approval.proposal.get("knowledge_scope")
+            if approval.proposal.get("knowledge_scope") in {"personal", "global"}
+            else None
+        )
         expected_revision_id = approval.expected_drive_revision_id
         if proposal.target_id and approval.expected_drive_revision_id:
             current = await self.workspace_service.get_note(
@@ -679,6 +716,8 @@ class AssistantService:
                 workspace=workspace,
                 proposal=proposal,
                 expected_revision_id=expected_revision_id,
+                create_parent_id=create_parent_id,
+                create_knowledge_scope=create_knowledge_scope,
             )
         except Exception:
             approval.status = "failed"
@@ -703,6 +742,8 @@ class AssistantService:
         generated: GeneratedResult,
         response_mode: str = "notes",
         allow_no_change: bool = False,
+        create_parent_id: str | None = None,
+        create_knowledge_scope: str | None = None,
     ) -> AssistantReply:
         run.status = "completed"
         run.completed_at = datetime.now(UTC)
@@ -805,6 +846,11 @@ class AssistantService:
         stored_proposals: list[dict[str, object]] = []
         for individual_proposal in proposals:
             stored = self._proposal_dict(individual_proposal)
+            if individual_proposal.operation == "create_note":
+                if create_parent_id is not None:
+                    stored["parent_id"] = create_parent_id
+                if create_knowledge_scope is not None:
+                    stored["knowledge_scope"] = create_knowledge_scope
             if source:
                 stored["before"] = {
                     "name": source.name,
@@ -1137,6 +1183,8 @@ class AssistantService:
         workspace: Workspace,
         proposal: GeneratedProposal,
         expected_revision_id: str | None = None,
+        create_parent_id: str | None = None,
+        create_knowledge_scope: str | None = None,
     ) -> None:
         if proposal.operation == "create_note":
             await self.workspace_service.create_note(
@@ -1145,6 +1193,8 @@ class AssistantService:
                 workspace=workspace,
                 name=proposal.name or "Untitled.md",
                 content=proposal.content or "",
+                parent_id=create_parent_id,
+                knowledge_scope=create_knowledge_scope,
             )
         elif proposal.operation == "update_note" and proposal.target_id:
             content = proposal.content

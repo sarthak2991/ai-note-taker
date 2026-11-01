@@ -32,7 +32,7 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
-from ai_notes.services.assistant import AssistantConflictError, AssistantError, AssistantService
+from ai_notes.services.assistant import AssistantConflictError, AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
@@ -246,13 +246,34 @@ def test_response_mode_controls_requests_without_an_action_command() -> None:
     assert response_mode == "general"
 
 
-def test_action_command_requires_a_request() -> None:
-    with pytest.raises(AssistantError, match="Add a request after /create"):
-        AssistantService._resolve_request(
-            prompt="/create",
-            explicit_route=None,
-            response_mode="notes",
-        )
+def test_action_command_without_a_request_uses_a_default_prompt() -> None:
+    route, prompt, response_mode = AssistantService._resolve_request(
+        prompt="/create",
+        explicit_route=None,
+        response_mode="notes",
+    )
+
+    assert route == AssistantRoute.CREATE_NOTE
+    assert prompt == (
+        "Create a clear, well-structured note from the selected context. "
+        "If no context is selected, create a useful note appropriate to the workspace."
+    )
+    assert response_mode is None
+
+
+def test_explicit_empty_update_route_uses_a_default_prompt() -> None:
+    route, prompt, response_mode = AssistantService._resolve_request(
+        prompt="",
+        explicit_route="/update",
+        response_mode=None,
+    )
+
+    assert route == AssistantRoute.UPDATE_NOTE
+    assert prompt == (
+        "Update the selected note using the selected context. Preserve accurate existing "
+        "content and make only well-supported improvements."
+    )
+    assert response_mode is None
 
 
 def test_section_patches_change_only_the_named_markdown_section() -> None:
@@ -373,6 +394,47 @@ async def test_selected_note_updates_create_independent_approvals(
     assert len({result.approval_id for result in results}) == 2
     approvals = list(await db_session.scalars(select(ApprovalRequest)))
     assert {approval.target_id for approval in approvals} == {"note-1", "note-2"}
+
+
+@pytest.mark.anyio
+async def test_update_keeps_targets_separate_from_supporting_sources(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name="Plan.md",
+                content="# Updated\nSupported by another note.",
+                tag_ids=(),
+                preview="Update Plan.md.",
+                reason="Requested update.",
+                source_refs=("source-1",),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Use the supporting note to update the plan.",
+        note_ids=["note-1"],
+        source_note_ids=["note-2"],
+        explicit_route="/update",
+    )
+
+    assert result.kind == "proposal"
+    assert [source.note_id for source in provider.sources] == ["note-1", "note-2"]
+    approval = await db_session.get(ApprovalRequest, result.approval_id)
+    assert approval is not None and approval.target_id == "note-1"
 
 
 @pytest.mark.anyio
@@ -969,22 +1031,23 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
 ) -> None:
     user, workspace = await context(db_session)
     workspace_service = FakeWorkspaceService()
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="create_note",
+                target_id=None,
+                name="Generated.md",
+                content="# Generated",
+                tag_ids=(),
+                preview="Create Generated.md.",
+                reason="Requested by the user.",
+            ),
+        )
+    )
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
-        provider=FakeProvider(
-            GeneratedResult(
-                kind="proposal",
-                proposal=GeneratedProposal(
-                    operation="create_note",
-                    target_id=None,
-                    name="Generated.md",
-                    content="# Generated",
-                    tag_ids=(),
-                    preview="Create Generated.md.",
-                    reason="Requested by the user.",
-                ),
-            )
-        ),
+        provider=provider,
     )
 
     result = await service.submit(
@@ -993,11 +1056,16 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
         workspace=workspace,
         prompt="Create a note",
         note_ids=[],
+        source_note_ids=["note-1"],
+        create_parent_id="folder-1",
         explicit_route="create_note",
     )
 
     assert result.kind == "proposal"
     assert result.approval_id is not None
+    assert [source.note_id for source in provider.sources] == ["note-1"]
+    approval = await db_session.get(ApprovalRequest, result.approval_id)
+    assert approval is not None and approval.proposal["parent_id"] == "folder-1"
     assert workspace_service.executed == []
 
 
