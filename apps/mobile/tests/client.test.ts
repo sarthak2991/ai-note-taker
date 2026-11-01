@@ -8,6 +8,7 @@ import {
   getApiBaseUrl,
   getApiHealth,
   getGoogleOAuthPublicConfig,
+  getWorkspaceAiSettings,
   listNoteRevisions,
   provisionDriveRoot,
   revertNoteRevision,
@@ -17,6 +18,7 @@ import {
   submitSelectedNoteUpdates,
   importDriveFile,
   uploadFile,
+  updateWorkspaceAiSettings,
   type Fetcher,
 } from '../src/api/client';
 
@@ -326,6 +328,27 @@ describe('API client', () => {
           route: 'summarize',
           grounding_scope: 'workspace',
         }),
+      }),
+    );
+  });
+
+  it('reads and updates the workspace default create instruction', async () => {
+    const fetcher = vi.fn<Fetcher>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ default_create_instruction: null }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ default_create_instruction: 'Create meeting notes.' }), { status: 200 }));
+
+    await expect(getWorkspaceAiSettings('app-session', fetcher)).resolves.toEqual({
+      default_create_instruction: null,
+    });
+    await expect(updateWorkspaceAiSettings('app-session', {
+      default_create_instruction: 'Create meeting notes.',
+    }, fetcher)).resolves.toEqual({ default_create_instruction: 'Create meeting notes.' });
+
+    expect(fetcher).toHaveBeenLastCalledWith(
+      'http://localhost:8000/api/v1/workspace/ai-settings',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ default_create_instruction: 'Create meeting notes.' }),
       }),
     );
   });

@@ -13,6 +13,7 @@ import {
   deleteGroqCredential,
   getGroqCredentialStatus,
   getOperationMetrics,
+  getWorkspaceAiSettings,
   getNote,
   importDriveFile,
   listAttachments,
@@ -33,6 +34,7 @@ import {
   saveGroqCredential,
   suggestAttachmentNoteUpdate,
   updateNote,
+  updateWorkspaceAiSettings,
   uploadFile,
   type Approval,
   type Attachment,
@@ -73,6 +75,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [newTopic, setNewTopic] = useState('');
   const [newTag, setNewTag] = useState('');
   const [newRule, setNewRule] = useState('');
+  const [defaultCreateInstruction, setDefaultCreateInstruction] = useState('');
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantGroundingScope, setAssistantGroundingScope] = useState<'selected' | 'workspace'>('selected');
   const [assistantResponseMode, setAssistantResponseMode] = useState<'notes' | 'general' | 'combined'>('notes');
@@ -96,7 +99,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics, aiSettings] = await Promise.all([
         listNotes(sessionToken, showTrash),
         listAttachments(sessionToken, showTrash),
         listFolders(sessionToken),
@@ -106,6 +109,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         listApprovals(sessionToken),
         getGroqCredentialStatus(sessionToken),
         getOperationMetrics(sessionToken),
+        getWorkspaceAiSettings(sessionToken),
       ]);
       setNotes(nextNotes);
       setAttachments(nextAttachments);
@@ -116,6 +120,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       setApprovals(nextApprovals);
       setHasGroqCredential(credential.configured);
       setOperationMetrics(metrics);
+      setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
       setMessage(null);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Workspace could not be loaded.');
@@ -136,8 +141,9 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       listApprovals(sessionToken),
       getGroqCredentialStatus(sessionToken),
       getOperationMetrics(sessionToken),
+      getWorkspaceAiSettings(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics, aiSettings]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
@@ -148,6 +154,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         setApprovals(nextApprovals);
         setHasGroqCredential(credential.configured);
         setOperationMetrics(metrics);
+        setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
         setMessage(null);
       })
       .catch((error: unknown) => {
@@ -220,6 +227,21 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       await refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Note could not be saved.');
+      setBusy(false);
+    }
+  };
+
+  const saveDefaultCreateInstruction = async () => {
+    setBusy(true);
+    try {
+      const settings = await updateWorkspaceAiSettings(sessionToken, {
+        default_create_instruction: defaultCreateInstruction.trim() || null,
+      });
+      setDefaultCreateInstruction(settings.default_create_instruction ?? '');
+      setMessage('Default create instruction saved.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Default instruction could not be saved.');
+    } finally {
       setBusy(false);
     }
   };
@@ -967,6 +989,24 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
 
       <View style={styles.organization}>
         <Text style={styles.subheading}>Organization</Text>
+        <Text style={styles.subheading}>AI Settings</Text>
+        <Text style={styles.helper}>
+          Used only for Create without an instruction. A typed instruction always takes priority.
+        </Text>
+        <TextInput
+          accessibilityLabel="Default Create Instruction"
+          multiline
+          onChangeText={setDefaultCreateInstruction}
+          placeholder="Create a concise project brief from selected sources..."
+          style={[styles.input, styles.assistantInput]}
+          textAlignVertical="top"
+          value={defaultCreateInstruction}
+        />
+        <View style={styles.toolbar}>
+          <SmallButton label="Project brief" onPress={() => setDefaultCreateInstruction('Create a concise project brief with goals, decisions, milestones, risks, and next steps.')} secondary />
+          <SmallButton label="Meeting notes" onPress={() => setDefaultCreateInstruction('Create meeting notes with decisions, owners, deadlines, and unresolved questions.')} secondary />
+          <SmallButton label="Save default" onPress={() => void saveDefaultCreateInstruction()} secondary />
+        </View>
         <View style={styles.toolbar}>
           <TextInput
             accessibilityLabel="New workspace folder name"

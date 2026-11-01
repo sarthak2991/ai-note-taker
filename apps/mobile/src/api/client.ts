@@ -91,6 +91,7 @@ export type Rule = {
   enabled: boolean;
   version: number;
 };
+export type WorkspaceAiSettings = { default_create_instruction: string | null };
 
 export type UploadedFile = {
   drive_file_id: string;
@@ -613,6 +614,29 @@ export function listRules(sessionToken: string, fetcher: Fetcher = fetch): Promi
   return requestJson<Rule[]>(
     '/api/v1/rules',
     authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function getWorkspaceAiSettings(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<WorkspaceAiSettings> {
+  return requestJson<WorkspaceAiSettings>(
+    '/api/v1/workspace/ai-settings',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function updateWorkspaceAiSettings(
+  sessionToken: string,
+  payload: WorkspaceAiSettings,
+  fetcher: Fetcher = fetch,
+): Promise<WorkspaceAiSettings> {
+  return requestJson<WorkspaceAiSettings>(
+    '/api/v1/workspace/ai-settings',
+    authorizedJson('PUT', sessionToken, payload),
     fetcher,
   );
 }
