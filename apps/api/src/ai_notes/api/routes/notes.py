@@ -1,5 +1,6 @@
 from datetime import datetime
 
+from ai_kit.documents import MAX_DOCUMENT_BYTES
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
@@ -436,7 +437,7 @@ async def upload_file(
     content = await request.body()
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file cannot be empty.")
-    if len(content) > 25 * 1024 * 1024:
+    if len(content) > MAX_DOCUMENT_BYTES:
         raise HTTPException(status_code=413, detail="Uploaded file exceeds 25 MB.")
     try:
         item = await operations.upload_file(

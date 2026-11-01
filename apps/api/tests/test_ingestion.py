@@ -1,6 +1,12 @@
 from collections.abc import AsyncIterator
 
 import pytest
+from ai_kit.documents import (
+    MAX_DOCUMENT_BYTES,
+    OCR_BATCH_SIZE,
+    OCR_DOCUMENT_TIMEOUT_SECONDS,
+    PDF_PAGE_RANGE_SIZE,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -20,6 +26,8 @@ from ai_notes.db.models import (
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.services.ingestion import (
     DOCLING_EXTRACTOR_VERSION,
+    DoclingDocumentConverter,
+    DocumentConversionError,
     DocumentConversionUnavailableError,
     IngestionService,
     chunk_document,
@@ -68,6 +76,68 @@ class FakeDoclingConverter:
 class UnavailableDoclingConverter:
     def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
         raise DocumentConversionUnavailableError("docling_unavailable")
+
+
+def test_docling_pdf_pipeline_uses_bounded_ocr_without_table_extraction() -> None:
+    from docling.datamodel.base_models import InputFormat
+
+    converter = DoclingDocumentConverter._build_converter()
+    options = converter.format_to_options[InputFormat.PDF].pipeline_options
+
+    assert options.do_ocr is True
+    assert options.do_table_structure is False
+    assert options.document_timeout == OCR_DOCUMENT_TIMEOUT_SECONDS
+    assert options.ocr_batch_size == OCR_BATCH_SIZE
+    assert options.layout_batch_size == OCR_BATCH_SIZE
+    assert options.queue_max_size == OCR_BATCH_SIZE
+
+
+def test_docling_rejects_documents_larger_than_upload_limit() -> None:
+    with pytest.raises(DocumentConversionError, match="document_too_large"):
+        DoclingDocumentConverter().convert(
+            raw=b"x" * (MAX_DOCUMENT_BYTES + 1),
+            filename="large.pdf",
+            mime_type="application/pdf",
+        )
+
+
+def test_docling_splits_large_pdfs_into_sequential_page_ranges() -> None:
+    assert PDF_PAGE_RANGE_SIZE == 50
+    assert DoclingDocumentConverter._pdf_page_ranges(0) == ()
+    assert DoclingDocumentConverter._pdf_page_ranges(1) == ((1, 1),)
+    assert DoclingDocumentConverter._pdf_page_ranges(127) == ((1, 50), (51, 100), (101, 127))
+
+
+def test_docling_converts_each_pdf_page_range_sequentially(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeDocument:
+        def export_to_markdown(self) -> str:
+            return "converted range"
+
+    class FakeResult:
+        document = FakeDocument()
+
+    class FakeConverter:
+        def __init__(self) -> None:
+            self.page_ranges: list[tuple[int, int]] = []
+
+        def convert(self, *_: object, page_range: tuple[int, int], **__: object) -> FakeResult:
+            self.page_ranges.append(page_range)
+            return FakeResult()
+
+    fake_converter = FakeConverter()
+    monkeypatch.setattr(
+        DoclingDocumentConverter, "_pdf_page_count", staticmethod(lambda _: 101)
+    )
+    monkeypatch.setattr(
+        DoclingDocumentConverter, "_build_converter", staticmethod(lambda: fake_converter)
+    )
+
+    markdown = DoclingDocumentConverter().convert(
+        raw=b"pdf-bytes", filename="large.pdf", mime_type="application/pdf"
+    )
+
+    assert fake_converter.page_ranges == [(1, 50), (51, 100), (101, 101)]
+    assert markdown == "converted range\n\nconverted range\n\nconverted range"
 
 
 class FakeWorkerOnboarding:

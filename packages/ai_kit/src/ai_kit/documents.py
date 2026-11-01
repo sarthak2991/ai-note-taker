@@ -10,6 +10,10 @@ TEXT_MIME_TYPES = {"text/markdown", "text/plain", "text/x-markdown"}
 GOOGLE_DOCUMENT_MIME_TYPE = "application/vnd.google-apps.document"
 NATIVE_EXTRACTOR_VERSION = "native-text-v1"
 DOCLING_EXTRACTOR_VERSION = "docling-markdown-v1"
+MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
+OCR_DOCUMENT_TIMEOUT_SECONDS = 120
+OCR_BATCH_SIZE = 1
+PDF_PAGE_RANGE_SIZE = 50
 DOCLING_MIME_TYPES = {
     "application/pdf",
     "image/bmp",
@@ -62,7 +66,7 @@ class MarkdownDocumentConverter:
 
 
 class DoclingDocumentConverter(MarkdownDocumentConverter):
-    """Lazy local Docling adapter for PDFs and images."""
+    """Lazy local Docling adapter with bounded, table-free OCR for PDFs and images."""
 
     _EXTENSIONS = {
         "application/pdf": ".pdf",
@@ -73,22 +77,80 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
         "image/webp": ".webp",
     }
 
+    @staticmethod
+    def _build_converter():
+        """Build the low-memory OCR configuration used by the ingestion worker."""
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+
+        pdf_options = PdfPipelineOptions(
+            do_ocr=True,
+            do_table_structure=False,
+            document_timeout=OCR_DOCUMENT_TIMEOUT_SECONDS,
+            ocr_batch_size=OCR_BATCH_SIZE,
+            layout_batch_size=OCR_BATCH_SIZE,
+            queue_max_size=OCR_BATCH_SIZE,
+        )
+        return DocumentConverter(
+            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_options)}
+        )
+
+    @staticmethod
+    def _pdf_page_ranges(page_count: int) -> tuple[tuple[int, int], ...]:
+        """Split a PDF into sequential bounded conversion ranges."""
+        return tuple(
+            (start, min(start + PDF_PAGE_RANGE_SIZE - 1, page_count))
+            for start in range(1, page_count + 1, PDF_PAGE_RANGE_SIZE)
+        )
+
+    @staticmethod
+    def _pdf_page_count(raw: bytes) -> int:
+        try:
+            import pypdfium2
+        except ImportError as error:
+            raise DocumentConversionUnavailableError("pdf_page_counter_unavailable") from error
+        try:
+            document = pypdfium2.PdfDocument(raw)
+            try:
+                return len(document)
+            finally:
+                document.close()
+        except Exception as error:
+            raise DocumentConversionRetryableError("pdf_page_count_failed") from error
+
     def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
         if mime_type not in DOCLING_MIME_TYPES:
             raise DocumentConversionError("unsupported_mime_type")
+        if len(raw) > MAX_DOCUMENT_BYTES:
+            raise DocumentConversionError("document_too_large")
         try:
             from docling.datamodel.base_models import DocumentStream
-            from docling.document_converter import DocumentConverter
         except ImportError as error:
             raise DocumentConversionUnavailableError("docling_unavailable") from error
         name = filename.strip() or f"source{self._EXTENSIONS[mime_type]}"
         if "." not in name.rsplit("/", 1)[-1]:
             name = f"{name}{self._EXTENSIONS[mime_type]}"
         try:
-            result = DocumentConverter().convert(
-                DocumentStream(name=name, stream=BytesIO(raw)), raises_on_error=True
-            )
-            markdown = result.document.export_to_markdown()
+            converter = self._build_converter()
+            if mime_type == "application/pdf":
+                markdown = "\n\n".join(
+                    converter.convert(
+                        DocumentStream(name=name, stream=BytesIO(raw)),
+                        raises_on_error=True,
+                        max_file_size=MAX_DOCUMENT_BYTES,
+                        page_range=page_range,
+                    )
+                    .document.export_to_markdown()
+                    .strip()
+                    for page_range in self._pdf_page_ranges(self._pdf_page_count(raw))
+                )
+            else:
+                markdown = converter.convert(
+                    DocumentStream(name=name, stream=BytesIO(raw)),
+                    raises_on_error=True,
+                    max_file_size=MAX_DOCUMENT_BYTES,
+                ).document.export_to_markdown()
         except Exception as error:
             raise DocumentConversionRetryableError("docling_conversion_failed") from error
         if not markdown.strip():

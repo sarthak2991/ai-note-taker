@@ -51,7 +51,10 @@ ai-note-taker/
   exposes folder, topic, tag, link/backlink, and rule operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
-  text plus local Docling PDF/image-to-Markdown extraction, Unicode normalization,
+  text plus bounded local Docling PDF/image-to-Markdown extraction: OCR is enabled,
+  table reconstruction is disabled, PDFs are converted in sequential 50-page ranges,
+  and conversion is limited to 25 MB and one OCR/layout item at a time. It then
+  performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
   idempotent jobs, local embedding persistence, and workspace-local centroid topic
   clustering. `worker.py` is the separately
@@ -211,7 +214,7 @@ flowchart TD
     W[Separate ingestion worker] -->|claim with lease and retry| J
     W -->|backend OAuth token| D
     D -->|current source bytes| W
-    W -->|normalize, chunk, locally embed, and cluster text or Docling Markdown| PG
+    W -->|table-free OCR in 50-page ranges, normalize, chunk, embed, and cluster| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
     PG --> H[Permission and scope-filtered hybrid retrieval]

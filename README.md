@@ -135,6 +135,10 @@ PDF and PNG/JPEG/TIFF/BMP/WEBP uploads are converted locally to Markdown with
 Docling before entering the normal chunking and retrieval pipeline. The
 `document` extra above is required wherever those conversions run.
 
+Uploads are limited to 25 MB. PDF conversion uses OCR with table reconstruction
+disabled, processes one OCR/layout item at a time, and converts PDFs in sequential
+50-page ranges. Each range has a 120-second conversion timeout.
+
 For local PostgreSQL verification, start the repository service and run the
 migrations against it:
 
