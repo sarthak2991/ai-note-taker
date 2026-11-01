@@ -18,8 +18,11 @@ from ai_notes.db.models import (
     ApprovalRequest,
     Attachment,
     Base,
+    ContentChunk,
     ContentExtraction,
     Rule,
+    TopicCluster,
+    TopicClusterMember,
     User,
     Workspace,
 )
@@ -34,7 +37,7 @@ from ai_notes.integrations.generative_ai import (
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantConflictError, AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.retrieval import RetrievedChunk
+from ai_notes.services.retrieval import RetrievedChunk, TopicClusterService
 from ai_notes.services.workspace import AttachmentView, NoteView
 
 
@@ -279,9 +282,7 @@ def test_explicit_empty_update_route_uses_a_default_prompt() -> None:
 def test_section_patches_change_only_the_named_markdown_section() -> None:
     updated = AssistantService._apply_section_patches(
         "# Plan\nKeep this.\n\n# Timeline\nOld date.\n",
-        (
-            SectionPatch("Timeline", "replace", "New date."),
-        ),
+        (SectionPatch("Timeline", "replace", "New date."),),
     )
 
     assert updated == "# Plan\nKeep this.\n\n# Timeline\nNew date.\n"
@@ -516,9 +517,12 @@ async def test_conversation_context_is_limited_by_route_and_prior_operation(
             ]
         )
     await db_session.commit()
-    service = AssistantService(workspace_service=FakeWorkspaceService(), provider=FakeProvider(  # type: ignore[arg-type]
-        GeneratedResult(kind="answer", answer="Unused.")
-    ))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),
+        provider=FakeProvider(  # type: ignore[arg-type]
+            GeneratedResult(kind="answer", answer="Unused.")
+        ),
+    )
 
     answer_context = await service._conversation_context(
         db_session, conversation.id, route=AssistantRoute.GENERAL_ANSWER
@@ -527,9 +531,12 @@ async def test_conversation_context_is_limited_by_route_and_prior_operation(
     assert answer_context[0] == "user: Question 1"
     assert answer_context[-1] == "assistant: Answer 4"
 
-    assert await service._conversation_context(
-        db_session, conversation.id, route=AssistantRoute.UPDATE_NOTE
-    ) == []
+    assert (
+        await service._conversation_context(
+            db_session, conversation.id, route=AssistantRoute.UPDATE_NOTE
+        )
+        == []
+    )
 
     db_session.add(
         AiRun(
@@ -595,9 +602,9 @@ async def test_write_proposal_requires_approval_then_executes(
                 name=None,
                 content="# Updated plan",
                 tag_ids=(),
-                    preview="Replace the selected note body.",
-                    reason="The user requested an update.",
-                    source_refs=("source-1",),
+                preview="Replace the selected note body.",
+                reason="The user requested an update.",
+                source_refs=("source-1",),
             ),
         )
     )
@@ -1014,9 +1021,9 @@ async def test_interrupted_approval_requires_safe_user_recovery(db_session: Asyn
     db_session.add(approval)
     await db_session.commit()
 
-    assert await service.recover_interrupted_approvals(
-        db_session, user=user, workspace=workspace
-    ) == 1
+    assert (
+        await service.recover_interrupted_approvals(db_session, user=user, workspace=workspace) == 1
+    )
     recovered = await db_session.get(ApprovalRequest, approval.id)
     assert recovered is not None and recovered.status == "recovery_required"
     dismissed = await service.dismiss_interrupted_approval(
@@ -1070,6 +1077,95 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
 
 
 @pytest.mark.anyio
+async def test_create_without_instruction_uses_workspace_default(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace.default_create_instruction = "Create concise meeting notes with decisions and owners."
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="create_note",
+                target_id=None,
+                name="Meeting.md",
+                content="# Meeting",
+                tag_ids=(),
+                preview="Create Meeting.md.",
+                reason="Default create instruction.",
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="",
+        note_ids=[],
+        source_note_ids=["note-1"],
+        explicit_route="create_note",
+    )
+
+    assert provider.calls[0]["prompt"] == workspace.default_create_instruction
+
+
+@pytest.mark.anyio
+async def test_topic_cluster_assignment_groups_similar_chunk_embeddings(
+    db_session: AsyncSession,
+) -> None:
+    _, workspace = await context(db_session)
+    first = ContentChunk(
+        workspace_id=workspace.id,
+        content_extraction_id="derived-extraction",
+        ordinal=0,
+        text="Launch planning",
+        section_path=["Launch"],
+        page_start=None,
+        page_end=None,
+        line_start=1,
+        line_end=1,
+        character_start=0,
+        character_end=15,
+        content_checksum="first",
+        search_text="Launch planning",
+    )
+    second = ContentChunk(
+        workspace_id=workspace.id,
+        content_extraction_id="derived-extraction",
+        ordinal=1,
+        text="Launch schedule",
+        section_path=["Launch"],
+        page_start=None,
+        page_end=None,
+        line_start=2,
+        line_end=2,
+        character_start=16,
+        character_end=31,
+        content_checksum="second",
+        search_text="Launch schedule",
+    )
+    db_session.add_all([first, second])
+    await db_session.flush()
+    clusters = TopicClusterService(model_name="test", model_revision="v1", threshold=0.8)
+
+    await clusters.assign(db_session, chunk=first, vector=[1.0, 0.0])
+    await clusters.assign(db_session, chunk=second, vector=[0.99, 0.01])
+    await db_session.commit()
+
+    stored = list(await db_session.scalars(select(TopicCluster)))
+    members = list(await db_session.scalars(select(TopicClusterMember)))
+    assert len(stored) == 1
+    assert stored[0].label == "Launch"
+    assert stored[0].member_count == 2
+    assert len(members) == 2
+
+
+@pytest.mark.anyio
 async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_model() -> None:
     calls: list[str] = []
 
@@ -1083,10 +1179,16 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
         return httpx.Response(
             200,
             json={
-                "choices": [{"message": {"content": (
-                    '{"kind":"answer","answer":"Grounded answer",'
-                    '"citations":[{"source_ref":"source-1"}],"proposal":null}'
-                )}}],
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"kind":"answer","answer":"Grounded answer",'
+                                '"citations":[{"source_ref":"source-1"}],"proposal":null}'
+                            )
+                        }
+                    }
+                ],
                 "usage": {"total_tokens": 12},
             },
         )
@@ -1103,9 +1205,7 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
     result = await provider.generate(
         prompt="Answer",
         route=AssistantRoute.ANSWER_FROM_NOTES,
-        sources=[
-            GroundingSource("source-1", "note-1", "drive-1", "One.md", "r1", "Text")
-        ],
+        sources=[GroundingSource("source-1", "note-1", "drive-1", "One.md", "r1", "Text")],
         instructions=[],
         safety_identifier="opaque",
     )

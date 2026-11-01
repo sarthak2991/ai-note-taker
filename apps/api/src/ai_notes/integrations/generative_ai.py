@@ -136,6 +136,11 @@ class _RuleCombinationOutput(BaseModel):
     instructions: list[str] = Field(default_factory=list, max_length=50)
 
 
+class _TopicSelectionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    selected_topic_ids: list[str] = Field(default_factory=list, max_length=5)
+
+
 class GroqChatProvider(OpenAICompatibleJsonClient):
     """Groq Chat Completions adapter with bounded model fallback."""
 
@@ -261,9 +266,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             metadata=metadata,
         )
 
-    async def _dispatch(
-        self, payload: dict[str, Any], api_key: str
-    ) -> tuple[dict[str, Any], str]:
+    async def _dispatch(self, payload: dict[str, Any], api_key: str) -> tuple[dict[str, Any], str]:
         """Keep the AI Notes error contract over the reusable transport."""
         try:
             return await self.dispatch(payload, api_key)
@@ -299,9 +302,7 @@ class LocalQwenChatProvider(GroqChatProvider):
             )
         return await super().generate(**kwargs)
 
-    async def combine_rules(
-        self, *, operation: str, rules: list[RuleForCombination]
-    ) -> list[str]:
+    async def combine_rules(self, *, operation: str, rules: list[RuleForCombination]) -> list[str]:
         """Reduce ordered policy rules to instructions for the hosted generator.
 
         Scope ordering is decided by the application, never by the model.  Qwen may
@@ -345,3 +346,38 @@ class LocalQwenChatProvider(GroqChatProvider):
         except ValidationError as error:
             raise GenerativeAiError("Local Qwen returned invalid combined rules.") from error
         return [instruction.strip() for instruction in output.instructions if instruction.strip()]
+
+    async def select_topic_ids(
+        self, *, instruction: str, candidates: list[dict[str, object]], limit: int = 5
+    ) -> list[str]:
+        """Select only IDs from a deterministic topic shortlist."""
+        if not self.models:
+            raise GenerativeAiConfigurationError(
+                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
+            )
+        payload = {
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Select the most useful existing topic IDs for creating one note. "
+                        'Return JSON only: {"selected_topic_ids":["..."]}. '
+                        "Choose only IDs supplied in CANDIDATES; do not invent IDs."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"INSTRUCTION: {instruction}\nCANDIDATES: {candidates}\nLIMIT: {limit}"
+                    ),
+                },
+            ],
+        }
+        response, _ = await self._dispatch(payload, "local")
+        try:
+            output = _TopicSelectionOutput.model_validate_json(self._output_text(response))
+        except ValidationError as error:
+            raise GenerativeAiError("Local Qwen returned invalid topic selection.") from error
+        return output.selected_topic_ids[:limit]

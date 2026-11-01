@@ -43,6 +43,7 @@ def test_workspace_feature_routes_are_registered() -> None:
         "/api/v1/topics",
         "/api/v1/tags",
         "/api/v1/rules",
+        "/api/v1/workspace/ai-settings",
         "/api/v1/notes/{note_id}/links",
         "/api/v1/notes/{note_id}/rules/{operation}",
     } <= paths

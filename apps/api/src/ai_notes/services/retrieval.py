@@ -19,6 +19,8 @@ from ai_notes.db.models import (
     ExtractionJob,
     Note,
     NoteVersion,
+    TopicCluster,
+    TopicClusterMember,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,13 +42,93 @@ class RetrievedChunk:
     line_end: int | None
 
 
+class TopicClusterService:
+    """Maintains small, revision-scoped semantic clusters without external state."""
+
+    def __init__(self, *, model_name: str, model_revision: str, threshold: float = 0.78) -> None:
+        self.model_name = model_name
+        self.model_revision = model_revision
+        self.threshold = threshold
+
+    async def assign(
+        self, session: AsyncSession, *, chunk: ContentChunk, vector: list[float]
+    ) -> None:
+        existing = await session.scalar(
+            select(TopicClusterMember).where(TopicClusterMember.content_chunk_id == chunk.id)
+        )
+        if existing is not None:
+            return
+        clusters = list(
+            await session.scalars(
+                select(TopicCluster).where(
+                    TopicCluster.workspace_id == chunk.workspace_id,
+                    TopicCluster.model_name == self.model_name,
+                    TopicCluster.model_revision == self.model_revision,
+                )
+            )
+        )
+        best = max(
+            clusters,
+            key=lambda cluster: RetrievalService._cosine(
+                tuple(vector), tuple(cluster.centroid_vector or ())
+            ),
+            default=None,
+        )
+        similarity = (
+            RetrievalService._cosine(tuple(vector), tuple(best.centroid_vector or ()))
+            if best is not None
+            else -1.0
+        )
+        if best is None or similarity < self.threshold:
+            best = TopicCluster(
+                workspace_id=chunk.workspace_id,
+                model_name=self.model_name,
+                model_revision=self.model_revision,
+                centroid_vector=vector,
+                label=self._label(chunk),
+                member_count=0,
+            )
+            session.add(best)
+            await session.flush()
+            similarity = 1.0
+        else:
+            count = best.member_count
+            best.centroid_vector = [
+                ((value * count) + incoming) / (count + 1)
+                for value, incoming in zip(best.centroid_vector, vector, strict=True)
+            ]
+        best.member_count += 1
+        session.add(
+            TopicClusterMember(
+                topic_cluster_id=best.id,
+                content_chunk_id=chunk.id,
+                similarity=similarity,
+            )
+        )
+
+    @staticmethod
+    def _label(chunk: ContentChunk) -> str:
+        path = tuple(chunk.section_path or ())
+        return (path[-1].strip() if path and path[-1].strip() else "Untitled topic")[:255]
+
+
 class ChunkEmbeddingService:
     """Persists normalized local embeddings without making model access a network dependency."""
 
-    def __init__(self, *, encoder: EmbeddingEncoder, model_name: str, model_revision: str) -> None:
+    def __init__(
+        self,
+        *,
+        encoder: EmbeddingEncoder,
+        model_name: str,
+        model_revision: str,
+        cluster_threshold: float = 0.78,
+    ) -> None:
         self.encoder = encoder
         self.model_name = model_name
         self.model_revision = model_revision
+        self.clusters = TopicClusterService(
+            model_name=model_name, model_revision=model_revision, threshold=cluster_threshold
+        )
 
     async def index(self, session: AsyncSession, *, chunks: list[ContentChunk]) -> None:
         for chunk in chunks:
@@ -74,10 +156,13 @@ class ChunkEmbeddingService:
                 if not embedding.vector_data:
                     raise ValueError("empty_embedding")
                 embedding.status = "indexed"
+                await self.clusters.assign(session, chunk=chunk, vector=embedding.vector_data)
             except Exception:
                 embedding.status = "failed"
                 embedding.error_code = "embedding_failed"
-        logger.info("Chunk embeddings indexed scope=system chunk_count=%s", len(chunks))
+        logger.info(
+            "Chunk embeddings indexed scope=system operation=ingestion chunk_count=%s", len(chunks)
+        )
 
 
 class RetrievalService:
@@ -249,31 +334,40 @@ class RetrievalService:
                     Attachment.created_by_user_id == viewer_user_id,
                 )
             )
-        attachment_rows = [] if note_only else list(
-            await session.execute(
-                select(ContentChunk, ContentEmbedding, Attachment, ExtractionJob)
-                .join(ContentExtraction, ContentExtraction.id == ContentChunk.content_extraction_id)
-                .join(Attachment, Attachment.id == ContentExtraction.attachment_id)
-                .join(
-                    latest_attachment_jobs,
-                    (latest_attachment_jobs.c.attachment_id == Attachment.id)
-                    & (latest_attachment_jobs.c.created_at == ExtractionJob.created_at),
+        attachment_rows = (
+            []
+            if note_only
+            else list(
+                await session.execute(
+                    select(ContentChunk, ContentEmbedding, Attachment, ExtractionJob)
+                    .join(
+                        ContentExtraction,
+                        ContentExtraction.id == ContentChunk.content_extraction_id,
+                    )
+                    .join(Attachment, Attachment.id == ContentExtraction.attachment_id)
+                    .join(
+                        latest_attachment_jobs,
+                        (latest_attachment_jobs.c.attachment_id == Attachment.id)
+                        & (latest_attachment_jobs.c.created_at == ExtractionJob.created_at),
+                    )
+                    .join(
+                        ExtractionJob,
+                        (ExtractionJob.attachment_id == Attachment.id)
+                        & (ExtractionJob.created_at == latest_attachment_jobs.c.created_at)
+                        & (
+                            ExtractionJob.source_revision_id == ContentExtraction.source_revision_id
+                        ),
+                    )
+                    .outerjoin(
+                        ContentEmbedding,
+                        (ContentEmbedding.content_chunk_id == ContentChunk.id)
+                        & (ContentEmbedding.model_name == self.model_name)
+                        & (ContentEmbedding.model_revision == self.model_revision)
+                        & (ContentEmbedding.input_checksum == ContentChunk.content_checksum)
+                        & (ContentEmbedding.status == "indexed"),
+                    )
+                    .where(*attachment_filters)
                 )
-                .join(
-                    ExtractionJob,
-                    (ExtractionJob.attachment_id == Attachment.id)
-                    & (ExtractionJob.created_at == latest_attachment_jobs.c.created_at)
-                    & (ExtractionJob.source_revision_id == ContentExtraction.source_revision_id),
-                )
-                .outerjoin(
-                    ContentEmbedding,
-                    (ContentEmbedding.content_chunk_id == ContentChunk.id)
-                    & (ContentEmbedding.model_name == self.model_name)
-                    & (ContentEmbedding.model_revision == self.model_revision)
-                    & (ContentEmbedding.input_checksum == ContentChunk.content_checksum)
-                    & (ContentEmbedding.status == "indexed"),
-                )
-                .where(*attachment_filters)
             )
         )
         results = self._rank(
@@ -344,7 +438,5 @@ class RetrievalService:
             sum(value * value for value in right)
         )
         return (
-            sum(a * b for a, b in zip(left, right, strict=True)) / magnitude
-            if magnitude
-            else -1.0
+            sum(a * b for a, b in zip(left, right, strict=True)) / magnitude if magnitude else -1.0
         )

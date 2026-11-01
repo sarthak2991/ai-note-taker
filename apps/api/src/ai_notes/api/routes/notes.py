@@ -454,7 +454,9 @@ async def upload_file(
         _raise_api_error(error)
 
 
-@router.post("/files/import", response_model=AttachmentResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/files/import", response_model=AttachmentResponse, status_code=status.HTTP_201_CREATED
+)
 async def import_drive_file(
     payload: DriveImportRequest,
     auth: CurrentAuth,

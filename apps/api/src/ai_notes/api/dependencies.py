@@ -23,6 +23,7 @@ from ai_notes.services.assistant import AssistantService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
+from ai_notes.services.topic_context import TopicContextBuilder
 from ai_notes.services.workspace import WorkspaceService
 
 bearer = HTTPBearer(auto_error=False)
@@ -53,6 +54,7 @@ def get_workspace_service() -> WorkspaceService:
             encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
+            cluster_threshold=settings.topic_cluster_similarity_threshold,
         )
     except (FileNotFoundError, RuntimeError):
         embeddings = None
@@ -75,12 +77,31 @@ def get_retrieval_service() -> RetrievalService | None:
 
 
 @lru_cache
+def get_topic_context_builder() -> TopicContextBuilder | None:
+    settings = get_settings()
+    try:
+        return TopicContextBuilder(
+            encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
+            model_name=settings.content_embedding_model_name,
+            model_revision=settings.content_embedding_model_revision,
+            selector=LocalQwenChatProvider(
+                base_url=settings.local_qwen_base_url,
+                model=settings.local_qwen_model,
+                timeout_seconds=settings.local_qwen_timeout_seconds,
+            ),
+            shortlist_limit=settings.create_topic_shortlist_limit,
+            topic_limit=settings.create_topic_limit,
+            chunks_per_topic=settings.create_topic_chunks_per_topic,
+        )
+    except (FileNotFoundError, RuntimeError):
+        return None
+
+
+@lru_cache
 def get_ai_credential_service() -> AiCredentialService:
     settings = get_settings()
     key = (
-        settings.token_encryption_key.get_secret_value()
-        if settings.token_encryption_key
-        else None
+        settings.token_encryption_key.get_secret_value() if settings.token_encryption_key else None
     )
     return AiCredentialService(cipher=TokenCipher(key))
 
@@ -100,6 +121,7 @@ def get_assistant_service() -> AssistantService:
         max_context_characters=settings.assistant_max_context_characters,
         retrieval_service=get_retrieval_service(),
         retrieval_limit=settings.content_retrieval_limit,
+        topic_context_builder=get_topic_context_builder(),
         rule_combiner=LocalQwenChatProvider(
             base_url=settings.local_qwen_base_url,
             model=settings.local_qwen_model,

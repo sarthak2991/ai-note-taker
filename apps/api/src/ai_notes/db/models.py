@@ -51,6 +51,7 @@ class Workspace(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(255))
+    default_create_instruction: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -382,6 +383,49 @@ class ContentEmbedding(Base):
     )
 
 
+class TopicCluster(Base):
+    """A workspace-local semantic neighbourhood backed by citation chunks."""
+
+    __tablename__ = "topic_clusters"
+    __table_args__ = (
+        Index("ix_topic_clusters_workspace_model", "workspace_id", "model_name", "model_revision"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
+    )
+    model_name: Mapped[str] = mapped_column(String(120))
+    model_revision: Mapped[str] = mapped_column(String(120))
+    centroid_vector: Mapped[list[float]] = mapped_column(JSON)
+    label: Mapped[str] = mapped_column(String(255), default="Untitled topic")
+    member_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class TopicClusterMember(Base):
+    """Evidence membership: a cluster is never a replacement for its chunks."""
+
+    __tablename__ = "topic_cluster_members"
+    __table_args__ = (
+        UniqueConstraint("topic_cluster_id", "content_chunk_id", name="uq_topic_cluster_member"),
+        Index("ix_topic_cluster_members_chunk", "content_chunk_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    topic_cluster_id: Mapped[str] = mapped_column(
+        ForeignKey("topic_clusters.id", ondelete="CASCADE"), index=True
+    )
+    content_chunk_id: Mapped[str] = mapped_column(
+        ForeignKey("content_chunks.id", ondelete="CASCADE"), index=True
+    )
+    similarity: Mapped[float] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class Topic(Base):
     __tablename__ = "topics"
     __table_args__ = (
@@ -434,9 +478,7 @@ class NoteTag(Base):
     note_id: Mapped[str] = mapped_column(
         ForeignKey("notes.id", ondelete="CASCADE"), primary_key=True
     )
-    tag_id: Mapped[str] = mapped_column(
-        ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True
-    )
+    tag_id: Mapped[str] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -518,9 +560,7 @@ class AiRun(Base):
     conversation_id: Mapped[str | None] = mapped_column(
         ForeignKey("ai_conversations.id", ondelete="SET NULL"), index=True
     )
-    requested_by_user_id: Mapped[str] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT")
-    )
+    requested_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     operation: Mapped[str] = mapped_column(String(30))
     status: Mapped[str] = mapped_column(String(30), default="pending")
     provider: Mapped[str | None] = mapped_column(String(50))
@@ -540,9 +580,7 @@ class ApprovalRequest(Base):
     ai_run_id: Mapped[str | None] = mapped_column(
         ForeignKey("ai_runs.id", ondelete="SET NULL"), index=True
     )
-    requested_by_user_id: Mapped[str] = mapped_column(
-        ForeignKey("users.id", ondelete="RESTRICT")
-    )
+    requested_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     status: Mapped[str] = mapped_column(String(30), default="pending")
     operation: Mapped[str] = mapped_column(String(30))
     target_type: Mapped[str] = mapped_column(String(30))

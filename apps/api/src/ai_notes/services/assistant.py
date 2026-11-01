@@ -31,6 +31,7 @@ from ai_notes.integrations.generative_ai import (
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.retrieval import RetrievalService
+from ai_notes.services.topic_context import TopicContextBuilder
 from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
@@ -132,6 +133,7 @@ class AssistantService:
         rule_combiner: LocalQwenChatProvider | None = None,
         rule_context_characters: int = 10_000,
         update_provider: GenerativeAiProvider | None = None,
+        topic_context_builder: TopicContextBuilder | None = None,
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
@@ -142,6 +144,7 @@ class AssistantService:
         self.rule_combiner = rule_combiner
         self.rule_context_characters = rule_context_characters
         self.update_provider = update_provider or provider
+        self.topic_context_builder = topic_context_builder
 
     async def submit(
         self,
@@ -162,13 +165,22 @@ class AssistantService:
         provider: GenerativeAiProvider | None = None,
         allow_no_change: bool = False,
     ) -> AssistantReply:
+        raw_prompt = prompt.strip()
         route, prompt, effective_response_mode = self._resolve_request(
             prompt=prompt, explicit_route=explicit_route, response_mode=response_mode
         )
-        if (
-            (create_parent_id is not None or create_knowledge_scope is not None)
-            and route != AssistantRoute.CREATE_NOTE
+        if route == AssistantRoute.CREATE_NOTE and self._is_default_create_request(
+            raw_prompt, explicit_route
         ):
+            prompt = (
+                workspace.default_create_instruction.strip()
+                if workspace.default_create_instruction
+                and workspace.default_create_instruction.strip()
+                else DEFAULT_ACTION_PROMPTS[AssistantRoute.CREATE_NOTE]
+            )
+        if (
+            create_parent_id is not None or create_knowledge_scope is not None
+        ) and route != AssistantRoute.CREATE_NOTE:
             raise AssistantError("A destination can only be selected when creating a note.")
         active_provider = provider or (
             self.update_provider if route == AssistantRoute.UPDATE_NOTE else self.provider
@@ -193,11 +205,15 @@ class AssistantService:
             )
         elif route == AssistantRoute.GENERAL_ANSWER:
             grounding_scope = "general"
-        if route in {
-            AssistantRoute.UPDATE_NOTE,
-            AssistantRoute.TRASH_NOTE,
-            AssistantRoute.ORGANIZE_NOTES,
-        } and not unique_note_ids:
+        if (
+            route
+            in {
+                AssistantRoute.UPDATE_NOTE,
+                AssistantRoute.TRASH_NOTE,
+                AssistantRoute.ORGANIZE_NOTES,
+            }
+            and not unique_note_ids
+        ):
             raise AssistantError("Select at least one note for this assistant action.")
 
         conversation = await self._conversation(
@@ -219,6 +235,53 @@ class AssistantService:
             prompt=prompt,
             grounding_scope=grounding_scope,
         )
+        topic_labels: tuple[str, ...] = ()
+        if route == AssistantRoute.CREATE_NOTE and self.topic_context_builder:
+            topic_context = await self.topic_context_builder.build(
+                session,
+                workspace_id=workspace.id,
+                instruction=prompt,
+                note_revisions={
+                    source.note_id: source.revision_id
+                    for source in sources
+                    if source.note_id and source.revision_id
+                },
+                attachment_revisions={
+                    source.attachment_id: source.revision_id
+                    for source in sources
+                    if source.attachment_id and source.revision_id
+                },
+            )
+            if topic_context:
+                source_metadata = {
+                    (source.note_id or source.attachment_id): source
+                    for source in sources
+                    if source.note_id or source.attachment_id
+                }
+                sources = [
+                    GroundingSource(
+                        ref=f"chunk-{chunk.id}",
+                        note_id=note_id,
+                        attachment_id=attachment_id,
+                        source_type=source_type,
+                        drive_file_id=source_metadata[note_id or attachment_id].drive_file_id,
+                        name=source_metadata[note_id or attachment_id].name,
+                        revision_id=revision_id,
+                        content=chunk.text,
+                        section_path=tuple(chunk.section_path or ()),
+                        line_start=chunk.line_start,
+                        line_end=chunk.line_end,
+                    )
+                    for (
+                        chunk,
+                        note_id,
+                        attachment_id,
+                        source_type,
+                        revision_id,
+                    ) in topic_context.chunks
+                    if note_id or attachment_id
+                ]
+                topic_labels = topic_context.labels
         rules = (
             await self._rules(
                 session, workspace=workspace, note_ids=unique_note_ids, operation=route.value
@@ -237,9 +300,7 @@ class AssistantService:
             }
             for source in sources
         ]
-        references.extend(
-            {"rule_id": rule.id, "rule_version": rule.version} for rule in rules
-        )
+        references.extend({"rule_id": rule.id, "rule_version": rule.version} for rule in rules)
         references.append({"grounding_scope": grounding_scope})
         references.append({"response_mode": response_mode or route.value})
         run = AiRun(
@@ -261,9 +322,16 @@ class AssistantService:
         await session.commit()
 
         try:
-            instructions = await self._combined_instructions(
-                route=route, rules=rules
-            )
+            instructions = await self._combined_instructions(route=route, rules=rules)
+            if topic_labels:
+                instructions = [
+                    *instructions,
+                    "Organize the note around these selected topics: " + ", ".join(topic_labels),
+                    (
+                        "Use only supplied cited source chunks for factual claims; "
+                        "state conflicts or gaps explicitly."
+                    ),
+                ]
             if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
                 run.input_references = [
                     *references,
@@ -287,16 +355,23 @@ class AssistantService:
             safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
             if route == AssistantRoute.COMBINED_ANSWER:
                 note_answer = await active_provider.generate(
-                    prompt=prompt, route=AssistantRoute.ANSWER_FROM_NOTES, sources=sources,
-                    instructions=instructions, safety_identifier=safety_identifier,
+                    prompt=prompt,
+                    route=AssistantRoute.ANSWER_FROM_NOTES,
+                    sources=sources,
+                    instructions=instructions,
+                    safety_identifier=safety_identifier,
                     api_key=provider_api_key,
                     conversation_context=conversation_context,
                 )
                 general_answer = await active_provider.generate(
-                    prompt=prompt, route=AssistantRoute.GENERAL_ANSWER, sources=[],
-                    instructions=instructions, safety_identifier=safety_identifier,
+                    prompt=prompt,
+                    route=AssistantRoute.GENERAL_ANSWER,
+                    sources=[],
+                    instructions=instructions,
+                    safety_identifier=safety_identifier,
                     api_key=provider_api_key,
-                    conversation_context=conversation_context, allow_general_knowledge=True,
+                    conversation_context=conversation_context,
+                    allow_general_knowledge=True,
                 )
                 synthesis_prompt = (
                     "Answer the request by combining these drafts. Prefer cited note facts when "
@@ -310,13 +385,19 @@ class AssistantService:
                     route=route,
                     sources=sources,
                     instructions=instructions,
-                    safety_identifier=safety_identifier, api_key=provider_api_key,
-                    conversation_context=conversation_context, allow_general_knowledge=True,
+                    safety_identifier=safety_identifier,
+                    api_key=provider_api_key,
+                    conversation_context=conversation_context,
+                    allow_general_knowledge=True,
                 )
             else:
                 generated = await active_provider.generate(
-                    prompt=prompt, route=route, sources=sources, instructions=instructions,
-                    safety_identifier=safety_identifier, api_key=provider_api_key,
+                    prompt=prompt,
+                    route=route,
+                    sources=sources,
+                    instructions=instructions,
+                    safety_identifier=safety_identifier,
+                    api_key=provider_api_key,
                     conversation_context=conversation_context,
                     allow_general_knowledge=route == AssistantRoute.GENERAL_ANSWER,
                 )
@@ -336,7 +417,9 @@ class AssistantService:
                 or (
                     "general"
                     if route == AssistantRoute.GENERAL_ANSWER
-                    else "combined" if route == AssistantRoute.COMBINED_ANSWER else "notes"
+                    else "combined"
+                    if route == AssistantRoute.COMBINED_ANSWER
+                    else "notes"
                 ),
             )
         except GenerativeAiError:
@@ -355,6 +438,14 @@ class AssistantService:
             raise
         self._log("Assistant request processing completed", workspace, user, run.id)
         return reply
+
+    @staticmethod
+    def _is_default_create_request(raw_prompt: str, explicit_route: str | None) -> bool:
+        return (
+            not raw_prompt
+            or raw_prompt.casefold() == "/create"
+            or (explicit_route is not None and not raw_prompt)
+        )
 
     @staticmethod
     def _resolve_request(
@@ -518,7 +609,8 @@ class AssistantService:
                 scores[match.note_id] = (score + 1 / rank, coverage)
         # Evidence coverage prevents one generic phrase from proposing broad updates.
         candidates = [
-            note_id for note_id, (_, coverage) in scores.items()
+            note_id
+            for note_id, (_, coverage) in scores.items()
             if len(coverage) >= 2 or len(upload_chunks) == 1
         ]
         candidates.sort(
@@ -831,9 +923,7 @@ class AssistantService:
         )
         source = source_by_ref.get("source-1") if proposal.target_id else None
         if proposal.target_id:
-            source = next(
-                (value for value in sources if value.note_id == proposal.target_id), None
-            )
+            source = next((value for value in sources if value.note_id == proposal.target_id), None)
             if source is None:
                 raise GenerativeAiError("Groq targeted a note outside the selected context.")
         proposals = self._independently_approvable_proposals(proposal)
@@ -1133,12 +1223,14 @@ class AssistantService:
                     collected[rule.id] = rule
         else:
             rules = await session.scalars(
-                select(Rule).where(
+                select(Rule)
+                .where(
                     Rule.workspace_id == workspace.id,
                     Rule.enabled.is_(True),
                     Rule.scope_type == "global",
                     Rule.operation.in_([operation, "*"]),
-                ).order_by(Rule.priority, Rule.created_at)
+                )
+                .order_by(Rule.priority, Rule.created_at)
             )
             collected = {rule.id: rule for rule in rules}
         return list(collected.values())
@@ -1171,9 +1263,7 @@ class AssistantService:
         character_count = sum(len(candidate.instruction) for candidate in candidates)
         if character_count > self.rule_context_characters:
             raise AssistantError("Applicable rules exceed the local Qwen context limit.")
-        return await self.rule_combiner.combine_rules(
-            operation=route.value, rules=candidates
-        )
+        return await self.rule_combiner.combine_rules(operation=route.value, rules=candidates)
 
     async def _execute(
         self,
@@ -1382,9 +1472,7 @@ class AssistantService:
             or not isinstance(base_content, str)
             or current_content is None
         ):
-            raise AssistantConflictError(
-                "The target note changed after this proposal was created."
-            )
+            raise AssistantConflictError("The target note changed after this proposal was created.")
         for patch in proposal.patches:
             base_section = AssistantService._section_snapshot(base_content, patch.section)
             current_section = AssistantService._section_snapshot(current_content, patch.section)

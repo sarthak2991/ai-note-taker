@@ -276,7 +276,9 @@ class WorkspaceService:
             session.add(attachment)
             await session.flush()
         elif attachment.knowledge_scope == "personal" and attachment.created_by_user_id != user.id:
-            raise WorkspaceItemNotFoundError("Drive file is not available in your personal knowledge.")
+            raise WorkspaceItemNotFoundError(
+                "Drive file is not available in your personal knowledge."
+            )
 
         if await self._attachment_revision_is_new(session, attachment, item):
             await self.ingestion.enqueue(

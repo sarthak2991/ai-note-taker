@@ -93,6 +93,14 @@ class RuleResponse(BaseModel):
     version: int
 
 
+class WorkspaceAiSettingsRequest(BaseModel):
+    default_create_instruction: str | None = Field(default=None, max_length=10_000)
+
+
+class WorkspaceAiSettingsResponse(BaseModel):
+    default_create_instruction: str | None
+
+
 def _topic_response(topic: Topic) -> TopicResponse:
     return TopicResponse(
         id=topic.id,
@@ -127,6 +135,30 @@ def _rule_response(rule: Rule) -> RuleResponse:
         priority=rule.priority,
         enabled=rule.enabled,
         version=rule.version,
+    )
+
+
+@router.get("/workspace/ai-settings", response_model=WorkspaceAiSettingsResponse)
+async def get_workspace_ai_settings(auth: CurrentAuth) -> WorkspaceAiSettingsResponse:
+    return WorkspaceAiSettingsResponse(
+        default_create_instruction=auth.workspace.default_create_instruction
+    )
+
+
+@router.put("/workspace/ai-settings", response_model=WorkspaceAiSettingsResponse)
+async def update_workspace_ai_settings(
+    payload: WorkspaceAiSettingsRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+) -> WorkspaceAiSettingsResponse:
+    value = (
+        payload.default_create_instruction.strip() if payload.default_create_instruction else None
+    )
+    auth.workspace.default_create_instruction = value or None
+    session.add(auth.workspace)
+    await session.commit()
+    return WorkspaceAiSettingsResponse(
+        default_create_instruction=auth.workspace.default_create_instruction
     )
 
 
