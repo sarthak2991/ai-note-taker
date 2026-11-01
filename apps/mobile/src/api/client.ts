@@ -82,7 +82,7 @@ export type NoteLink = {
 };
 export type Rule = {
   id: string;
-  scope_type: 'global' | 'topic' | 'note';
+  scope_type: 'global' | 'folder' | 'note';
   scope_id: string | null;
   operation: string;
   effect: 'instruction' | 'allow' | 'deny';
@@ -641,21 +641,39 @@ export function updateWorkspaceAiSettings(
   );
 }
 
-export function createGlobalRule(
+export type RuleCreateInput = {
+  scopeType: Rule['scope_type'];
+  scopeId?: string;
+  operation: string;
+  instruction: string;
+};
+
+export function createRule(
   sessionToken: string,
-  instruction: string,
+  payload: RuleCreateInput,
   fetcher: Fetcher = fetch,
 ): Promise<Rule> {
   return requestJson<Rule>(
     '/api/v1/rules',
     authorizedJson('POST', sessionToken, {
-      scope_type: 'global',
-      scope_id: null,
-      operation: '*',
+      scope_type: payload.scopeType,
+      scope_id: payload.scopeType === 'global' ? null : payload.scopeId,
+      operation: payload.operation,
       effect: 'instruction',
-      instruction,
-      priority: 0,
+      instruction: payload.instruction,
     }),
+    fetcher,
+  );
+}
+
+export function createGlobalRule(
+  sessionToken: string,
+  instruction: string,
+  fetcher: Fetcher = fetch,
+): Promise<Rule> {
+  return createRule(
+    sessionToken,
+    { scopeType: 'global', operation: '*', instruction },
     fetcher,
   );
 }
@@ -663,7 +681,7 @@ export function createGlobalRule(
 export function updateRule(
   sessionToken: string,
   ruleId: string,
-  payload: { instruction?: string; priority?: number; enabled?: boolean },
+  payload: { instruction?: string; enabled?: boolean },
   fetcher: Fetcher = fetch,
 ): Promise<Rule> {
   return requestJson<Rule>(

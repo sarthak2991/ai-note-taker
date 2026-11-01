@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assignNoteTags,
   createNote,
+  createRule,
   decideApproval,
   exchangeGoogleCode,
   getApiBaseUrl,
@@ -222,6 +223,38 @@ describe('API client', () => {
       expect.objectContaining({
         method: 'POST',
         headers: expect.objectContaining({ Authorization: 'Bearer app-session' }),
+      }),
+    );
+  });
+
+  it('creates a note-scoped rule through the authenticated API', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 'rule-1', scope_type: 'note', scope_id: 'note-1', operation: 'update_note',
+          effect: 'instruction', instruction: 'Preserve headings.', priority: 2, enabled: true, version: 1,
+        }),
+        { status: 201 },
+      ),
+    );
+
+    await createRule(
+      'app-session',
+      {
+        scopeType: 'note', scopeId: 'note-1', operation: 'update_note',
+        instruction: 'Preserve headings.',
+      },
+      fetcher,
+    );
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/rules',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          scope_type: 'note', scope_id: 'note-1', operation: 'update_note', effect: 'instruction',
+          instruction: 'Preserve headings.',
+        }),
       }),
     );
   });

@@ -3,12 +3,13 @@ import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
-  createGlobalRule,
+  createRule,
   createFolder,
   createNote,
   createTag,
   createTopic,
   decideApproval,
+  deleteRule,
   dismissInterruptedApproval,
   deleteGroqCredential,
   getGroqCredentialStatus,
@@ -34,6 +35,7 @@ import {
   saveGroqCredential,
   suggestAttachmentNoteUpdate,
   updateNote,
+  updateRule,
   updateWorkspaceAiSettings,
   uploadFile,
   type Approval,
@@ -75,6 +77,10 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [newTopic, setNewTopic] = useState('');
   const [newTag, setNewTag] = useState('');
   const [newRule, setNewRule] = useState('');
+  const [ruleScope, setRuleScope] = useState<Rule['scope_type']>('global');
+  const [ruleScopeId, setRuleScopeId] = useState<string | null>(null);
+  const [ruleOperation, setRuleOperation] = useState('*');
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [defaultCreateInstruction, setDefaultCreateInstruction] = useState('');
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantGroundingScope, setAssistantGroundingScope] = useState<'selected' | 'workspace'>('selected');
@@ -376,24 +382,90 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     }
   };
 
-  const addOrganizationItem = async (kind: 'topic' | 'tag' | 'rule') => {
-    const value = kind === 'topic' ? newTopic : kind === 'tag' ? newTag : newRule;
+  const addOrganizationItem = async (kind: 'topic' | 'tag') => {
+    const value = kind === 'topic' ? newTopic : newTag;
     if (!value.trim()) return;
     setBusy(true);
     try {
       if (kind === 'topic') {
         await createTopic(sessionToken, value);
         setNewTopic('');
-      } else if (kind === 'tag') {
+      } else {
         await createTag(sessionToken, value);
         setNewTag('');
-      } else {
-        await createGlobalRule(sessionToken, value);
-        setNewRule('');
       }
       await refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : `${kind} could not be created.`);
+      setBusy(false);
+    }
+  };
+
+  const saveRule = async () => {
+    if (!newRule.trim()) return;
+    if (!editingRuleId && ruleScope !== 'global' && !ruleScopeId) {
+      setMessage(`Select a ${ruleScope} before creating its rule.`);
+      return;
+    }
+    setBusy(true);
+    try {
+      if (editingRuleId) {
+        await updateRule(sessionToken, editingRuleId, { instruction: newRule.trim() });
+      } else {
+        await createRule(sessionToken, {
+          scopeType: ruleScope,
+          ...(ruleScope === 'global' ? {} : { scopeId: ruleScopeId ?? undefined }),
+          operation: ruleOperation,
+          instruction: newRule.trim(),
+        });
+      }
+      setNewRule('');
+      setRuleScope('global');
+      setRuleScopeId(null);
+      setRuleOperation('*');
+      setEditingRuleId(null);
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Rule could not be saved.');
+      setBusy(false);
+    }
+  };
+
+  const editRule = (rule: Rule) => {
+    setEditingRuleId(rule.id);
+    setNewRule(rule.instruction);
+    setRuleScope(rule.scope_type);
+    setRuleScopeId(rule.scope_id);
+    setRuleOperation(rule.operation);
+  };
+
+  const cancelRuleEdit = () => {
+    setEditingRuleId(null);
+    setNewRule('');
+    setRuleScope('global');
+    setRuleScopeId(null);
+    setRuleOperation('*');
+  };
+
+  const setRuleEnabled = async (rule: Rule, enabled: boolean) => {
+    setBusy(true);
+    try {
+      await updateRule(sessionToken, rule.id, { enabled });
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Rule could not be updated.');
+      setBusy(false);
+    }
+  };
+
+  const removeRule = async (rule: Rule) => {
+    setBusy(true);
+    try {
+      await deleteRule(sessionToken, rule.id);
+      if (editingRuleId === rule.id) cancelRuleEdit();
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Rule could not be deleted.');
       setBusy(false);
     }
   };
@@ -1062,15 +1134,28 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           onAdd={() => void addOrganizationItem('tag')}
         />
         <Text style={styles.chips}>{tags.map((value) => `#${value.name}`).join('  ') || 'No tags'}</Text>
-        <Composer
-          label="Global rule"
-          value={newRule}
-          onChange={setNewRule}
-          onAdd={() => void addOrganizationItem('rule')}
+        <RuleEditor
+          editing={editingRuleId !== null}
+          folders={folders}
+          notes={notes}
+          onCancel={cancelRuleEdit}
+          onDelete={(rule) => void removeRule(rule)}
+          onEdit={editRule}
+          onSave={() => void saveRule()}
+          onSetEnabled={(rule, enabled) => void setRuleEnabled(rule, enabled)}
+          onSetInstruction={setNewRule}
+          onSetOperation={setRuleOperation}
+          onSetScope={(scope) => {
+            setRuleScope(scope);
+            setRuleScopeId(null);
+          }}
+          onSetScopeId={setRuleScopeId}
+          operation={ruleOperation}
+          rules={rules}
+          scope={ruleScope}
+          scopeId={ruleScopeId}
+          instruction={newRule}
         />
-        <Text style={styles.chips}>
-          {rules.map((value) => value.instruction).join('  ·  ') || 'No rules'}
-        </Text>
       </View>
     </View>
   );
@@ -1156,6 +1241,145 @@ function SmallButton({
     >
       <Text style={[styles.smallButtonLabel, secondary && styles.secondaryButtonLabel]}>{label}</Text>
     </Pressable>
+  );
+}
+
+function RuleEditor({
+  editing,
+  folders,
+  notes,
+  onCancel,
+  onDelete,
+  onEdit,
+  onSave,
+  onSetEnabled,
+  onSetInstruction,
+  onSetOperation,
+  onSetScope,
+  onSetScopeId,
+  operation,
+  rules,
+  scope,
+  scopeId,
+  instruction,
+}: {
+  editing: boolean;
+  folders: DriveFolder[];
+  notes: Note[];
+  onCancel: () => void;
+  onDelete: (rule: Rule) => void;
+  onEdit: (rule: Rule) => void;
+  onSave: () => void;
+  onSetEnabled: (rule: Rule, enabled: boolean) => void;
+  onSetInstruction: (value: string) => void;
+  onSetOperation: (value: string) => void;
+  onSetScope: (value: Rule['scope_type']) => void;
+  onSetScopeId: (value: string | null) => void;
+  operation: string;
+  rules: Rule[];
+  scope: Rule['scope_type'];
+  scopeId: string | null;
+  instruction: string;
+}) {
+  const targets = scope === 'folder'
+    ? folders.map((folder) => ({ id: folder.drive_file_id, name: folder.name }))
+    : notes.map((note) => ({ id: note.id, name: note.name }));
+  const targetLabel = scope === 'folder' ? 'folder' : 'note';
+
+  return (
+    <View style={styles.ruleEditor}>
+      <Text style={styles.subheading}>{editing ? 'Edit rule' : 'Add rule'}</Text>
+      <Text style={styles.helper}>
+        Rules guide AI-created and AI-updated notes. The scope and operation cannot be changed after creation.
+      </Text>
+      {!editing ? (
+        <>
+          <Text style={styles.ruleLabel}>Scope</Text>
+          <View style={styles.choiceRow}>
+            {(['global', 'folder', 'note'] as const).map((value) => (
+              <Pressable
+                accessibilityRole="button"
+                key={value}
+                onPress={() => onSetScope(value)}
+                style={[styles.choice, scope === value && styles.choiceSelected]}
+              >
+                <Text style={[styles.choiceLabel, scope === value && styles.choiceLabelSelected]}>
+                  {value}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          {scope !== 'global' ? (
+            <>
+              <Text style={styles.ruleLabel}>Applies to</Text>
+              {targets.length ? (
+                <View style={styles.choiceRow}>
+                  {targets.map((target) => (
+                      <Pressable
+                        accessibilityRole="button"
+                        key={target.id}
+                        onPress={() => onSetScopeId(target.id)}
+                        style={[styles.choice, scopeId === target.id && styles.choiceSelected]}
+                      >
+                        <Text style={[styles.choiceLabel, scopeId === target.id && styles.choiceLabelSelected]}>
+                          {target.name}
+                        </Text>
+                      </Pressable>
+                  ))}
+                </View>
+              ) : (
+                <Text style={styles.helper}>Create a {targetLabel} first, then return to add its rule.</Text>
+              )}
+            </>
+          ) : null}
+          <Text style={styles.ruleLabel}>Operation</Text>
+          <View style={styles.choiceRow}>
+            {['*', 'create_note', 'update_note'].map((value) => (
+              <Pressable
+                accessibilityRole="button"
+                key={value}
+                onPress={() => onSetOperation(value)}
+                style={[styles.choice, operation === value && styles.choiceSelected]}
+              >
+                <Text style={[styles.choiceLabel, operation === value && styles.choiceLabelSelected]}>
+                  {value === '*' ? 'All AI actions' : value.replace('_', ' ')}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </>
+      ) : null}
+      <TextInput
+        accessibilityLabel="Rule instruction"
+        multiline
+        onChangeText={onSetInstruction}
+        placeholder="Describe the instruction the AI must follow"
+        style={[styles.input, styles.ruleInstruction]}
+        value={instruction}
+      />
+      <View style={styles.toolbar}>
+        <SmallButton label={editing ? 'Save rule' : 'Add rule'} onPress={onSave} secondary />
+        {editing ? <SmallButton label="Cancel" onPress={onCancel} secondary /> : null}
+      </View>
+      <Text style={styles.ruleLabel}>Saved rules</Text>
+      {rules.length ? rules.map((rule) => (
+        <View key={rule.id} style={styles.ruleRow}>
+          <Text style={styles.resultText}>{rule.instruction}</Text>
+          <Text style={styles.ruleMeta}>
+            {rule.scope_type} · {rule.operation} · {rule.enabled ? 'enabled' : 'disabled'}
+          </Text>
+          <View style={styles.toolbar}>
+            <SmallButton label="Edit" onPress={() => onEdit(rule)} secondary />
+            <SmallButton
+              label={rule.enabled ? 'Disable' : 'Enable'}
+              onPress={() => onSetEnabled(rule, !rule.enabled)}
+              secondary
+            />
+            <SmallButton label="Delete" onPress={() => onDelete(rule)} secondary />
+          </View>
+        </View>
+      )) : <Text style={styles.helper}>No rules configured.</Text>}
+    </View>
   );
 }
 
@@ -1286,6 +1510,30 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     paddingTop: spacing.lg,
   },
+  ruleEditor: {
+    backgroundColor: colors.white,
+    borderColor: colors.line,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    gap: spacing.sm,
+    padding: spacing.md,
+  },
+  ruleLabel: { color: colors.ink, fontSize: 12, fontWeight: '800' },
+  ruleInstruction: { minHeight: 90, textAlignVertical: 'top' },
+  choiceRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  choice: {
+    backgroundColor: colors.paper,
+    borderColor: colors.line,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  choiceSelected: { backgroundColor: colors.ink, borderColor: colors.ink },
+  choiceLabel: { color: colors.ink, fontSize: 12, fontWeight: '800' },
+  choiceLabelSelected: { color: colors.white },
+  ruleRow: { borderTopColor: colors.line, borderTopWidth: 1, gap: spacing.xs, paddingTop: spacing.sm },
+  ruleMeta: { color: colors.inkSoft, fontSize: 11 },
   composer: { alignItems: 'center', flexDirection: 'row', gap: spacing.sm },
   composerInput: { flex: 1 },
   chips: { color: colors.inkSoft, fontSize: 13, lineHeight: 20 },

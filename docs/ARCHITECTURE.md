@@ -130,7 +130,8 @@ ai-note-taker/
   accessible text and native controls shared by mobile and web.
 - `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
   Drive-backed content reversion, file upload, trash/restore, manual sync, extraction status/re-index controls,
-  an operational summary, and compact topic, tag, and rule
+  an operational summary, and topic/tag controls plus full global/folder/note rule
+  management (operation targeting, edit, enable/disable, and deletion)
   controls plus selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace.
 - `apps/mobile/src/theme.ts` contains reusable color and spacing tokens.
@@ -267,6 +268,8 @@ stateDiagram-v2
     Revert --> Sync: current revision check, restore content as new revision
     Revert --> VersionHistory: note changed; refresh before retrying
     Organize --> Sync: persist relation or Drive folder
+    Library --> RuleSetup: configure global, folder, or note AI instructions
+    RuleSetup --> RuleCombine: resolved scope and operation policy
     Extract --> UploadSuggestion: indexed attachment
     UploadSuggestion --> ScopeFilter: personal, folder-only, or global-only candidates
     UploadSuggestion --> IncludeGlobal: folder user selects Include global notes
