@@ -35,7 +35,8 @@ ai-note-taker/
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
   records plus personal/folder/global Drive scope metadata, app-owned note references,
   versions/extractions, idempotent ingestion jobs,
-  citation-aware chunks, embedding state, topics/tags/links, rules, AI audit
+  citation-aware chunks, embedding state, source-backed semantic topic clusters,
+  topics/tags/links, rules, AI audit
   records, and approvals. It intentionally has no Drive file/folder mirror;
   `db/session.py` owns the async SQLAlchemy engine and session factory.
 - `apps/api/src/ai_notes/api/dependencies.py` authenticates bearer sessions,
@@ -52,7 +53,8 @@ ai-note-taker/
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus local Docling PDF/image-to-Markdown extraction, Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
-  idempotent jobs, and local embedding persistence. `worker.py` is the separately
+  idempotent jobs, local embedding persistence, and workspace-local centroid topic
+  clustering. `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, fetches the current Drive
   revision using backend-only OAuth credentials, and retries transient failures
   with bounded exponential backoff. `services/retrieval.py`
@@ -67,7 +69,8 @@ ai-note-taker/
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI has users select up to ten note/file sources before an
   action, with `/update` targets selected separately from its supporting context and `/create`
-  destinations stored with their approval. Otherwise the
+  destinations stored with their approval. Workspace settings can define an editable
+  default instruction when `/create` has no user text. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
   It loads selected Drive notes, resolves global/folder/note rules, uses local Qwen to
   combine update policy and produce section patches, persists AI audit records, validates
@@ -164,7 +167,8 @@ permissions, audit records, and approvals.
 
 The current implementation indexes native text plus locally converted PDF/image
 Markdown into citation-aware, heading-aware chunks, persists local BGE Small
-embeddings when the bundled local model is available, and uses hybrid retrieval
+embeddings when the bundled local model is available, assigns source-backed topic
+clusters, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
@@ -206,7 +210,7 @@ flowchart TD
     W[Separate ingestion worker] -->|claim with lease and retry| J
     W -->|backend OAuth token| D
     D -->|current source bytes| W
-    W -->|normalize, chunk, and locally embed text or Docling Markdown| PG
+    W -->|normalize, chunk, locally embed, and cluster text or Docling Markdown| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
     PG --> H[Permission and scope-filtered hybrid retrieval]
@@ -214,7 +218,11 @@ flowchart TD
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
-    Q -->|/create note| AK
+    Q -->|/create note| TC[Cluster shortlist and graph-link scoring]
+    TC --> LQ[Local Qwen topic reranker with deterministic fallback]
+    LQ -->|bounded cited evidence packet| AK
+    M --> WS[Workspace default create instruction]
+    WS --> Q
     AK --> X[Groq or compatible provider dispatcher]
     Q -->|/update note| C
     Q -->|Notes: selected sources or implicit workspace retrieval| X
@@ -281,7 +289,9 @@ stateDiagram-v2
     CombinedAnswer --> AddToNote
     AddToNote --> RuleCombine: /update generates one proposal per selected note
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
-    ActionSelection --> RuleCombine: create in selected scope/folder or one update proposal per target
+    ActionSelection --> TopicSelect: /create ranks clusters and selects bounded cited chunks
+    TopicSelect --> RuleCombine: Groq drafts create proposal in selected scope/folder
+    ActionSelection --> RuleCombine: /update creates one proposal per target
     RuleCombine --> Approval: one cited approval per changed section
     Approval --> Sync: matching revision or safe section rebase, update, then re-ingest
     Approval --> ApprovalConflict: stale full-document or overlapping section change
