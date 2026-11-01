@@ -64,8 +64,10 @@ ai-note-taker/
   deterministic rule resolution.
 - `apps/api/src/ai_notes/services/assistant_routes.py` defines typed assistant
   operations. `services/assistant.py` accepts only explicit `/create` and `/update`
-  commands for note changes; the mobile UI has users select up to ten notes before an
-  action, using them as independent update targets or create context. Otherwise the
+  commands for note changes, supplying a safe default instruction when their prompt is
+  blank; the mobile UI has users select up to ten note/file sources before an
+  action, with `/update` targets selected separately from its supporting context and `/create`
+  destinations stored with their approval. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
   It loads selected Drive notes, resolves global/folder/note rules, uses local Qwen to
   combine update policy and produce section patches, persists AI audit records, validates
@@ -209,7 +211,7 @@ flowchart TD
     O -->|status and recoverable failures| M
     PG --> H[Permission and scope-filtered hybrid retrieval]
     H -->|chunk evidence and candidate notes| C
-    M --> AS[Action note selector: up to ten notes]
+    M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| AK
@@ -278,8 +280,8 @@ stateDiagram-v2
     GeneralAnswer --> AddToNote
     CombinedAnswer --> AddToNote
     AddToNote --> RuleCombine: /update generates one proposal per selected note
-    AskAI --> ActionSelection: choose /create or /update, then select notes
-    ActionSelection --> RuleCombine: create context or one update proposal per note
+    AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
+    ActionSelection --> RuleCombine: create in selected scope/folder or one update proposal per target
     RuleCombine --> Approval: one cited approval per changed section
     Approval --> Sync: matching revision or safe section rebase, update, then re-ingest
     Approval --> ApprovalConflict: stale full-document or overlapping section change
