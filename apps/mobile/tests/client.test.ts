@@ -308,6 +308,7 @@ describe('API client', () => {
       {
         prompt: 'Summarize',
         note_ids: ['note-1'],
+        source_note_ids: ['note-2'],
         route: 'summarize',
         grounding_scope: 'workspace',
       },
@@ -321,6 +322,7 @@ describe('API client', () => {
         body: JSON.stringify({
           prompt: 'Summarize',
           note_ids: ['note-1'],
+          source_note_ids: ['note-2'],
           route: 'summarize',
           grounding_scope: 'workspace',
         }),
@@ -338,6 +340,7 @@ describe('API client', () => {
       {
         prompt: 'Add the new deadline.',
         note_ids: ['note-1', 'note-2'],
+        source_note_ids: ['note-3'],
         attachment_ids: ['attachment-1'],
       },
       fetcher,
@@ -350,6 +353,7 @@ describe('API client', () => {
         body: JSON.stringify({
           prompt: 'Add the new deadline.',
           note_ids: ['note-1', 'note-2'],
+          source_note_ids: ['note-3'],
           attachment_ids: ['attachment-1'],
         }),
       }),

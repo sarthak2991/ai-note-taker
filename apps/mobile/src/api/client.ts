@@ -666,7 +666,10 @@ export function submitAssistantRequest(
   payload: {
     prompt: string;
     note_ids?: string[];
+    source_note_ids?: string[];
     attachment_ids?: string[];
+    parent_id?: string;
+    knowledge_scope?: 'personal' | 'global';
     grounding_scope?: 'selected' | 'workspace';
     route?: string;
     response_mode?: 'notes' | 'general' | 'combined';
@@ -686,6 +689,7 @@ export function submitSelectedNoteUpdates(
   payload: {
     prompt: string;
     note_ids: string[];
+    source_note_ids?: string[];
     attachment_ids?: string[];
   },
   fetcher: Fetcher = fetch,

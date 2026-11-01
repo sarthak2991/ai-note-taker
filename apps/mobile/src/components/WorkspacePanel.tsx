@@ -4,6 +4,7 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 
 
 import {
   createGlobalRule,
+  createFolder,
   createNote,
   createTag,
   createTopic,
@@ -78,6 +79,10 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [pendingNoteAction, setPendingNoteAction] = useState<PendingNoteAction | null>(null);
   const [actionNoteIds, setActionNoteIds] = useState<string[]>([]);
+  const [actionSourceNoteIds, setActionSourceNoteIds] = useState<string[]>([]);
+  const [actionSourceAttachmentIds, setActionSourceAttachmentIds] = useState<string[]>([]);
+  const [actionDestination, setActionDestination] = useState<{ parentId?: string; knowledgeScope?: 'personal' | 'global' }>({ knowledgeScope: 'personal' });
+  const [newFolderName, setNewFolderName] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [groqApiKey, setGroqApiKey] = useState('');
   const [hasGroqCredential, setHasGroqCredential] = useState(false);
@@ -376,16 +381,23 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     responseMode?: 'notes' | 'general' | 'combined',
     promptOverride?: string,
     noteIds?: string[],
+    sourceNoteIds?: string[],
+    sourceAttachmentIds?: string[],
+    destination?: { parentId?: string; knowledgeScope?: 'personal' | 'global' },
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
-    if (!requestPrompt.trim()) return false;
+    const isAction = route === '/create' || route === '/update';
+    if (!requestPrompt.trim() && !isAction) return false;
     const isReadOnly = ['answer_from_notes', 'general_answer', 'combined_answer', 'summarize', 'extract_tasks', 'search_notes'].includes(route ?? '');
     setBusy(true);
     try {
       const result = await submitAssistantRequest(sessionToken, {
         prompt: requestPrompt.trim(),
         note_ids: noteIds ?? (selected ? [selected.id] : []),
-        attachment_ids: selectedAttachmentIds,
+        ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
+        attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
+        ...(destination?.parentId ? { parent_id: destination.parentId } : {}),
+        ...(destination?.knowledgeScope ? { knowledge_scope: destination.knowledgeScope } : {}),
         grounding_scope: isReadOnly ? assistantGroundingScope : 'selected',
         ...(route ? { route } : {}),
         ...(responseMode ? { response_mode: responseMode } : {}),
@@ -407,22 +419,50 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
 
   const beginNoteAction = (route: PendingNoteAction['route'], promptOverride?: string) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
-    if (!requestPrompt.trim()) {
-      setMessage('Describe the note change before choosing notes.');
-      return;
-    }
-    setActionNoteIds(selected ? [selected.id] : []);
+    setActionNoteIds(route === '/update' && selected ? [selected.id] : []);
+    setActionSourceNoteIds([]);
+    setActionSourceAttachmentIds(selectedAttachmentIds);
+    setActionDestination({ knowledgeScope: 'personal' });
     setPendingNoteAction({ route, prompt: requestPrompt.trim() });
   };
 
   const toggleActionNote = (noteId: string) => {
     setActionNoteIds((ids) => {
       if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
-      if (ids.length >= 10) {
-        setMessage('Select at most 10 notes for an action.');
+      if (sourceCount(actionSourceNoteIds, actionSourceAttachmentIds) >= 10) {
+        setMessage('Select at most 10 sources for an action.');
         return ids;
       }
       return [...ids, noteId];
+    });
+  };
+
+  const sourceCount = (sourceNoteIds: string[], sourceAttachmentIds: string[]) => (
+    new Set([
+      ...(pendingNoteAction?.route === '/update' ? actionNoteIds : []),
+      ...sourceNoteIds,
+    ]).size + sourceAttachmentIds.length
+  );
+
+  const toggleActionSourceNote = (noteId: string) => {
+    setActionSourceNoteIds((ids) => {
+      if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
+      if (sourceCount([...ids, noteId], actionSourceAttachmentIds) > 10) {
+        setMessage('Select at most 10 sources for an action.');
+        return ids;
+      }
+      return [...ids, noteId];
+    });
+  };
+
+  const toggleActionSourceAttachment = (attachmentId: string) => {
+    setActionSourceAttachmentIds((ids) => {
+      if (ids.includes(attachmentId)) return ids.filter((id) => id !== attachmentId);
+      if (sourceCount(actionSourceNoteIds, [...ids, attachmentId]) > 10) {
+        setMessage('Select at most 10 sources for an action.');
+        return ids;
+      }
+      return [...ids, attachmentId];
     });
   };
 
@@ -438,7 +478,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         const result = await submitSelectedNoteUpdates(sessionToken, {
           prompt: pendingNoteAction.prompt,
           note_ids: actionNoteIds,
-          attachment_ids: selectedAttachmentIds,
+          source_note_ids: actionSourceNoteIds,
+          attachment_ids: actionSourceAttachmentIds,
         });
         setMessage(`Review ${result.results.length} update proposals before approving them.`);
         setPendingNoteAction(null);
@@ -454,8 +495,40 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       undefined,
       pendingNoteAction.prompt,
       actionNoteIds,
+      actionSourceNoteIds,
+      actionSourceAttachmentIds,
+      pendingNoteAction.route === '/create' ? actionDestination : undefined,
     );
     if (submitted) setPendingNoteAction(null);
+  };
+
+  const createWorkspaceFolder = async () => {
+    if (!newFolderName.trim()) return;
+    setBusy(true);
+    try {
+      const folder = await createFolder(sessionToken, { name: newFolderName.trim() });
+      setNewFolderName('');
+      setActionDestination({ parentId: folder.drive_file_id });
+      setMessage(`Folder ${folder.name} created and selected.`);
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Folder could not be created.');
+      setBusy(false);
+    }
+  };
+
+  const moveSelectedNote = async (folderId: string) => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const note = await updateNote(sessionToken, selected.id, { parent_id: folderId });
+      setSelected(note);
+      setMessage(`Moved to ${folders.find((folder) => folder.drive_file_id === folderId)?.name ?? 'folder'}.`);
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Note could not be moved.');
+      setBusy(false);
+    }
   };
 
   const addAnswerToNote = () => {
@@ -657,6 +730,18 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             value={content}
           />
           <SmallButton label="Save to Drive" onPress={saveNote} />
+          {folders.length ? (
+            <View style={styles.toolbar}>
+              {folders.filter((folder) => folder.drive_file_id !== selected.parent_ids[0]).map((folder) => (
+                <SmallButton
+                  key={folder.drive_file_id}
+                  label={`Move to ${folder.name}`}
+                  onPress={() => void moveSelectedNote(folder.drive_file_id)}
+                  secondary
+                />
+              ))}
+            </View>
+          ) : null}
           {noteRevisions.length ? (
             <View style={styles.versionHistory}>
               <Text style={styles.helper}>Drive version history</Text>
@@ -688,7 +773,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           accessibilityLabel="Assistant request"
           multiline
           onChangeText={setAssistantPrompt}
-          placeholder="Ask about the selected note or request a change…"
+          placeholder="Ask about the selected note; create/update instructions are optional…"
           style={[styles.input, styles.assistantInput]}
           textAlignVertical="top"
           value={assistantPrompt}
@@ -720,30 +805,104 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         </View>
         {pendingNoteAction ? (
           <View style={styles.actionSelection}>
-            <Text style={styles.subheading}>
-              {pendingNoteAction.route === '/update' ? 'Select notes to update' : 'Select notes for context'}
-            </Text>
+            {pendingNoteAction.route === '/update' ? (
+              <>
+                <Text style={styles.subheading}>Notes to update</Text>
+                <Text style={styles.helper}>
+                  Choose notes to update. Each selected note receives its own proposal and approval.
+                </Text>
+                {notes.length ? notes.filter((note) => !note.trashed).map((note) => {
+                  const selectedForAction = actionNoteIds.includes(note.id);
+                  return (
+                    <Pressable
+                      accessibilityLabel={`Select ${note.name} to update`}
+                      key={note.id}
+                      onPress={() => toggleActionNote(note.id)}
+                      style={styles.noteRow}
+                    >
+                      <View style={styles.noteCopy}>
+                        <Text style={styles.noteName}>{note.name}</Text>
+                        <Text style={styles.noteMeta}>{selectedForAction ? 'Selected for update' : 'Select to update'}</Text>
+                      </View>
+                    </Pressable>
+                  );
+                }) : <Text style={styles.empty}>No notes are available to update.</Text>}
+              </>
+            ) : null}
+            <Text style={styles.subheading}>Sources</Text>
             <Text style={styles.helper}>
               {pendingNoteAction.route === '/update'
-                ? 'Choose notes to update. Each selected note receives its own proposal and approval.'
-                : 'Choose notes the new-note proposal should use as context. Existing notes will not be changed.'}
+                ? 'Choose supporting notes or files. Update targets are included automatically.'
+                : 'Choose notes or files for the new-note proposal. Existing notes will not be changed.'}
             </Text>
-            {notes.length ? notes.filter((note) => !note.trashed).map((note) => {
-              const selectedForAction = actionNoteIds.includes(note.id);
+            {notes.filter((note) => !note.trashed).map((note) => {
+              const selectedAsSource = actionSourceNoteIds.includes(note.id);
               return (
                 <Pressable
-                  accessibilityLabel={`Select ${note.name} for ${pendingNoteAction.route === '/update' ? 'update' : 'create'}`}
-                  key={note.id}
-                  onPress={() => toggleActionNote(note.id)}
+                  accessibilityLabel={`Use ${note.name} as a source`}
+                  key={`source-note-${note.id}`}
+                  onPress={() => toggleActionSourceNote(note.id)}
                   style={styles.noteRow}
                 >
                   <View style={styles.noteCopy}>
                     <Text style={styles.noteName}>{note.name}</Text>
-                    <Text style={styles.noteMeta}>{selectedForAction ? 'Selected' : 'Select for this action'}</Text>
+                    <Text style={styles.noteMeta}>{selectedAsSource ? 'Selected source' : 'Use as source'}</Text>
                   </View>
                 </Pressable>
               );
-            }) : <Text style={styles.empty}>No notes are available to select.</Text>}
+            })}
+            {attachments.filter((attachment) => !attachment.trashed).map((attachment) => {
+              const selectedAsSource = actionSourceAttachmentIds.includes(attachment.id);
+              return (
+                <Pressable
+                  accessibilityLabel={`Use ${attachment.name} as a source`}
+                  key={`source-attachment-${attachment.id}`}
+                  onPress={() => toggleActionSourceAttachment(attachment.id)}
+                  style={styles.noteRow}
+                >
+                  <View style={styles.noteCopy}>
+                    <Text style={styles.noteName}>{attachment.name}</Text>
+                    <Text style={styles.noteMeta}>{selectedAsSource ? 'Selected file source' : 'Use file as source'}</Text>
+                  </View>
+                </Pressable>
+              );
+            })}
+            {!notes.some((note) => !note.trashed) && !attachments.some((attachment) => !attachment.trashed) ? (
+              <Text style={styles.empty}>No notes or files are available as sources.</Text>
+            ) : null}
+            {pendingNoteAction.route === '/create' ? (
+              <>
+                <Text style={styles.subheading}>Destination</Text>
+                <View style={styles.toolbar}>
+                  <SmallButton
+                    label="My Notes"
+                    onPress={() => setActionDestination({ knowledgeScope: 'personal' })}
+                    secondary={actionDestination.knowledgeScope !== 'personal' || Boolean(actionDestination.parentId)}
+                  />
+                  <SmallButton
+                    label="Global Knowledge"
+                    onPress={() => setActionDestination({ knowledgeScope: 'global' })}
+                    secondary={actionDestination.knowledgeScope !== 'global'}
+                  />
+                </View>
+                {folders.map((folder) => (
+                  <SmallButton
+                    key={`destination-${folder.drive_file_id}`}
+                    label={`Folder: ${folder.name}`}
+                    onPress={() => setActionDestination({ parentId: folder.drive_file_id })}
+                    secondary={actionDestination.parentId !== folder.drive_file_id}
+                  />
+                ))}
+                <TextInput
+                  accessibilityLabel="New folder name"
+                  onChangeText={setNewFolderName}
+                  placeholder="New folder name"
+                  style={styles.input}
+                  value={newFolderName}
+                />
+                <SmallButton label="Create and select folder" onPress={() => void createWorkspaceFolder()} secondary />
+              </>
+            ) : null}
             <View style={styles.toolbar}>
               <SmallButton
                 label={pendingNoteAction.route === '/update' ? 'Propose selected update' : 'Propose new note'}
@@ -808,6 +967,16 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
 
       <View style={styles.organization}>
         <Text style={styles.subheading}>Organization</Text>
+        <View style={styles.toolbar}>
+          <TextInput
+            accessibilityLabel="New workspace folder name"
+            onChangeText={setNewFolderName}
+            placeholder="New folder name"
+            style={styles.input}
+            value={newFolderName}
+          />
+          <SmallButton label="Create folder" onPress={() => void createWorkspaceFolder()} secondary />
+        </View>
         {folders.length ? (
           <View style={styles.noteList}>
             <Text style={styles.helper}>Folder actions</Text>
