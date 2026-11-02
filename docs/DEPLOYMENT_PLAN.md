@@ -258,7 +258,7 @@ npx expo export --platform web
 Configure Vercel with `apps/mobile` as the project root, this export command
 as the build command, and Expo's generated static output as the output
 directory. The committed `apps/mobile/vercel.json` provides these settings and
-the `/index.html` single-page-app rewrite required for the OAuth return path. Set this Vercel
+the Expo static export includes the `/oauth/google` OAuth return route. Set this Vercel
 **Production** environment variable in the Vercel dashboard, then redeploy:
 
 ```dotenv
