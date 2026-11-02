@@ -216,7 +216,7 @@ AI_NOTES_DRIVE_NOTIFICATION_CALLBACK_URL=https://api.<domain>/api/v1/drive/notif
 AI_NOTES_TOKEN_ENCRYPTION_KEY=<Fernet-key>
 AI_NOTES_SESSION_SIGNING_KEY=<long-random-secret>
 AI_NOTES_GOOGLE_OAUTH_CLIENTS=<JSON-object>
-AI_NOTES_GOOGLE_CLIENT_SECRETS=<JSON-object>
+AI_NOTES_GOOGLE_CLIENT_SECRETS=<JSON-object keyed by OAuth client ID>
 AI_NOTES_GROQ_API_KEY=<secret>
 ```
 
@@ -257,13 +257,17 @@ npx expo export --platform web
 
 Configure Vercel with `apps/mobile` as the project root, this export command
 as the build command, and Expo's generated static output as the output
-directory. Set this Vercel **Production** environment variable, then redeploy:
+directory. The committed `apps/mobile/vercel.json` provides these settings and
+the single-page-app rewrite required for the OAuth return path. Set this Vercel
+**Production** environment variable in the Vercel dashboard, then redeploy:
 
 ```dotenv
 EXPO_PUBLIC_API_URL=https://api.<domain>
 ```
 
-`EXPO_PUBLIC_*` values go to the browser. Never put database credentials,
+The build embeds `EXPO_PUBLIC_API_URL` in browser JavaScript; without it, this
+app falls back to `http://localhost:8000`, which cannot reach the production
+API. `EXPO_PUBLIC_*` values go to the browser. Never put database credentials,
 OAuth client secrets, session keys, Fernet keys, or Groq credentials in Vercel.
 
 ## Phase 5: Google OAuth and Drive
