@@ -1,0 +1,13 @@
+.git
+.venv
+.local
+.pytest_cache
+.ruff_cache
+__pycache__
+*.py[cod]
+*.db
+node_modules
+apps/mobile
+google-cloud-sdk
+google-cloud-cli-*.tar.gz
+setup-vm.sh

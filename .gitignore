@@ -13,3 +13,7 @@ node_modules/
 dist/
 web-build/
 coverage/
+
+# Locally downloaded Google Cloud CLI distribution.
+google-cloud-sdk/
+google-cloud-cli-*.tar.gz

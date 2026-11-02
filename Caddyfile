@@ -1,0 +1,4 @@
+{$AI_NOTES_API_HOSTNAME} {
+    encode zstd gzip
+    reverse_proxy api:8000
+}
