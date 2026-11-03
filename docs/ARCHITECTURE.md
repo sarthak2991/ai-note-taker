@@ -132,7 +132,8 @@ ai-note-taker/
 - `apps/mobile/src/app/_layout.tsx` is the Expo Router root and provides native
   safe-area context plus shared stack configuration.
 - `apps/mobile/src/app/index.tsx` is the current home route. It renders onboarding
-  and the connected workspace while owning service loading states.
+  and the connected workspace, deduplicates the page-load health check, and performs
+  a fresh health call only when the user selects Retry.
 - `apps/mobile/src/api/client.ts` is the only network boundary. Feature code
   should use typed functions from this module instead of calling `fetch` directly;
   it displays only approved public API error messages.
@@ -201,7 +202,7 @@ flowchart TD
     API --> L[Correlated system logs]
     API --> EH[Safe error boundary]
     EH -->|code, safe message, request ID| M
-    API --> OE[(Privacy-safe operational events)]
+    EH -->|safe error code/message or bounded provider cause| OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
     M --> IT[Tabbed internal tools]
     IT --> OE
@@ -274,7 +275,7 @@ flowchart TD
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ServiceCheck
+    [*] --> ServiceCheck: one health call per page/app load
     ServiceCheck --> SignIn: API available
     ServiceCheck --> Retry: API unavailable
     Retry --> ServiceCheck
@@ -317,11 +318,14 @@ stateDiagram-v2
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: native text or Docling Markdown normalized, cited, and embedded
     Chunks --> Library: show operational summary
-    Chunks --> Search: hybrid retrieval for selected sources or workspace-current revisions
+    Chunks --> Search: hybrid retrieval for selected current revisions
     Library --> AskAI: choose Notes, General, or Combined
-    AskAI --> Answer: selected sources, or implicit workspace retrieval when none selected
-    AskAI --> GeneralAnswer: bounded conversation-aware general response
-    AskAI --> CombinedAnswer: synthesize cited notes with clearly labeled general context
+    AskAI --> AssistantPending: press Enter; sent-to-API confirmation and processing state
+    AssistantPending --> Answer: selected sources
+    AssistantPending --> GeneralAnswer: bounded conversation-aware general response
+    AssistantPending --> CombinedAnswer: synthesize cited notes with clearly labeled general context
+    AssistantPending --> AssistantError: API failure shown beside the request
+    AssistantError --> AskAI: user corrects configuration or retries
     Answer --> AddToNote: select candidate note targets
     GeneralAnswer --> AddToNote
     CombinedAnswer --> AddToNote
