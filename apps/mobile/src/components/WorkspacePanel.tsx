@@ -1,6 +1,6 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
   createRule,
@@ -62,6 +62,12 @@ type PendingNoteAction = {
   prompt: string;
 };
 
+type AssistantRequestStatus =
+  | { kind: 'idle' }
+  | { kind: 'sending' }
+  | { kind: 'complete'; message: string }
+  | { kind: 'error'; message: string };
+
 export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady }: Props) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -83,9 +89,9 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [defaultCreateInstruction, setDefaultCreateInstruction] = useState('');
   const [assistantPrompt, setAssistantPrompt] = useState('');
-  const [assistantGroundingScope, setAssistantGroundingScope] = useState<'selected' | 'workspace'>('selected');
   const [assistantResponseMode, setAssistantResponseMode] = useState<'notes' | 'general' | 'combined'>('notes');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
+  const [assistantRequestStatus, setAssistantRequestStatus] = useState<AssistantRequestStatus>({ kind: 'idle' });
   const [pendingNoteAction, setPendingNoteAction] = useState<PendingNoteAction | null>(null);
   const [actionNoteIds, setActionNoteIds] = useState<string[]>([]);
   const [actionSourceNoteIds, setActionSourceNoteIds] = useState<string[]>([]);
@@ -480,9 +486,9 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     destination?: { parentId?: string; knowledgeScope?: 'personal' | 'global' },
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
-    const isAction = route === '/create' || route === '/update';
-    if (!requestPrompt.trim() && !isAction) return false;
-    const isReadOnly = ['answer_from_notes', 'general_answer', 'combined_answer', 'summarize', 'extract_tasks', 'search_notes'].includes(route ?? '');
+    if (!requestPrompt.trim() || assistantRequestStatus.kind === 'sending') return false;
+    setAssistantRequestStatus({ kind: 'sending' });
+    setMessage('Assistant request sent. Preparing your response…');
     setBusy(true);
     try {
       const result = await submitAssistantRequest(sessionToken, {
@@ -492,7 +498,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
         ...(destination?.parentId ? { parent_id: destination.parentId } : {}),
         ...(destination?.knowledgeScope ? { knowledge_scope: destination.knowledgeScope } : {}),
-        grounding_scope: isReadOnly ? assistantGroundingScope : 'selected',
+        grounding_scope: 'selected',
         ...(route ? { route } : {}),
         ...(responseMode ? { response_mode: responseMode } : {}),
       });
@@ -502,10 +508,18 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           ? 'Review the assistant proposal before approving it.'
           : 'Assistant response completed.',
       );
+      setAssistantRequestStatus({
+        kind: 'complete',
+        message: result.kind === 'proposal'
+          ? 'API response received — review the proposal below.'
+          : 'API response received — your answer is shown below.',
+      });
       await refresh();
       return true;
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Assistant request failed.');
+      const errorMessage = error instanceof Error ? error.message : 'Assistant request failed.';
+      setMessage(errorMessage);
+      setAssistantRequestStatus({ kind: 'error', message: errorMessage });
       setBusy(false);
       return false;
     }
@@ -855,9 +869,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       <View style={styles.assistant}>
         <Text style={styles.subheading}>Assistant</Text>
         <Text style={styles.helper}>
-          {assistantGroundingScope === 'workspace'
-            ? 'Searching current indexed content across this workspace. Results are checked against Drive before use.'
-            : selected
+          {selected
             ? `Grounding requests in ${selected.name}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`
             : selectedAttachmentIds.length
               ? 'Grounding read-only requests in selected attachments.'
@@ -867,35 +879,37 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           accessibilityLabel="Assistant request"
           multiline
           onChangeText={setAssistantPrompt}
-          placeholder="Ask about the selected note; create/update instructions are optional…"
+          onSubmitEditing={() => void askAssistant('answer_from_notes', assistantResponseMode)}
+          onKeyPress={Platform.OS === 'web' ? (event) => {
+            if (event.nativeEvent.key === 'Enter') {
+              event.preventDefault();
+              void askAssistant('answer_from_notes', assistantResponseMode);
+            }
+          } : undefined}
+          placeholder="Ask about the selected note, then press Enter to send…"
+          returnKeyType="send"
+          submitBehavior="submit"
           style={[styles.input, styles.assistantInput]}
           textAlignVertical="top"
           value={assistantPrompt}
         />
+        {assistantRequestStatus.kind === 'error' ? (
+          <Text accessibilityRole="alert" style={[styles.assistantStatus, styles.assistantError]}>
+            API request failed: {assistantRequestStatus.message}
+          </Text>
+        ) : (
+          <Text accessibilityLiveRegion="polite" accessibilityRole="status" style={styles.assistantStatus}>
+            {assistantRequestStatus.kind === 'sending'
+              ? 'Request sent to the API — the assistant is working…'
+              : assistantRequestStatus.kind === 'complete'
+                ? assistantRequestStatus.message
+                : 'Press Enter to send your question.'}
+          </Text>
+        )}
         <View style={styles.toolbar}>
           <SmallButton label="From notes" onPress={() => setAssistantResponseMode('notes')} secondary={assistantResponseMode !== 'notes'} />
           <SmallButton label="General" onPress={() => setAssistantResponseMode('general')} secondary={assistantResponseMode !== 'general'} />
           <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
-        </View>
-        <View style={styles.toolbar}>
-          <SmallButton
-            label={assistantGroundingScope === 'workspace' ? 'Workspace search on' : 'Search workspace'}
-            onPress={() => setAssistantGroundingScope((scope) => scope === 'selected' ? 'workspace' : 'selected')}
-            secondary={assistantGroundingScope !== 'workspace'}
-          />
-          <SmallButton label="Ask" onPress={() => void askAssistant('answer_from_notes', assistantResponseMode)} />
-          <SmallButton
-            label="Summarize"
-            onPress={() => void askAssistant('summarize')}
-            secondary
-          />
-          <SmallButton
-            label="Extract tasks"
-            onPress={() => void askAssistant('extract_tasks')}
-            secondary
-          />
-          <SmallButton label="Propose update" onPress={() => beginNoteAction('/update')} secondary />
-          <SmallButton label="Create note" onPress={() => beginNoteAction('/create')} secondary />
         </View>
         {pendingNoteAction ? (
           <View style={styles.actionSelection}>
@@ -1469,6 +1483,8 @@ const styles = StyleSheet.create({
     paddingTop: spacing.lg,
   },
   assistantInput: { minHeight: 96 },
+  assistantStatus: { color: colors.inkSoft, fontSize: 12 },
+  assistantError: { color: colors.coral, fontWeight: '700' },
   actionSelection: {
     backgroundColor: colors.white,
     borderColor: colors.line,
