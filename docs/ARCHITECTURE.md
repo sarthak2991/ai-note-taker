@@ -24,8 +24,8 @@ ai-note-taker/
   test/lint tooling. The package uses a `src` layout so imports behave the same
   in development and an installed deployment.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
-  correlation, and mounts versioned routers. Future feature routers should stay
-  thin and delegate deterministic behavior to application services.
+  correlation, and mounts versioned routers. It maps all failures to a stable,
+  privacy-safe public error contract while retaining correlated server diagnostics.
 - `apps/api/src/ai_notes/core/config.py` is the typed environment boundary.
   Secrets must be added through settings and environment files, never committed.
 - `apps/api/src/ai_notes/core/security.py` encrypts provider credentials with
@@ -130,7 +130,8 @@ ai-note-taker/
 - `apps/mobile/src/app/index.tsx` is the current home route. It renders onboarding
   and the connected workspace while owning service loading states.
 - `apps/mobile/src/api/client.ts` is the only network boundary. Feature code
-  should use typed functions from this module instead of calling `fetch` directly.
+  should use typed functions from this module instead of calling `fetch` directly;
+  it displays only approved public API error messages.
 - `apps/mobile/src/auth/use-google-onboarding.ts` runs Google authorization-code
   PKCE, exchanges the result through FastAPI, resumes sessions, and provisions
   the Drive root. `session-storage.ts` uses native secure storage and web
@@ -189,6 +190,8 @@ flowchart TD
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
     API --> L[Correlated system logs]
+    API --> EH[Safe error boundary]
+    EH -->|code, safe message, request ID| M
     API --> OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
     API --> DO[Allowlisted Docker Compose operations]

@@ -58,7 +58,23 @@ describe('API client', () => {
   it('surfaces a non-successful API response', async () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(null, { status: 503 }));
 
-    await expect(getApiHealth(fetcher)).rejects.toThrow('The API returned status 503.');
+    await expect(getApiHealth(fetcher)).rejects.toThrow('Something went wrong. Please try again shortly.');
+  });
+
+  it('uses the API public message and ignores legacy diagnostic details', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          message: 'A connected service is unavailable. Try again shortly.',
+          detail: 'set AI_NOTES_LOCAL_QWEN_BASE_URL',
+        }),
+        { status: 503 },
+      ),
+    );
+
+    await expect(getApiHealth(fetcher)).rejects.toThrow(
+      'A connected service is unavailable. Try again shortly.',
+    );
   });
 
   it('loads the public OAuth configuration from the API', async () => {
@@ -142,7 +158,7 @@ describe('API client', () => {
 
   it('sends a configured Docker action with the authenticated session', async () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(
-      new Response(JSON.stringify({ service: 'api', action: 'restart', output: '' }), { status: 200 }),
+      new Response(JSON.stringify({ service: 'api', action: 'restart' }), { status: 200 }),
     );
 
     await runDockerOperation('app-session', { service: 'api', action: 'restart' }, fetcher);

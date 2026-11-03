@@ -95,5 +95,5 @@ class DockerOperationsService:
         returncode, stdout, stderr = await self.runner(command, self.timeout_seconds)
         output = (stdout or stderr).strip()
         if returncode:
-            raise DockerOperationFailedError(output[-500:] or "Docker operation failed.")
+            raise DockerOperationFailedError("Docker operation failed.")
         return DockerOperationResult(service=service, action=action, output=output[-500:])

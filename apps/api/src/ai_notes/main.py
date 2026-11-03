@@ -4,10 +4,16 @@ from contextlib import asynccontextmanager
 from time import perf_counter
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
+from ai_notes.api.errors import (
+    public_http_exception_handler,
+    public_unhandled_exception_handler,
+    public_validation_exception_handler,
+)
 from ai_notes.api.routes.assistant import router as assistant_router
 from ai_notes.api.routes.auth import router as auth_router
 from ai_notes.api.routes.docker_operations import router as docker_operations_router
@@ -51,22 +57,16 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_exception_handler(HTTPException, public_http_exception_handler)
+    app.add_exception_handler(RequestValidationError, public_validation_exception_handler)
+    app.add_exception_handler(Exception, public_unhandled_exception_handler)
 
     @app.middleware("http")
     async def add_request_context(request: Request, call_next) -> Response:
         request_id = request.headers.get("x-request-id") or str(uuid4())
         request.state.request_id = request_id
         started_at = perf_counter()
-        try:
-            response = await call_next(request)
-        except Exception:
-            logger.exception(
-                "Request handling failed scope=system request_id=%s method=%s path=%s",
-                request_id,
-                request.method,
-                request.url.path,
-            )
-            raise
+        response = await call_next(request)
         response.headers["x-request-id"] = request_id
         status_code = response.status_code
         level = "ERROR" if status_code >= 500 else "WARNING" if status_code >= 400 else "INFO"

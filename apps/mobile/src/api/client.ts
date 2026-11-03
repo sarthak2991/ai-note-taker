@@ -185,7 +185,7 @@ export type OperationalLogFilters = {
   search?: string;
   from_at?: string;
 };
-export type DockerOperation = { service: string; action: 'build' | 'restart'; output: string };
+export type DockerOperation = { service: string; action: 'build' | 'restart' };
 
 function authorizedJson(method: string, sessionToken: string, body?: object): RequestInit {
   return {
@@ -213,7 +213,7 @@ export async function getApiHealth(fetcher: Fetcher = fetch): Promise<ApiHealth>
     });
 
     if (!response.ok) {
-      throw new Error(`The API returned status ${response.status}.`);
+      throw await publicApiError(response);
     }
 
     return (await response.json()) as ApiHealth;
@@ -917,8 +917,7 @@ async function requestJson<T>(
     headers: { Accept: 'application/json', ...init.headers },
   });
   if (!response.ok) {
-    const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
-    throw new Error(payload?.detail ?? `The API returned status ${response.status}.`);
+    throw await publicApiError(response);
   }
   return (await response.json()) as T;
 }
@@ -933,7 +932,12 @@ async function requestEmpty(
     headers: { Accept: 'application/json', ...init.headers },
   });
   if (!response.ok) {
-    const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
-    throw new Error(payload?.detail ?? `The API returned status ${response.status}.`);
+    throw await publicApiError(response);
   }
+}
+
+async function publicApiError(response: Response): Promise<Error> {
+  const payload = (await response.json().catch(() => null)) as { message?: unknown } | null;
+  if (typeof payload?.message === 'string') return new Error(payload.message);
+  return new Error('Something went wrong. Please try again shortly.');
 }

@@ -22,7 +22,6 @@ class DockerOperationRequest(BaseModel):
 class DockerOperationResponse(BaseModel):
     service: str
     action: Literal["build", "restart"]
-    output: str
 
 
 @router.get("/docker/services", response_model=list[str])
@@ -59,4 +58,4 @@ async def run_docker_operation(
         "Docker operation completed household_id=%s actor_email=%s service=%s action=%s",
         auth.workspace.id, actor_email, result.service, result.action,
     )
-    return DockerOperationResponse.model_validate(result)
+    return DockerOperationResponse(service=result.service, action=result.action)

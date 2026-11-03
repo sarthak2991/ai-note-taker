@@ -3,7 +3,7 @@ import pytest
 
 from ai_notes.api.routes import auth as auth_routes
 from ai_notes.core.config import Settings
-from ai_notes.main import app
+from ai_notes.main import app, create_app
 
 
 @pytest.mark.anyio
@@ -29,6 +29,51 @@ async def test_health_generates_request_id_when_missing() -> None:
 
     assert response.status_code == 200
     assert response.headers["x-request-id"]
+
+
+@pytest.mark.anyio
+async def test_validation_errors_use_the_safe_public_error_contract() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/auth/google/config?platform=desktop")
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "code": "validation_failed",
+        "message": "Check the request and try again.",
+        "request_id": response.headers["x-request-id"],
+    }
+
+
+@pytest.mark.anyio
+async def test_http_errors_do_not_expose_their_detail() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/auth/google/config?platform=web")
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "service_unavailable"
+    assert response.json()["message"] == "This service is temporarily unavailable."
+    assert "Google OAuth" not in response.text
+
+
+@pytest.mark.anyio
+async def test_unhandled_errors_use_the_safe_public_error_contract() -> None:
+    isolated_app = create_app()
+
+    @isolated_app.get("/test-unhandled-error")
+    async def raise_unhandled_error() -> None:
+        raise RuntimeError("set AI_NOTES_LOCAL_QWEN_BASE_URL")
+
+    transport = httpx.ASGITransport(app=isolated_app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/test-unhandled-error")
+
+    assert response.status_code == 500
+    assert response.json()["code"] == "internal_error"
+    assert response.json()["message"] == "Something went wrong. Please try again shortly."
+    assert "AI_NOTES" not in response.text
+    assert response.headers["x-request-id"] == response.json()["request_id"]
 
 
 def test_workspace_feature_routes_are_registered() -> None:
