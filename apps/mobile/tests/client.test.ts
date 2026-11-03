@@ -158,6 +158,17 @@ describe('API client', () => {
     );
   });
 
+  it('sends operational-log pagination with the authenticated session', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }));
+
+    await listOperationalEvents('app-session', { limit: 10, offset: 100 }, fetcher);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/internal/logs?limit=10&offset=100',
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer app-session' }) }),
+    );
+  });
+
   it('loads ingestion inspection data only through the internal API', async () => {
     const fetcher = vi.fn<Fetcher>()
       .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }))

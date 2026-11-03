@@ -147,6 +147,9 @@ ai-note-taker/
   authenticated workspace.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
+- `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
+  and allowlisted Docker maintenance behind mobile-friendly internal-tool tabs; operational logs use
+  bounded server-side pagination.
 - `apps/mobile/src/theme.ts` contains reusable color and spacing tokens.
 - `apps/mobile/tests/` covers client behavior and important rendered states.
 - `apps/mobile/assets/` contains the generated application, splash, adaptive
@@ -197,6 +200,10 @@ flowchart TD
     EH -->|code, safe message, request ID| M
     API --> OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
+    M --> IT[Tabbed internal tools]
+    IT --> OE
+    IT --> II
+    IT --> DO
     PG --> II[Restricted ingestion inspector]
     II -->|metadata and bounded chunk previews| M
     API --> DO[Allowlisted Docker Compose operations]

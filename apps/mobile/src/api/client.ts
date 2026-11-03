@@ -184,6 +184,8 @@ export type OperationalLogFilters = {
   request_id?: string;
   search?: string;
   from_at?: string;
+  limit?: number;
+  offset?: number;
 };
 export type IngestionDocument = {
   job_id: string;
