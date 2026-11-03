@@ -8,10 +8,12 @@ def test_production_compose_separates_slim_api_from_ml_worker_images() -> None:
     compose = (REPOSITORY_ROOT / "compose.production.yaml").read_text()
 
     assert "FROM python:3.12-slim AS model-init" in dockerfile
-    assert "FROM source AS api" in dockerfile
+    assert "FROM python:3.12-slim AS dependency-manifests" in dockerfile
+    assert "FROM api-dependencies AS api" in dockerfile
     assert '"/build/ai_kit"' in dockerfile
-    assert "FROM source AS worker" in dockerfile
-    assert '"/build/ai_kit[ml,document]"' in dockerfile
+    assert "FROM worker-dependencies AS worker" in dockerfile
+    assert "COPY packages/ai_kit/pyproject.toml /build/ai_kit/pyproject.toml" in dockerfile
+    assert "--no-build-isolation --no-deps" in dockerfile
     assert "target: api" in compose
     assert "target: worker" in compose
     assert "target: model-init" in compose

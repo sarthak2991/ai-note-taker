@@ -5,7 +5,21 @@ ENV PIP_NO_CACHE_DIR=1
 RUN pip install --no-cache-dir "huggingface_hub>=0.20,<1"
 
 
-FROM python:3.12-slim AS source
+FROM python:3.12-slim AS dependency-manifests
+
+WORKDIR /build
+
+COPY packages/ai_kit/pyproject.toml /build/ai_kit/pyproject.toml
+COPY apps/api/pyproject.toml /build/api/pyproject.toml
+
+
+FROM dependency-manifests AS api-dependencies
+
+RUN python -c "import tomllib; from pathlib import Path; projects = [tomllib.loads(path.read_text()) for path in (Path('/build/ai_kit/pyproject.toml'), Path('/build/api/pyproject.toml'))]; print('\\n'.join(requirement for project in projects for requirement in project['build-system']['requires'] + project['project']['dependencies'] if not requirement.startswith('ai-kit')))" > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt
+
+
+FROM api-dependencies AS api
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -16,9 +30,7 @@ WORKDIR /app
 COPY packages/ai_kit /build/ai_kit
 COPY apps/api /build/api
 
-FROM source AS api
-
-RUN pip install --no-cache-dir \
+RUN pip install --no-cache-dir --no-build-isolation --no-deps \
     "/build/ai_kit" \
     "/build/api"
 
@@ -33,14 +45,29 @@ EXPOSE 8000
 CMD ["uvicorn", "ai_notes.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
 
 
-FROM source AS worker
+FROM dependency-manifests AS worker-dependencies
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libglib2.0-0 libgl1 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir \
-    "/build/ai_kit[ml,document]" \
+RUN python -c "import tomllib; from pathlib import Path; projects = [tomllib.loads(path.read_text()) for path in (Path('/build/ai_kit/pyproject.toml'), Path('/build/api/pyproject.toml'))]; base = [requirement for project in projects for requirement in project['build-system']['requires'] + project['project']['dependencies'] if not requirement.startswith('ai-kit')]; optional = [requirement for project in projects for group in ('ml', 'document') for requirement in project['project']['optional-dependencies'][group]]; print('\\n'.join(base + optional))" > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt
+
+
+FROM worker-dependencies AS worker
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+COPY packages/ai_kit /build/ai_kit
+COPY apps/api /build/api
+
+RUN pip install --no-cache-dir --no-build-isolation --no-deps \
+    "/build/ai_kit" \
     "/build/api"
 
 RUN useradd --create-home --uid 10001 appuser

@@ -20,11 +20,11 @@ flowchart TD
 - Target architecture — line 48
 - Phase 1: Google Cloud foundation — line 73
 - Phase 2: Production deployment assets — line 175
-- Phase 3: Backend deployment — line 199
-- Phase 4: Vercel frontend — line 253
-- Phase 5: Google OAuth and Drive — line 280
-- Phase 6: Verification and operations — line 295
-- Rollback and recovery — line 320
+- Phase 3: Backend deployment — line 203
+- Phase 4: Vercel frontend — line 257
+- Phase 5: Google OAuth and Drive — line 284
+- Phase 6: Verification and operations — line 299
+- Rollback and recovery — line 324
 
 ## Goal and Deployment Decisions
 
@@ -195,6 +195,10 @@ release, build and recreate only `api`; this avoids rebuilding the ML worker:
 docker compose --env-file .env.production -f compose.production.yaml build api
 docker compose --env-file .env.production -f compose.production.yaml up -d --no-deps api
 ```
+
+The API and worker dependency layers use only their `pyproject.toml` manifests
+as cache keys. Source-only changes therefore rebuild the local packages without
+redownloading their Python dependencies.
 
 ## Phase 3: Backend Deployment
 

@@ -23,8 +23,9 @@ ai-note-taker/
 - `apps/api/pyproject.toml` declares the API package, runtime dependencies, and
   test/lint tooling. The package uses a `src` layout so imports behave the same
   in development and an installed deployment. `apps/api/Dockerfile` has a slim
-  `api` target plus ML/document-enabled `worker` and minimal `model-init` targets,
-  so HTTP-only deployments do not rebuild the local ML stack.
+  `api` target plus ML/document-enabled `worker` and minimal `model-init` targets.
+  Dependency layers are keyed to the package manifests, so source-only HTTP
+  changes do not reinstall API or ML dependencies.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
   correlation, and mounts versioned routers. It maps all failures to a stable,
   privacy-safe public error contract while retaining correlated server diagnostics.
