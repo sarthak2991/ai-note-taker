@@ -174,12 +174,12 @@ describe('API client', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }));
 
-    await listIngestionDocuments('app-session', fetcher);
-    await getIngestionDocument('app-session', 'attachment-1', fetcher);
+    await listIngestionDocuments('app-session', { limit: 10, offset: 20 }, fetcher);
+    await getIngestionDocument('app-session', 'attachment-1', { limit: 10, offset: 20 }, fetcher);
 
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
-      'http://localhost:8000/api/v1/internal/ingestion/documents',
-      'http://localhost:8000/api/v1/internal/ingestion/jobs/attachment-1',
+      'http://localhost:8000/api/v1/internal/ingestion/documents?limit=10&offset=20',
+      'http://localhost:8000/api/v1/internal/ingestion/jobs/attachment-1?chunk_limit=10&chunk_offset=20',
     ]);
     expect(fetcher.mock.calls[0]?.[1]?.headers).toEqual(expect.objectContaining({ Authorization: 'Bearer app-session' }));
   });

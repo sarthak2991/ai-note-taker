@@ -237,6 +237,7 @@ export type IngestionDocumentDetail = IngestionDocument & {
   chunks: IngestionChunk[];
 };
 export type DockerOperation = { service: string; action: 'build' | 'restart' };
+export type Pagination = { limit?: number; offset?: number };
 
 function authorizedJson(method: string, sessionToken: string, body?: object): RequestInit {
   return {
@@ -399,10 +400,15 @@ export function getOperationalLogFilterOptions(
 
 export function listIngestionDocuments(
   sessionToken: string,
+  pagination: Pagination = {},
   fetcher: Fetcher = fetch,
 ): Promise<IngestionDocument[]> {
+  const query = new URLSearchParams();
+  if (pagination.limit !== undefined) query.set('limit', String(pagination.limit));
+  if (pagination.offset !== undefined) query.set('offset', String(pagination.offset));
+  const suffix = query.size ? `?${query.toString()}` : '';
   return requestJson<IngestionDocument[]>(
-    '/api/v1/internal/ingestion/documents',
+    `/api/v1/internal/ingestion/documents${suffix}`,
     authorizedJson('GET', sessionToken),
     fetcher,
   );
@@ -411,10 +417,15 @@ export function listIngestionDocuments(
 export function getIngestionDocument(
   sessionToken: string,
   jobId: string,
+  pagination: Pagination = {},
   fetcher: Fetcher = fetch,
 ): Promise<IngestionDocumentDetail> {
+  const query = new URLSearchParams();
+  if (pagination.limit !== undefined) query.set('chunk_limit', String(pagination.limit));
+  if (pagination.offset !== undefined) query.set('chunk_offset', String(pagination.offset));
+  const suffix = query.size ? `?${query.toString()}` : '';
   return requestJson<IngestionDocumentDetail>(
-    `/api/v1/internal/ingestion/jobs/${encodeURIComponent(jobId)}`,
+    `/api/v1/internal/ingestion/jobs/${encodeURIComponent(jobId)}${suffix}`,
     authorizedJson('GET', sessionToken),
     fetcher,
   );
@@ -422,10 +433,15 @@ export function getIngestionDocument(
 
 export function listDockerServices(
   sessionToken: string,
+  pagination: Pagination = {},
   fetcher: Fetcher = fetch,
 ): Promise<string[]> {
+  const query = new URLSearchParams();
+  if (pagination.limit !== undefined) query.set('limit', String(pagination.limit));
+  if (pagination.offset !== undefined) query.set('offset', String(pagination.offset));
+  const suffix = query.size ? `?${query.toString()}` : '';
   return requestJson<string[]>(
-    '/api/v1/internal/docker/services',
+    `/api/v1/internal/docker/services${suffix}`,
     authorizedJson('GET', sessionToken),
     fetcher,
   );

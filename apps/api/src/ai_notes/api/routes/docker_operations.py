@@ -1,7 +1,7 @@
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from ai_notes.api.dependencies import DockerOperations, DockerOperator
@@ -25,12 +25,17 @@ class DockerOperationResponse(BaseModel):
 
 
 @router.get("/docker/services", response_model=list[str])
-async def list_docker_services(_: DockerOperator, operations: DockerOperations) -> list[str]:
+async def list_docker_services(
+    _: DockerOperator,
+    operations: DockerOperations,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=10_000),
+) -> list[str]:
     try:
         operations.compose_command()
     except DockerOperationsUnavailableError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    return sorted(operations.allowed_services)
+    return sorted(operations.allowed_services)[offset : offset + limit]
 
 
 @router.post("/docker/operations", response_model=DockerOperationResponse)

@@ -6,6 +6,7 @@ import { colors, radius, spacing } from '../theme';
 
 type Props = { sessionToken: string };
 type Action = 'build' | 'restart';
+const PAGE_SIZE = 5;
 
 export function DockerOperationsPanel({ sessionToken }: Props) {
   const [services, setServices] = useState<string[]>([]);
@@ -13,10 +14,11 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
   const [unavailable, setUnavailable] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [offset, setOffset] = useState(0);
 
   useEffect(() => {
     let active = true;
-    void listDockerServices(sessionToken)
+    void listDockerServices(sessionToken, { limit: PAGE_SIZE, offset })
       .then((nextServices) => { if (active) setServices(nextServices); })
       .catch((reason: unknown) => {
         if (!active) return;
@@ -25,7 +27,7 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
         else setError(message);
       });
     return () => { active = false; };
-  }, [sessionToken]);
+  }, [offset, sessionToken]);
 
   if (unavailable) return null;
 
@@ -53,6 +55,7 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
           <OperationButton label="Restart & recreate" busy={busy === `${service}:restart`} disabled={busy !== null} onPress={() => void operate(service, 'restart')} />
         </View>
       </View>)}
+      {!error ? <View style={styles.pagination}><Pressable accessibilityRole="button" disabled={offset === 0 || busy !== null} onPress={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))} style={[styles.button, (offset === 0 || busy !== null) && styles.buttonDisabled]}><Text style={styles.buttonText}>Previous</Text></Pressable><Text style={styles.pageLabel}>Page {Math.floor(offset / PAGE_SIZE) + 1}</Text><Pressable accessibilityRole="button" disabled={services.length < PAGE_SIZE || busy !== null} onPress={() => setOffset((value) => value + PAGE_SIZE)} style={[styles.button, (services.length < PAGE_SIZE || busy !== null) && styles.buttonDisabled]}><Text style={styles.buttonText}>Next</Text></Pressable></View> : null}
       {!error && !busy && services.length === 0 ? <Text style={styles.empty}>No Docker services are configured.</Text> : null}
       {busy ? <ActivityIndicator color={colors.ink} style={styles.loader} /> : null}
       {notice ? <Text style={styles.notice}>{notice}</Text> : null}
@@ -70,5 +73,5 @@ const styles = StyleSheet.create({
   kicker: { color: colors.coral, fontSize: 10, fontWeight: '800', letterSpacing: 1.2 }, title: { color: colors.ink, fontSize: 22, fontWeight: '800', marginTop: 3 }, hint: { color: colors.inkMuted, fontSize: 12, lineHeight: 18, marginTop: spacing.sm },
   service: { borderTopColor: colors.line, borderTopWidth: 1, marginTop: spacing.md, paddingTop: spacing.md }, serviceName: { color: colors.ink, fontSize: 14, fontWeight: '800' }, actions: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginTop: spacing.sm },
   button: { backgroundColor: colors.ink, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 8 }, buttonDisabled: { opacity: 0.55 }, buttonText: { color: colors.white, fontSize: 12, fontWeight: '800' },
-  loader: { marginTop: spacing.md }, notice: { color: '#16794D', marginTop: spacing.md }, error: { color: '#B42318', marginTop: spacing.md }, empty: { color: colors.inkMuted, marginTop: spacing.md },
+  loader: { marginTop: spacing.md }, notice: { color: '#16794D', marginTop: spacing.md }, error: { color: '#B42318', marginTop: spacing.md }, empty: { color: colors.inkMuted, marginTop: spacing.md }, pagination: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: spacing.lg }, pageLabel: { color: colors.inkMuted, fontSize: 12, fontWeight: '700' },
 });

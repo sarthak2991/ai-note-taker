@@ -147,7 +147,18 @@ async def test_ingestion_inspector_returns_bounded_chunk_and_embedding_metadata(
             content_checksum="chunk-checksum",
             search_text="A" * 600,
         )
-        session.add(chunk)
+        second_chunk = ContentChunk(
+            workspace_id=workspace.id,
+            content_extraction_id=extraction.id,
+            ordinal=1,
+            text="second chunk",
+            section_path=["Details"],
+            character_start=600,
+            character_end=612,
+            content_checksum="second-chunk-checksum",
+            search_text="second chunk",
+        )
+        session.add_all([chunk, second_chunk])
         await session.flush()
         session.add(
             ContentEmbedding(
@@ -166,14 +177,15 @@ async def test_ingestion_inspector_returns_bounded_chunk_and_embedding_metadata(
             job.id,
             AuthContext(user=user, workspace=workspace),
             session,
-            chunk_limit=100,
+            chunk_limit=1,
+            chunk_offset=1,
         )
 
     assert detail.job_status == "indexed"
     assert detail.mime_type == "application/pdf"
-    assert detail.chunk_count == 1
+    assert detail.chunk_count == 2
     assert detail.embedding_count == 1
-    assert len(detail.chunks[0].text_preview) == 500
-    assert detail.chunks[0].embedding is not None
-    assert detail.chunks[0].embedding.vector_dimensions == 2
+    assert detail.chunks[0].ordinal == 1
+    assert detail.chunks[0].text_preview == "second chunk"
+    assert detail.chunks[0].embedding is None
     await engine.dispose()

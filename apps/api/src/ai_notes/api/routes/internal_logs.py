@@ -2,7 +2,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import Select, and_, distinct, select
+from sqlalchemy import Select, and_, distinct, func, select
 
 from ai_notes.api.dependencies import DatabaseSession, InternalLogViewer
 from ai_notes.db.models import (
@@ -229,6 +229,7 @@ async def list_ingestion_documents(
     auth: InternalLogViewer,
     session: DatabaseSession,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=10_000),
 ) -> list[IngestionDocumentResponse]:
     rows = await session.execute(
         select(ExtractionJob, Attachment, ContentExtraction)
@@ -243,6 +244,7 @@ async def list_ingestion_documents(
         .where(ExtractionJob.workspace_id == auth.workspace.id)
         .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
         .limit(limit)
+        .offset(offset)
     )
     return [
         _ingestion_document(job, attachment, extraction) for job, attachment, extraction in rows
@@ -257,6 +259,7 @@ async def get_ingestion_document(
     auth: InternalLogViewer,
     session: DatabaseSession,
     chunk_limit: int = Query(default=100, ge=1, le=200),
+    chunk_offset: int = Query(default=0, ge=0, le=10_000),
 ) -> IngestionDocumentDetailResponse:
     row = (
         await session.execute(
@@ -286,12 +289,24 @@ async def get_ingestion_document(
         return IngestionDocumentDetailResponse(
             **document.model_dump(), chunk_count=0, embedding_count=0, chunks=[]
         )
+    chunk_count = await session.scalar(
+        select(func.count()).select_from(ContentChunk).where(
+            ContentChunk.content_extraction_id == extraction.id
+        )
+    )
+    embedding_count = await session.scalar(
+        select(func.count())
+        .select_from(ContentEmbedding)
+        .join(ContentChunk, ContentChunk.id == ContentEmbedding.content_chunk_id)
+        .where(ContentChunk.content_extraction_id == extraction.id)
+    )
     chunks = list(
         await session.scalars(
             select(ContentChunk)
             .where(ContentChunk.content_extraction_id == extraction.id)
             .order_by(ContentChunk.ordinal)
             .limit(chunk_limit)
+            .offset(chunk_offset)
         )
     )
     chunk_ids = [chunk.id for chunk in chunks]
@@ -314,8 +329,8 @@ async def get_ingestion_document(
             clusters_by_chunk.setdefault(chunk_id, []).append(label)
     return IngestionDocumentDetailResponse(
         **document.model_dump(),
-        chunk_count=len(chunks),
-        embedding_count=len(embeddings),
+        chunk_count=chunk_count or 0,
+        embedding_count=embedding_count or 0,
         chunks=[
             IngestionChunkResponse(
                 id=chunk.id,

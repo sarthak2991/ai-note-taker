@@ -10,6 +10,7 @@ import {
 import { colors, radius, spacing } from '../theme';
 
 type Props = { sessionToken: string };
+const PAGE_SIZE = 10;
 
 function display(value: string | number | null | undefined): string {
   return value === null || value === undefined || value === '' ? '—' : String(value);
@@ -27,10 +28,12 @@ export function IngestionInspectorPanel({ sessionToken }: Props) {
   const [unavailable, setUnavailable] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const [chunkOffset, setChunkOffset] = useState(0);
 
   useEffect(() => {
     let active = true;
-    void listIngestionDocuments(sessionToken)
+    void listIngestionDocuments(sessionToken, { limit: PAGE_SIZE, offset })
       .then((value) => { if (active) { setDocuments(value); setError(null); } })
       .catch((reason: unknown) => {
         if (!active) return;
@@ -40,14 +43,15 @@ export function IngestionInspectorPanel({ sessionToken }: Props) {
       })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
-  }, [refreshToken, sessionToken]);
+  }, [offset, refreshToken, sessionToken]);
 
   if (unavailable) return null;
 
-  const inspect = async (document: IngestionDocument) => {
+  const inspect = async (document: IngestionDocument, nextChunkOffset = 0) => {
     setDetailBusy(true); setError(null);
     try {
-      setSelected(await getIngestionDocument(sessionToken, document.job_id));
+      setChunkOffset(nextChunkOffset);
+      setSelected(await getIngestionDocument(sessionToken, document.job_id, { limit: PAGE_SIZE, offset: nextChunkOffset }));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not load document index details.');
     } finally {
@@ -57,8 +61,8 @@ export function IngestionInspectorPanel({ sessionToken }: Props) {
 
   return (
     <View style={styles.card}>
-      <View style={styles.heading}><View><Text style={styles.kicker}>INTERNAL TOOL</Text><Text style={styles.title}>Ingestion inspector</Text></View><Pressable accessibilityRole="button" onPress={() => { setBusy(true); setRefreshToken((value) => value + 1); }} style={styles.refresh}><Text style={styles.refreshText}>Refresh</Text></Pressable></View>
-      <Text style={styles.hint}>Latest 50 attachment jobs. Details include bounded 500-character chunk previews; complete extracted text and embedding vectors stay private.</Text>
+      <View style={styles.heading}><View><Text style={styles.kicker}>INTERNAL TOOL</Text><Text style={styles.title}>Ingestion inspector</Text></View><Pressable accessibilityRole="button" onPress={() => { setBusy(true); setOffset(0); setRefreshToken((value) => value + 1); }} style={styles.refresh}><Text style={styles.refreshText}>Refresh</Text></Pressable></View>
+      <Text style={styles.hint}>Attachment jobs and chunk previews are paginated. Complete extracted text and embedding vectors stay private.</Text>
       {busy ? <ActivityIndicator color={colors.ink} style={styles.loader} /> : null}
       {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       {!busy && !error && documents.length === 0 ? <Text style={styles.empty}>No ingestion jobs in this workspace.</Text> : null}
@@ -68,13 +72,18 @@ export function IngestionInspectorPanel({ sessionToken }: Props) {
         <Text style={styles.meta}>created: {formatTime(document.created_at)} · attempts: {document.attempt_count}</Text>
         {document.job_error_code ? <Text style={styles.error}>error: {document.job_error_code}</Text> : null}
       </Pressable>)}
+      {!busy && !error ? <Pager offset={offset} itemCount={documents.length} onPrevious={() => { setSelected(null); setOffset((value) => Math.max(0, value - PAGE_SIZE)); }} onNext={() => { setSelected(null); setOffset((value) => value + PAGE_SIZE); }} /> : null}
       {detailBusy ? <ActivityIndicator color={colors.ink} style={styles.loader} /> : null}
-      {selected ? <Detail document={selected} /> : null}
+      {selected ? <Detail document={selected} chunkOffset={chunkOffset} detailBusy={detailBusy} onPrevious={() => void inspect(selected, Math.max(0, chunkOffset - PAGE_SIZE))} onNext={() => void inspect(selected, chunkOffset + PAGE_SIZE)} /> : null}
     </View>
   );
 }
 
-function Detail({ document }: { document: IngestionDocumentDetail }) {
+function Pager({ offset, itemCount, onPrevious, onNext }: { offset: number; itemCount: number; onPrevious: () => void; onNext: () => void }) {
+  return <View style={styles.pagination}><Pressable accessibilityRole="button" disabled={offset === 0} onPress={onPrevious} style={[styles.pageButton, offset === 0 && styles.pageButtonDisabled]}><Text style={styles.pageButtonText}>Previous</Text></Pressable><Text style={styles.pageLabel}>Page {Math.floor(offset / PAGE_SIZE) + 1}</Text><Pressable accessibilityRole="button" disabled={itemCount < PAGE_SIZE} onPress={onNext} style={[styles.pageButton, itemCount < PAGE_SIZE && styles.pageButtonDisabled]}><Text style={styles.pageButtonText}>Next</Text></Pressable></View>;
+}
+
+function Detail({ document, chunkOffset, detailBusy, onPrevious, onNext }: { document: IngestionDocumentDetail; chunkOffset: number; detailBusy: boolean; onPrevious: () => void; onNext: () => void }) {
   const fields: [string, string | number | null][] = [
     ['attachment ID', document.attachment_id], ['Drive file ID', document.drive_file_id],
     ['source revision', document.source_revision_id], ['MIME type', document.mime_type],
@@ -99,9 +108,10 @@ function Detail({ document }: { document: IngestionDocumentDetail }) {
       {chunk.embedding?.error_code ? <Text style={styles.error}>embedding error: {chunk.embedding.error_code}</Text> : null}
       {chunk.topic_clusters.length ? <Text style={styles.meta}>clusters: {chunk.topic_clusters.join(', ')}</Text> : null}
     </View>)}
+    {!detailBusy && document.chunk_count > 0 ? <Pager offset={chunkOffset} itemCount={document.chunks.length} onPrevious={onPrevious} onNext={onNext} /> : null}
   </View>;
 }
 
 const styles = StyleSheet.create({
-  card: { backgroundColor: colors.white, borderColor: colors.line, borderRadius: radius.lg, borderWidth: 1, marginTop: spacing.lg, padding: spacing.lg }, heading: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' }, kicker: { color: colors.coral, fontSize: 10, fontWeight: '800', letterSpacing: 1.2 }, title: { color: colors.ink, fontSize: 22, fontWeight: '800', marginTop: 3 }, hint: { color: colors.inkMuted, fontSize: 12, lineHeight: 18, marginTop: spacing.sm }, refresh: { backgroundColor: colors.ink, borderRadius: radius.pill, paddingHorizontal: 13, paddingVertical: 8 }, refreshText: { color: colors.white, fontSize: 12, fontWeight: '800' }, loader: { marginTop: spacing.lg }, error: { color: '#B42318', fontSize: 12, marginTop: 4 }, empty: { color: colors.inkMuted, fontSize: 12, marginTop: spacing.md }, document: { borderTopColor: colors.line, borderTopWidth: 1, marginTop: spacing.md, paddingTop: spacing.md }, documentSelected: { backgroundColor: '#FFF4ED', marginHorizontal: -6, paddingHorizontal: 6 }, status: { color: '#16794D', fontSize: 10, fontWeight: '900', letterSpacing: .8 }, documentTitle: { color: colors.ink, fontSize: 13, fontWeight: '800', marginTop: 3 }, meta: { color: colors.inkMuted, fontSize: 11, lineHeight: 16, marginTop: 2 }, detail: { borderTopColor: colors.ink, borderTopWidth: 1, marginTop: spacing.lg, paddingTop: spacing.md }, detailTitle: { color: colors.ink, fontSize: 16, fontWeight: '800', marginTop: spacing.sm }, field: { borderBottomColor: colors.line, borderBottomWidth: 1, paddingVertical: 6 }, fieldLabel: { color: colors.inkMuted, fontSize: 10, fontWeight: '800', textTransform: 'uppercase' }, fieldValue: { color: colors.ink, fontSize: 12, marginTop: 2 }, chunk: { borderTopColor: colors.line, borderTopWidth: 1, marginTop: spacing.md, paddingTop: spacing.md }, chunkTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' }, preview: { color: colors.ink, fontSize: 12, lineHeight: 18, marginTop: spacing.sm },
+  card: { backgroundColor: colors.white, borderColor: colors.line, borderRadius: radius.lg, borderWidth: 1, marginTop: spacing.lg, padding: spacing.lg }, heading: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' }, kicker: { color: colors.coral, fontSize: 10, fontWeight: '800', letterSpacing: 1.2 }, title: { color: colors.ink, fontSize: 22, fontWeight: '800', marginTop: 3 }, hint: { color: colors.inkMuted, fontSize: 12, lineHeight: 18, marginTop: spacing.sm }, refresh: { backgroundColor: colors.ink, borderRadius: radius.pill, paddingHorizontal: 13, paddingVertical: 8 }, refreshText: { color: colors.white, fontSize: 12, fontWeight: '800' }, loader: { marginTop: spacing.lg }, error: { color: '#B42318', fontSize: 12, marginTop: 4 }, empty: { color: colors.inkMuted, fontSize: 12, marginTop: spacing.md }, document: { borderTopColor: colors.line, borderTopWidth: 1, marginTop: spacing.md, paddingTop: spacing.md }, documentSelected: { backgroundColor: '#FFF4ED', marginHorizontal: -6, paddingHorizontal: 6 }, status: { color: '#16794D', fontSize: 10, fontWeight: '900', letterSpacing: .8 }, documentTitle: { color: colors.ink, fontSize: 13, fontWeight: '800', marginTop: 3 }, meta: { color: colors.inkMuted, fontSize: 11, lineHeight: 16, marginTop: 2 }, detail: { borderTopColor: colors.ink, borderTopWidth: 1, marginTop: spacing.lg, paddingTop: spacing.md }, detailTitle: { color: colors.ink, fontSize: 16, fontWeight: '800', marginTop: spacing.sm }, field: { borderBottomColor: colors.line, borderBottomWidth: 1, paddingVertical: 6 }, fieldLabel: { color: colors.inkMuted, fontSize: 10, fontWeight: '800', textTransform: 'uppercase' }, fieldValue: { color: colors.ink, fontSize: 12, marginTop: 2 }, chunk: { borderTopColor: colors.line, borderTopWidth: 1, marginTop: spacing.md, paddingTop: spacing.md }, chunkTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' }, preview: { color: colors.ink, fontSize: 12, lineHeight: 18, marginTop: spacing.sm }, pagination: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: spacing.lg }, pageButton: { backgroundColor: colors.ink, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 8 }, pageButtonDisabled: { opacity: .4 }, pageButtonText: { color: colors.white, fontSize: 12, fontWeight: '800' }, pageLabel: { color: colors.inkMuted, fontSize: 12, fontWeight: '700' },
 });
