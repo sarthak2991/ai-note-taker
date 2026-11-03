@@ -21,7 +21,7 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
       .catch((reason: unknown) => {
         if (!active) return;
         const message = reason instanceof Error ? reason.message : 'Could not load Docker controls.';
-        if (message === 'Internal tool access denied.') setUnavailable(true);
+        if (message === 'You do not have access to this action.') setUnavailable(true);
         else setError(message);
       });
     return () => { active = false; };

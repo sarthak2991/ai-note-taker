@@ -1,11 +1,20 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import Select, distinct, select
+from sqlalchemy import Select, and_, distinct, select
 
 from ai_notes.api.dependencies import DatabaseSession, InternalLogViewer
-from ai_notes.db.models import OperationalEvent
+from ai_notes.db.models import (
+    Attachment,
+    ContentChunk,
+    ContentEmbedding,
+    ContentExtraction,
+    ExtractionJob,
+    OperationalEvent,
+    TopicCluster,
+    TopicClusterMember,
+)
 
 router = APIRouter(tags=["internal"])
 
@@ -28,6 +37,90 @@ class LogFilterOptionsResponse(BaseModel):
     services: list[str]
     api_paths: list[str]
     actors: list[str]
+
+
+class IngestionDocumentResponse(BaseModel):
+    job_id: str
+    attachment_id: str
+    drive_file_id: str
+    source_revision_id: str
+    source_key: str
+    mime_type: str
+    extractor_version: str
+    job_status: str
+    job_error_code: str | None
+    attempt_count: int
+    available_at: datetime
+    claimed_at: datetime | None
+    completed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    extraction_id: str | None
+    extraction_status: str | None
+    extraction_error_code: str | None
+    extracted_character_count: int | None
+    extraction_created_at: datetime | None
+    extraction_completed_at: datetime | None
+
+
+class IngestionEmbeddingResponse(BaseModel):
+    status: str
+    error_code: str | None
+    model_name: str
+    model_revision: str
+    vector_dimensions: int | None
+
+
+class IngestionChunkResponse(BaseModel):
+    id: str
+    ordinal: int
+    section_path: list[str]
+    page_start: int | None
+    page_end: int | None
+    line_start: int | None
+    line_end: int | None
+    character_start: int
+    character_end: int
+    character_count: int
+    text_preview: str
+    embedding: IngestionEmbeddingResponse | None
+    topic_clusters: list[str]
+
+
+class IngestionDocumentDetailResponse(IngestionDocumentResponse):
+    chunk_count: int
+    embedding_count: int
+    chunks: list[IngestionChunkResponse]
+
+
+def _ingestion_document(
+    job: ExtractionJob, attachment: Attachment, extraction: ContentExtraction | None
+) -> IngestionDocumentResponse:
+    return IngestionDocumentResponse(
+        job_id=job.id,
+        attachment_id=attachment.id,
+        drive_file_id=attachment.drive_file_id,
+        source_revision_id=job.source_revision_id,
+        source_key=job.source_key,
+        mime_type=job.mime_type,
+        extractor_version=job.extractor_version,
+        job_status=job.status,
+        job_error_code=job.error_code,
+        attempt_count=job.attempt_count,
+        available_at=job.available_at,
+        claimed_at=job.claimed_at,
+        completed_at=job.completed_at,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+        extraction_id=extraction.id if extraction else None,
+        extraction_status=extraction.status if extraction else None,
+        extraction_error_code=extraction.error_code if extraction else None,
+        extracted_character_count=(
+            len(extraction.extracted_text) if extraction and extraction.extracted_text else None
+        ),
+        extraction_created_at=extraction.created_at if extraction else None,
+        extraction_completed_at=extraction.completed_at if extraction else None,
+    )
 
 
 def _filtered_events(
@@ -128,4 +221,129 @@ async def log_filter_options(
         services=await values(OperationalEvent.service),
         api_paths=await values(OperationalEvent.api_path),
         actors=await values(OperationalEvent.actor_email),
+    )
+
+
+@router.get("/ingestion/documents", response_model=list[IngestionDocumentResponse])
+async def list_ingestion_documents(
+    auth: InternalLogViewer,
+    session: DatabaseSession,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[IngestionDocumentResponse]:
+    rows = await session.execute(
+        select(ExtractionJob, Attachment, ContentExtraction)
+        .join(Attachment, Attachment.id == ExtractionJob.attachment_id)
+        .outerjoin(
+            ContentExtraction,
+            and_(
+                ContentExtraction.attachment_id == ExtractionJob.attachment_id,
+                ContentExtraction.source_revision_id == ExtractionJob.source_revision_id,
+            ),
+        )
+        .where(ExtractionJob.workspace_id == auth.workspace.id)
+        .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
+        .limit(limit)
+    )
+    return [
+        _ingestion_document(job, attachment, extraction) for job, attachment, extraction in rows
+    ]
+
+
+@router.get(
+    "/ingestion/jobs/{job_id}", response_model=IngestionDocumentDetailResponse
+)
+async def get_ingestion_document(
+    job_id: str,
+    auth: InternalLogViewer,
+    session: DatabaseSession,
+    chunk_limit: int = Query(default=100, ge=1, le=200),
+) -> IngestionDocumentDetailResponse:
+    row = (
+        await session.execute(
+            select(ExtractionJob, Attachment, ContentExtraction)
+            .join(Attachment, Attachment.id == ExtractionJob.attachment_id)
+            .outerjoin(
+                ContentExtraction,
+                and_(
+                    ContentExtraction.attachment_id == ExtractionJob.attachment_id,
+                    ContentExtraction.source_revision_id == ExtractionJob.source_revision_id,
+                ),
+            )
+            .where(
+                ExtractionJob.workspace_id == auth.workspace.id,
+                ExtractionJob.id == job_id,
+            )
+            .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Ingestion document not found."
+        )
+    job, attachment, extraction = row
+    document = _ingestion_document(job, attachment, extraction)
+    if extraction is None:
+        return IngestionDocumentDetailResponse(
+            **document.model_dump(), chunk_count=0, embedding_count=0, chunks=[]
+        )
+    chunks = list(
+        await session.scalars(
+            select(ContentChunk)
+            .where(ContentChunk.content_extraction_id == extraction.id)
+            .order_by(ContentChunk.ordinal)
+            .limit(chunk_limit)
+        )
+    )
+    chunk_ids = [chunk.id for chunk in chunks]
+    embeddings = list(
+        await session.scalars(
+            select(ContentEmbedding).where(ContentEmbedding.content_chunk_id.in_(chunk_ids))
+        )
+        if chunk_ids
+        else []
+    )
+    embeddings_by_chunk = {embedding.content_chunk_id: embedding for embedding in embeddings}
+    clusters_by_chunk: dict[str, list[str]] = {}
+    if chunk_ids:
+        cluster_rows = await session.execute(
+            select(TopicClusterMember.content_chunk_id, TopicCluster.label)
+            .join(TopicCluster, TopicCluster.id == TopicClusterMember.topic_cluster_id)
+            .where(TopicClusterMember.content_chunk_id.in_(chunk_ids))
+        )
+        for chunk_id, label in cluster_rows:
+            clusters_by_chunk.setdefault(chunk_id, []).append(label)
+    return IngestionDocumentDetailResponse(
+        **document.model_dump(),
+        chunk_count=len(chunks),
+        embedding_count=len(embeddings),
+        chunks=[
+            IngestionChunkResponse(
+                id=chunk.id,
+                ordinal=chunk.ordinal,
+                section_path=chunk.section_path or [],
+                page_start=chunk.page_start,
+                page_end=chunk.page_end,
+                line_start=chunk.line_start,
+                line_end=chunk.line_end,
+                character_start=chunk.character_start,
+                character_end=chunk.character_end,
+                character_count=len(chunk.text),
+                text_preview=chunk.text[:500],
+                embedding=(
+                    IngestionEmbeddingResponse(
+                        status=embedding.status,
+                        error_code=embedding.error_code,
+                        model_name=embedding.model_name,
+                        model_revision=embedding.model_revision,
+                        vector_dimensions=len(embedding.vector_data)
+                        if embedding.vector_data is not None
+                        else None,
+                    )
+                    if (embedding := embeddings_by_chunk.get(chunk.id))
+                    else None
+                ),
+                topic_clusters=clusters_by_chunk.get(chunk.id, []),
+            )
+            for chunk in chunks
+        ],
     )

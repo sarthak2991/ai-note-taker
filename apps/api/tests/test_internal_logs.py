@@ -6,9 +6,19 @@ from sqlalchemy.pool import StaticPool
 
 from ai_notes.api import dependencies
 from ai_notes.api.dependencies import AuthContext, require_internal_log_viewer
-from ai_notes.api.routes.internal_logs import _filtered_events
+from ai_notes.api.routes.internal_logs import _filtered_events, get_ingestion_document
 from ai_notes.core.config import Settings
-from ai_notes.db.models import Base, OperationalEvent, User, Workspace
+from ai_notes.db.models import (
+    Attachment,
+    Base,
+    ContentChunk,
+    ContentEmbedding,
+    ContentExtraction,
+    ExtractionJob,
+    OperationalEvent,
+    User,
+    Workspace,
+)
 
 
 @pytest.mark.anyio
@@ -89,3 +99,81 @@ async def test_internal_log_access_requires_allowlisted_email(
     with pytest.raises(Exception) as error:
         await require_internal_log_viewer(denied)
     assert error.value.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_ingestion_inspector_returns_bounded_chunk_and_embedding_metadata() -> None:
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        user = User(email="support@example.com", google_subject="support")
+        workspace = Workspace(name="Support")
+        session.add_all([user, workspace])
+        await session.flush()
+        attachment = Attachment(
+            workspace_id=workspace.id,
+            created_by_user_id=user.id,
+            drive_file_id="drive-file",
+        )
+        session.add(attachment)
+        await session.flush()
+        job = ExtractionJob(
+            workspace_id=workspace.id,
+            attachment_id=attachment.id,
+            source_key=f"attachment:{attachment.id}",
+            source_revision_id="revision-1",
+            mime_type="application/pdf",
+            extractor_version="docling-v1",
+            status="indexed",
+        )
+        extraction = ContentExtraction(
+            attachment_id=attachment.id,
+            source_revision_id="revision-1",
+            status="indexed",
+            extracted_text="derived searchable text",
+        )
+        session.add_all([job, extraction])
+        await session.flush()
+        chunk = ContentChunk(
+            workspace_id=workspace.id,
+            content_extraction_id=extraction.id,
+            ordinal=0,
+            text="A" * 600,
+            section_path=["Overview"],
+            character_start=0,
+            character_end=600,
+            content_checksum="chunk-checksum",
+            search_text="A" * 600,
+        )
+        session.add(chunk)
+        await session.flush()
+        session.add(
+            ContentEmbedding(
+                workspace_id=workspace.id,
+                content_chunk_id=chunk.id,
+                model_name="test-model",
+                model_revision="local-v1",
+                input_checksum="embedding-checksum",
+                vector_data=[0.1, 0.2],
+                status="indexed",
+            )
+        )
+        await session.commit()
+
+        detail = await get_ingestion_document(
+            job.id,
+            AuthContext(user=user, workspace=workspace),
+            session,
+            chunk_limit=100,
+        )
+
+    assert detail.job_status == "indexed"
+    assert detail.mime_type == "application/pdf"
+    assert detail.chunk_count == 1
+    assert detail.embedding_count == 1
+    assert len(detail.chunks[0].text_preview) == 500
+    assert detail.chunks[0].embedding is not None
+    assert detail.chunks[0].embedding.vector_dimensions == 2
+    await engine.dispose()

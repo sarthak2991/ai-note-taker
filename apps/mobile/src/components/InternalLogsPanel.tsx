@@ -42,7 +42,7 @@ export function InternalLogsPanel({ sessionToken }: Props) {
       } catch (reason) {
         if (!active) return;
         const message = reason instanceof Error ? reason.message : 'Could not load operational logs.';
-        if (message === 'Internal tool access denied.') setUnavailable(true);
+        if (message === 'You do not have access to this action.') setUnavailable(true);
         else setError(message);
       } finally {
         if (active) setBusy(false);

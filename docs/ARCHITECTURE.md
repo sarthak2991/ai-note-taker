@@ -34,7 +34,8 @@ ai-note-taker/
   Request logs carry `scope=system` and a request or operation identifier.
 - `apps/api/src/ai_notes/api/routes/internal_logs.py` exposes a privacy-safe,
   newest-first operational-event viewer only to email addresses configured for internal access.
-  It filters by service, API, level/status, method, actor, request ID, search text, and time.
+  It filters by service, API, level/status, method, actor, request ID, search text, and time;
+  the same allowlist can inspect workspace ingestion metadata and bounded chunk previews.
 - `apps/api/src/ai_notes/api/routes/docker_operations.py` exposes configured Compose
   image-build and service-recreate actions only to a separate operator allowlist. The service,
   paths, and command arguments are server configuration; the browser cannot supply a shell command.
@@ -144,6 +145,8 @@ ai-note-taker/
   management (operation targeting, edit, enable/disable, and deletion)
   controls plus selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace.
+- `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
+  attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
 - `apps/mobile/src/theme.ts` contains reusable color and spacing tokens.
 - `apps/mobile/tests/` covers client behavior and important rendered states.
 - `apps/mobile/assets/` contains the generated application, splash, adaptive
@@ -194,6 +197,8 @@ flowchart TD
     EH -->|code, safe message, request ID| M
     API --> OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
+    PG --> II[Restricted ingestion inspector]
+    II -->|metadata and bounded chunk previews| M
     API --> DO[Allowlisted Docker Compose operations]
     DO -->|configured build or recreate only| DC[Docker host]
     API --> AUTH[Google OAuth service]

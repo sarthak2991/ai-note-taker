@@ -10,6 +10,8 @@ import {
   getApiHealth,
   getGoogleOAuthPublicConfig,
   getWorkspaceAiSettings,
+  getIngestionDocument,
+  listIngestionDocuments,
   listOperationalEvents,
   runDockerOperation,
   listNoteRevisions,
@@ -154,6 +156,21 @@ describe('API client', () => {
       'http://localhost:8000/api/v1/internal/logs?service=api&status_min=400',
       expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer app-session' }) }),
     );
+  });
+
+  it('loads ingestion inspection data only through the internal API', async () => {
+    const fetcher = vi.fn<Fetcher>()
+      .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }));
+
+    await listIngestionDocuments('app-session', fetcher);
+    await getIngestionDocument('app-session', 'attachment-1', fetcher);
+
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      'http://localhost:8000/api/v1/internal/ingestion/documents',
+      'http://localhost:8000/api/v1/internal/ingestion/jobs/attachment-1',
+    ]);
+    expect(fetcher.mock.calls[0]?.[1]?.headers).toEqual(expect.objectContaining({ Authorization: 'Bearer app-session' }));
   });
 
   it('sends a configured Docker action with the authenticated session', async () => {

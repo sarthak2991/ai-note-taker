@@ -185,6 +185,55 @@ export type OperationalLogFilters = {
   search?: string;
   from_at?: string;
 };
+export type IngestionDocument = {
+  job_id: string;
+  attachment_id: string;
+  drive_file_id: string;
+  source_revision_id: string;
+  source_key: string;
+  mime_type: string;
+  extractor_version: string;
+  job_status: string;
+  job_error_code: string | null;
+  attempt_count: number;
+  available_at: string;
+  claimed_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  extraction_id: string | null;
+  extraction_status: string | null;
+  extraction_error_code: string | null;
+  extracted_character_count: number | null;
+  extraction_created_at: string | null;
+  extraction_completed_at: string | null;
+};
+export type IngestionChunk = {
+  id: string;
+  ordinal: number;
+  section_path: string[];
+  page_start: number | null;
+  page_end: number | null;
+  line_start: number | null;
+  line_end: number | null;
+  character_start: number;
+  character_end: number;
+  character_count: number;
+  text_preview: string;
+  embedding: {
+    status: string;
+    error_code: string | null;
+    model_name: string;
+    model_revision: string;
+    vector_dimensions: number | null;
+  } | null;
+  topic_clusters: string[];
+};
+export type IngestionDocumentDetail = IngestionDocument & {
+  chunk_count: number;
+  embedding_count: number;
+  chunks: IngestionChunk[];
+};
 export type DockerOperation = { service: string; action: 'build' | 'restart' };
 
 function authorizedJson(method: string, sessionToken: string, body?: object): RequestInit {
@@ -341,6 +390,29 @@ export function getOperationalLogFilterOptions(
 ): Promise<OperationalLogFilterOptions> {
   return requestJson<OperationalLogFilterOptions>(
     '/api/v1/internal/logs/filters',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function listIngestionDocuments(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<IngestionDocument[]> {
+  return requestJson<IngestionDocument[]>(
+    '/api/v1/internal/ingestion/documents',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function getIngestionDocument(
+  sessionToken: string,
+  jobId: string,
+  fetcher: Fetcher = fetch,
+): Promise<IngestionDocumentDetail> {
+  return requestJson<IngestionDocumentDetail>(
+    `/api/v1/internal/ingestion/jobs/${encodeURIComponent(jobId)}`,
     authorizedJson('GET', sessionToken),
     fetcher,
   );

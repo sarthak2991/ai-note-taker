@@ -15,6 +15,7 @@ import { useGoogleDrivePicker } from '../auth/use-google-drive-picker';
 import { useGoogleOnboarding } from '../auth/use-google-onboarding';
 import { StatusCard } from '../components/StatusCard';
 import { InternalLogsPanel } from '../components/InternalLogsPanel';
+import { IngestionInspectorPanel } from '../components/IngestionInspectorPanel';
 import { DockerOperationsPanel } from '../components/DockerOperationsPanel';
 import { WorkspacePanel } from '../components/WorkspacePanel';
 import { colors, radius, spacing } from '../theme';
@@ -150,6 +151,7 @@ export default function App() {
                 drivePickerReady={drivePicker.ready}
               />
               <InternalLogsPanel sessionToken={google.state.signIn.session_token} />
+              <IngestionInspectorPanel sessionToken={google.state.signIn.session_token} />
               <DockerOperationsPanel sessionToken={google.state.signIn.session_token} />
             </View>
           ) : null}
