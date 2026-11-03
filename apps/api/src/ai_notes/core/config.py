@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     app_name: str = "AI Notes API"
     environment: str = "development"
     log_level: str = "INFO"
+    internal_log_viewer_emails: list[str] = Field(default_factory=list)
     database_url: str = "sqlite+aiosqlite:///./ai_notes.db"
     auto_create_schema: bool = True
     token_encryption_key: SecretStr | None = None

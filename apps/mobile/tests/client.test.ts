@@ -10,6 +10,7 @@ import {
   getApiHealth,
   getGoogleOAuthPublicConfig,
   getWorkspaceAiSettings,
+  listOperationalEvents,
   listNoteRevisions,
   provisionDriveRoot,
   revertNoteRevision,
@@ -124,6 +125,17 @@ describe('API client', () => {
       expect.objectContaining({
         headers: expect.objectContaining({ Authorization: 'Bearer app-session' }),
       }),
+    );
+  });
+
+  it('sends operational-log filters with the authenticated session', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }));
+
+    await listOperationalEvents('app-session', { service: 'api', status_min: 400 }, fetcher);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/internal/logs?service=api&status_min=400',
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer app-session' }) }),
     );
   });
 

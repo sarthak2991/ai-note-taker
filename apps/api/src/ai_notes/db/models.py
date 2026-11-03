@@ -28,6 +28,29 @@ class Base(DeclarativeBase):
     pass
 
 
+class OperationalEvent(Base):
+    """Privacy-safe operational request index for the internal support console."""
+
+    __tablename__ = "operational_events"
+    __table_args__ = (
+        Index("ix_operational_events_created_at", "created_at"),
+        Index("ix_operational_events_service_api_created", "service", "api_path", "created_at"),
+        Index("ix_operational_events_actor_created", "actor_email", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    service: Mapped[str] = mapped_column(String(80), default="api")
+    level: Mapped[str] = mapped_column(String(20), default="INFO")
+    message: Mapped[str] = mapped_column(String(255))
+    api_path: Mapped[str] = mapped_column(String(512))
+    method: Mapped[str] = mapped_column(String(10))
+    status_code: Mapped[int] = mapped_column(Integer)
+    duration_ms: Mapped[int] = mapped_column(Integer)
+    request_id: Mapped[str] = mapped_column(String(64), index=True)
+    actor_email: Mapped[str | None] = mapped_column(String(320), index=True)
+
+
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (

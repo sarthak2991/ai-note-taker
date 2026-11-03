@@ -3,7 +3,7 @@ from functools import lru_cache
 from typing import Annotated
 
 from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -139,6 +139,7 @@ def get_assistant_service() -> AssistantService:
 async def get_auth_context(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     session: Annotated[AsyncSession, Depends(get_session)],
+    request: Request,
 ) -> AuthContext:
     if credentials is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign-in required.")
@@ -167,11 +168,26 @@ async def get_auth_context(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Workspace access denied.",
         )
+    request.state.actor_email = user.email.strip().casefold()
     return AuthContext(user=user, workspace=workspace)
 
 
 DatabaseSession = Annotated[AsyncSession, Depends(get_session)]
 CurrentAuth = Annotated[AuthContext, Depends(get_auth_context)]
+
+
+async def require_internal_log_viewer(auth: CurrentAuth) -> AuthContext:
+    """Allow the support console only for explicitly configured identities."""
+
+    allowed = {email.strip().casefold() for email in get_settings().internal_log_viewer_emails}
+    if auth.user.email.strip().casefold() not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Internal tool access denied."
+        )
+    return auth
+
+
+InternalLogViewer = Annotated[AuthContext, Depends(require_internal_log_viewer)]
 Onboarding = Annotated[OnboardingService, Depends(get_onboarding_service)]
 WorkspaceOperations = Annotated[WorkspaceService, Depends(get_workspace_service)]
 AssistantOperations = Annotated[AssistantService, Depends(get_assistant_service)]

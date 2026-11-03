@@ -156,6 +156,35 @@ export type OperationMetrics = {
   unsupported_jobs: number;
   total_attempts: number;
 };
+export type OperationalEvent = {
+  id: string;
+  created_at: string;
+  service: string;
+  level: string;
+  message: string;
+  api_path: string;
+  method: string;
+  status_code: number;
+  duration_ms: number;
+  request_id: string;
+  actor_email: string | null;
+};
+export type OperationalLogFilterOptions = {
+  services: string[];
+  api_paths: string[];
+  actors: string[];
+};
+export type OperationalLogFilters = {
+  service?: string;
+  api_path?: string;
+  level?: string;
+  method?: string;
+  status_min?: number;
+  actor_email?: string;
+  request_id?: string;
+  search?: string;
+  from_at?: string;
+};
 
 function authorizedJson(method: string, sessionToken: string, body?: object): RequestInit {
   return {
@@ -283,6 +312,34 @@ export function getOperationMetrics(
 ): Promise<OperationMetrics> {
   return requestJson<OperationMetrics>(
     '/api/v1/notes/operations/metrics',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function listOperationalEvents(
+  sessionToken: string,
+  filters: OperationalLogFilters = {},
+  fetcher: Fetcher = fetch,
+): Promise<OperationalEvent[]> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined && value !== '') query.set(key, String(value));
+  }
+  const suffix = query.size ? `?${query.toString()}` : '';
+  return requestJson<OperationalEvent[]>(
+    `/api/v1/internal/logs${suffix}`,
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function getOperationalLogFilterOptions(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<OperationalLogFilterOptions> {
+  return requestJson<OperationalLogFilterOptions>(
+    '/api/v1/internal/logs/filters',
     authorizedJson('GET', sessionToken),
     fetcher,
   );

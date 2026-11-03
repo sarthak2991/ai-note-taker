@@ -1,6 +1,7 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -11,12 +12,13 @@ from ai_notes.api.routes.assistant import router as assistant_router
 from ai_notes.api.routes.auth import router as auth_router
 from ai_notes.api.routes.drive import router as drive_router
 from ai_notes.api.routes.health import router as health_router
+from ai_notes.api.routes.internal_logs import router as internal_logs_router
 from ai_notes.api.routes.notes import router as notes_router
 from ai_notes.api.routes.organization import router as organization_router
 from ai_notes.core.config import get_settings
 from ai_notes.core.logging import configure_logging
-from ai_notes.db.models import Base
-from ai_notes.db.session import engine
+from ai_notes.db.models import Base, OperationalEvent
+from ai_notes.db.session import engine, session_factory
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -53,8 +55,40 @@ def create_app() -> FastAPI:
     async def add_request_context(request: Request, call_next) -> Response:
         request_id = request.headers.get("x-request-id") or str(uuid4())
         request.state.request_id = request_id
-        response = await call_next(request)
+        started_at = perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(
+                "Request handling failed scope=system request_id=%s method=%s path=%s",
+                request_id,
+                request.method,
+                request.url.path,
+            )
+            raise
         response.headers["x-request-id"] = request_id
+        status_code = response.status_code
+        level = "ERROR" if status_code >= 500 else "WARNING" if status_code >= 400 else "INFO"
+        try:
+            async with session_factory() as session:
+                session.add(
+                    OperationalEvent(
+                        service="api",
+                        level=level,
+                        message="HTTP request completed",
+                        api_path=request.url.path,
+                        method=request.method,
+                        status_code=status_code,
+                        duration_ms=round((perf_counter() - started_at) * 1000),
+                        request_id=request_id,
+                        actor_email=getattr(request.state, "actor_email", None),
+                    )
+                )
+                await session.commit()
+        except Exception:
+            logger.exception(
+                "Operational event persistence failed scope=system request_id=%s", request_id
+            )
         logger.info(
             "Request handling completed scope=system request_id=%s method=%s path=%s status=%s",
             request_id,
@@ -70,6 +104,7 @@ def create_app() -> FastAPI:
     app.include_router(notes_router, prefix="/api/v1/notes")
     app.include_router(organization_router, prefix="/api/v1")
     app.include_router(assistant_router, prefix="/api/v1/assistant")
+    app.include_router(internal_logs_router, prefix="/api/v1/internal")
     return app
 
 
