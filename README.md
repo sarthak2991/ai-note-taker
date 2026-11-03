@@ -131,6 +131,22 @@ SQLite is the local-development default. Set `AI_NOTES_DATABASE_URL` to an
 `postgresql+asyncpg://...` URL and `AI_NOTES_AUTO_CREATE_SCHEMA=false` outside
 local development, then apply Alembic migrations during deployment.
 
+## Internal Docker operations
+
+The signed-in app includes a Docker operations panel only for email addresses in
+`AI_NOTES_DOCKER_OPERATOR_EMAILS`. It can build an image or restart a service
+listed in `AI_NOTES_DOCKER_ALLOWED_SERVICES`; the API deliberately does not
+accept shell commands, image tags, Compose paths, or arbitrary service names
+from the client. Configure the three absolute Compose paths in
+`apps/api/.env.example` (or the production example) on the deployment host.
+
+This feature is disabled by default because the API process must be given access
+to a Docker CLI and daemon socket on the host where Compose runs. Treat that
+access as privileged infrastructure access: use a separate, minimal operator
+allowlist, restrict the configured services (for example `api` and `worker`),
+and do not mount the Docker socket into a public-facing API container unless you
+have reviewed that deployment risk.
+
 PDF and PNG/JPEG/TIFF/BMP/WEBP uploads are converted locally to Markdown with
 Docling before entering the normal chunking and retrieval pipeline. The
 `document` extra above is required wherever those conversions run.

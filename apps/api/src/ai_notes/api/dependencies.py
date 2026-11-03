@@ -20,6 +20,7 @@ from ai_notes.db.session import get_session
 from ai_notes.integrations.generative_ai import GroqChatProvider, LocalQwenChatProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
+from ai_notes.services.docker_operations import DockerOperationsService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
@@ -188,6 +189,33 @@ async def require_internal_log_viewer(auth: CurrentAuth) -> AuthContext:
 
 
 InternalLogViewer = Annotated[AuthContext, Depends(require_internal_log_viewer)]
+
+
+async def require_docker_operator(auth: CurrentAuth) -> AuthContext:
+    """Allow Docker maintenance only for separately configured operators."""
+
+    allowed = {email.strip().casefold() for email in get_settings().docker_operator_emails}
+    if auth.user.email.strip().casefold() not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Internal tool access denied."
+        )
+    return auth
+
+
+@lru_cache
+def get_docker_operations_service() -> DockerOperationsService:
+    settings = get_settings()
+    return DockerOperationsService(
+        compose_file=settings.docker_compose_file,
+        project_directory=settings.docker_compose_project_directory,
+        env_file=settings.docker_compose_env_file,
+        allowed_services=frozenset(settings.docker_allowed_services),
+        timeout_seconds=settings.docker_command_timeout_seconds,
+    )
+
+
+DockerOperator = Annotated[AuthContext, Depends(require_docker_operator)]
+DockerOperations = Annotated[DockerOperationsService, Depends(get_docker_operations_service)]
 Onboarding = Annotated[OnboardingService, Depends(get_onboarding_service)]
 WorkspaceOperations = Annotated[WorkspaceService, Depends(get_workspace_service)]
 AssistantOperations = Annotated[AssistantService, Depends(get_assistant_service)]

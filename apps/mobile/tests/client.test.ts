@@ -11,6 +11,7 @@ import {
   getGoogleOAuthPublicConfig,
   getWorkspaceAiSettings,
   listOperationalEvents,
+  runDockerOperation,
   listNoteRevisions,
   provisionDriveRoot,
   revertNoteRevision,
@@ -136,6 +137,23 @@ describe('API client', () => {
     expect(fetcher).toHaveBeenCalledWith(
       'http://localhost:8000/api/v1/internal/logs?service=api&status_min=400',
       expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer app-session' }) }),
+    );
+  });
+
+  it('sends a configured Docker action with the authenticated session', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify({ service: 'api', action: 'restart', output: '' }), { status: 200 }),
+    );
+
+    await runDockerOperation('app-session', { service: 'api', action: 'restart' }, fetcher);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/internal/docker/operations',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ Authorization: 'Bearer app-session' }),
+        body: JSON.stringify({ service: 'api', action: 'restart' }),
+      }),
     );
   });
 

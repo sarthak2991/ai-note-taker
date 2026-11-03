@@ -185,6 +185,7 @@ export type OperationalLogFilters = {
   search?: string;
   from_at?: string;
 };
+export type DockerOperation = { service: string; action: 'build' | 'restart'; output: string };
 
 function authorizedJson(method: string, sessionToken: string, body?: object): RequestInit {
   return {
@@ -341,6 +342,29 @@ export function getOperationalLogFilterOptions(
   return requestJson<OperationalLogFilterOptions>(
     '/api/v1/internal/logs/filters',
     authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function listDockerServices(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<string[]> {
+  return requestJson<string[]>(
+    '/api/v1/internal/docker/services',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function runDockerOperation(
+  sessionToken: string,
+  payload: { service: string; action: 'build' | 'restart' },
+  fetcher: Fetcher = fetch,
+): Promise<DockerOperation> {
+  return requestJson<DockerOperation>(
+    '/api/v1/internal/docker/operations',
+    authorizedJson('POST', sessionToken, payload),
     fetcher,
   );
 }

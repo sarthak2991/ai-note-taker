@@ -10,6 +10,7 @@ from fastapi.responses import Response
 
 from ai_notes.api.routes.assistant import router as assistant_router
 from ai_notes.api.routes.auth import router as auth_router
+from ai_notes.api.routes.docker_operations import router as docker_operations_router
 from ai_notes.api.routes.drive import router as drive_router
 from ai_notes.api.routes.health import router as health_router
 from ai_notes.api.routes.internal_logs import router as internal_logs_router
@@ -105,6 +106,7 @@ def create_app() -> FastAPI:
     app.include_router(organization_router, prefix="/api/v1")
     app.include_router(assistant_router, prefix="/api/v1/assistant")
     app.include_router(internal_logs_router, prefix="/api/v1/internal")
+    app.include_router(docker_operations_router, prefix="/api/v1/internal")
     return app
 
 
