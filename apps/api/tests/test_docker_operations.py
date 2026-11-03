@@ -69,3 +69,29 @@ async def test_docker_operations_reject_unconfigured_or_non_allowlisted_services
     )
     with pytest.raises(DockerOperationsUnavailableError):
         await service.perform(service="api", action="restart")
+
+
+@pytest.mark.anyio
+async def test_restart_recreates_only_the_selected_service() -> None:
+    commands: list[list[str]] = []
+
+    async def runner(command: list[str], _: float) -> tuple[int, str, str]:
+        commands.append(command)
+        return 0, "api recreated", ""
+
+    service = DockerOperationsService(
+        compose_file="/srv/ai-note-taker/compose.production.yaml",
+        project_directory="/srv/ai-note-taker",
+        env_file=None,
+        allowed_services=frozenset({"api"}),
+        timeout_seconds=30,
+        runner=runner,
+    )
+
+    await service.perform(service="api", action="restart")
+
+    assert commands == [[
+        "docker", "compose", "--project-directory", "/srv/ai-note-taker", "--file",
+        "/srv/ai-note-taker/compose.production.yaml", "up", "--detach", "--no-deps",
+        "--force-recreate", "api",
+    ]]

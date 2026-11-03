@@ -36,7 +36,7 @@ ai-note-taker/
   newest-first operational-event viewer only to email addresses configured for internal access.
   It filters by service, API, level/status, method, actor, request ID, search text, and time.
 - `apps/api/src/ai_notes/api/routes/docker_operations.py` exposes configured Compose
-  image-build and service-restart actions only to a separate operator allowlist. The service,
+  image-build and service-recreate actions only to a separate operator allowlist. The service,
   paths, and command arguments are server configuration; the browser cannot supply a shell command.
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
   records plus personal/folder/global Drive scope metadata, app-owned note references,
@@ -192,7 +192,7 @@ flowchart TD
     API --> OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
     API --> DO[Allowlisted Docker Compose operations]
-    DO -->|configured build or restart only| DC[Docker host]
+    DO -->|configured build or recreate only| DC[Docker host]
     API --> AUTH[Google OAuth service]
     AUTH -->|verified identity and tokens| API
     API --> ENC[Fernet credential encryption]

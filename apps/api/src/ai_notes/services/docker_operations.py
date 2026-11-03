@@ -87,7 +87,9 @@ class DockerOperationsService:
             # Quiet mode keeps the web request bounded and avoids persisting build output.
             command.extend(["build", "--quiet", service])
         elif action == "restart":
-            command.extend(["restart", service])
+            # Compose restart retains the existing container and therefore misses a
+            # newly built image. Recreate only this allowlisted service instead.
+            command.extend(["up", "--detach", "--no-deps", "--force-recreate", service])
         else:
             raise DockerOperationFailedError("Unsupported Docker operation.")
         returncode, stdout, stderr = await self.runner(command, self.timeout_seconds)

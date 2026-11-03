@@ -45,12 +45,12 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
     <View style={styles.card}>
       <Text style={styles.kicker}>INTERNAL TOOL</Text>
       <Text style={styles.title}>Docker operations</Text>
-      <Text style={styles.hint}>Only server-configured services are available. Builds and restarts run on the deployment host.</Text>
+      <Text style={styles.hint}>Build an image, then restart to recreate that service from its current image. Only server-configured services are available.</Text>
       {services.map((service) => <View key={service} style={styles.service}>
         <Text style={styles.serviceName}>{service}</Text>
         <View style={styles.actions}>
           <OperationButton label="Build image" busy={busy === `${service}:build`} disabled={busy !== null} onPress={() => void operate(service, 'build')} />
-          <OperationButton label="Restart" busy={busy === `${service}:restart`} disabled={busy !== null} onPress={() => void operate(service, 'restart')} />
+          <OperationButton label="Restart & recreate" busy={busy === `${service}:restart`} disabled={busy !== null} onPress={() => void operate(service, 'restart')} />
         </View>
       </View>)}
       {!error && !busy && services.length === 0 ? <Text style={styles.empty}>No Docker services are configured.</Text> : null}

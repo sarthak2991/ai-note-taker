@@ -134,7 +134,8 @@ local development, then apply Alembic migrations during deployment.
 ## Internal Docker operations
 
 The signed-in app includes a Docker operations panel only for email addresses in
-`AI_NOTES_DOCKER_OPERATOR_EMAILS`. It can build an image or restart a service
+`AI_NOTES_DOCKER_OPERATOR_EMAILS`. It can build an image, then recreate a service
+from its current image (presented as **Restart & recreate** in the UI). Services are
 listed in `AI_NOTES_DOCKER_ALLOWED_SERVICES`; the API deliberately does not
 accept shell commands, image tags, Compose paths, or arbitrary service names
 from the client. Configure the three absolute Compose paths in
