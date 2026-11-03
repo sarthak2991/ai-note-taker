@@ -1,11 +1,15 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+from starlette.requests import Request
 
 from ai_notes.api import dependencies
 from ai_notes.api.dependencies import AuthContext, require_internal_log_viewer
+from ai_notes.api.errors import public_http_exception_handler
+from ai_notes.api.routes.assistant import _record_provider_failure
 from ai_notes.api.routes.internal_logs import _filtered_events, get_ingestion_document
 from ai_notes.core.config import Settings
 from ai_notes.db.models import (
@@ -19,6 +23,35 @@ from ai_notes.db.models import (
     User,
     Workspace,
 )
+from ai_notes.integrations.generative_ai import GenerativeAiError
+
+
+@pytest.mark.anyio
+async def test_public_error_handler_exposes_a_safe_cause_for_operational_events() -> None:
+    request = Request({"type": "http", "method": "POST", "headers": [], "path": "/"})
+    request.state.request_id = "request-502"
+
+    response = await public_http_exception_handler(
+        request, HTTPException(status_code=status.HTTP_502_BAD_GATEWAY)
+    )
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+    assert request.state.public_error_code == "upstream_unavailable"
+    assert request.state.public_error_message == (
+        "A connected service is unavailable. Try again shortly."
+    )
+
+
+def test_assistant_provider_failure_keeps_a_bounded_internal_log_message() -> None:
+    request = Request({"type": "http", "method": "POST", "headers": [], "path": "/"})
+
+    _record_provider_failure(
+        request, GenerativeAiError("Groq request failed for all configured models.")
+    )
+
+    assert request.state.operational_message == (
+        "Assistant provider failed: Groq request failed for all configured models."
+    )
 
 
 @pytest.mark.anyio

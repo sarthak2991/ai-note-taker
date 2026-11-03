@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from ai_notes.api.dependencies import (
@@ -130,9 +130,18 @@ def _raise_api_error(error: Exception) -> None:
     raise error
 
 
+def _record_provider_failure(request: Request, error: Exception) -> None:
+    """Keep a bounded, known-safe provider failure reason for internal support logs."""
+    if isinstance(error, GenerativeAiError):
+        request.state.operational_message = (
+            f"Assistant provider failed: {' '.join(str(error).split())[:180]}"
+        )
+
+
 @router.post("/requests", response_model=AssistantResponse)
 async def submit_assistant_request(
     payload: AssistantRequest,
+    request: Request,
     auth: CurrentAuth,
     session: DatabaseSession,
     operations: AssistantOperations,
@@ -165,6 +174,7 @@ async def submit_assistant_request(
             response_mode=result.response_mode,
         )
     except Exception as error:
+        _record_provider_failure(request, error)
         _raise_api_error(error)
 
 

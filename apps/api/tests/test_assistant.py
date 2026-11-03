@@ -1173,6 +1173,7 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
         payload = json.loads(request.read().decode())
         assert request.url.path == "/openai/v1/chat/completions"
         assert payload["response_format"] == {"type": "json_object"}
+        assert "valid JSON object" in payload["messages"][0]["content"]
         calls.append(payload["model"])
         if payload["model"] == "first-model":
             return httpx.Response(429, json={"error": {"message": "limited"}})

@@ -70,13 +70,23 @@ def create_app() -> FastAPI:
         response.headers["x-request-id"] = request_id
         status_code = response.status_code
         level = "ERROR" if status_code >= 500 else "WARNING" if status_code >= 400 else "INFO"
+        operational_message = getattr(request.state, "operational_message", None)
+        error_code = getattr(request.state, "public_error_code", None)
+        error_message = getattr(request.state, "public_error_message", None)
+        event_message = (
+            operational_message
+            if status_code >= 400 and operational_message
+            else f"HTTP request failed: {error_code} — {error_message}"
+            if status_code >= 400 and error_code and error_message
+            else "HTTP request completed"
+        )
         try:
             async with session_factory() as session:
                 session.add(
                     OperationalEvent(
                         service="api",
                         level=level,
-                        message="HTTP request completed",
+                        message=event_message,
                         api_path=request.url.path,
                         method=request.method,
                         status_code=status_code,

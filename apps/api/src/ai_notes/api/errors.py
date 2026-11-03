@@ -45,6 +45,8 @@ def _request_id(request: Request) -> str:
 
 def _response(request: Request, status_code: int, code: str, message: str) -> JSONResponse:
     request_id = _request_id(request)
+    request.state.public_error_code = code
+    request.state.public_error_message = message
     return JSONResponse(
         status_code=status_code,
         content={"code": code, "message": message, "request_id": request_id},

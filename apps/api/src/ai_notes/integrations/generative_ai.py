@@ -206,6 +206,8 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             f"You are the AI Notes assistant. {grounding_instruction} "
             "Keep every response short, precise, and organized into readable topics; use concise "
             "bullet points when they improve clarity. "
+            "Return exactly one valid JSON object and no Markdown or prose outside that "
+            "JSON object. "
             "For read-only work, return kind=answer and cite every supplied source used. "
             "For change requests, return kind=proposal and exactly one operation. Do not claim a "
             "change was executed. Allowed proposal operations are create_note, update_note, "

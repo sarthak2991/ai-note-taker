@@ -1,6 +1,7 @@
 """Reusable JSON client for OpenAI-compatible chat-completions APIs."""
 
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -126,8 +127,10 @@ class OpenAICompatibleJsonClient:
             except httpx.RequestError as error:
                 raise ModelRequestError("Provider request failed.") from error
             if response.status_code >= 400:
+                detail = self._safe_error_detail(response)
                 raise ModelRequestError(
-                    f"Provider request failed with status {response.status_code}."
+                    f"Provider request failed with status {response.status_code}"
+                    f"{f': {detail}' if detail else '.'}"
                 )
             try:
                 data = response.json()
@@ -173,3 +176,21 @@ class OpenAICompatibleJsonClient:
         if not isinstance(content, str):
             raise ModelRequestError("Provider response did not contain output text.")
         return content
+
+    @staticmethod
+    def _safe_error_detail(response: httpx.Response) -> str | None:
+        """Return a bounded provider error reason without retaining credential values."""
+        try:
+            payload = response.json()
+        except json.JSONDecodeError:
+            return None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        detail = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(detail, str):
+            return None
+        normalized = " ".join(detail.split())[:180]
+        return re.sub(
+            r"(?i)\\b(bearer|token|api[ _-]?key)\\b\\s+[^\\s,;]+",
+            r"\\1 [redacted]",
+            normalized,
+        )
