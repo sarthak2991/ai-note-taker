@@ -34,6 +34,15 @@ async function loadApiState(): Promise<LoadState> {
   }
 }
 
+// React development remounts must share the page-load readiness check. A browser/app
+// refresh resets this module; the Retry control below intentionally performs a fresh check.
+let initialApiState: Promise<LoadState> | null = null;
+
+function loadInitialApiState(): Promise<LoadState> {
+  initialApiState ??= loadApiState();
+  return initialApiState;
+}
+
 export default function App() {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const google = useGoogleOnboarding(state.kind === 'ready');
@@ -46,7 +55,7 @@ export default function App() {
 
   useEffect(() => {
     let isActive = true;
-    void loadApiState().then((nextState) => {
+    void loadInitialApiState().then((nextState) => {
       if (isActive) setState(nextState);
     });
     return () => {
