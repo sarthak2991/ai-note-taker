@@ -1,0 +1,18 @@
+from pathlib import Path
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_production_compose_separates_slim_api_from_ml_worker_images() -> None:
+    dockerfile = (REPOSITORY_ROOT / "apps/api/Dockerfile").read_text()
+    compose = (REPOSITORY_ROOT / "compose.production.yaml").read_text()
+
+    assert "FROM python:3.12-slim AS model-init" in dockerfile
+    assert "FROM source AS api" in dockerfile
+    assert '"/build/ai_kit"' in dockerfile
+    assert "FROM source AS worker" in dockerfile
+    assert '"/build/ai_kit[ml,document]"' in dockerfile
+    assert "target: api" in compose
+    assert "target: worker" in compose
+    assert "target: model-init" in compose
+    assert "image: ai-notes-worker:production" in compose

@@ -20,11 +20,11 @@ flowchart TD
 - Target architecture — line 48
 - Phase 1: Google Cloud foundation — line 73
 - Phase 2: Production deployment assets — line 175
-- Phase 3: Backend deployment — line 192
-- Phase 4: Vercel frontend — line 246
-- Phase 5: Google OAuth and Drive — line 269
-- Phase 6: Verification and operations — line 284
-- Rollback and recovery — line 309
+- Phase 3: Backend deployment — line 199
+- Phase 4: Vercel frontend — line 253
+- Phase 5: Google OAuth and Drive — line 280
+- Phase 6: Verification and operations — line 295
+- Rollback and recovery — line 320
 
 ## Goal and Deployment Decisions
 
@@ -177,8 +177,9 @@ sudo journalctl -u google-startup-scripts.service --no-pager
 The production assets are now included and must be reviewed before the first
 live deployment:
 
-- `apps/api/Dockerfile` builds the Python 3.12 API image, its extraction/ML
-  dependencies, and the Alembic migration files;
+- `apps/api/Dockerfile` builds three Python 3.12 targets: a slim `api` image
+  with no OCR or ML libraries, a `worker` image with extraction/ML dependencies,
+  and a minimal `model-init` image that only downloads the embedding model;
 - `compose.production.yaml` starts `api`, `worker`, `postgres`, `caddy`, and a
   one-time `model-init` service; it publishes only Caddy ports 80/443;
 - `Caddyfile` obtains HTTPS certificates for `AI_NOTES_API_HOSTNAME` and
@@ -186,8 +187,14 @@ live deployment:
 - `.env.production.example` lists every deployment value without real secrets.
 
 `model-init` downloads the public BGE embedding model once into a named volume.
-The API and worker mount that volume read-only. Its first run needs outbound
-internet access; later restarts reuse the persisted model.
+Only the worker mounts that volume read-only. Its first run needs outbound
+internet access; later restarts reuse the persisted model. For an HTTP-only
+release, build and recreate only `api`; this avoids rebuilding the ML worker:
+
+```bash
+docker compose --env-file .env.production -f compose.production.yaml build api
+docker compose --env-file .env.production -f compose.production.yaml up -d --no-deps api
+```
 
 ## Phase 3: Backend Deployment
 

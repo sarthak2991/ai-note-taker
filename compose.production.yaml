@@ -5,6 +5,14 @@ x-api-image: &api-image
   build:
     context: .
     dockerfile: apps/api/Dockerfile
+    target: api
+
+x-worker-image: &worker-image
+  image: ai-notes-worker:production
+  build:
+    context: .
+    dockerfile: apps/api/Dockerfile
+    target: worker
 
 x-runtime-environment: &runtime-environment
   env_file:
@@ -35,7 +43,11 @@ services:
       - backend
 
   model-init:
-    <<: *api-image
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: model-init
+    image: ai-notes-model-init:production
     user: "0:0"
     restart: "no"
     entrypoint: ["python", "-c"]
@@ -69,8 +81,7 @@ services:
       - backend
 
   worker:
-    <<: [*api-image, *runtime-environment]
-    command: ["python", "-m", "ai_notes.worker"]
+    <<: [*worker-image, *runtime-environment]
     restart: unless-stopped
     depends_on:
       postgres:

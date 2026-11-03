@@ -22,7 +22,9 @@ ai-note-taker/
 
 - `apps/api/pyproject.toml` declares the API package, runtime dependencies, and
   test/lint tooling. The package uses a `src` layout so imports behave the same
-  in development and an installed deployment.
+  in development and an installed deployment. `apps/api/Dockerfile` has a slim
+  `api` target plus ML/document-enabled `worker` and minimal `model-init` targets,
+  so HTTP-only deployments do not rebuild the local ML stack.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
   correlation, and mounts versioned routers. It maps all failures to a stable,
   privacy-safe public error contract while retaining correlated server diagnostics.
@@ -236,10 +238,14 @@ flowchart TD
     S -->|enqueue job| J[(Idempotent extraction job)]
     S -->|renew changes watch when configured| D
     J --> PG
-    W[Separate ingestion worker] -->|claim with lease and retry| J
+    API --> APIIMG[Slim API image: no ML/OCR libraries]
+    W[Separate ML ingestion worker] -->|claim with lease and retry| J
+    W --> WORKERIMG[ML worker image: OCR and embeddings]
     W -->|backend OAuth token| D
     D -->|current source bytes| W
     W -->|table-free OCR in 50-page ranges, normalize, chunk, embed, and cluster| PG
+    MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
+    MV -->|read-only| W
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
     PG --> H[Permission and scope-filtered hybrid retrieval]
