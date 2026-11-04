@@ -7,7 +7,7 @@ flowchart TD
     A[Prerequisites] --> B[Target architecture]
     B --> C[Phase 1: Google Cloud foundation]
     C --> D[Phase 2: Production deployment assets]
-    D --> E[Phase 3: Backend deployment]
+    D --> E[Phase 3: Backend and controller deployment]
     E --> F[Phase 4: Vercel frontend]
     F --> G[Phase 5: Google OAuth and Drive]
     G --> H[Phase 6: Verification and operations]
@@ -20,11 +20,11 @@ flowchart TD
 - Target architecture — line 48
 - Phase 1: Google Cloud foundation — line 73
 - Phase 2: Production deployment assets — line 175
-- Phase 3: Backend deployment — line 203
-- Phase 4: Vercel frontend — line 257
-- Phase 5: Google OAuth and Drive — line 284
-- Phase 6: Verification and operations — line 299
-- Rollback and recovery — line 324
+- Phase 3: Backend and controller deployment — line 203
+- Phase 4: Vercel frontend — line 316
+- Phase 5: Google OAuth and Drive — line 343
+- Phase 6: Verification and operations — line 358
+- Rollback and recovery — line 383
 
 ## Goal and Deployment Decisions
 
@@ -200,15 +200,16 @@ The API and worker dependency layers use only their `pyproject.toml` manifests
 as cache keys. Source-only changes therefore rebuild the local packages without
 redownloading their Python dependencies.
 
-## Phase 3: Backend Deployment
+## Phase 3: Backend and Deployment Controller
 
 After the production assets exist and Docker has been verified, clone the
 repository as the deployment user and create the VM-only secret file:
 
 ```bash
-cd ~/src
-git clone <repository-ssh-url> ai-note-taker
-cd ~/src/ai-note-taker
+sudo mkdir -p /srv/ai-note-taker
+sudo chown "$USER" /srv/ai-note-taker
+git clone <repository-ssh-url> /srv/ai-note-taker
+cd /srv/ai-note-taker
 cp .env.production.example .env.production
 chmod 600 .env.production
 ```
@@ -226,6 +227,9 @@ AI_NOTES_CORS_ORIGINS=["https://<vercel-project>.vercel.app"]
 AI_NOTES_DRIVE_NOTIFICATION_CALLBACK_URL=https://api.<domain>/api/v1/drive/notifications
 AI_NOTES_TOKEN_ENCRYPTION_KEY=<Fernet-key>
 AI_NOTES_SESSION_SIGNING_KEY=<long-random-secret>
+AI_NOTES_DOCKER_OPERATOR_EMAILS=["operator@example.com"]
+AI_NOTES_DOCKER_ALLOWED_SERVICES=["api","worker"]
+AI_NOTES_DEPLOYMENT_CONTROLLER_TOKEN=<long-random-controller-secret>
 AI_NOTES_GOOGLE_OAUTH_CLIENTS=<JSON-object>
 AI_NOTES_GOOGLE_CLIENT_SECRETS=<JSON-object keyed by OAuth client ID>
 AI_NOTES_GROQ_API_KEY=<secret>
@@ -238,7 +242,7 @@ and/or active sessions.
 First deployment, after DNS resolves and production assets are available:
 
 ```bash
-cd ~/src/ai-note-taker
+cd /srv/ai-note-taker
 docker compose --env-file .env.production -f compose.production.yaml build
 docker compose --env-file .env.production -f compose.production.yaml run --rm api alembic -c alembic.ini upgrade head
 docker compose --env-file .env.production -f compose.production.yaml up -d
@@ -253,6 +257,61 @@ docker compose --env-file .env.production -f compose.production.yaml ps
 - Caddy is the only service that publishes ports 80 and 443.
 - Keep PostgreSQL on the VM until the application is deliberately adapted for
   a managed database; this codebase uses `asyncpg` and Alembic.
+
+For an existing VM deployment, update to a release that adds a migration or
+controller behavior in this order:
+
+```bash
+cd /srv/ai-note-taker
+git pull
+docker compose --env-file .env.production -f compose.production.yaml build api
+docker compose --env-file .env.production -f compose.production.yaml run --rm api alembic -c alembic.ini upgrade head
+docker compose --env-file .env.production -f compose.production.yaml up -d --no-deps --force-recreate api
+curl --fail https://api.<domain>/api/v1/health
+```
+
+### VM deployment controller
+
+Docker operations from the internal UI are queued by the API, then executed by
+a separate VM-only controller. The API must never receive the Docker socket or
+Docker CLI. Install this controller only after the API migration above has
+completed and the API is healthy.
+
+Create a dedicated system user with Docker access, then install the committed
+controller script and unit:
+
+```bash
+cd /srv/ai-note-taker
+sudo useradd --system --create-home --shell /usr/sbin/nologin ai-notes-controller || true
+sudo usermod -aG docker ai-notes-controller
+sudo install -d -m 700 /etc/ai-notes
+sudo install -m 755 deploy/ai-notes-deployment-controller.sh /usr/local/bin/ai-notes-deployment-controller
+sudo install -m 644 deploy/ai-notes-deployment-controller.service /etc/systemd/system/ai-notes-deployment-controller.service
+```
+
+Create `/etc/ai-notes/deployment-controller.env` using `sudoedit` with mode
+`600`. Its token must exactly match `AI_NOTES_DEPLOYMENT_CONTROLLER_TOKEN` in
+`.env.production`; it is a controller-to-API credential, never a browser value.
+
+```dotenv
+AI_NOTES_CONTROLLER_API_URL=https://api.<domain>
+AI_NOTES_DEPLOYMENT_CONTROLLER_TOKEN=<same-long-random-controller-secret>
+```
+
+Secure and start the service:
+
+```bash
+sudo chown root:root /etc/ai-notes/deployment-controller.env
+sudo chmod 600 /etc/ai-notes/deployment-controller.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now ai-notes-deployment-controller
+sudo systemctl status ai-notes-deployment-controller --no-pager
+```
+
+The service runs in the background and survives logout/reboot. To inspect it
+without stopping it, run `sudo journalctl -u ai-notes-deployment-controller -f`;
+press `Ctrl+C` to leave the log viewer. A newer UI request gracefully terminates
+the active Compose process group, marks it cancelled, then runs the newer action.
 
 ## Phase 4: Vercel Frontend
 
