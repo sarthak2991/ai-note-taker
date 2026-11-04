@@ -34,7 +34,8 @@ ai-note-taker/
 - `apps/api/src/ai_notes/core/security.py` encrypts provider credentials with
   Fernet and issues short-lived, versioned application-session JWTs.
 - `apps/api/src/ai_notes/core/logging.py` configures operational logging.
-  Request logs carry `scope=system` and a request or operation identifier.
+  Request logs carry `scope=system`, a request or operation identifier, and the
+  emitting `source=file:line`; exception logs retain their traceback for the failing call site.
 - `apps/api/src/ai_notes/api/routes/internal_logs.py` exposes a privacy-safe,
   newest-first operational-event viewer only to email addresses configured for internal access.
   It filters by service, API, level/status, method, actor, request ID, search text, and time;
@@ -199,7 +200,7 @@ flowchart TD
     U[User on iOS, Android, or web] --> M[Expo React Native client]
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
-    API --> L[Correlated system logs]
+    API --> L[Correlated system logs with source file and line]
     API --> EH[Safe error boundary]
     EH -->|code, safe message, request ID| M
     EH -->|safe error code/message or bounded provider cause| OE[(Privacy-safe operational events)]
