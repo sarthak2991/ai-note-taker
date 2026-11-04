@@ -134,19 +134,22 @@ local development, then apply Alembic migrations during deployment.
 ## Internal Docker operations
 
 The signed-in app includes a Docker operations panel only for email addresses in
-`AI_NOTES_DOCKER_OPERATOR_EMAILS`. It can build an image, then recreate a service
-from its current image (presented as **Restart & recreate** in the UI). Services are
-listed in `AI_NOTES_DOCKER_ALLOWED_SERVICES`; the API deliberately does not
-accept shell commands, image tags, Compose paths, or arbitrary service names
-from the client. Configure the three absolute Compose paths in
-`apps/api/.env.example` (or the production example) on the deployment host.
+`AI_NOTES_DOCKER_OPERATOR_EMAILS`. It queues fixed image-build or service-recreate
+actions for services in `AI_NOTES_DOCKER_ALLOWED_SERVICES`; it never accepts a shell
+command, image tag, Compose path, or arbitrary service name from the client. The UI
+receives authenticated server-sent status events rather than polling.
 
-This feature is disabled by default because the API process must be given access
-to a Docker CLI and daemon socket on the host where Compose runs. Treat that
-access as privileged infrastructure access: use a separate, minimal operator
-allowlist, restrict the configured services (for example `api` and `worker`),
-and do not mount the Docker socket into a public-facing API container unless you
-have reviewed that deployment risk.
+The public API must **not** receive Docker CLI or daemon-socket access. Install
+`deploy/ai-notes-deployment-controller.sh` and its systemd unit on the VM as the
+dedicated `ai-notes-controller` user (a member of the `docker` group). Copy the
+script to `/usr/local/bin/ai-notes-deployment-controller`, install the unit at
+`/etc/systemd/system/ai-notes-deployment-controller.service`, and create
+`/etc/ai-notes/deployment-controller.env` (mode `600`) with
+`AI_NOTES_CONTROLLER_API_URL=https://api.example.com` and the same
+`AI_NOTES_DEPLOYMENT_CONTROLLER_TOKEN` configured in `.env.production`. Then run
+`sudo systemctl daemon-reload && sudo systemctl enable --now ai-notes-deployment-controller`.
+The controller accepts only the API's fixed claim/update protocol; a newer queued
+operation terminates the controller's current Compose child and supersedes it.
 
 PDF and PNG/JPEG/TIFF/BMP/WEBP uploads are converted locally to Markdown with
 Docling before entering the normal chunking and retrieval pipeline. The

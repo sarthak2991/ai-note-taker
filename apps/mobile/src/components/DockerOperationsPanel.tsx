@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { listDockerServices, runDockerOperation } from '../api/client';
+import { listDockerServices, runDockerOperation, watchDockerOperation } from '../api/client';
 import { colors, radius, spacing } from '../theme';
 
 type Props = { sessionToken: string };
@@ -15,6 +15,9 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [offset, setOffset] = useState(0);
+  const stopWatching = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => stopWatching.current?.(), []);
 
   useEffect(() => {
     let active = true;
@@ -33,13 +36,29 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
 
   const operate = async (service: string, action: Action) => {
     setBusy(`${service}:${action}`); setError(null); setNotice(null);
+    let watching = false;
     try {
-      await runDockerOperation(sessionToken, { service, action });
-      setNotice(`${action === 'build' ? 'Build completed' : 'Restart completed'} for ${service}.`);
+      const operation = await runDockerOperation(sessionToken, { service, action });
+      setNotice(`${operation.message} for ${service}.`);
+      stopWatching.current?.();
+      stopWatching.current = watchDockerOperation(
+        sessionToken,
+        operation.id,
+        (event) => {
+          setNotice(event.message);
+          if (event.status === 'completed' || event.status === 'failed' || event.status === 'cancelled') {
+            setBusy(null);
+            stopWatching.current = null;
+          }
+        },
+        (watchError) => { setError(watchError.message); setBusy(null); },
+      );
+      watching = true;
+      return;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Docker operation failed.');
     } finally {
-      setBusy(null);
+      if (!watching) setBusy(null);
     }
   };
 

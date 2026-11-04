@@ -6,6 +6,15 @@ export type ApiHealth = {
   service: string;
   environment: string;
 };
+export type DockerOperation = {
+  id: string;
+  service: string;
+  action: 'build' | 'restart';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  message: string;
+  created_at: string;
+};
+export type DockerOperationEvent = Pick<DockerOperation, 'status' | 'message'>;
 
 export type GoogleOAuthPublicConfig = {
   client_id: string;
@@ -236,7 +245,6 @@ export type IngestionDocumentDetail = IngestionDocument & {
   embedding_count: number;
   chunks: IngestionChunk[];
 };
-export type DockerOperation = { service: string; action: 'build' | 'restart' };
 export type Pagination = { limit?: number; offset?: number };
 
 function authorizedJson(method: string, sessionToken: string, body?: object): RequestInit {
@@ -457,6 +465,45 @@ export function runDockerOperation(
     authorizedJson('POST', sessionToken, payload),
     fetcher,
   );
+}
+
+/** Subscribe with the bearer header; no token is placed in the event-stream URL. */
+export function watchDockerOperation(
+  sessionToken: string,
+  operationId: string,
+  onEvent: (event: DockerOperationEvent) => void,
+  onError: (error: Error) => void,
+): () => void {
+  const controller = new AbortController();
+  void (async () => {
+    try {
+      const response = await fetch(`${getApiBaseUrl()}/api/v1/internal/docker/operations/${encodeURIComponent(operationId)}/events`, {
+        headers: { Accept: 'text/event-stream', Authorization: `Bearer ${sessionToken}` },
+        signal: controller.signal,
+      });
+      if (!response.ok) throw await publicApiError(response);
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error('Live operation updates are unavailable on this device.');
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (!controller.signal.aborted) {
+        const next = await reader.read();
+        if (next.done) break;
+        buffer += decoder.decode(next.value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() ?? '';
+        for (const frame of frames) {
+          const data = frame.split('\n').find((line) => line.startsWith('data: '))?.slice(6);
+          if (!data) continue;
+          const event = JSON.parse(data) as DockerOperationEvent;
+          onEvent(event);
+        }
+      }
+    } catch (reason) {
+      if (!controller.signal.aborted) onError(reason instanceof Error ? reason : new Error('Live operation updates ended.'));
+    }
+  })();
+  return () => controller.abort();
 }
 
 export function createNote(

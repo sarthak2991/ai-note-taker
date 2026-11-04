@@ -51,6 +51,40 @@ class OperationalEvent(Base):
     actor_email: Mapped[str | None] = mapped_column(String(320), index=True)
 
 
+class DeploymentOperation(Base):
+    """An allowlisted deployment request executed by the VM controller."""
+
+    __tablename__ = "deployment_operations"
+    __table_args__ = (Index("ix_deployment_operations_status_created", "status", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    service: Mapped[str] = mapped_column(String(80))
+    action: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    requested_by_email: Mapped[str] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    message: Mapped[str] = mapped_column(String(255), default="Operation queued")
+
+
+class DeploymentOperationEvent(Base):
+    """Bounded status events for an individual deployment operation."""
+
+    __tablename__ = "deployment_operation_events"
+    __table_args__ = (
+        Index("ix_deployment_operation_events_operation_created", "operation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    operation_id: Mapped[str] = mapped_column(
+        ForeignKey("deployment_operations.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    status: Mapped[str] = mapped_column(String(20))
+    message: Mapped[str] = mapped_column(String(255))
+
+
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (

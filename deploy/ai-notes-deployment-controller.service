@@ -1,0 +1,19 @@
+[Unit]
+Description=AI Notes deployment operation controller
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-notes-controller
+EnvironmentFile=/etc/ai-notes/deployment-controller.env
+ExecStart=/usr/local/bin/ai-notes-deployment-controller
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

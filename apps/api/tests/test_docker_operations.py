@@ -1,9 +1,20 @@
 import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from ai_notes.api import dependencies
 from ai_notes.api.dependencies import AuthContext, require_docker_operator
+from ai_notes.api.routes import docker_operations
+from ai_notes.api.routes.docker_operations import (
+    ControllerUpdateRequest,
+    DockerOperationRequest,
+    claim_docker_operation,
+    finish_docker_operation,
+    queue_docker_operation,
+)
 from ai_notes.core.config import Settings
-from ai_notes.db.models import User, Workspace
+from ai_notes.db.models import Base, DeploymentOperation, DeploymentOperationEvent, User, Workspace
 from ai_notes.services.docker_operations import (
     DockerOperationsService,
     DockerOperationsUnavailableError,
@@ -95,3 +106,45 @@ async def test_restart_recreates_only_the_selected_service() -> None:
         "/srv/ai-note-taker/compose.production.yaml", "up", "--detach", "--no-deps",
         "--force-recreate", "api",
     ]]
+
+
+@pytest.mark.anyio
+async def test_queued_operation_is_claimed_and_emits_terminal_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    settings = Settings(_env_file=None, docker_allowed_services=["api"])
+    monkeypatch.setattr(docker_operations, "get_settings", lambda: settings)
+    async with factory() as session:
+        user = User(email="operator@example.com", google_subject="operator")
+        workspace = Workspace(name="Operations")
+        session.add_all([user, workspace])
+        await session.flush()
+        queued = await queue_docker_operation(
+            DockerOperationRequest(service="api", action="build"),
+            AuthContext(user=user, workspace=workspace),
+            session,
+        )
+        assert queued.status == "queued"
+        claimed = await claim_docker_operation(None, session)
+        assert claimed is not None and claimed.id == queued.id and claimed.status == "running"
+        completed = await finish_docker_operation(
+            queued.id,
+            ControllerUpdateRequest(status="completed", message="Operation completed"),
+            None,
+            session,
+        )
+        assert completed.status == "completed"
+        events = list(
+            await session.scalars(
+                select(DeploymentOperationEvent).order_by(
+                    DeploymentOperationEvent.created_at
+                )
+            )
+        )
+        assert [event.status for event in events] == ["queued", "running", "completed"]
+        assert await session.get(DeploymentOperation, queued.id) is not None
+    await engine.dispose()

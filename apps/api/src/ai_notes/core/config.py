@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     docker_compose_env_file: str | None = None
     docker_allowed_services: list[str] = Field(default_factory=list)
     docker_command_timeout_seconds: int = Field(default=900, ge=10, le=3600)
+    deployment_controller_token: SecretStr | None = None
     database_url: str = "sqlite+aiosqlite:///./ai_notes.db"
     auto_create_schema: bool = True
     token_encryption_key: SecretStr | None = None

@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from functools import lru_cache
+from hmac import compare_digest
 from typing import Annotated
 
 from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
@@ -202,6 +203,21 @@ async def require_docker_operator(auth: CurrentAuth) -> AuthContext:
     return auth
 
 
+async def require_deployment_controller(request: Request) -> None:
+    """Authenticate the VM-only controller without granting Docker to the API."""
+
+    configured = get_settings().deployment_controller_token
+    supplied = request.headers.get("x-ai-notes-controller-token")
+    if (
+        not configured
+        or not supplied
+        or not compare_digest(configured.get_secret_value(), supplied)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Controller access denied."
+        )
+
+
 @lru_cache
 def get_docker_operations_service() -> DockerOperationsService:
     settings = get_settings()
@@ -216,6 +232,7 @@ def get_docker_operations_service() -> DockerOperationsService:
 
 DockerOperator = Annotated[AuthContext, Depends(require_docker_operator)]
 DockerOperations = Annotated[DockerOperationsService, Depends(get_docker_operations_service)]
+DeploymentController = Annotated[None, Depends(require_deployment_controller)]
 Onboarding = Annotated[OnboardingService, Depends(get_onboarding_service)]
 WorkspaceOperations = Annotated[WorkspaceService, Depends(get_workspace_service)]
 AssistantOperations = Annotated[AssistantService, Depends(get_assistant_service)]

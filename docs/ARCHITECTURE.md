@@ -39,9 +39,9 @@ ai-note-taker/
   newest-first operational-event viewer only to email addresses configured for internal access.
   It filters by service, API, level/status, method, actor, request ID, search text, and time;
   the same allowlist can inspect workspace ingestion metadata and bounded chunk previews.
-- `apps/api/src/ai_notes/api/routes/docker_operations.py` exposes configured Compose
-  image-build and service-recreate actions only to a separate operator allowlist. The service,
-  paths, and command arguments are server configuration; the browser cannot supply a shell command.
+- `apps/api/src/ai_notes/api/routes/docker_operations.py` queues allowlisted deployment actions,
+  exposes an authenticated SSE status stream, and provides a token-protected claim/update protocol
+  for the VM-side controller. The API itself never receives Docker daemon access.
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
   records plus personal/folder/global Drive scope metadata, app-owned note references,
   versions/extractions, idempotent ingestion jobs,
@@ -210,8 +210,9 @@ flowchart TD
     IT --> DO
     PG --> II[Restricted paginated ingestion inspector]
     II -->|metadata and bounded chunk previews| M
-    API --> DO[Allowlisted paginated Docker controls]
-    DO -->|configured build or recreate only| DC[Docker host]
+    API --> DO[Allowlisted deployment queue and SSE status]
+    DO -->|token-protected claim/update| DC[VM deployment controller]
+    DC -->|configured build or recreate only| DH[Docker host]
     API --> AUTH[Google OAuth service]
     AUTH -->|verified identity and tokens| API
     API --> ENC[Fernet credential encryption]
@@ -305,6 +306,9 @@ stateDiagram-v2
     Revert --> VersionHistory: note changed; refresh before retrying
     Organize --> Sync: persist relation or Drive folder
     Library --> RuleSetup: configure global, folder, or note AI instructions
+    Library --> DeploymentQueue: allowlisted operator queues build or recreate
+    DeploymentQueue --> DeploymentLive: authenticated SSE status updates
+    DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: resolved scope and operation policy
     Extract --> UploadSuggestion: indexed attachment
     UploadSuggestion --> ScopeFilter: personal, folder-only, or global-only candidates
