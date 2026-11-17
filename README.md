@@ -44,6 +44,39 @@ current Drive revision with the stored backend credential, and runs extraction,
 chunking, and optional local embeddings. Run exactly one worker with SQLite;
 PostgreSQL supports multiple workers through row-level job locking.
 
+## Local ingestion and note-action lab
+
+For development evaluation without Drive or the application database, run the
+same local extraction, chunking, embedding, and online centroid-clustering logic
+against files on disk:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab inspect ./samples --output-dir .local/lab-output
+```
+
+This writes `report.html` plus Excel-openable `clusters.csv` and `chunks.csv`.
+It never creates Drive files, queues jobs, or writes cluster records to the app
+database. To exercise local-Qwen-backed note proposals, point at an already
+running OpenAI-compatible local Qwen server. Proposals remain local and are only
+written into Markdown after explicit `--apply`:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab create ./samples \
+  --prompt "Create a launch brief" \
+  --qwen-base-url http://127.0.0.1:8080/v1 \
+  --notes-dir .local/lab-notes --apply
+
+.venv/bin/python -m ai_notes.local_lab update ./samples \
+  --target-note .local/lab-notes/launch-brief.md \
+  --prompt "Add the latest risks" \
+  --qwen-base-url http://127.0.0.1:8080/v1 \
+  --notes-dir .local/lab-notes --apply
+```
+
+Without `--apply`, create/update writes only `.local/lab-output/note_proposal.json`
+for review. Local-Qwen note actions require a server; the bundled model file is
+not itself a running inference server.
+
 In another terminal, start the Expo client:
 
 ```bash

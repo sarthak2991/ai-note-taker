@@ -11,6 +11,7 @@ ai-note-taker/
 │   └── ai_kit/                    # Reusable model, embedding, and document primitives
 ├── docs/
 │   ├── ARCHITECTURE.md            # Runtime design, file map, and state flow
+│   ├── EVALUATION_METRICS.md      # Quality metrics for ingestion through note actions
 │   └── PLANNING.md                # Product plan and delivery milestones
 ├── .editorconfig                  # Shared editor whitespace defaults
 ├── .gitignore                     # Generated and secret-file exclusions
@@ -73,6 +74,10 @@ ai-note-taker/
   revision using backend-only OAuth credentials, and retries transient failures
   with bounded exponential backoff. `services/retrieval.py`
   performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
+- `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
+  command-line harness. It reuses production extraction, chunking, embedding, and
+  centroid assignment, produces a local HTML/CSV cluster report, and can write
+  approval-style local-Qwen note proposals to local Markdown only after explicit apply.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated

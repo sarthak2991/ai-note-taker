@@ -1,0 +1,432 @@
+"""Local-only ingestion and note-action harness for evaluation.
+
+This module intentionally has no database, Drive, or HTTP API dependency. It
+uses the production document extraction, chunking, embedding, and online
+nearest-centroid assignment primitives, then writes inspectable local artifacts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import hashlib
+import html
+import json
+import mimetypes
+import re
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from ai_kit.documents import (
+    DOCLING_MIME_TYPES,
+    GOOGLE_DOCUMENT_MIME_TYPE,
+    TEXT_MIME_TYPES,
+    DoclingDocumentConverter,
+    chunk_document,
+    extract_docling_document,
+    extract_native_text,
+    retrieval_text,
+)
+from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
+
+from ai_notes.integrations.generative_ai import (
+    GeneratedProposal,
+    GroundingSource,
+    LocalQwenChatProvider,
+)
+from ai_notes.services.assistant import AssistantService
+from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.retrieval import RetrievalService, assign_nearest_centroid
+
+
+@dataclass
+class LocalCluster:
+    id: str
+    label: str
+    centroid: list[float]
+    member_count: int = 0
+
+
+@dataclass
+class LocalChunk:
+    id: str
+    source_path: str
+    source_name: str
+    ordinal: int
+    text: str
+    section_path: tuple[str, ...]
+    line_start: int | None
+    line_end: int | None
+    page_start: int | None
+    page_end: int | None
+    vector: list[float]
+    cluster_id: str
+    cluster_similarity: float
+
+
+@dataclass
+class LocalKnowledgeLab:
+    """In-memory equivalent of the production extraction-to-cluster path."""
+
+    encoder: EmbeddingEncoder
+    threshold: float = 0.78
+    converter: DoclingDocumentConverter = field(default_factory=DoclingDocumentConverter)
+    clusters: list[LocalCluster] = field(default_factory=list)
+    chunks: list[LocalChunk] = field(default_factory=list)
+
+    async def ingest(self, paths: Iterable[Path]) -> None:
+        """Extract, chunk, embed, and assign local files without durable state."""
+        for path in _expand_paths(paths):
+            mime_type = _mime_type(path)
+            raw = path.read_bytes()
+            if mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
+                document = extract_native_text(raw, mime_type=mime_type)
+            elif mime_type in DOCLING_MIME_TYPES:
+                document = await asyncio.to_thread(
+                    extract_docling_document,
+                    raw,
+                    mime_type=mime_type,
+                    filename=path.name,
+                    converter=self.converter,
+                )
+            else:
+                raise ValueError(f"unsupported_local_mime_type:{path.name}:{mime_type}")
+            for ordinal, part in enumerate(chunk_document(document)):
+                vector = list(self.encoder.encode(retrieval_text(part.path, part.text)))
+                if not vector:
+                    raise ValueError(f"empty_embedding:{path.name}:{ordinal}")
+                assignment = assign_nearest_centroid(
+                    vector=vector,
+                    centroids=[cluster.centroid for cluster in self.clusters],
+                    member_counts=[cluster.member_count for cluster in self.clusters],
+                    threshold=self.threshold,
+                )
+                if assignment.cluster_index is None:
+                    cluster = LocalCluster(
+                        id=f"cluster-{len(self.clusters) + 1:03d}",
+                        label=_cluster_label(part.path),
+                        centroid=assignment.centroid,
+                    )
+                    self.clusters.append(cluster)
+                else:
+                    cluster = self.clusters[assignment.cluster_index]
+                    cluster.centroid = assignment.centroid
+                cluster.member_count += 1
+                self.chunks.append(
+                    LocalChunk(
+                        id=_chunk_id(path, ordinal),
+                        source_path=str(path),
+                        source_name=path.name,
+                        ordinal=ordinal,
+                        text=part.text,
+                        section_path=tuple(part.path),
+                        line_start=part.line_start,
+                        line_end=part.line_end,
+                        page_start=part.page_start,
+                        page_end=part.page_end,
+                        vector=vector,
+                        cluster_id=cluster.id,
+                        cluster_similarity=assignment.similarity,
+                    )
+                )
+
+    def context(
+        self, prompt: str, *, topic_limit: int = 5, chunks_per_topic: int = 4
+    ) -> list[LocalChunk]:
+        """Mirror create-note cluster ranking, retaining chunks as the evidence."""
+        query = list(self.encoder.encode(prompt))
+        ranked = sorted(
+            self.clusters,
+            key=lambda cluster: RetrievalService._cosine(tuple(query), tuple(cluster.centroid)),
+            reverse=True,
+        )[:topic_limit]
+        selected_ids = {cluster.id for cluster in ranked}
+        selected: list[LocalChunk] = []
+        for cluster in ranked:
+            members = [chunk for chunk in self.chunks if chunk.cluster_id == cluster.id]
+            members.sort(key=lambda chunk: chunk.cluster_similarity, reverse=True)
+            selected.extend(members[:chunks_per_topic])
+        if not selected_ids:
+            return []
+        return selected
+
+    def write_report(self, output_dir: Path) -> None:
+        """Write Excel-openable CSVs plus a self-contained HTML cluster browser."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _write_csv(
+            output_dir / "clusters.csv",
+            [
+                {
+                    "cluster_id": cluster.id,
+                    "label": cluster.label,
+                    "member_count": cluster.member_count,
+                }
+                for cluster in self.clusters
+            ],
+            ["cluster_id", "label", "member_count"],
+        )
+        _write_csv(
+            output_dir / "chunks.csv",
+            [
+                {
+                    "chunk_id": chunk.id,
+                    "cluster_id": chunk.cluster_id,
+                    "cluster_similarity": f"{chunk.cluster_similarity:.6f}",
+                    "source_path": chunk.source_path,
+                    "section_path": " > ".join(chunk.section_path),
+                    "line_start": chunk.line_start or "",
+                    "line_end": chunk.line_end or "",
+                    "page_start": chunk.page_start or "",
+                    "page_end": chunk.page_end or "",
+                    "text": chunk.text,
+                }
+                for chunk in self.chunks
+            ],
+            [
+                "chunk_id", "cluster_id", "cluster_similarity", "source_path", "section_path",
+                "line_start", "line_end", "page_start", "page_end", "text",
+            ],
+        )
+        (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
+
+    def _html_report(self) -> str:
+        members = {cluster.id: [] for cluster in self.clusters}
+        for chunk in self.chunks:
+            members.setdefault(chunk.cluster_id, []).append(chunk)
+        cards = "".join(
+            "<section class='cluster'>"
+            f"<h2>{html.escape(cluster.label)}</h2>"
+            f"<p><code>{html.escape(cluster.id)}</code> · {cluster.member_count} chunks</p>"
+            + "".join(
+                "<article><strong>"
+                + html.escape(chunk.source_name)
+                + "</strong><small>"
+                + html.escape(" > ".join(chunk.section_path) or "No heading")
+                + f" · similarity {chunk.cluster_similarity:.3f}</small><pre>"
+                + html.escape(chunk.text)
+                + "</pre></article>"
+                for chunk in members.get(cluster.id, [])
+            )
+            + "</section>"
+            for cluster in self.clusters
+        )
+        styles = """body{font:16px system-ui;margin:2rem;background:#f7f7f8;color:#1d1d21}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:1rem}
+.cluster{background:white;border:1px solid #ddd;border-radius:12px;padding:1rem}
+h1,h2{margin-top:0}article{border-top:1px solid #eee;padding:.75rem 0}
+small{display:block;color:#666;margin:.25rem 0}
+pre{white-space:pre-wrap;font:13px ui-monospace;margin:0}"""
+        summary = (
+            f"{len(self.chunks)} chunks across {len(self.clusters)} clusters. "
+            "CSV files in this folder open in Excel."
+        )
+        return (
+            "<!doctype html><html><head><meta charset=\"utf-8\">"
+            "<title>Local knowledge clusters</title><style>"
+            f"{styles}</style></head><body><h1>Local knowledge clusters</h1><p>{summary}</p>"
+            f"<main class=\"grid\">{cards}</main></body></html>"
+        )
+
+
+async def run_note_action(
+    *,
+    lab: LocalKnowledgeLab,
+    route: AssistantRoute,
+    prompt: str,
+    qwen_base_url: str,
+    qwen_model: str,
+    output_dir: Path,
+    notes_dir: Path,
+    target_note: Path | None = None,
+    apply: bool = False,
+) -> Path:
+    """Create an approval-style local proposal, optionally applying it to Markdown."""
+    if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
+        raise ValueError("unsupported_local_note_action")
+    evidence = lab.context(prompt)
+    sources = [_grounding_source(chunk) for chunk in evidence]
+    target_id: str | None = None
+    if route == AssistantRoute.UPDATE_NOTE:
+        if target_note is None or not target_note.is_file():
+            raise ValueError("update_requires_existing_target_note")
+        target_id = str(target_note.resolve())
+        sources.append(
+            GroundingSource(
+                ref="target-note",
+                note_id=target_id,
+                drive_file_id=target_id,
+                name=target_note.name,
+                revision_id=_file_revision(target_note),
+                content=target_note.read_text(encoding="utf-8"),
+                source_type="note",
+            )
+        )
+        prompt = f"{prompt}\n\nFor update_note, set target_id exactly to: {target_id}"
+    provider = LocalQwenChatProvider(base_url=qwen_base_url, model=qwen_model, timeout_seconds=120)
+    result = await provider.generate(
+        prompt=prompt,
+        route=route,
+        sources=sources,
+        instructions=[],
+        safety_identifier="local-lab",
+    )
+    if result.kind != "proposal" or result.proposal is None:
+        raise ValueError("local_model_did_not_return_proposal")
+    proposal = result.proposal
+    expected = "create_note" if route == AssistantRoute.CREATE_NOTE else "update_note"
+    if proposal.operation != expected:
+        raise ValueError(f"unexpected_local_proposal_operation:{proposal.operation}")
+    AssistantService._validate_proposal(
+        proposal,
+        {target_id} if target_id else set(),
+        {source.ref: source for source in sources},
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    proposal_path = output_dir / "note_proposal.json"
+    proposal_path.write_text(json.dumps(_proposal_payload(proposal), indent=2), encoding="utf-8")
+    if not apply:
+        return proposal_path
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    if route == AssistantRoute.CREATE_NOTE:
+        destination = notes_dir / _safe_note_name(proposal.name or "Untitled.md")
+        destination.write_text((proposal.content or "").rstrip() + "\n", encoding="utf-8")
+        return destination
+    assert target_note is not None
+    current = target_note.read_text(encoding="utf-8")
+    content = proposal.content or AssistantService._apply_section_patches(current, proposal.patches)
+    target_note.write_text(content.rstrip() + "\n", encoding="utf-8")
+    return target_note
+
+
+def _grounding_source(chunk: LocalChunk) -> GroundingSource:
+    return GroundingSource(
+        ref=f"chunk-{chunk.id}",
+        note_id=None,
+        attachment_id=chunk.source_path,
+        source_type="attachment",
+        drive_file_id=chunk.source_path,
+        name=chunk.source_name,
+        revision_id=_file_revision(Path(chunk.source_path)),
+        content=chunk.text,
+        section_path=chunk.section_path,
+        line_start=chunk.line_start,
+        line_end=chunk.line_end,
+    )
+
+
+def _proposal_payload(proposal: GeneratedProposal) -> dict[str, object]:
+    payload = asdict(proposal)
+    payload["source_refs"] = list(proposal.source_refs)
+    payload["patches"] = [asdict(patch) for patch in proposal.patches]
+    return payload
+
+
+def _expand_paths(paths: Iterable[Path]) -> list[Path]:
+    expanded: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            expanded.extend(item for item in sorted(path.rglob("*")) if item.is_file())
+        elif path.is_file():
+            expanded.append(path)
+        else:
+            raise FileNotFoundError(path)
+    return expanded
+
+
+def _mime_type(path: Path) -> str:
+    if path.suffix.casefold() in {".md", ".markdown"}:
+        return "text/markdown"
+    if path.suffix.casefold() in {".txt", ".text"}:
+        return "text/plain"
+    return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
+def _cluster_label(path: tuple[str, ...]) -> str:
+    return (path[-1].strip() if path and path[-1].strip() else "Untitled topic")[:255]
+
+
+def _chunk_id(path: Path, ordinal: int) -> str:
+    digest = hashlib.sha256(f"{path.resolve()}:{ordinal}".encode()).hexdigest()[:12]
+    return f"chunk-{digest}"
+
+
+def _file_revision(path: Path) -> str:
+    stat = path.stat()
+    return f"local-{stat.st_mtime_ns}-{stat.st_size}"
+
+
+def _safe_note_name(name: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._ -]+", "-", name).strip(" .-") or "Untitled"
+    return stem if stem.casefold().endswith(".md") else f"{stem}.md"
+
+
+def _write_csv(path: Path, rows: list[dict[str, object]], fields: list[str]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run AI Notes ingestion locally without Drive or a DB."
+    )
+    parser.add_argument("action", choices=("inspect", "create", "update"))
+    parser.add_argument("sources", nargs="+", type=Path, help="Files or folders to ingest.")
+    parser.add_argument("--output-dir", type=Path, default=Path(".local/lab-output"))
+    parser.add_argument(
+        "--embedding-model",
+        type=Path,
+        default=Path(".local/models/huggingface/BAAI-bge-small-en-v1.5"),
+    )
+    parser.add_argument("--cluster-threshold", type=float, default=0.78)
+    parser.add_argument("--prompt")
+    parser.add_argument("--qwen-base-url")
+    parser.add_argument("--qwen-model", default="qwen3-1.7b")
+    parser.add_argument("--notes-dir", type=Path, default=Path(".local/lab-notes"))
+    parser.add_argument("--target-note", type=Path)
+    parser.add_argument(
+        "--apply", action="store_true", help="Apply the proposal to local Markdown after review."
+    )
+    return parser
+
+
+async def _main_async(args: argparse.Namespace) -> int:
+    lab = LocalKnowledgeLab(
+        encoder=SentenceTransformerEmbeddingEncoder(args.embedding_model),
+        threshold=args.cluster_threshold,
+    )
+    await lab.ingest(args.sources)
+    lab.write_report(args.output_dir)
+    if args.action == "inspect":
+        print(f"Wrote local cluster report: {args.output_dir / 'report.html'}")
+        return 0
+    if not args.prompt or not args.qwen_base_url:
+        raise ValueError("local_note_actions_require_prompt_and_qwen_base_url")
+    if args.action == "update" and args.target_note is None:
+        raise ValueError("local_update_requires_target_note")
+    route = AssistantRoute.CREATE_NOTE if args.action == "create" else AssistantRoute.UPDATE_NOTE
+    result = await run_note_action(
+        lab=lab,
+        route=route,
+        prompt=args.prompt,
+        qwen_base_url=args.qwen_base_url,
+        qwen_model=args.qwen_model,
+        output_dir=args.output_dir,
+        notes_dir=args.notes_dir,
+        target_note=getattr(args, "target_note", None),
+        apply=args.apply,
+    )
+    print(f"Wrote local note artifact: {result}")
+    return 0
+
+
+def main() -> None:
+    args = _parser().parse_args()
+    raise SystemExit(asyncio.run(_main_async(args)))
+
+
+if __name__ == "__main__":
+    main()

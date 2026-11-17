@@ -42,6 +42,43 @@ class RetrievedChunk:
     line_end: int | None
 
 
+@dataclass(frozen=True)
+class CentroidAssignment:
+    """Pure nearest-centroid decision shared by durable and local ingestion."""
+
+    cluster_index: int | None
+    similarity: float
+    centroid: list[float]
+
+
+def assign_nearest_centroid(
+    *, vector: list[float], centroids: list[list[float]], member_counts: list[int], threshold: float
+) -> CentroidAssignment:
+    """Assign one vector using the production online centroid rule.
+
+    ``cluster_index=None`` means the caller must create a new cluster. The returned
+    centroid is the value to persist for an existing cluster or the new cluster.
+    """
+    if len(centroids) != len(member_counts):
+        raise ValueError("centroid_member_count_mismatch")
+    best_index = max(
+        range(len(centroids)),
+        key=lambda index: RetrievalService._cosine(tuple(vector), tuple(centroids[index])),
+        default=None,
+    )
+    if best_index is None:
+        return CentroidAssignment(None, 1.0, list(vector))
+    similarity = RetrievalService._cosine(tuple(vector), tuple(centroids[best_index]))
+    if similarity < threshold:
+        return CentroidAssignment(None, 1.0, list(vector))
+    count = member_counts[best_index]
+    centroid = [
+        ((value * count) + incoming) / (count + 1)
+        for value, incoming in zip(centroids[best_index], vector, strict=True)
+    ]
+    return CentroidAssignment(best_index, similarity, centroid)
+
+
 class TopicClusterService:
     """Maintains small, revision-scoped semantic clusters without external state."""
 
@@ -67,42 +104,32 @@ class TopicClusterService:
                 )
             )
         )
-        best = max(
-            clusters,
-            key=lambda cluster: RetrievalService._cosine(
-                tuple(vector), tuple(cluster.centroid_vector or ())
-            ),
-            default=None,
+        assignment = assign_nearest_centroid(
+            vector=vector,
+            centroids=[list(cluster.centroid_vector or ()) for cluster in clusters],
+            member_counts=[cluster.member_count for cluster in clusters],
+            threshold=self.threshold,
         )
-        similarity = (
-            RetrievalService._cosine(tuple(vector), tuple(best.centroid_vector or ()))
-            if best is not None
-            else -1.0
-        )
-        if best is None or similarity < self.threshold:
+        if assignment.cluster_index is None:
             best = TopicCluster(
                 workspace_id=chunk.workspace_id,
                 model_name=self.model_name,
                 model_revision=self.model_revision,
-                centroid_vector=vector,
+                centroid_vector=assignment.centroid,
                 label=self._label(chunk),
                 member_count=0,
             )
             session.add(best)
             await session.flush()
-            similarity = 1.0
         else:
-            count = best.member_count
-            best.centroid_vector = [
-                ((value * count) + incoming) / (count + 1)
-                for value, incoming in zip(best.centroid_vector, vector, strict=True)
-            ]
+            best = clusters[assignment.cluster_index]
+            best.centroid_vector = assignment.centroid
         best.member_count += 1
         session.add(
             TopicClusterMember(
                 topic_cluster_id=best.id,
                 content_chunk_id=chunk.id,
-                similarity=similarity,
+                similarity=assignment.similarity,
             )
         )
 
