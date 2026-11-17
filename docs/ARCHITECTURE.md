@@ -78,6 +78,7 @@ ai-note-taker/
   command-line harness. It reuses production extraction, chunking, embedding, and
   centroid assignment, produces a local HTML/CSV cluster report, and can write
   approval-style local-Qwen note proposals to local Markdown only after explicit apply.
+  Its cluster report includes per-source stage timings and total ingestion duration.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
@@ -255,6 +256,7 @@ flowchart TD
     W -->|backend OAuth token| D
     D -->|current source bytes| W
     W -->|table-free OCR in 50-page ranges, normalize, chunk, embed, and cluster| PG
+    LL[Local lab CLI] -->|extract, chunk, embed, cluster, and timing report| LR[Local HTML/CSV report]
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
     MV -->|read-only| W
     PG --> O[Workspace operational metrics]

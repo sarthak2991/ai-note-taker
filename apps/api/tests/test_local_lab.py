@@ -45,6 +45,10 @@ async def test_local_lab_writes_cluster_report_without_database(tmp_path: Path) 
     assert (report_dir / "clusters.csv").read_text(encoding="utf-8").count("cluster-") == 2
     assert "Local knowledge clusters" in (report_dir / "report.html").read_text(encoding="utf-8")
     assert "Alpha knowledge." in (report_dir / "chunks.csv").read_text(encoding="utf-8")
+    timings = (report_dir / "timings.csv").read_text(encoding="utf-8")
+    assert "total_ingestion" in timings
+    assert "extract" in timings
+    assert "Ingestion timing" in (report_dir / "report.html").read_text(encoding="utf-8")
 
 
 @pytest.mark.anyio

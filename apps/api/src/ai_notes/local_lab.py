@@ -15,6 +15,7 @@ import html
 import json
 import mimetypes
 import re
+import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -66,6 +67,15 @@ class LocalChunk:
     cluster_similarity: float
 
 
+@dataclass(frozen=True)
+class LocalStageTiming:
+    """Elapsed time for one local ingestion stage, without source content."""
+
+    source_path: str
+    stage: str
+    seconds: float
+
+
 @dataclass
 class LocalKnowledgeLab:
     """In-memory equivalent of the production extraction-to-cluster path."""
@@ -75,12 +85,18 @@ class LocalKnowledgeLab:
     converter: DoclingDocumentConverter = field(default_factory=DoclingDocumentConverter)
     clusters: list[LocalCluster] = field(default_factory=list)
     chunks: list[LocalChunk] = field(default_factory=list)
+    timings: list[LocalStageTiming] = field(default_factory=list)
 
     async def ingest(self, paths: Iterable[Path]) -> None:
         """Extract, chunk, embed, and assign local files without durable state."""
+        ingestion_started = time.perf_counter()
         for path in _expand_paths(paths):
+            source_started = time.perf_counter()
             mime_type = _mime_type(path)
+            stage_started = time.perf_counter()
             raw = path.read_bytes()
+            self._record_timing(path, "read", stage_started)
+            stage_started = time.perf_counter()
             if mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=mime_type)
             elif mime_type in DOCLING_MIME_TYPES:
@@ -93,10 +109,17 @@ class LocalKnowledgeLab:
                 )
             else:
                 raise ValueError(f"unsupported_local_mime_type:{path.name}:{mime_type}")
-            for ordinal, part in enumerate(chunk_document(document)):
+            self._record_timing(path, "extract", stage_started)
+            stage_started = time.perf_counter()
+            parts = list(chunk_document(document))
+            self._record_timing(path, "chunk", stage_started)
+            for ordinal, part in enumerate(parts):
+                stage_started = time.perf_counter()
                 vector = list(self.encoder.encode(retrieval_text(part.path, part.text)))
+                self._record_timing(path, "embed", stage_started)
                 if not vector:
                     raise ValueError(f"empty_embedding:{path.name}:{ordinal}")
+                stage_started = time.perf_counter()
                 assignment = assign_nearest_centroid(
                     vector=vector,
                     centroids=[cluster.centroid for cluster in self.clusters],
@@ -131,6 +154,24 @@ class LocalKnowledgeLab:
                         cluster_similarity=assignment.similarity,
                     )
                 )
+                self._record_timing(path, "cluster", stage_started)
+            self._record_timing(path, "total", source_started)
+        self.timings.append(
+            LocalStageTiming(
+                source_path="",
+                stage="total_ingestion",
+                seconds=time.perf_counter() - ingestion_started,
+            )
+        )
+
+    def _record_timing(self, path: Path, stage: str, started: float) -> None:
+        self.timings.append(
+            LocalStageTiming(
+                source_path=str(path),
+                stage=stage,
+                seconds=time.perf_counter() - started,
+            )
+        )
 
     def context(
         self, prompt: str, *, topic_limit: int = 5, chunks_per_topic: int = 4
@@ -189,6 +230,18 @@ class LocalKnowledgeLab:
                 "line_start", "line_end", "page_start", "page_end", "text",
             ],
         )
+        _write_csv(
+            output_dir / "timings.csv",
+            [
+                {
+                    "source_path": timing.source_path,
+                    "stage": timing.stage,
+                    "seconds": f"{timing.seconds:.6f}",
+                }
+                for timing in self.timings
+            ],
+            ["source_path", "stage", "seconds"],
+        )
         (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
 
     def _html_report(self) -> str:
@@ -217,15 +270,28 @@ class LocalKnowledgeLab:
 .cluster{background:white;border:1px solid #ddd;border-radius:12px;padding:1rem}
 h1,h2{margin-top:0}article{border-top:1px solid #eee;padding:.75rem 0}
 small{display:block;color:#666;margin:.25rem 0}
-pre{white-space:pre-wrap;font:13px ui-monospace;margin:0}"""
+pre{white-space:pre-wrap;font:13px ui-monospace;margin:0}
+table{border-collapse:collapse;background:white;margin:1rem 0}
+th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         summary = (
             f"{len(self.chunks)} chunks across {len(self.clusters)} clusters. "
-            "CSV files in this folder open in Excel."
+            "CSV files in this folder open in Excel. Timings begin after embedding-model loading."
+        )
+        timing_rows = "".join(
+            "<tr><td>"
+            + html.escape(timing.source_path or "All sources")
+            + "</td><td>"
+            + html.escape(timing.stage)
+            + f"</td><td>{timing.seconds:.3f}</td></tr>"
+            for timing in self.timings
         )
         return (
             "<!doctype html><html><head><meta charset=\"utf-8\">"
             "<title>Local knowledge clusters</title><style>"
             f"{styles}</style></head><body><h1>Local knowledge clusters</h1><p>{summary}</p>"
+            "<h2>Ingestion timing</h2><table><thead><tr><th>Source</th><th>Stage</th>"
+            "<th>Seconds</th></tr></thead><tbody>"
+            f"{timing_rows}</tbody></table>"
             f"<main class=\"grid\">{cards}</main></body></html>"
         )
 
