@@ -5,7 +5,6 @@ import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, Vi
 import {
   createRule,
   createFolder,
-  createNote,
   createTag,
   createTopic,
   decideApproval,
@@ -198,28 +197,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Note could not be opened.');
     } finally {
-      setBusy(false);
-    }
-  };
-
-  const addNote = async (
-    knowledgeScope?: 'personal' | 'folder' | 'global',
-    parentId?: string,
-  ) => {
-    setBusy(true);
-    try {
-      const note = await createNote(sessionToken, {
-        name: 'Untitled.md',
-        content: '',
-        knowledge_scope: knowledgeScope,
-        parent_id: parentId,
-      });
-      setSelected(note);
-      setName(note.name);
-      setContent('');
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Note could not be created.');
       setBusy(false);
     }
   };
@@ -552,6 +529,46 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     ]).size + sourceAttachmentIds.length
   );
 
+  const queueSourceIndexing = async (
+    source: Note | Attachment,
+    kind: 'note' | 'attachment',
+  ) => {
+    if (source.extraction_status === 'indexed') return;
+    if (source.extraction_status === 'unsupported') {
+      setMessage(`${source.name} cannot be used because its file type is not supported for indexing.`);
+      return;
+    }
+    if (['pending', 'extracting', 'chunking', 'embedding'].includes(source.extraction_status ?? '')) {
+      setMessage(`${source.name} is still indexing. You can create a note when indexing finishes.`);
+      return;
+    }
+    try {
+      if (kind === 'note') {
+        const indexedNote = await reindexNote(sessionToken, source.id);
+        setNotes((values) => (
+          values.map((value) => value.id === indexedNote.id ? indexedNote : value)
+        ));
+      } else {
+        const indexedAttachment = await reindexAttachment(sessionToken, source.id);
+        setAttachments((values) => (
+          values.map((value) => value.id === indexedAttachment.id ? indexedAttachment : value)
+        ));
+      }
+      setMessage(`${source.name} is being indexed. You can create a note when indexing finishes.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : `${source.name} could not be queued for indexing.`);
+    }
+  };
+
+  const unindexedCreateSources = () => [
+    ...notes
+      .filter((note) => actionSourceNoteIds.includes(note.id) && note.extraction_status !== 'indexed')
+      .map((source) => ({ source, kind: 'note' as const })),
+    ...attachments
+      .filter((attachment) => actionSourceAttachmentIds.includes(attachment.id) && attachment.extraction_status !== 'indexed')
+      .map((source) => ({ source, kind: 'attachment' as const })),
+  ];
+
   const toggleActionSourceNote = (noteId: string) => {
     setActionSourceNoteIds((ids) => {
       if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
@@ -561,6 +578,10 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       }
       return [...ids, noteId];
     });
+    const note = notes.find((value) => value.id === noteId);
+    if (note && !actionSourceNoteIds.includes(noteId)) {
+      void queueSourceIndexing(note, 'note');
+    }
   };
 
   const toggleActionSourceAttachment = (attachmentId: string) => {
@@ -572,10 +593,24 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       }
       return [...ids, attachmentId];
     });
+    const attachment = attachments.find((value) => value.id === attachmentId);
+    if (attachment && !actionSourceAttachmentIds.includes(attachmentId)) {
+      void queueSourceIndexing(attachment, 'attachment');
+    }
   };
 
   const submitNoteAction = async () => {
     if (!pendingNoteAction) return;
+    const unindexedSources = pendingNoteAction.route === '/create' ? unindexedCreateSources() : [];
+    if (unindexedSources.length) {
+      for (const { source, kind } of unindexedSources) {
+        void queueSourceIndexing(source, kind);
+      }
+      setMessage(
+        `${unindexedSources.map(({ source }) => source.name).join(', ')} must finish indexing before creating a note.`,
+      );
+      return;
+    }
     if (pendingNoteAction.route === '/update' && actionNoteIds.length === 0) {
       setMessage('Select at least one note to update.');
       return;
@@ -710,7 +745,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
       <View style={styles.toolbar}>
-        <SmallButton label="New private note" onPress={() => void addNote('personal')} />
         <SmallButton label="Upload private file" onPress={() => void upload('personal')} secondary />
         <SmallButton
           label="Import from Drive"
@@ -718,7 +752,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           disabled={!drivePickerReady}
           secondary
         />
-        <SmallButton label="New global note" onPress={() => void addNote('global')} secondary />
         <SmallButton label="Upload global file" onPress={() => void upload('global')} secondary />
         <SmallButton label="Sync Drive" onPress={sync} secondary />
         <SmallButton
@@ -1110,12 +1143,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
               <View key={folder.drive_file_id} style={styles.noteRow}>
                 <Text style={styles.noteName}>{folder.name}</Text>
                 <View style={styles.attachmentActions}>
-                  <Pressable
-                    onPress={() => void addNote(undefined, folder.drive_file_id)}
-                    style={styles.textButton}
-                  >
-                    <Text style={styles.textButtonLabel}>New note</Text>
-                  </Pressable>
                   <Pressable
                     onPress={() => void upload(undefined, folder.drive_file_id)}
                     style={styles.textButton}

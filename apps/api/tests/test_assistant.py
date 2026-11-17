@@ -35,7 +35,7 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
-from ai_notes.services.assistant import AssistantConflictError, AssistantService
+from ai_notes.services.assistant import AssistantConflictError, AssistantError, AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.retrieval import RetrievedChunk, TopicClusterService
 from ai_notes.services.workspace import AttachmentView, NoteView
@@ -45,6 +45,7 @@ class FakeWorkspaceService:
     def __init__(self) -> None:
         self.revision = "revision-1"
         self.content = "# Plan\nShip the assistant."
+        self.note_extraction_status = "indexed"
         self.executed: list[tuple[str, object]] = []
         self.rules: list[object] = []
 
@@ -59,6 +60,7 @@ class FakeWorkspaceService:
             modified_at=datetime.now(UTC),
             revision_id=self.revision,
             content=self.content,
+            extraction_status=self.note_extraction_status,
         )
 
     async def get_attachment(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
@@ -1074,6 +1076,33 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
     approval = await db_session.get(ApprovalRequest, result.approval_id)
     assert approval is not None and approval.proposal["parent_id"] == "folder-1"
     assert workspace_service.executed == []
+
+
+@pytest.mark.anyio
+async def test_create_note_waits_for_selected_sources_to_finish_indexing(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.note_extraction_status = "pending"
+    provider = FakeProvider(GeneratedResult(kind="answer", answer="Should not be generated."))
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    with pytest.raises(AssistantError, match="still indexing"):
+        await service.submit(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Create a note",
+            note_ids=[],
+            source_note_ids=["note-1"],
+            explicit_route="create_note",
+        )
+
+    assert provider.calls == []
 
 
 @pytest.mark.anyio

@@ -234,6 +234,7 @@ class AssistantService:
             attachment_ids=unique_attachment_ids,
             prompt=prompt,
             grounding_scope=grounding_scope,
+            require_indexed=route == AssistantRoute.CREATE_NOTE,
         )
         topic_labels: tuple[str, ...] = ()
         if route == AssistantRoute.CREATE_NOTE and self.topic_context_builder:
@@ -1061,6 +1062,7 @@ class AssistantService:
         attachment_ids: list[str],
         prompt: str,
         grounding_scope: str,
+        require_indexed: bool = False,
     ) -> list[GroundingSource]:
         if grounding_scope == "workspace":
             return await self._workspace_sources(
@@ -1072,6 +1074,18 @@ class AssistantService:
             note = await self.workspace_service.get_note(
                 session, user=user, workspace=workspace, note_id=note_id
             )
+            if require_indexed and note.extraction_status != "indexed":
+                logger.info(
+                    "Create source indexing pending workspace_id=%s actor_email=%s source_id=%s "
+                    "source_type=note status=%s",
+                    workspace.id,
+                    user.email.casefold(),
+                    note.id,
+                    note.extraction_status or "unknown",
+                )
+                raise AssistantError(
+                    f"{note.name} is still indexing. Wait for indexing to finish before creating a note."
+                )
             content = note.content or ""
             total += len(content)
             if total > self.max_context_characters:
@@ -1095,6 +1109,28 @@ class AssistantService:
                 for attachment_id in attachment_ids
             ]
         }
+        if require_indexed:
+            unindexed_attachment = next(
+                (
+                    attachment
+                    for attachment in attachments.values()
+                    if attachment.extraction_status != "indexed"
+                ),
+                None,
+            )
+            if unindexed_attachment is not None:
+                logger.info(
+                    "Create source indexing pending workspace_id=%s actor_email=%s source_id=%s "
+                    "source_type=attachment status=%s",
+                    workspace.id,
+                    user.email.casefold(),
+                    unindexed_attachment.id,
+                    unindexed_attachment.extraction_status or "unknown",
+                )
+                raise AssistantError(
+                    f"{unindexed_attachment.name} is still indexing. "
+                    "Wait for indexing to finish before creating a note."
+                )
         if self.retrieval_service and (sources or attachments):
             retrieved = await self.retrieval_service.retrieve(
                 session,

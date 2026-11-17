@@ -89,6 +89,8 @@ ai-note-taker/
   It loads selected Drive notes, resolves global/folder/note rules, uses local Qwen to
   combine update policy and produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
+  `/create` requires an indexed current revision for every selected source; an unindexed
+  selection queues or observes background ingestion and delays the proposal.
   It executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
   full-document or overlapping updates require a fresh proposal.
@@ -287,7 +289,7 @@ stateDiagram-v2
     DriveSetup --> Reconcile: root created
     Conflict --> DriveSetup: user resolves name conflict
     Reconcile --> Library: current Drive tree and revisions checked
-    Library --> EditNote: create or open note
+    Library --> EditNote: open existing note
     Library --> Upload: add file from device
     Library --> DriveImport: select existing Drive file
     DriveImport --> PersonalScope: picker file access granted
@@ -336,6 +338,8 @@ stateDiagram-v2
     CombinedAnswer --> AddToNote
     AddToNote --> RuleCombine: /update generates one proposal per selected note
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
+    ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
+    IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create ranks clusters and selects bounded cited chunks
     TopicSelect --> RuleCombine: Groq drafts create proposal in selected scope/folder
     ActionSelection --> RuleCombine: /update creates one proposal per target
