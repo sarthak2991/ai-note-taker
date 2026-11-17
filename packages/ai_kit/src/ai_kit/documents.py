@@ -3,25 +3,18 @@
 import hashlib
 import re
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from io import BytesIO
 
 TEXT_MIME_TYPES = {"text/markdown", "text/plain", "text/x-markdown"}
 GOOGLE_DOCUMENT_MIME_TYPE = "application/vnd.google-apps.document"
 NATIVE_EXTRACTOR_VERSION = "native-text-v1"
-DOCLING_EXTRACTOR_VERSION = "docling-markdown-v1"
+DOCLING_EXTRACTOR_VERSION = "docling-markdown-v3"
 MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
-OCR_DOCUMENT_TIMEOUT_SECONDS = 120
 OCR_BATCH_SIZE = 1
-PDF_PAGE_RANGE_SIZE = 50
-DOCLING_MIME_TYPES = {
-    "application/pdf",
-    "image/bmp",
-    "image/jpeg",
-    "image/png",
-    "image/tiff",
-    "image/webp",
-}
+PDF_PAGE_RANGE_SIZE = 25
+DOCLING_MIME_TYPES = {"application/pdf"}
+DOCLING_CPU_THREADS = 2
 CHUNK_TARGET_CHARACTERS = 1_280
 CHUNK_OVERLAP_CHARACTERS = 160
 
@@ -66,15 +59,10 @@ class MarkdownDocumentConverter:
 
 
 class DoclingDocumentConverter(MarkdownDocumentConverter):
-    """Lazy local Docling adapter with bounded, table-free OCR for PDFs and images."""
+    """Lazy local Docling adapter for bounded PDF text and formula extraction."""
 
     _EXTENSIONS = {
         "application/pdf": ".pdf",
-        "image/bmp": ".bmp",
-        "image/jpeg": ".jpg",
-        "image/png": ".png",
-        "image/tiff": ".tiff",
-        "image/webp": ".webp",
     }
 
     def __init__(self, *, reuse_pipeline: bool = False) -> None:
@@ -86,16 +74,32 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
     def _build_converter():
         """Build the low-memory OCR configuration used by the ingestion worker."""
         from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import PdfPipelineOptions
+        from docling.datamodel.pipeline_options import (
+            AcceleratorDevice,
+            AcceleratorOptions,
+            PdfPipelineOptions,
+        )
         from docling.document_converter import DocumentConverter, PdfFormatOption
 
         pdf_options = PdfPipelineOptions(
             do_ocr=True,
             do_table_structure=False,
-            document_timeout=OCR_DOCUMENT_TIMEOUT_SECONDS,
+            do_formula_enrichment=True,
+            do_code_enrichment=False,
+            do_picture_classification=False,
+            do_picture_description=False,
+            do_chart_extraction=False,
+            generate_page_images=False,
+            generate_picture_images=False,
+            generate_table_images=False,
+            generate_parsed_pages=False,
             ocr_batch_size=OCR_BATCH_SIZE,
             layout_batch_size=OCR_BATCH_SIZE,
             queue_max_size=OCR_BATCH_SIZE,
+            accelerator_options=AcceleratorOptions(
+                num_threads=DOCLING_CPU_THREADS,
+                device=AcceleratorDevice.CPU,
+            ),
         )
         return DocumentConverter(
             format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_options)}
@@ -157,12 +161,6 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
                     .strip()
                     for page_range in self._pdf_page_ranges(self._pdf_page_count(raw))
                 )
-            else:
-                markdown = converter.convert(
-                    DocumentStream(name=name, stream=BytesIO(raw)),
-                    raises_on_error=True,
-                    max_file_size=MAX_DOCUMENT_BYTES,
-                ).document.export_to_markdown()
         except Exception as error:
             raise DocumentConversionRetryableError("docling_conversion_failed") from error
         if not markdown.strip():
@@ -250,14 +248,11 @@ def extract_docling_document(
         raise DocumentConversionError("unsupported_mime_type")
     markdown = converter.convert(raw=raw, filename=filename, mime_type=mime_type)
     parsed = extract_native_text(markdown.encode("utf-8"), mime_type="text/markdown")
-    sections = parsed.sections
-    if mime_type.startswith("image/"):
-        sections = tuple(replace(section, page_start=1, page_end=1) for section in sections)
     return ExtractedDocument(
         extractor_name="docling",
         extractor_version=DOCLING_EXTRACTOR_VERSION,
         text=parsed.text,
-        sections=sections,
+        sections=parsed.sections,
     )
 
 

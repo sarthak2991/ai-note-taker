@@ -40,7 +40,7 @@ flowchart TD
   organization/rules, explicit assistant commands, selected-note AI, and approval-gated
   changes. See `docs/ARCHITECTURE.md` for the runtime map.
 - The first release currently assumes one personal workspace per Google user.
-- Native text plus PDF/image Markdown generated locally with Docling use BGE Small
+- Native text plus PDF Markdown generated locally with Docling use BGE Small
   embeddings and hybrid lexical/cosine retrieval; production pgvector indexing,
   PDF page-level citation mapping remains deferred; selected attachments are retrieved
   only from their current indexed Drive revision.
@@ -55,7 +55,7 @@ flowchart TD
 | 2. Google onboarding | Complete | PKCE sign-in, Google ID-token verification, encrypted OAuth storage, app sessions, token refresh/disconnect, personal workspaces, Drive root provisioning, visible conflict handling, and retry/session restoration. | Configure real Google OAuth credentials and perform live provider validation in each target environment. |
 | 3. Persistence and Drive integration | Complete | Async SQLAlchemy models, full Alembic migration chain, local SQLite support, PostgreSQL driver/configuration, app-owned content/organization/policy/audit tables, and minimal Drive ID references without a local Drive mirror. | Validate the migration against each target PostgreSQL deployment before release. |
 | 4. Note and file lifecycle | Complete | Native Google Docs-backed note create/edit with Markdown heading-to-Docs-outline mapping, file upload, rename/move, trash/restore, recursive manual synchronization, typed APIs, mobile controls, and focused tests. | Perform live-provider validation against representative file types and target devices. |
-| 5. Extraction and hybrid retrieval | Complete | Native Markdown/text plus local Docling PDF/image-to-Markdown extraction, heading-aware citation chunks, local BGE Small embedding persistence, selected-source and workspace-wide lexical/cosine retrieval, and Drive-rechecked assistant grounding. | PDF page-level citation mapping, title/folder metadata ranking, and production PostgreSQL FTS/pgvector indexing remain future work. |
+| 5. Extraction and hybrid retrieval | Complete | Native Markdown/text plus local Docling PDF OCR/formula-to-Markdown extraction, heading-aware citation chunks, local BGE Small embedding persistence, selected-source and workspace-wide lexical/cosine retrieval, and Drive-rechecked assistant grounding. Image sources are rejected. | PDF page-level citation mapping, title/folder metadata ranking, and production PostgreSQL FTS/pgvector indexing remain future work. |
 | 6. Organization and rules | Complete | Live Drive-folder operations, hierarchical topics, tags, note assignments, links/backlinks, versioned global/topic/note rules, deterministic resolution, APIs, compact mobile controls, and focused tests. | Perform live-provider UX validation and expand mobile relationship editing as usage feedback warrants. |
 | 7. Assistant commands/provider | Complete | Typed explicit `/create` and `/update` commands, response-mode answer selection, provider-independent contract, and Groq Chat Completions adapter with structured outputs, model fallback, schema validation, and a test double. | Configure a real Groq key/model and perform live-provider evaluation. |
 | 8. Read-only AI | Complete | Answers, summaries, and task extraction use selected sources or opt-in workspace-wide current indexed chunks, with Drive-backed revision checks, validated citations, and persisted conversations/runs. | Title/folder metadata ranking remains future work. |
@@ -355,9 +355,9 @@ instructions. The local semantic router has no hosted API call.
 5. Index extracted text with PostgreSQL full-text search.
 6. Surface citations using Drive file ID plus a page/section range.
 
-For the first release, support Markdown/text, PDFs, and common image formats.
-PDFs/images use local Docling conversion before chunking; Google Docs should be
-exported for extraction; binary Drive files are downloaded as media.
+For the first release, support Markdown/text and PDFs; image and other binary
+sources are rejected. PDFs use local Docling OCR/formula conversion before chunking;
+Google Docs are exported for extraction.
 
 ### Drive state
 
@@ -372,7 +372,7 @@ and retain only the derived extraction data required by the feature.
 2. **Complete:** Implement Google sign-in, encrypted OAuth connection storage, and scoped Drive root creation/discovery.
 3. **Complete:** Implement the PostgreSQL schema, migrations, deployment configuration, and minimal Drive integration (root/stable-ID references only; no local Drive mirror).
 4. **Complete:** Implement creation/upload, viewing, rename/move, trash/restore, and manual synchronization.
-5. **Complete:** Add native Markdown/text plus local Docling PDF/image extraction,
+5. **Complete:** Add native Markdown/text plus local Docling PDF text/formula extraction,
    citation chunks, local embeddings, selected-source and workspace-wide hybrid retrieval.
 6. **Complete:** Add Drive-folder operations, topics, tags, note links/backlinks, and deterministic rule resolution with focused tests.
 7. **Complete:** Added an explicit-action/keyword assistant router and Groq adapter behind a provider contract.

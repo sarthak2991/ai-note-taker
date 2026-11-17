@@ -192,6 +192,14 @@ class WorkspaceService:
         parent_id: str | None = None,
         knowledge_scope: str | None = None,
     ) -> DriveItem:
+        if not supports_ingestion_mime_type(mime_type):
+            logger.info(
+                "Unsupported file upload rejected workspace_id=%s actor_email=%s source_mime=%s",
+                workspace.id,
+                user.email.strip().casefold(),
+                mime_type,
+            )
+            raise WorkspaceContentError("This file type does not support extraction.")
         token, root = await self._drive_context(session, user, workspace)
         destination, resolved_scope = await self._scope_destination(
             session,

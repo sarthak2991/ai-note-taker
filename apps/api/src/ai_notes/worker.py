@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
+    DoclingDocumentConverter,
     DocumentConversionError,
     DocumentConversionRetryableError,
     DocumentConversionUnavailableError,
@@ -243,7 +244,10 @@ def build_worker(settings: Settings) -> ExtractionWorker:
     return ExtractionWorker(
         sessions=session_factory,
         onboarding=onboarding,
-        ingestion=IngestionService(embeddings=embeddings),
+        ingestion=IngestionService(
+            embeddings=embeddings,
+            document_converter=DoclingDocumentConverter(reuse_pipeline=True),
+        ),
         poll_seconds=settings.ingestion_worker_poll_seconds,
         lease_seconds=settings.ingestion_worker_lease_seconds,
         max_attempts=settings.ingestion_worker_max_attempts,

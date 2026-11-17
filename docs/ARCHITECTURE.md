@@ -63,9 +63,11 @@ ai-note-taker/
   exposes folder, topic, tag, link/backlink, and rule operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
-  text plus bounded local Docling PDF/image-to-Markdown extraction: OCR is enabled,
-  table reconstruction is disabled, PDFs are converted in sequential 50-page ranges,
-  and conversion is limited to 25 MB and one OCR/layout item at a time. It then
+  text plus bounded local Docling PDF-to-Markdown extraction: OCR and formula
+  enrichment run on two CPU threads, table/picture/chart extraction is disabled,
+  PDFs are converted in sequential 25-page ranges without a Docling conversion
+  timeout, and conversion is limited to 25 MB and one OCR/layout item at a time.
+  Image sources are rejected. It then
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
   idempotent jobs, local embedding persistence, and workspace-local centroid topic
@@ -78,7 +80,7 @@ ai-note-taker/
   command-line harness. It reuses production extraction, chunking, embedding, and
   centroid assignment, produces a local HTML/CSV cluster report, and can write
   approval-style local-Qwen note proposals to local Markdown only after explicit apply.
-  It reuses one Docling pipeline across its sequential PDF/image sources, and its
+  It reuses one Docling pipeline across its sequential PDF sources, and its
   cluster report includes per-source stage timings, total ingestion duration, and
   a reusable local knowledge-base index containing its chunks, vectors, and clusters.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
@@ -197,8 +199,8 @@ permissions, audit records, and approvals.
 
 ## Application State Flow
 
-The current implementation indexes native text plus locally converted PDF/image
-Markdown into citation-aware, heading-aware chunks, persists local BGE Small
+The current implementation indexes native text plus locally converted PDF Markdown
+into citation-aware, heading-aware chunks, persists local BGE Small
 embeddings when the bundled local model is available, assigns source-backed topic
 clusters, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
@@ -257,7 +259,7 @@ flowchart TD
     W --> WORKERIMG[ML worker image: OCR and embeddings]
     W -->|backend OAuth token| D
     D -->|current source bytes| W
-    W -->|table-free OCR in 50-page ranges, normalize, chunk, embed, and cluster| PG
+    W -->|OCR/formula extraction in 25-page ranges, normalize, chunk, embed, and cluster| PG
     LL[Local lab CLI] -->|extract, chunk, embed, cluster, and timing report| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
@@ -333,7 +335,7 @@ stateDiagram-v2
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
-    Extract --> Chunks: native text or Docling Markdown normalized, cited, and embedded
+    Extract --> Chunks: native text or PDF Docling Markdown normalized, cited, and embedded
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
     Library --> AskAI: choose Notes, General, or Combined

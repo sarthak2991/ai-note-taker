@@ -2,9 +2,9 @@ from collections.abc import AsyncIterator
 
 import pytest
 from ai_kit.documents import (
+    DOCLING_CPU_THREADS,
     MAX_DOCUMENT_BYTES,
     OCR_BATCH_SIZE,
-    OCR_DOCUMENT_TIMEOUT_SECONDS,
     PDF_PAGE_RANGE_SIZE,
 )
 from sqlalchemy import select
@@ -86,7 +86,15 @@ def test_docling_pdf_pipeline_uses_bounded_ocr_without_table_extraction() -> Non
 
     assert options.do_ocr is True
     assert options.do_table_structure is False
-    assert options.document_timeout == OCR_DOCUMENT_TIMEOUT_SECONDS
+    assert options.do_formula_enrichment is True
+    assert options.do_picture_classification is False
+    assert options.do_picture_description is False
+    assert options.do_chart_extraction is False
+    assert options.generate_page_images is False
+    assert options.generate_picture_images is False
+    assert options.accelerator_options.device.value == "cpu"
+    assert options.accelerator_options.num_threads == DOCLING_CPU_THREADS
+    assert options.document_timeout is None
     assert options.ocr_batch_size == OCR_BATCH_SIZE
     assert options.layout_batch_size == OCR_BATCH_SIZE
     assert options.queue_max_size == OCR_BATCH_SIZE
@@ -102,10 +110,17 @@ def test_docling_rejects_documents_larger_than_upload_limit() -> None:
 
 
 def test_docling_splits_large_pdfs_into_sequential_page_ranges() -> None:
-    assert PDF_PAGE_RANGE_SIZE == 50
+    assert PDF_PAGE_RANGE_SIZE == 25
     assert DoclingDocumentConverter._pdf_page_ranges(0) == ()
     assert DoclingDocumentConverter._pdf_page_ranges(1) == ((1, 1),)
-    assert DoclingDocumentConverter._pdf_page_ranges(127) == ((1, 50), (51, 100), (101, 127))
+    assert DoclingDocumentConverter._pdf_page_ranges(127) == (
+        (1, 25),
+        (26, 50),
+        (51, 75),
+        (76, 100),
+        (101, 125),
+        (126, 127),
+    )
 
 
 def test_docling_converts_each_pdf_page_range_sequentially(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,9 +140,7 @@ def test_docling_converts_each_pdf_page_range_sequentially(monkeypatch: pytest.M
             return FakeResult()
 
     fake_converter = FakeConverter()
-    monkeypatch.setattr(
-        DoclingDocumentConverter, "_pdf_page_count", staticmethod(lambda _: 101)
-    )
+    monkeypatch.setattr(DoclingDocumentConverter, "_pdf_page_count", staticmethod(lambda _: 51))
     monkeypatch.setattr(
         DoclingDocumentConverter, "_build_converter", staticmethod(lambda: fake_converter)
     )
@@ -136,7 +149,7 @@ def test_docling_converts_each_pdf_page_range_sequentially(monkeypatch: pytest.M
         raw=b"pdf-bytes", filename="large.pdf", mime_type="application/pdf"
     )
 
-    assert fake_converter.page_ranges == [(1, 50), (51, 100), (101, 101)]
+    assert fake_converter.page_ranges == [(1, 25), (26, 50), (51, 51)]
     assert markdown == "converted range\n\nconverted range\n\nconverted range"
 
 
@@ -258,21 +271,14 @@ async def test_worker_retries_transient_drive_failure(db_session: AsyncSession) 
     assert job.attempt_count == 1
 
 
-def test_docling_image_extraction_uses_markdown_chunks_and_single_page_locator() -> None:
-    converter = FakeDoclingConverter("# Receipt\n\nTotal: $12.00")
-
-    document = extract_docling_document(
-        b"image-bytes",
-        mime_type="image/png",
-        filename="receipt.png",
-        converter=converter,
-    )
-
-    assert document.extractor_version == DOCLING_EXTRACTOR_VERSION
-    assert document.sections[0].path == ("Receipt",)
-    assert document.sections[0].text == "Total: $12.00"
-    assert document.sections[0].page_start == document.sections[0].page_end == 1
-    assert converter.calls == [(b"image-bytes", "receipt.png", "image/png")]
+def test_docling_rejects_image_sources() -> None:
+    with pytest.raises(DocumentConversionError, match="unsupported_mime_type"):
+        extract_docling_document(
+            b"image-bytes",
+            mime_type="image/png",
+            filename="receipt.png",
+            converter=FakeDoclingConverter(),
+        )
 
 
 @pytest.mark.anyio
@@ -392,13 +398,13 @@ async def test_docling_pdf_ingestion_persists_markdown_chunks(
 
 @pytest.mark.anyio
 async def test_docling_unavailable_marks_job_retryable(db_session: AsyncSession) -> None:
-    user = User(google_subject="image-user", email="image@example.com")
-    workspace = Workspace(name="Images")
+    user = User(google_subject="pdf-user", email="pdf@example.com")
+    workspace = Workspace(name="PDFs")
     db_session.add_all((user, workspace))
     await db_session.flush()
     attachment = Attachment(
         workspace_id=workspace.id,
-        drive_file_id="drive-image-1",
+        drive_file_id="drive-pdf-1",
         created_by_user_id=user.id,
     )
     db_session.add(attachment)
@@ -409,12 +415,12 @@ async def test_docling_unavailable_marks_job_retryable(db_session: AsyncSession)
         workspace_id=workspace.id,
         note_version_id=None,
         attachment_id=attachment.id,
-        source_revision_id="image-revision-1",
-        mime_type="image/png",
+        source_revision_id="pdf-revision-1",
+        mime_type="application/pdf",
     )
 
     with pytest.raises(DocumentConversionUnavailableError):
-        await service.index_job(db_session, job=job, raw=b"image-bytes", filename="scan.png")
+        await service.index_job(db_session, job=job, raw=b"pdf-bytes", filename="scan.pdf")
 
     assert job.status == "failed_retryable"
     assert job.error_code == "docling_unavailable"

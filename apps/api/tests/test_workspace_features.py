@@ -30,6 +30,7 @@ from ai_notes.integrations.google_drive import (
 )
 from ai_notes.services.workspace import (
     WorkspaceConflictError,
+    WorkspaceContentError,
     WorkspaceItemNotFoundError,
     WorkspaceService,
 )
@@ -314,6 +315,30 @@ async def test_selected_drive_file_is_registered_and_queued_for_ingestion(
     )
     assert job is not None
     assert job.mime_type == 'application/pdf'
+
+
+@pytest.mark.anyio
+async def test_image_upload_is_rejected_before_creating_a_drive_file(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(WorkspaceContentError, match="does not support extraction"):
+        await service.upload_file(
+            db_session,
+            user=user,
+            workspace=workspace,
+            name="scan.png",
+            mime_type="image/png",
+            content=b"image",
+        )
+
+    assert set(drive.items) == {"root"}
 
 
 @pytest.mark.anyio

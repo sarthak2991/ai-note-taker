@@ -9,8 +9,8 @@ workspaces, idempotent Drive-root provisioning, and PostgreSQL-backed app
 records. Google Drive remains canonical for file content and Drive metadata;
 the API stores stable Drive references rather than a local Drive mirror. Note
 and file lifecycle, deterministic organization, grounded Groq responses, and
-approval-gated AI changes are implemented. Native text plus local PDF/image
-extraction, attachment grounding, and opt-in workspace-wide grounded search are
+approval-gated AI changes are implemented. Native text plus local PDF text and
+formula extraction, attachment grounding, and opt-in workspace-wide grounded search are
 available. See [`docs/PLANNING.md`](docs/PLANNING.md) for remaining milestones.
 
 ## Prerequisites
@@ -203,9 +203,11 @@ PDF and PNG/JPEG/TIFF/BMP/WEBP uploads are converted locally to Markdown with
 Docling before entering the normal chunking and retrieval pipeline. The
 `document` extra above is required wherever those conversions run.
 
-Uploads are limited to 25 MB. PDF conversion uses OCR with table reconstruction
-disabled, processes one OCR/layout item at a time, and converts PDFs in sequential
-50-page ranges. Each range has a 120-second conversion timeout.
+Uploads are limited to 25 MB. Supported sources are Markdown, plain text, Google
+Docs, and PDFs; image sources are rejected. PDF conversion uses OCR and formula
+enrichment on two CPU threads, disables table/picture/chart extraction, processes
+one OCR/layout item at a time, and converts PDFs in sequential 25-page ranges.
+Docling has no per-document conversion timeout.
 
 For local PostgreSQL verification, start the repository service and run the
 migrations against it:
