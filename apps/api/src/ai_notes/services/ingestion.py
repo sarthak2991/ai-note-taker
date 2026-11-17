@@ -1,4 +1,4 @@
-"""Provider-neutral ingestion contracts for native text and Docling conversions."""
+"""Provider-neutral ingestion contracts for native text and PaddleOCR conversions."""
 
 from __future__ import annotations
 
@@ -7,22 +7,22 @@ import logging
 from datetime import UTC, datetime
 
 from ai_kit.documents import (
-    DOCLING_EXTRACTOR_VERSION,
-    DOCLING_MIME_TYPES,
     GOOGLE_DOCUMENT_MIME_TYPE,
     NATIVE_EXTRACTOR_VERSION,
+    PADDLE_OCR_EXTRACTOR_VERSION,
+    PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
-    DoclingDocumentConverter,
     DocumentConversionError,
     DocumentConversionRetryableError,
     DocumentConversionUnavailableError,
     ExtractedDocument,
     ExtractedSection,
     MarkdownDocumentConverter,
+    PaddleOcrDocumentConverter,
     checksum,
     chunk_document,
-    extract_docling_document,
     extract_native_text,
+    extract_pdf_document,
     retrieval_text,
     supports_ingestion_mime_type,
 )
@@ -33,12 +33,12 @@ from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
 __all__ = [
-    "DOCLING_EXTRACTOR_VERSION",
-    "DOCLING_MIME_TYPES",
+    "PADDLE_OCR_EXTRACTOR_VERSION",
+    "PDF_MIME_TYPES",
     "GOOGLE_DOCUMENT_MIME_TYPE",
     "NATIVE_EXTRACTOR_VERSION",
     "TEXT_MIME_TYPES",
-    "DoclingDocumentConverter",
+    "PaddleOcrDocumentConverter",
     "DocumentConversionError",
     "DocumentConversionRetryableError",
     "DocumentConversionUnavailableError",
@@ -48,7 +48,7 @@ __all__ = [
     "MarkdownDocumentConverter",
     "checksum",
     "chunk_document",
-    "extract_docling_document",
+    "extract_pdf_document",
     "extract_native_text",
     "retrieval_text",
     "supports_ingestion_mime_type",
@@ -67,7 +67,7 @@ class IngestionService:
         document_converter: MarkdownDocumentConverter | None = None,
     ) -> None:
         self.embeddings = embeddings
-        self.document_converter = document_converter or DoclingDocumentConverter()
+        self.document_converter = document_converter
 
     async def enqueue(
         self,
@@ -83,8 +83,8 @@ class IngestionService:
         if (note_version_id is None) == (attachment_id is None):
             raise ValueError("exactly_one_source_required")
         extractor_version = extractor_version or (
-            DOCLING_EXTRACTOR_VERSION
-            if mime_type in DOCLING_MIME_TYPES
+            PADDLE_OCR_EXTRACTOR_VERSION
+            if mime_type in PDF_MIME_TYPES
             else NATIVE_EXTRACTOR_VERSION
         )
         source_key = (
@@ -131,9 +131,11 @@ class IngestionService:
         try:
             if job.mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=job.mime_type)
-            elif job.mime_type in DOCLING_MIME_TYPES:
+            elif job.mime_type in PDF_MIME_TYPES:
+                if self.document_converter is None:
+                    raise DocumentConversionUnavailableError("paddleocr_not_configured")
                 document = await asyncio.to_thread(
-                    extract_docling_document,
+                    extract_pdf_document,
                     raw,
                     mime_type=job.mime_type,
                     filename=filename,

@@ -16,7 +16,7 @@ ml = [
     "sentence-transformers>=3,<6",
 ]
 document = [
-    "docling>=2,<3",
+    "paddleocr>=3.6,<4",
 ]
 
 [tool.hatch.build.targets.wheel]

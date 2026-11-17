@@ -1,20 +1,19 @@
 """Provider-neutral document extraction and structure-aware chunking."""
 
 import hashlib
+import os
 import re
+import tempfile
 import unicodedata
 from dataclasses import dataclass
-from io import BytesIO
+from pathlib import Path
 
 TEXT_MIME_TYPES = {"text/markdown", "text/plain", "text/x-markdown"}
 GOOGLE_DOCUMENT_MIME_TYPE = "application/vnd.google-apps.document"
 NATIVE_EXTRACTOR_VERSION = "native-text-v1"
-DOCLING_EXTRACTOR_VERSION = "docling-markdown-v3"
+PADDLE_OCR_EXTRACTOR_VERSION = "paddleocr-vl-1.6-markdown-v1"
 MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
-OCR_BATCH_SIZE = 1
-PDF_PAGE_RANGE_SIZE = 25
-DOCLING_MIME_TYPES = {"application/pdf"}
-DOCLING_CPU_THREADS = 2
+PDF_MIME_TYPES = {"application/pdf"}
 CHUNK_TARGET_CHARACTERS = 1_280
 CHUNK_OVERLAP_CHARACTERS = 160
 
@@ -44,7 +43,7 @@ class DocumentConversionError(ValueError):
 
 
 class DocumentConversionUnavailableError(DocumentConversionError):
-    """Docling is not installed or cannot be initialized in this environment."""
+    """The configured document converter cannot be initialized."""
 
 
 class DocumentConversionRetryableError(DocumentConversionError):
@@ -58,113 +57,94 @@ class MarkdownDocumentConverter:
         raise NotImplementedError
 
 
-class DoclingDocumentConverter(MarkdownDocumentConverter):
-    """Lazy local Docling adapter for bounded PDF text and formula extraction."""
+class PaddleOcrDocumentConverter(MarkdownDocumentConverter):
+    """PaddleOCR-VL PDF adapter using a separate llama.cpp VLM endpoint."""
 
     _EXTENSIONS = {
         "application/pdf": ".pdf",
     }
 
-    def __init__(self, *, reuse_pipeline: bool = False) -> None:
-        """Optionally reuse a pipeline when conversions are known to be sequential."""
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        cache_dir: str = ".local/models/paddleocr",
+        reuse_pipeline: bool = False,
+    ) -> None:
+        """Configure the PaddleOCR client and its separate llama.cpp VLM server."""
+        self._base_url = base_url.rstrip("/")
+        self._model = model.strip()
+        self._cache_dir = cache_dir
         self._reuse_pipeline = reuse_pipeline
         self._pipeline = None
 
-    @staticmethod
-    def _build_converter():
-        """Build the low-memory OCR configuration used by the ingestion worker."""
-        from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import (
-            AcceleratorDevice,
-            AcceleratorOptions,
-            PdfPipelineOptions,
-        )
-        from docling.document_converter import DocumentConverter, PdfFormatOption
-
-        pdf_options = PdfPipelineOptions(
-            do_ocr=True,
-            do_table_structure=False,
-            do_formula_enrichment=True,
-            do_code_enrichment=False,
-            do_picture_classification=False,
-            do_picture_description=False,
-            do_chart_extraction=False,
-            generate_page_images=False,
-            generate_picture_images=False,
-            generate_table_images=False,
-            generate_parsed_pages=False,
-            ocr_batch_size=OCR_BATCH_SIZE,
-            layout_batch_size=OCR_BATCH_SIZE,
-            queue_max_size=OCR_BATCH_SIZE,
-            accelerator_options=AcceleratorOptions(
-                num_threads=DOCLING_CPU_THREADS,
-                device=AcceleratorDevice.CPU,
-            ),
-        )
-        return DocumentConverter(
-            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_options)}
-        )
-
-    @staticmethod
-    def _pdf_page_ranges(page_count: int) -> tuple[tuple[int, int], ...]:
-        """Split a PDF into sequential bounded conversion ranges."""
-        return tuple(
-            (start, min(start + PDF_PAGE_RANGE_SIZE - 1, page_count))
-            for start in range(1, page_count + 1, PDF_PAGE_RANGE_SIZE)
-        )
-
-    @staticmethod
-    def _pdf_page_count(raw: bytes) -> int:
+    def _build_pipeline(self):
+        """Build a CPU layout client that delegates VLM inference to llama.cpp."""
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", self._cache_dir)
         try:
-            import pypdfium2
+            from paddleocr import PaddleOCRVL
         except ImportError as error:
-            raise DocumentConversionUnavailableError("pdf_page_counter_unavailable") from error
-        try:
-            document = pypdfium2.PdfDocument(raw)
-            try:
-                return len(document)
-            finally:
-                document.close()
-        except Exception as error:
-            raise DocumentConversionRetryableError("pdf_page_count_failed") from error
+            raise DocumentConversionUnavailableError("paddleocr_unavailable") from error
+        if not self._base_url or not self._model:
+            raise DocumentConversionUnavailableError("paddleocr_llama_server_not_configured")
+        return PaddleOCRVL(
+            pipeline_version="v1.6",
+            device="cpu",
+            vl_rec_backend="llama-cpp-server",
+            vl_rec_server_url=self._base_url,
+            vl_rec_api_model_name=self._model,
+            vl_rec_max_concurrency=1,
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_chart_recognition=False,
+            use_seal_recognition=False,
+            use_ocr_for_image_block=False,
+        )
 
-    def _converter_for_conversion(self):
+    def _pipeline_for_conversion(self):
         if not self._reuse_pipeline:
-            return self._build_converter()
+            return self._build_pipeline()
         if self._pipeline is None:
-            self._pipeline = self._build_converter()
+            self._pipeline = self._build_pipeline()
         return self._pipeline
 
     def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
-        if mime_type not in DOCLING_MIME_TYPES:
+        if mime_type not in PDF_MIME_TYPES:
             raise DocumentConversionError("unsupported_mime_type")
         if len(raw) > MAX_DOCUMENT_BYTES:
             raise DocumentConversionError("document_too_large")
-        try:
-            from docling.datamodel.base_models import DocumentStream
-        except ImportError as error:
-            raise DocumentConversionUnavailableError("docling_unavailable") from error
         name = filename.strip() or f"source{self._EXTENSIONS[mime_type]}"
         if "." not in name.rsplit("/", 1)[-1]:
             name = f"{name}{self._EXTENSIONS[mime_type]}"
         try:
-            converter = self._converter_for_conversion()
-            if mime_type == "application/pdf":
-                markdown = "\n\n".join(
-                    converter.convert(
-                        DocumentStream(name=name, stream=BytesIO(raw)),
-                        raises_on_error=True,
-                        max_file_size=MAX_DOCUMENT_BYTES,
-                        page_range=page_range,
-                    )
-                    .document.export_to_markdown()
-                    .strip()
-                    for page_range in self._pdf_page_ranges(self._pdf_page_count(raw))
+            pipeline = self._pipeline_for_conversion()
+            with tempfile.TemporaryDirectory(prefix="ai-notes-paddle-") as temporary_directory:
+                source_path = Path(temporary_directory) / Path(name).name
+                output_directory = Path(temporary_directory) / "markdown"
+                output_directory.mkdir()
+                source_path.write_bytes(raw)
+                pages = list(pipeline.predict(input=str(source_path)))
+                results = pipeline.restructure_pages(
+                    pages,
+                    merge_tables=False,
+                    relevel_titles=True,
+                    concatenate_pages=True,
                 )
+                for result in results:
+                    result.save_to_markdown(save_path=output_directory, pretty=False)
+                markdown_parts = []
+                for path in sorted(output_directory.glob("*.md")):
+                    rendered = path.read_text(encoding="utf-8").strip()
+                    if rendered:
+                        markdown_parts.append(rendered)
+                markdown = "\n\n".join(markdown_parts)
+        except DocumentConversionUnavailableError:
+            raise
         except Exception as error:
-            raise DocumentConversionRetryableError("docling_conversion_failed") from error
+            raise DocumentConversionRetryableError("paddleocr_conversion_failed") from error
         if not markdown.strip():
-            raise DocumentConversionError("docling_empty_output")
+            raise DocumentConversionError("paddleocr_empty_output")
         return markdown
 
 
@@ -234,23 +214,23 @@ def extract_native_text(raw: bytes, *, mime_type: str) -> ExtractedDocument:
 
 
 def supports_ingestion_mime_type(mime_type: str) -> bool:
-    return mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE} | DOCLING_MIME_TYPES
+    return mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE} | PDF_MIME_TYPES
 
 
-def extract_docling_document(
+def extract_pdf_document(
     raw: bytes,
     *,
     mime_type: str,
     filename: str,
     converter: MarkdownDocumentConverter,
 ) -> ExtractedDocument:
-    if mime_type not in DOCLING_MIME_TYPES:
+    if mime_type not in PDF_MIME_TYPES:
         raise DocumentConversionError("unsupported_mime_type")
     markdown = converter.convert(raw=raw, filename=filename, mime_type=mime_type)
     parsed = extract_native_text(markdown.encode("utf-8"), mime_type="text/markdown")
     return ExtractedDocument(
-        extractor_name="docling",
-        extractor_version=DOCLING_EXTRACTOR_VERSION,
+        extractor_name="paddleocr-vl",
+        extractor_version=PADDLE_OCR_EXTRACTOR_VERSION,
         text=parsed.text,
         sections=parsed.sections,
     )

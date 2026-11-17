@@ -21,13 +21,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ai_kit.documents import (
-    DOCLING_MIME_TYPES,
     GOOGLE_DOCUMENT_MIME_TYPE,
+    PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
-    DoclingDocumentConverter,
+    PaddleOcrDocumentConverter,
     chunk_document,
-    extract_docling_document,
     extract_native_text,
+    extract_pdf_document,
     retrieval_text,
 )
 from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
@@ -85,8 +85,12 @@ class LocalKnowledgeLab:
 
     encoder: EmbeddingEncoder
     threshold: float = 0.78
-    converter: DoclingDocumentConverter = field(
-        default_factory=lambda: DoclingDocumentConverter(reuse_pipeline=True)
+    converter: PaddleOcrDocumentConverter = field(
+        default_factory=lambda: PaddleOcrDocumentConverter(
+            base_url="http://127.0.0.1:8081/v1",
+            model="PaddleOCR-VL-1.6",
+            reuse_pipeline=True,
+        )
     )
     clusters: list[LocalCluster] = field(default_factory=list)
     chunks: list[LocalChunk] = field(default_factory=list)
@@ -104,9 +108,9 @@ class LocalKnowledgeLab:
             stage_started = time.perf_counter()
             if mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=mime_type)
-            elif mime_type in DOCLING_MIME_TYPES:
+            elif mime_type in PDF_MIME_TYPES:
                 document = await asyncio.to_thread(
-                    extract_docling_document,
+                    extract_pdf_document,
                     raw,
                     mime_type=mime_type,
                     filename=path.name,
