@@ -41,6 +41,8 @@ from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.retrieval import RetrievalService, assign_nearest_centroid
 
+KNOWLEDGE_BASE_FORMAT_VERSION = 1
+
 
 @dataclass
 class LocalCluster:
@@ -55,6 +57,7 @@ class LocalChunk:
     id: str
     source_path: str
     source_name: str
+    source_revision: str
     ordinal: int
     text: str
     section_path: tuple[str, ...]
@@ -144,6 +147,7 @@ class LocalKnowledgeLab:
                         id=_chunk_id(path, ordinal),
                         source_path=str(path),
                         source_name=path.name,
+                        source_revision=_file_revision(path),
                         ordinal=ordinal,
                         text=part.text,
                         section_path=tuple(part.path),
@@ -165,6 +169,27 @@ class LocalKnowledgeLab:
                 seconds=time.perf_counter() - ingestion_started,
             )
         )
+
+    @classmethod
+    def load_knowledge_base(cls, path: Path, *, encoder: EmbeddingEncoder) -> LocalKnowledgeLab:
+        """Load an inspect-generated index without reprocessing its source files."""
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if payload["format_version"] != KNOWLEDGE_BASE_FORMAT_VERSION:
+                raise ValueError("unsupported_local_knowledge_base_format")
+            clusters = [LocalCluster(**cluster) for cluster in payload["clusters"]]
+            chunks = [
+                LocalChunk(**{**chunk, "section_path": tuple(chunk["section_path"])})
+                for chunk in payload["chunks"]
+            ]
+            return cls(
+                encoder=encoder,
+                threshold=float(payload["cluster_threshold"]),
+                clusters=clusters,
+                chunks=chunks,
+            )
+        except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise ValueError("invalid_local_knowledge_base") from error
 
     def _record_timing(self, path: Path, stage: str, started: float) -> None:
         self.timings.append(
@@ -243,6 +268,18 @@ class LocalKnowledgeLab:
                 for timing in self.timings
             ],
             ["source_path", "stage", "seconds"],
+        )
+        (output_dir / "knowledge-base.json").write_text(
+            json.dumps(
+                {
+                    "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
+                    "cluster_threshold": self.threshold,
+                    "clusters": [asdict(cluster) for cluster in self.clusters],
+                    "chunks": [asdict(chunk) for chunk in self.chunks],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
         )
         (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
 
@@ -376,7 +413,7 @@ def _grounding_source(chunk: LocalChunk) -> GroundingSource:
         source_type="attachment",
         drive_file_id=chunk.source_path,
         name=chunk.source_name,
-        revision_id=_file_revision(Path(chunk.source_path)),
+        revision_id=chunk.source_revision,
         content=chunk.text,
         section_path=chunk.section_path,
         line_start=chunk.line_start,
@@ -442,7 +479,12 @@ def _parser() -> argparse.ArgumentParser:
         description="Run AI Notes ingestion locally without Drive or a DB."
     )
     parser.add_argument("action", choices=("inspect", "create", "update"))
-    parser.add_argument("sources", nargs="+", type=Path, help="Files or folders to ingest.")
+    parser.add_argument("sources", nargs="*", type=Path, help="Files or folders to ingest.")
+    parser.add_argument(
+        "--knowledge-base",
+        type=Path,
+        help="Reuse an inspect-generated knowledge-base.json without re-ingesting sources.",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path(".local/lab-output"))
     parser.add_argument(
         "--embedding-model",
@@ -462,14 +504,22 @@ def _parser() -> argparse.ArgumentParser:
 
 
 async def _main_async(args: argparse.Namespace) -> int:
-    lab = LocalKnowledgeLab(
-        encoder=SentenceTransformerEmbeddingEncoder(args.embedding_model),
-        threshold=args.cluster_threshold,
-    )
-    await lab.ingest(args.sources)
-    lab.write_report(args.output_dir)
+    if args.knowledge_base and args.sources:
+        raise ValueError("local_knowledge_base_cannot_be_combined_with_sources")
+    if not args.knowledge_base and not args.sources:
+        raise ValueError("local_lab_requires_sources_or_knowledge_base")
+    encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
+    if args.knowledge_base:
+        if args.action == "inspect":
+            raise ValueError("local_inspect_requires_sources")
+        lab = LocalKnowledgeLab.load_knowledge_base(args.knowledge_base, encoder=encoder)
+        print(f"Loaded local knowledge base: {args.knowledge_base}")
+    else:
+        lab = LocalKnowledgeLab(encoder=encoder, threshold=args.cluster_threshold)
+        await lab.ingest(args.sources)
+        lab.write_report(args.output_dir)
     if args.action == "inspect":
-        print(f"Wrote local cluster report: {args.output_dir / 'report.html'}")
+        print(f"Wrote local cluster report and knowledge base: {args.output_dir}")
         return 0
     if not args.prompt or not args.qwen_base_url:
         raise ValueError("local_note_actions_require_prompt_and_qwen_base_url")

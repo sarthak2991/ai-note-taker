@@ -49,6 +49,11 @@ async def test_local_lab_writes_cluster_report_without_database(tmp_path: Path) 
     assert "total_ingestion" in timings
     assert "extract" in timings
     assert "Ingestion timing" in (report_dir / "report.html").read_text(encoding="utf-8")
+    knowledge_base = report_dir / "knowledge-base.json"
+    loaded = LocalKnowledgeLab.load_knowledge_base(knowledge_base, encoder=FakeEmbeddingEncoder())
+    assert [chunk.id for chunk in loaded.chunks] == [chunk.id for chunk in lab.chunks]
+    assert [cluster.id for cluster in loaded.clusters] == [cluster.id for cluster in lab.clusters]
+    assert len(loaded.context("Alpha")) == 2
 
 
 @pytest.mark.anyio

@@ -54,7 +54,10 @@ against files on disk:
 .venv/bin/python -m ai_notes.local_lab inspect ./samples --output-dir .local/lab-output
 ```
 
-This writes `report.html` plus Excel-openable `clusters.csv` and `chunks.csv`.
+This writes `report.html`, Excel-openable `clusters.csv`, `chunks.csv`, and
+`timings.csv`, plus `knowledge-base.json` for reuse without re-running extraction
+or chunk embeddings. The knowledge base contains extracted source chunks, so keep
+it local like the source material.
 It never creates Drive files, queues jobs, or writes cluster records to the app
 database. To exercise local-Qwen-backed note proposals, point at an already
 running OpenAI-compatible local Qwen server. Proposals remain local and are only
@@ -62,6 +65,18 @@ written into Markdown after explicit `--apply`:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab create ./samples \
+  --prompt "Create a launch brief" \
+  --qwen-base-url http://127.0.0.1:8080/v1 \
+  --notes-dir .local/lab-notes --apply
+```
+
+To create from an already inspected knowledge base, omit the source path and pass
+the generated index. This still loads the local embedding model to rank the prompt,
+but skips reading sources, Docling conversion, chunking, and source embedding:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab create \
+  --knowledge-base .local/lab-output/knowledge-base.json \
   --prompt "Create a launch brief" \
   --qwen-base-url http://127.0.0.1:8080/v1 \
   --notes-dir .local/lab-notes --apply
