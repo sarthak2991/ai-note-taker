@@ -77,6 +77,11 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
         "image/webp": ".webp",
     }
 
+    def __init__(self, *, reuse_pipeline: bool = False) -> None:
+        """Optionally reuse a pipeline when conversions are known to be sequential."""
+        self._reuse_pipeline = reuse_pipeline
+        self._pipeline = None
+
     @staticmethod
     def _build_converter():
         """Build the low-memory OCR configuration used by the ingestion worker."""
@@ -119,6 +124,13 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
         except Exception as error:
             raise DocumentConversionRetryableError("pdf_page_count_failed") from error
 
+    def _converter_for_conversion(self):
+        if not self._reuse_pipeline:
+            return self._build_converter()
+        if self._pipeline is None:
+            self._pipeline = self._build_converter()
+        return self._pipeline
+
     def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
         if mime_type not in DOCLING_MIME_TYPES:
             raise DocumentConversionError("unsupported_mime_type")
@@ -132,7 +144,7 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
         if "." not in name.rsplit("/", 1)[-1]:
             name = f"{name}{self._EXTENSIONS[mime_type]}"
         try:
-            converter = self._build_converter()
+            converter = self._converter_for_conversion()
             if mime_type == "application/pdf":
                 markdown = "\n\n".join(
                     converter.convert(

@@ -140,6 +140,35 @@ def test_docling_converts_each_pdf_page_range_sequentially(monkeypatch: pytest.M
     assert markdown == "converted range\n\nconverted range\n\nconverted range"
 
 
+def test_docling_reuses_pipeline_when_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeDocument:
+        def export_to_markdown(self) -> str:
+            return "converted"
+
+    class FakeResult:
+        document = FakeDocument()
+
+    class FakeConverter:
+        def convert(self, *_: object, **__: object) -> FakeResult:
+            return FakeResult()
+
+    builds = 0
+
+    def build_converter() -> FakeConverter:
+        nonlocal builds
+        builds += 1
+        return FakeConverter()
+
+    monkeypatch.setattr(DoclingDocumentConverter, "_pdf_page_count", staticmethod(lambda _: 1))
+    monkeypatch.setattr(DoclingDocumentConverter, "_build_converter", staticmethod(build_converter))
+    converter = DoclingDocumentConverter(reuse_pipeline=True)
+
+    converter.convert(raw=b"first", filename="first.pdf", mime_type="application/pdf")
+    converter.convert(raw=b"second", filename="second.pdf", mime_type="application/pdf")
+
+    assert builds == 1
+
+
 class FakeWorkerOnboarding:
     async def get_drive_access_token(self, session: AsyncSession, *, user: User) -> str:
         return "worker-token"

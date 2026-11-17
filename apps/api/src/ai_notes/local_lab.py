@@ -82,7 +82,9 @@ class LocalKnowledgeLab:
 
     encoder: EmbeddingEncoder
     threshold: float = 0.78
-    converter: DoclingDocumentConverter = field(default_factory=DoclingDocumentConverter)
+    converter: DoclingDocumentConverter = field(
+        default_factory=lambda: DoclingDocumentConverter(reuse_pipeline=True)
+    )
     clusters: list[LocalCluster] = field(default_factory=list)
     chunks: list[LocalChunk] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
