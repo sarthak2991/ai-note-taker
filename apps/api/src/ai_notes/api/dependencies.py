@@ -21,11 +21,11 @@ from ai_notes.db.session import get_session
 from ai_notes.integrations.generative_ai import GroqChatProvider, LocalQwenChatProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
+from ai_notes.services.chunk_cards import CardContextBuilder, ChunkCardService
 from ai_notes.services.docker_operations import DockerOperationsService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
-from ai_notes.services.topic_context import TopicContextBuilder
 from ai_notes.services.workspace import WorkspaceService
 
 bearer = HTTPBearer(auto_error=False)
@@ -56,12 +56,23 @@ def get_workspace_service() -> WorkspaceService:
             encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
-            cluster_threshold=settings.topic_cluster_similarity_threshold,
         )
     except (FileNotFoundError, RuntimeError):
         embeddings = None
+    cards = (
+        ChunkCardService(
+            provider=LocalQwenChatProvider(
+                base_url=settings.local_qwen_base_url,
+                model=settings.local_qwen_model,
+                timeout_seconds=settings.local_qwen_timeout_seconds,
+            )
+        )
+        if settings.local_qwen_base_url
+        else None
+    )
     return WorkspaceService(
-        onboarding=get_onboarding_service(), ingestion=IngestionService(embeddings=embeddings)
+        onboarding=get_onboarding_service(),
+        ingestion=IngestionService(embeddings=embeddings, chunk_cards=cards),
     )
 
 
@@ -79,23 +90,13 @@ def get_retrieval_service() -> RetrievalService | None:
 
 
 @lru_cache
-def get_topic_context_builder() -> TopicContextBuilder | None:
+def get_card_context_builder() -> CardContextBuilder | None:
     settings = get_settings()
     try:
-        return TopicContextBuilder(
-            encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
-            model_name=settings.content_embedding_model_name,
-            model_revision=settings.content_embedding_model_revision,
-            selector=LocalQwenChatProvider(
-                base_url=settings.local_qwen_base_url,
-                model=settings.local_qwen_model,
-                timeout_seconds=settings.local_qwen_timeout_seconds,
-            ),
-            shortlist_limit=settings.create_topic_shortlist_limit,
-            topic_limit=settings.create_topic_limit,
-            chunks_per_topic=settings.create_topic_chunks_per_topic,
-        )
-    except (FileNotFoundError, RuntimeError):
+        if not settings.local_qwen_base_url:
+            return None
+        return CardContextBuilder(provider_name="local_qwen", model=settings.local_qwen_model)
+    except RuntimeError:
         return None
 
 
@@ -123,7 +124,7 @@ def get_assistant_service() -> AssistantService:
         max_context_characters=settings.assistant_max_context_characters,
         retrieval_service=get_retrieval_service(),
         retrieval_limit=settings.content_retrieval_limit,
-        topic_context_builder=get_topic_context_builder(),
+        card_context_builder=get_card_context_builder(),
         rule_combiner=LocalQwenChatProvider(
             base_url=settings.local_qwen_base_url,
             model=settings.local_qwen_model,

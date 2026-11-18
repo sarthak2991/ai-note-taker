@@ -141,6 +141,19 @@ class _TopicSelectionOutput(BaseModel):
     selected_topic_ids: list[str] = Field(default_factory=list, max_length=5)
 
 
+class _ChunkCardOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    chunk_id: str
+    description: str = Field(min_length=1, max_length=800)
+    importance: str = Field(pattern="^(core|supporting|boilerplate)$")
+    coverage_roles: list[str] = Field(default_factory=list, max_length=4)
+
+
+class _ChunkCardsOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cards: list[_ChunkCardOutput] = Field(default_factory=list)
+
+
 class GroqChatProvider(OpenAICompatibleJsonClient):
     """Groq Chat Completions adapter with bounded model fallback."""
 
@@ -383,3 +396,48 @@ class LocalQwenChatProvider(GroqChatProvider):
         except ValidationError as error:
             raise GenerativeAiError("Local Qwen returned invalid topic selection.") from error
         return output.selected_topic_ids[:limit]
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        """Return compact, heading-aware retrieval cards without reproducing source text."""
+        if not self.models:
+            raise GenerativeAiConfigurationError(
+                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
+            )
+        payload = {
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Create one retrieval card per supplied chunk. Return JSON only: "
+                        '{"cards":[{"chunk_id":"...","description":"...",'
+                        '"importance":"core|supporting|boilerplate",'
+                        '"coverage_roles":["definition|mechanism|example|limitation|conclusion"]'
+                        "}]}. "
+                        "Use heading context. Description must be a concise factual summary, "
+                        "not a copy of the chunk. core means required to understand its heading. "
+                        "Return only supplied chunk IDs."
+                    ),
+                },
+                {"role": "user", "content": f"CHUNKS: {chunks}"},
+            ],
+        }
+        response, _ = await self._dispatch(payload, "local")
+        try:
+            output = _ChunkCardsOutput.model_validate_json(self._output_text(response))
+        except ValidationError as error:
+            raise GenerativeAiError("Local Qwen returned invalid chunk cards.") from error
+        allowed = {str(chunk["chunk_id"]) for chunk in chunks}
+        return [
+            {
+                "chunk_id": card.chunk_id,
+                "description": card.description.strip(),
+                "importance": card.importance,
+                "coverage_roles": [
+                    role.strip().lower() for role in card.coverage_roles if role.strip()
+                ],
+            }
+            for card in output.cards
+            if card.chunk_id in allowed
+        ]

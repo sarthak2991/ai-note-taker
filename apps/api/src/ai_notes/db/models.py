@@ -440,46 +440,31 @@ class ContentEmbedding(Base):
     )
 
 
-class TopicCluster(Base):
-    """A workspace-local semantic neighbourhood backed by citation chunks."""
+class ChunkCard(Base):
+    """Revision-scoped local-LLM description used to plan grounded note evidence."""
 
-    __tablename__ = "topic_clusters"
+    __tablename__ = "chunk_cards"
     __table_args__ = (
-        Index("ix_topic_clusters_workspace_model", "workspace_id", "model_name", "model_revision"),
+        UniqueConstraint(
+            "content_chunk_id", "model_name", "model_revision", "input_checksum",
+            name="uq_chunk_cards_active_input",
+        ),
+        Index("ix_chunk_cards_workspace_importance", "workspace_id", "importance"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     workspace_id: Mapped[str] = mapped_column(
         ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
     )
-    model_name: Mapped[str] = mapped_column(String(120))
-    model_revision: Mapped[str] = mapped_column(String(120))
-    centroid_vector: Mapped[list[float]] = mapped_column(JSON)
-    label: Mapped[str] = mapped_column(String(255), default="Untitled topic")
-    member_count: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, onupdate=utc_now
-    )
-
-
-class TopicClusterMember(Base):
-    """Evidence membership: a cluster is never a replacement for its chunks."""
-
-    __tablename__ = "topic_cluster_members"
-    __table_args__ = (
-        UniqueConstraint("topic_cluster_id", "content_chunk_id", name="uq_topic_cluster_member"),
-        Index("ix_topic_cluster_members_chunk", "content_chunk_id"),
-    )
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    topic_cluster_id: Mapped[str] = mapped_column(
-        ForeignKey("topic_clusters.id", ondelete="CASCADE"), index=True
-    )
     content_chunk_id: Mapped[str] = mapped_column(
         ForeignKey("content_chunks.id", ondelete="CASCADE"), index=True
     )
-    similarity: Mapped[float] = mapped_column()
+    model_name: Mapped[str] = mapped_column(String(120))
+    model_revision: Mapped[str] = mapped_column(String(120))
+    input_checksum: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str] = mapped_column(Text)
+    importance: Mapped[str] = mapped_column(String(20))
+    coverage_roles: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

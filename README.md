@@ -47,7 +47,7 @@ PostgreSQL supports multiple workers through row-level job locking.
 ## Local ingestion and note-action lab
 
 For development evaluation without Drive or the application database, run the
-same local extraction, chunking, embedding, and online centroid-clustering logic
+same local extraction, chunking, embedding, and a development-only centroid-clustering experiment
 against files on disk:
 
 ```bash
@@ -62,7 +62,7 @@ bisected when its next member arrives. The knowledge base contains extracted sou
 chunks, so keep it local like the source material.
 `--embedding-batch-size` defaults to 8, a conservative setting for the local 8 GB
 runtime; it batches only chunk embeddings and leaves PDF conversion sequential.
-It never creates Drive files, queues jobs, or writes cluster records to the app
+It never creates Drive files, queues jobs, or writes chunk-card records to the app
 database. To exercise local-Qwen-backed note proposals, point at an already
 running OpenAI-compatible local Qwen server. Proposals remain local and are only
 written into Markdown after explicit `--apply`:

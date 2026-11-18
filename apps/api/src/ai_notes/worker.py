@@ -27,7 +27,9 @@ from ai_notes.core.config import Settings, get_settings
 from ai_notes.core.logging import configure_logging
 from ai_notes.db.models import Attachment, ExtractionJob, Note, NoteVersion, User
 from ai_notes.db.session import session_factory
+from ai_notes.integrations.generative_ai import LocalQwenChatProvider
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
+from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingError, OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService
@@ -113,9 +115,7 @@ class ExtractionWorker:
                 job.error_code = "retry_exhausted"
                 job.completed_at = now
                 await session.commit()
-                logger.warning(
-                    "Extraction retries exhausted scope=system operation_id=%s", job.id
-                )
+                logger.warning("Extraction retries exhausted scope=system operation_id=%s", job.id)
                 return None
             job.status = "extracting"
             job.claimed_at = now
@@ -246,6 +246,17 @@ def build_worker(settings: Settings) -> ExtractionWorker:
         onboarding=onboarding,
         ingestion=IngestionService(
             embeddings=embeddings,
+            chunk_cards=(
+                ChunkCardService(
+                    provider=LocalQwenChatProvider(
+                        base_url=settings.local_qwen_base_url,
+                        model=settings.local_qwen_model,
+                        timeout_seconds=settings.local_qwen_timeout_seconds,
+                    )
+                )
+                if settings.local_qwen_base_url
+                else None
+            ),
             document_converter=DoclingDocumentConverter(
                 artifacts_path=settings.docling_artifacts_path,
                 reuse_pipeline=True,

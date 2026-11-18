@@ -19,8 +19,6 @@ from ai_notes.db.models import (
     ExtractionJob,
     Note,
     NoteVersion,
-    TopicCluster,
-    TopicClusterMember,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,7 +42,7 @@ class RetrievedChunk:
 
 @dataclass(frozen=True)
 class CentroidAssignment:
-    """Pure nearest-centroid decision shared by durable and local ingestion."""
+    """Legacy local-lab-only centroid calculation; production does not cluster chunks."""
 
     cluster_index: int | None
     similarity: float
@@ -54,11 +52,6 @@ class CentroidAssignment:
 def assign_nearest_centroid(
     *, vector: list[float], centroids: list[list[float]], member_counts: list[int], threshold: float
 ) -> CentroidAssignment:
-    """Assign one vector using the production online centroid rule.
-
-    ``cluster_index=None`` means the caller must create a new cluster. The returned
-    centroid is the value to persist for an existing cluster or the new cluster.
-    """
     if len(centroids) != len(member_counts):
         raise ValueError("centroid_member_count_mismatch")
     best_index = max(
@@ -72,77 +65,10 @@ def assign_nearest_centroid(
     if similarity < threshold:
         return CentroidAssignment(None, 1.0, list(vector))
     count = member_counts[best_index]
-    centroid = [
+    return CentroidAssignment(best_index, similarity, [
         ((value * count) + incoming) / (count + 1)
         for value, incoming in zip(centroids[best_index], vector, strict=True)
-    ]
-    return CentroidAssignment(best_index, similarity, centroid)
-
-
-class TopicClusterService:
-    """Maintains small, revision-scoped semantic clusters without external state."""
-
-    def __init__(
-        self,
-        *,
-        model_name: str,
-        model_revision: str,
-        threshold: float = 0.78,
-    ) -> None:
-        self.model_name = model_name
-        self.model_revision = model_revision
-        self.threshold = threshold
-
-    async def assign(
-        self, session: AsyncSession, *, chunk: ContentChunk, vector: list[float]
-    ) -> None:
-        existing = await session.scalar(
-            select(TopicClusterMember).where(TopicClusterMember.content_chunk_id == chunk.id)
-        )
-        if existing is not None:
-            return
-        clusters = list(
-            await session.scalars(
-                select(TopicCluster).where(
-                    TopicCluster.workspace_id == chunk.workspace_id,
-                    TopicCluster.model_name == self.model_name,
-                    TopicCluster.model_revision == self.model_revision,
-                )
-            )
-        )
-        assignment = assign_nearest_centroid(
-            vector=vector,
-            centroids=[list(cluster.centroid_vector or ()) for cluster in clusters],
-            member_counts=[cluster.member_count for cluster in clusters],
-            threshold=self.threshold,
-        )
-        if assignment.cluster_index is None:
-            best = TopicCluster(
-                workspace_id=chunk.workspace_id,
-                model_name=self.model_name,
-                model_revision=self.model_revision,
-                centroid_vector=assignment.centroid,
-                label=self._label(chunk),
-                member_count=0,
-            )
-            session.add(best)
-            await session.flush()
-        else:
-            best = clusters[assignment.cluster_index]
-            best.centroid_vector = assignment.centroid
-        best.member_count += 1
-        session.add(
-            TopicClusterMember(
-                topic_cluster_id=best.id,
-                content_chunk_id=chunk.id,
-                similarity=assignment.similarity,
-            )
-        )
-
-    @staticmethod
-    def _label(chunk: ContentChunk) -> str:
-        path = tuple(chunk.section_path or ())
-        return (path[-1].strip() if path and path[-1].strip() else "Untitled topic")[:255]
+    ])
 
 
 class ChunkEmbeddingService:
@@ -154,15 +80,10 @@ class ChunkEmbeddingService:
         encoder: EmbeddingEncoder,
         model_name: str,
         model_revision: str,
-        cluster_threshold: float = 0.78,
     ) -> None:
         self.encoder = encoder
         self.model_name = model_name
         self.model_revision = model_revision
-        self.clusters = TopicClusterService(
-            model_name=model_name,
-            model_revision=model_revision, threshold=cluster_threshold
-        )
 
     async def index(self, session: AsyncSession, *, chunks: list[ContentChunk]) -> None:
         for chunk in chunks:
@@ -190,7 +111,6 @@ class ChunkEmbeddingService:
                 if not embedding.vector_data:
                     raise ValueError("empty_embedding")
                 embedding.status = "indexed"
-                await self.clusters.assign(session, chunk=chunk, vector=embedding.vector_data)
             except Exception:
                 embedding.status = "failed"
                 embedding.error_code = "embedding_failed"

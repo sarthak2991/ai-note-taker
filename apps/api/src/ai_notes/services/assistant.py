@@ -30,8 +30,8 @@ from ai_notes.integrations.generative_ai import (
 )
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.retrieval import RetrievalService
-from ai_notes.services.topic_context import TopicContextBuilder
 from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
@@ -133,7 +133,7 @@ class AssistantService:
         rule_combiner: LocalQwenChatProvider | None = None,
         rule_context_characters: int = 10_000,
         update_provider: GenerativeAiProvider | None = None,
-        topic_context_builder: TopicContextBuilder | None = None,
+        card_context_builder: CardContextBuilder | None = None,
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
@@ -144,7 +144,7 @@ class AssistantService:
         self.rule_combiner = rule_combiner
         self.rule_context_characters = rule_context_characters
         self.update_provider = update_provider or provider
-        self.topic_context_builder = topic_context_builder
+        self.card_context_builder = card_context_builder
 
     async def submit(
         self,
@@ -237,8 +237,8 @@ class AssistantService:
             require_indexed=route == AssistantRoute.CREATE_NOTE,
         )
         topic_labels: tuple[str, ...] = ()
-        if route == AssistantRoute.CREATE_NOTE and self.topic_context_builder:
-            topic_context = await self.topic_context_builder.build(
+        if route == AssistantRoute.CREATE_NOTE and self.card_context_builder:
+            topic_context = await self.card_context_builder.build(
                 session,
                 workspace_id=workspace.id,
                 instruction=prompt,
@@ -268,7 +268,7 @@ class AssistantService:
                         drive_file_id=source_metadata[note_id or attachment_id].drive_file_id,
                         name=source_metadata[note_id or attachment_id].name,
                         revision_id=revision_id,
-                        content=chunk.text,
+                        content=f"Relevance card: {description}\n\nEvidence:\n{chunk.text}",
                         section_path=tuple(chunk.section_path or ()),
                         line_start=chunk.line_start,
                         line_end=chunk.line_end,
@@ -279,6 +279,7 @@ class AssistantService:
                         attachment_id,
                         source_type,
                         revision_id,
+                        description,
                     ) in topic_context.chunks
                     if note_id or attachment_id
                 ]
@@ -1084,7 +1085,8 @@ class AssistantService:
                     note.extraction_status or "unknown",
                 )
                 raise AssistantError(
-                    f"{note.name} is still indexing. Wait for indexing to finish before creating a note."
+                    f"{note.name} is still indexing. "
+                    "Wait for indexing to finish before creating a note."
                 )
             content = note.content or ""
             total += len(content)

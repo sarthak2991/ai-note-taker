@@ -9,6 +9,7 @@ from sqlalchemy.pool import StaticPool
 from ai_notes.db.models import (
     Attachment,
     Base,
+    ChunkCard,
     ContentChunk,
     ContentEmbedding,
     ContentExtraction,
@@ -19,6 +20,7 @@ from ai_notes.db.models import (
     Workspace,
 )
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
+from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.ingestion import (
     DOCLING_EXTRACTOR_VERSION,
     DoclingDocumentConverter,
@@ -60,6 +62,22 @@ class FakeEmbeddingEncoder:
     def encode(self, text: str) -> tuple[float, ...]:
         self.inputs.append(text)
         return (1.0, float(len(text)))
+
+
+class FakeChunkCardProvider:
+    provider_name = "local_qwen"
+    model = "test-qwen"
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        return [
+            {
+                "chunk_id": chunk["chunk_id"],
+                "description": "Explains safe ingestion under the Roadmap heading.",
+                "importance": "core",
+                "coverage_roles": ["mechanism"],
+            }
+            for chunk in chunks
+        ]
 
 
 class FakeDocumentConverter:
@@ -260,7 +278,8 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     service = IngestionService(
         embeddings=ChunkEmbeddingService(
             encoder=encoder, model_name="test-model", model_revision="test-v1"
-        )
+        ),
+        chunk_cards=ChunkCardService(provider=FakeChunkCardProvider()),
     )
     job = await service.enqueue(
         session=db_session,
@@ -308,6 +327,13 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     assert embedding is not None
     assert embedding.status == "indexed"
     assert embedding.vector_data == [1.0, float(len(chunks[0].search_text))]
+    card = await db_session.scalar(
+        select(ChunkCard).where(ChunkCard.content_chunk_id == chunks[0].id)
+    )
+    assert card is not None
+    assert card.description == "Explains safe ingestion under the Roadmap heading."
+    assert card.importance == "core"
+    assert card.coverage_roles == ["mechanism"]
     assert await db_session.scalar(
         select(ContentExtraction).where(ContentExtraction.id == extraction.id)
     )
@@ -571,9 +597,7 @@ async def test_update_candidate_retrieval_respects_personal_folder_and_global_sc
             db_session, job=job, raw=b"# Policy\n\nShared launch policy."
         )
     await db_session.commit()
-    retrieval = RetrievalService(
-        encoder=encoder, model_name="test-model", model_revision="test-v1"
-    )
+    retrieval = RetrievalService(encoder=encoder, model_name="test-model", model_revision="test-v1")
 
     personal = await retrieval.retrieve_workspace(
         db_session,

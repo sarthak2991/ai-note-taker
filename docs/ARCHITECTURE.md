@@ -47,7 +47,7 @@ ai-note-taker/
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
   records plus personal/folder/global Drive scope metadata, app-owned note references,
   versions/extractions, idempotent ingestion jobs,
-  citation-aware chunks, embedding state, source-backed semantic topic clusters,
+  citation-aware chunks, embedding state, revision-scoped heading-aware Qwen cards,
   topics/tags/links, rules, AI audit
   records, and approvals. It intentionally has no Drive file/folder mirror;
   `db/session.py` owns the async SQLAlchemy engine and session factory.
@@ -70,19 +70,19 @@ ai-note-taker/
   retained rendered images to fit the current 8 GB memory constraint; image sources are rejected. It then
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
-  idempotent jobs, local embedding persistence, and workspace-local centroid topic
-  clustering. `worker.py` is the separately
+  idempotent jobs, local embedding persistence, and local-Qwen heading-aware cards.
+  `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, fetches the current Drive
   revision using backend-only OAuth credentials, and retries transient failures
   with bounded exponential backoff. `services/retrieval.py`
   performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
-  command-line harness. It reuses production extraction, chunking, embedding, and
-  centroid assignment, produces a local HTML/CSV cluster report, and can write
+  command-line harness. It reuses production extraction, chunking, and embedding,
+  and retains a development-only centroid experiment for local HTML/CSV reports; it can write
   approval-style local-Qwen note proposals to local Markdown only after explicit apply.
   It reuses one Docling pipeline across its sequential PDF sources, and its
-  cluster report includes per-source stage timings, total ingestion duration, and
-  a reusable local knowledge-base index containing its chunks, vectors, and clusters.
+  report includes per-source stage timings, total ingestion duration, and a reusable
+  local knowledge-base index containing its chunks, vectors, and experimental clusters.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
@@ -201,8 +201,8 @@ permissions, audit records, and approvals.
 
 The current implementation indexes native text plus locally converted Docling PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
-embeddings when the bundled local model is available, assigns source-backed topic
-clusters, and uses hybrid retrieval
+embeddings when the bundled local model is available, generates revision-scoped local-Qwen
+importance cards, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
@@ -262,8 +262,8 @@ flowchart TD
     W -->|sequential text/layout extraction| DL[Docling + RapidOCR]
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL
-    DL -->|remove doc tags and layout whitespace; chunk, embed, and cluster| PG
-    LL[Local lab CLI] -->|extract, chunk, embed, cluster, and timing report| LR[Local HTML/CSV report]
+    DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
+    LL[Local lab CLI] -->|extract, chunk, embed, and experimental cluster report| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
     MV -->|read-only| W
@@ -274,9 +274,9 @@ flowchart TD
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
-    Q -->|/create note| TC[Cluster shortlist and graph-link scoring]
-    TC --> LQ[Local Qwen topic reranker with deterministic fallback]
-    LQ -->|bounded cited evidence packet| AK
+    Q -->|/create note| TC[Hybrid candidate retrieval]
+    TC --> LQ[Local Qwen chunk cards and heading-coverage planner]
+    LQ -->|ordered cited evidence packet| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
     AK --> X[Groq or compatible provider dispatcher]
@@ -355,8 +355,8 @@ stateDiagram-v2
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
     IndexPending --> ActionSelection: indexed source is ready
-    ActionSelection --> TopicSelect: /create ranks clusters and selects bounded cited chunks
-    TopicSelect --> RuleCombine: Groq drafts create proposal in selected scope/folder
+    ActionSelection --> TopicSelect: /create retrieves cards, enforces heading coverage, and orders cited chunks
+    TopicSelect --> RuleCombine: Groq drafts section evidence and merges the create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
     RuleCombine --> Approval: one cited approval per changed section
     Approval --> Sync: matching revision or safe section rebase, update, then re-ingest

@@ -30,6 +30,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob
+from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
 __all__ = [
@@ -64,9 +65,11 @@ class IngestionService:
         self,
         *,
         embeddings: ChunkEmbeddingService | None = None,
+        chunk_cards: ChunkCardService | None = None,
         document_converter: MarkdownDocumentConverter | None = None,
     ) -> None:
         self.embeddings = embeddings
+        self.chunk_cards = chunk_cards
         self.document_converter = document_converter
 
     async def enqueue(
@@ -224,6 +227,8 @@ class IngestionService:
         await session.flush()
         if self.embeddings:
             await self.embeddings.index(session, chunks=chunks)
+        if self.chunk_cards:
+            await self.chunk_cards.describe(session, chunks=chunks)
         now = datetime.now(UTC)
         extraction.status, extraction.completed_at = "indexed", now
         job.status, job.completed_at, job.error_code = "indexed", now, None

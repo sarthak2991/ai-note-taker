@@ -7,13 +7,12 @@ from sqlalchemy import Select, and_, distinct, func, select
 from ai_notes.api.dependencies import DatabaseSession, InternalLogViewer
 from ai_notes.db.models import (
     Attachment,
+    ChunkCard,
     ContentChunk,
     ContentEmbedding,
     ContentExtraction,
     ExtractionJob,
     OperationalEvent,
-    TopicCluster,
-    TopicClusterMember,
 )
 
 router = APIRouter(tags=["internal"])
@@ -84,7 +83,8 @@ class IngestionChunkResponse(BaseModel):
     character_count: int
     text_preview: str
     embedding: IngestionEmbeddingResponse | None
-    topic_clusters: list[str]
+    card_description: str | None
+    card_importance: str | None
 
 
 class IngestionDocumentDetailResponse(IngestionDocumentResponse):
@@ -251,9 +251,7 @@ async def list_ingestion_documents(
     ]
 
 
-@router.get(
-    "/ingestion/jobs/{job_id}", response_model=IngestionDocumentDetailResponse
-)
+@router.get("/ingestion/jobs/{job_id}", response_model=IngestionDocumentDetailResponse)
 async def get_ingestion_document(
     job_id: str,
     auth: InternalLogViewer,
@@ -290,9 +288,9 @@ async def get_ingestion_document(
             **document.model_dump(), chunk_count=0, embedding_count=0, chunks=[]
         )
     chunk_count = await session.scalar(
-        select(func.count()).select_from(ContentChunk).where(
-            ContentChunk.content_extraction_id == extraction.id
-        )
+        select(func.count())
+        .select_from(ContentChunk)
+        .where(ContentChunk.content_extraction_id == extraction.id)
     )
     embedding_count = await session.scalar(
         select(func.count())
@@ -318,15 +316,12 @@ async def get_ingestion_document(
         else []
     )
     embeddings_by_chunk = {embedding.content_chunk_id: embedding for embedding in embeddings}
-    clusters_by_chunk: dict[str, list[str]] = {}
-    if chunk_ids:
-        cluster_rows = await session.execute(
-            select(TopicClusterMember.content_chunk_id, TopicCluster.label)
-            .join(TopicCluster, TopicCluster.id == TopicClusterMember.topic_cluster_id)
-            .where(TopicClusterMember.content_chunk_id.in_(chunk_ids))
-        )
-        for chunk_id, label in cluster_rows:
-            clusters_by_chunk.setdefault(chunk_id, []).append(label)
+    cards = list(
+        await session.scalars(select(ChunkCard).where(ChunkCard.content_chunk_id.in_(chunk_ids)))
+        if chunk_ids
+        else []
+    )
+    cards_by_chunk = {card.content_chunk_id: card for card in cards}
     return IngestionDocumentDetailResponse(
         **document.model_dump(),
         chunk_count=chunk_count or 0,
@@ -357,7 +352,10 @@ async def get_ingestion_document(
                     if (embedding := embeddings_by_chunk.get(chunk.id))
                     else None
                 ),
-                topic_clusters=clusters_by_chunk.get(chunk.id, []),
+                card_description=(
+                    card.description if (card := cards_by_chunk.get(chunk.id)) else None
+                ),
+                card_importance=(card.importance if card else None),
             )
             for chunk in chunks
         ],

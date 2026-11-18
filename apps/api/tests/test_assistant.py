@@ -18,11 +18,10 @@ from ai_notes.db.models import (
     ApprovalRequest,
     Attachment,
     Base,
+    ChunkCard,
     ContentChunk,
     ContentExtraction,
     Rule,
-    TopicCluster,
-    TopicClusterMember,
     User,
     Workspace,
 )
@@ -37,7 +36,8 @@ from ai_notes.integrations.generative_ai import (
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantConflictError, AssistantError, AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.retrieval import RetrievedChunk, TopicClusterService
+from ai_notes.services.chunk_cards import CardContextBuilder
+from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
 
 
@@ -164,6 +164,72 @@ class FakeWorkspaceRetrievalService:
                 line_end=2,
             )
         ]
+
+
+@pytest.mark.anyio
+async def test_card_context_orders_selected_core_evidence_by_source_order() -> None:
+    def chunk(ordinal: int, heading: str) -> ContentChunk:
+        return ContentChunk(
+            id=f"chunk-{ordinal}",
+            workspace_id="workspace",
+            content_extraction_id="extraction",
+            ordinal=ordinal,
+            text=f"Evidence {ordinal}",
+            section_path=[heading],
+            page_start=None,
+            page_end=None,
+            line_start=None,
+            line_end=None,
+            character_start=0,
+            character_end=10,
+            content_checksum=f"checksum-{ordinal}",
+            search_text=f"{heading} evidence",
+        )
+
+    builder = CardContextBuilder(provider_name="local_qwen", model="test", max_chunks_per_heading=2)
+
+    async def rows(
+        *_: object,
+    ) -> list[tuple[ContentChunk, ChunkCard, str | None, str | None, str, str]]:
+        return [
+            (
+                chunk(2, "Later"),
+                ChunkCard(description="Useful later detail", importance="core", coverage_roles=[]),
+                "note",
+                None,
+                "note",
+                "revision",
+            ),
+            (
+                chunk(1, "First"),
+                ChunkCard(description="Useful first detail", importance="core", coverage_roles=[]),
+                "note",
+                None,
+                "note",
+                "revision",
+            ),
+            (
+                chunk(3, "Later"),
+                ChunkCard(description="Filler", importance="boilerplate", coverage_roles=[]),
+                "note",
+                None,
+                "note",
+                "revision",
+            ),
+        ]
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build(
+        None,
+        workspace_id="workspace",
+        instruction="explain useful detail",
+        note_revisions={},
+        attachment_revisions={},
+    )
+
+    assert context is not None
+    assert [item[0].ordinal for item in context.chunks] == [1, 2, 3]
+    assert context.chunks[0][-1] == "Useful first detail"
 
 
 class FakeUploadSuggestionRetrievalService(FakeWorkspaceRetrievalService):
@@ -1141,73 +1207,6 @@ async def test_create_without_instruction_uses_workspace_default(
     )
 
     assert provider.calls[0]["prompt"] == workspace.default_create_instruction
-
-
-@pytest.mark.anyio
-async def test_topic_cluster_assignment_groups_similar_chunk_embeddings(
-    db_session: AsyncSession,
-) -> None:
-    _, workspace = await context(db_session)
-    first = ContentChunk(
-        workspace_id=workspace.id,
-        content_extraction_id="derived-extraction",
-        ordinal=0,
-        text="Launch planning",
-        section_path=["Launch"],
-        page_start=None,
-        page_end=None,
-        line_start=1,
-        line_end=1,
-        character_start=0,
-        character_end=15,
-        content_checksum="first",
-        search_text="Launch planning",
-    )
-    second = ContentChunk(
-        workspace_id=workspace.id,
-        content_extraction_id="derived-extraction",
-        ordinal=1,
-        text="Launch schedule",
-        section_path=["Launch"],
-        page_start=None,
-        page_end=None,
-        line_start=2,
-        line_end=2,
-        character_start=16,
-        character_end=31,
-        content_checksum="second",
-        search_text="Launch schedule",
-    )
-    third = ContentChunk(
-        workspace_id=workspace.id,
-        content_extraction_id="derived-extraction",
-        ordinal=2,
-        text="Launch risks",
-        section_path=["Launch"],
-        page_start=None,
-        page_end=None,
-        line_start=3,
-        line_end=3,
-        character_start=32,
-        character_end=44,
-        content_checksum="third",
-        search_text="Launch risks",
-    )
-    db_session.add_all([first, second, third])
-    await db_session.flush()
-    clusters = TopicClusterService(model_name="test", model_revision="v1", threshold=0.8)
-
-    await clusters.assign(db_session, chunk=first, vector=[1.0, 0.0])
-    await clusters.assign(db_session, chunk=second, vector=[0.99, 0.01])
-    await clusters.assign(db_session, chunk=third, vector=[0.98, 0.02])
-    await db_session.commit()
-
-    stored = list(await db_session.scalars(select(TopicCluster)))
-    members = list(await db_session.scalars(select(TopicClusterMember)))
-    assert len(stored) == 1
-    assert stored[0].label == "Launch"
-    assert stored[0].member_count == 3
-    assert len(members) == 3
 
 
 @pytest.mark.anyio
