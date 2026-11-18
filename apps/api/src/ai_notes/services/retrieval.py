@@ -51,6 +51,14 @@ class CentroidAssignment:
     centroid: list[float]
 
 
+@dataclass(frozen=True)
+class ClusterSplit:
+    """Deterministic two-way partition of an overflowing semantic cluster."""
+
+    assignments: tuple[int, ...]
+    centroids: tuple[list[float], list[float]]
+
+
 def assign_nearest_centroid(
     *, vector: list[float], centroids: list[list[float]], member_counts: list[int], threshold: float
 ) -> CentroidAssignment:
@@ -79,13 +87,67 @@ def assign_nearest_centroid(
     return CentroidAssignment(best_index, similarity, centroid)
 
 
+def split_cluster_in_two(*, vectors: list[list[float]], max_iterations: int = 12) -> ClusterSplit:
+    """Bisect vectors with cosine k-means using deterministic farthest seeds.
+
+    This is deliberately bounded and operates only on one overflowing cluster.
+    Callers keep the first child in the original cluster and create one sibling.
+    """
+    if len(vectors) < 2:
+        raise ValueError("cluster_split_requires_two_vectors")
+    first_seed = 0
+    second_seed = min(
+        range(1, len(vectors)),
+        key=lambda index: RetrievalService._cosine(
+            tuple(vectors[first_seed]), tuple(vectors[index])
+        ),
+    )
+    centroids = [list(vectors[first_seed]), list(vectors[second_seed])]
+    assignments: tuple[int, ...] = ()
+    for _ in range(max_iterations):
+        next_assignments = tuple(
+            0
+            if RetrievalService._cosine(tuple(vector), tuple(centroids[0]))
+            >= RetrievalService._cosine(tuple(vector), tuple(centroids[1]))
+            else 1
+            for vector in vectors
+        )
+        # Keep both children non-empty even when vectors are identical.
+        if not any(index == 0 for index in next_assignments):
+            next_assignments = (0, *next_assignments[1:])
+        if not any(index == 1 for index in next_assignments):
+            next_assignments = (*next_assignments[:-1], 1)
+        next_centroids: list[list[float]] = []
+        for child in (0, 1):
+            members = [
+                vector
+                for vector, assignment in zip(vectors, next_assignments, strict=True)
+                if assignment == child
+            ]
+            next_centroids.append(
+                [sum(values) / len(members) for values in zip(*members, strict=True)]
+            )
+        if next_assignments == assignments:
+            return ClusterSplit(next_assignments, (next_centroids[0], next_centroids[1]))
+        assignments, centroids = next_assignments, next_centroids
+    return ClusterSplit(assignments, (centroids[0], centroids[1]))
+
+
 class TopicClusterService:
     """Maintains small, revision-scoped semantic clusters without external state."""
 
-    def __init__(self, *, model_name: str, model_revision: str, threshold: float = 0.78) -> None:
+    def __init__(
+        self,
+        *,
+        model_name: str,
+        model_revision: str,
+        threshold: float = 0.78,
+        max_members: int = 20,
+    ) -> None:
         self.model_name = model_name
         self.model_revision = model_revision
         self.threshold = threshold
+        self.max_members = max_members
 
     async def assign(
         self, session: AsyncSession, *, chunk: ContentChunk, vector: list[float]
@@ -121,15 +183,88 @@ class TopicClusterService:
             )
             session.add(best)
             await session.flush()
-        else:
+        elif clusters[assignment.cluster_index].member_count < self.max_members:
             best = clusters[assignment.cluster_index]
             best.centroid_vector = assignment.centroid
+        else:
+            await self._split_and_assign(
+                session, parent=clusters[assignment.cluster_index], chunk=chunk, vector=vector
+            )
+            logger.info(
+                "Topic cluster split scope=system operation=cluster_split parent_id=%s",
+                clusters[assignment.cluster_index].id,
+            )
+            return
         best.member_count += 1
         session.add(
             TopicClusterMember(
                 topic_cluster_id=best.id,
                 content_chunk_id=chunk.id,
                 similarity=assignment.similarity,
+            )
+        )
+
+    async def _split_and_assign(
+        self,
+        session: AsyncSession,
+        *,
+        parent: TopicCluster,
+        chunk: ContentChunk,
+        vector: list[float],
+    ) -> None:
+        rows = list(
+            await session.execute(
+                select(TopicClusterMember, ContentChunk, ContentEmbedding)
+                .join(ContentChunk, ContentChunk.id == TopicClusterMember.content_chunk_id)
+                .join(
+                    ContentEmbedding,
+                    (ContentEmbedding.content_chunk_id == ContentChunk.id)
+                    & (ContentEmbedding.model_name == self.model_name)
+                    & (ContentEmbedding.model_revision == self.model_revision)
+                    & (ContentEmbedding.status == "indexed"),
+                )
+                .where(TopicClusterMember.topic_cluster_id == parent.id)
+                .order_by(TopicClusterMember.id)
+            )
+        )
+        members = [
+            (member, existing_chunk, list(embedding.vector_data or ()))
+            for member, existing_chunk, embedding in rows
+        ]
+        if len(members) != parent.member_count or any(not values for _, _, values in members):
+            raise ValueError("cluster_split_missing_member_vectors")
+        split = split_cluster_in_two(vectors=[values for _, _, values in members] + [vector])
+        child_chunks = [existing_chunk for _, existing_chunk, _ in members] + [chunk]
+        sibling = TopicCluster(
+            workspace_id=parent.workspace_id,
+            model_name=parent.model_name,
+            model_revision=parent.model_revision,
+            centroid_vector=split.centroids[1],
+            label=self._label(child_chunks[split.assignments.index(1)]),
+            member_count=0,
+        )
+        session.add(sibling)
+        await session.flush()
+        parent.centroid_vector = split.centroids[0]
+        parent.label = self._label(child_chunks[split.assignments.index(0)])
+        parent.member_count = 0
+        for index, (member, _, _) in enumerate(members):
+            child = parent if split.assignments[index] == 0 else sibling
+            member.topic_cluster_id = child.id
+            member.similarity = RetrievalService._cosine(
+                tuple(members[index][2]), tuple(child.centroid_vector)
+            )
+            child.member_count += 1
+        incoming_index = len(members)
+        incoming_child = parent if split.assignments[incoming_index] == 0 else sibling
+        incoming_child.member_count += 1
+        session.add(
+            TopicClusterMember(
+                topic_cluster_id=incoming_child.id,
+                content_chunk_id=chunk.id,
+                similarity=RetrievalService._cosine(
+                    tuple(vector), tuple(incoming_child.centroid_vector)
+                ),
             )
         )
 
@@ -149,12 +284,16 @@ class ChunkEmbeddingService:
         model_name: str,
         model_revision: str,
         cluster_threshold: float = 0.78,
+        cluster_max_members: int = 20,
     ) -> None:
         self.encoder = encoder
         self.model_name = model_name
         self.model_revision = model_revision
         self.clusters = TopicClusterService(
-            model_name=model_name, model_revision=model_revision, threshold=cluster_threshold
+            model_name=model_name,
+            model_revision=model_revision,
+            threshold=cluster_threshold,
+            max_members=cluster_max_members,
         )
 
     async def index(self, session: AsyncSession, *, chunks: list[ContentChunk]) -> None:

@@ -199,8 +199,8 @@ permissions, audit records, and approvals.
 
 The current implementation indexes native text plus locally converted Docling PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
-embeddings when the bundled local model is available, assigns source-backed topic
-clusters, and uses hybrid retrieval
+  embeddings when the bundled local model is available, assigns source-backed topic
+  clusters with a bounded two-way split at the configured member cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
@@ -260,8 +260,8 @@ flowchart TD
     W -->|sequential text/layout extraction| DL[Docling + RapidOCR]
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL
-    DL -->|normalize, chunk, embed, and cluster| PG
-    LL[Local lab CLI] -->|extract, chunk, embed, cluster, and timing report| LR[Local HTML/CSV report]
+    DL -->|normalize, chunk, embed, cluster, and split at cap| PG
+    LL[Local lab CLI] -->|extract, chunk, embed, cluster, split at cap, and timing report| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
     MV -->|read-only| W

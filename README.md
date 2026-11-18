@@ -51,13 +51,15 @@ same local extraction, chunking, embedding, and online centroid-clustering logic
 against files on disk:
 
 ```bash
-.venv/bin/python -m ai_notes.local_lab inspect ./samples --output-dir .local/lab-output
+.venv/bin/python -m ai_notes.local_lab inspect ./samples \
+  --cluster-size-cap 20 --output-dir .local/lab-output
 ```
 
 This writes `report.html`, Excel-openable `clusters.csv`, `chunks.csv`, and
 `timings.csv`, plus `knowledge-base.json` for reuse without re-running extraction
-or chunk embeddings. The knowledge base contains extracted source chunks, so keep
-it local like the source material.
+or chunk embeddings. A matching cluster that reaches `--cluster-size-cap` is
+bisected when its next member arrives. The knowledge base contains extracted source
+chunks, so keep it local like the source material.
 It never creates Drive files, queues jobs, or writes cluster records to the app
 database. To exercise local-Qwen-backed note proposals, point at an already
 running OpenAI-compatible local Qwen server. Proposals remain local and are only
@@ -91,6 +93,20 @@ but skips reading sources, Docling conversion, chunking, and source embedding:
 Without `--apply`, create/update writes only `.local/lab-output/note_proposal.json`
 for review. Local-Qwen note actions require a server; the bundled model file is
 not itself a running inference server.
+
+To produce a cap-comparison evidence report before gold labels are available, pass a
+JSON array of prompt objects such as `[{"id":"launch","prompt":"Create a launch brief"}]`:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab inspect ./samples \
+  --cluster-size-cap 20 --evaluation-prompts .local/evaluation-prompts.json \
+  --output-dir .local/lab-output
+```
+
+This writes `evaluation-report.json` and `evaluation-report.md`. They retain the
+exact selected chunk IDs, locations, and text for each prompt, along with evidence
+diversity. Recall, precision, nDCG, and note-outcome fields remain explicitly
+pending until a golden dataset supplies relevant evidence and expected outcomes.
 
 In another terminal, start the Expo client:
 

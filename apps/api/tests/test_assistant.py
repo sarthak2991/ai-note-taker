@@ -19,6 +19,7 @@ from ai_notes.db.models import (
     Attachment,
     Base,
     ContentChunk,
+    ContentEmbedding,
     ContentExtraction,
     Rule,
     TopicCluster,
@@ -1192,6 +1193,60 @@ async def test_topic_cluster_assignment_groups_similar_chunk_embeddings(
     assert stored[0].label == "Launch"
     assert stored[0].member_count == 2
     assert len(members) == 2
+
+
+@pytest.mark.anyio
+async def test_topic_cluster_assignment_splits_when_member_cap_is_reached(
+    db_session: AsyncSession,
+) -> None:
+    _, workspace = await context(db_session)
+    chunks = [
+        ContentChunk(
+            workspace_id=workspace.id,
+            content_extraction_id="derived-extraction",
+            ordinal=ordinal,
+            text=f"Launch planning {ordinal}",
+            section_path=["Launch"],
+            page_start=None,
+            page_end=None,
+            line_start=ordinal + 1,
+            line_end=ordinal + 1,
+            character_start=ordinal * 10,
+            character_end=(ordinal + 1) * 10,
+            content_checksum=f"split-{ordinal}",
+            search_text=f"Launch planning {ordinal}",
+        )
+        for ordinal in range(3)
+    ]
+    db_session.add_all(chunks)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            ContentEmbedding(
+                workspace_id=workspace.id,
+                content_chunk_id=chunk.id,
+                model_name="test",
+                model_revision="v1",
+                input_checksum=chunk.content_checksum,
+                vector_data=[1.0, 0.0],
+                status="indexed",
+                error_code=None,
+            )
+            for chunk in chunks
+        ]
+    )
+    clusters = TopicClusterService(
+        model_name="test", model_revision="v1", threshold=0.8, max_members=2
+    )
+
+    for chunk in chunks:
+        await clusters.assign(db_session, chunk=chunk, vector=[1.0, 0.0])
+    await db_session.commit()
+
+    stored = list(await db_session.scalars(select(TopicCluster)))
+    members = list(await db_session.scalars(select(TopicClusterMember)))
+    assert sorted(cluster.member_count for cluster in stored) == [1, 2]
+    assert len(members) == 3
 
 
 @pytest.mark.anyio

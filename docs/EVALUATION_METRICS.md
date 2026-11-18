@@ -6,7 +6,8 @@
 flowchart TD
     A[Purpose and principles] --> B[Real-time ingestion failure graph]
     B --> C[Cluster evaluation and human review]
-    C --> D[Note creation and update evaluation]
+    C --> C1[Cap split and evidence report]
+    C1 --> D[Note creation and update evaluation]
     D --> E[Retrieval and search evaluation]
     E --> F[Real-time feedback and governance]
     F --> G[Scorecards and rollout gates]
@@ -14,13 +15,14 @@ flowchart TD
 
 ## Quick Line Map
 
-- Purpose and principles — line 25
-- Real-time ingestion failure graph — line 48
-- Cluster evaluation and human review — line 104
-- Note creation and update evaluation — line 137
-- Retrieval and search evaluation — line 169
-- Real-time feedback and governance — line 190
-- Scorecards and rollout gates — line 203
+- Purpose and principles — line 27
+- Real-time ingestion failure graph — line 50
+- Cluster evaluation and human review — line 106
+- Cap split and local evidence report — line 139
+- Note creation and update evaluation — line 155
+- Retrieval and search evaluation — line 187
+- Real-time feedback and governance — line 208
+- Scorecards and rollout gates — line 221
 
 ## Purpose and Principles
 
@@ -133,6 +135,22 @@ pairs), cluster purity, label adequacy, and reviewer agreement. Compare a
 candidate algorithm against the current one on the same frozen sample and run it
 in shadow mode before rollout. A candidate needs an agreed improvement or no
 material regression in quality, plus no operational regression, before promotion.
+
+## Cap Split and Local Evidence Report
+
+`topic_cluster_max_members` bounds an online centroid cluster. When a compatible
+incoming chunk would exceed the cap, the parent members plus the incoming chunk are
+re-clustered into exactly two cosine-centroid children. This work is bounded to one
+cluster; it never re-clusters a whole workspace. Record the configured cap, parent
+cluster size, child sizes, threshold, embedding revision, and split duration.
+
+The local lab accepts `--cluster-size-cap` and can write `evaluation-report.json`
+and Markdown from a JSON prompt list. For each prompt it records the exact selected
+cluster and chunk IDs, source locators, chunk text, and source/section diversity.
+This enables human review of evidence diversity and citation entailment before a
+gold set exists. Recall@k, Precision@k, MRR/nDCG, and note-outcome metrics require
+gold relevant chunk IDs and expected note outcomes; the report labels them pending
+until those inputs are supplied.
 
 ## Note Creation and Update Evaluation
 
