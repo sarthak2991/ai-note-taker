@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -6,7 +5,7 @@ import pytest
 from ai_notes.integrations.generative_ai import GeneratedProposal, GeneratedResult, SectionPatch
 from ai_notes.local_lab import LocalKnowledgeLab, run_note_action
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.retrieval import assign_nearest_centroid, split_cluster_in_two
+from ai_notes.services.retrieval import assign_nearest_centroid
 
 
 class FakeEmbeddingEncoder:
@@ -38,13 +37,6 @@ def test_centroid_assignment_matches_online_mean() -> None:
     assert assignment.centroid == pytest.approx([0.9333333333, 0.0666666667])
 
 
-def test_cluster_split_returns_two_nonempty_children() -> None:
-    split = split_cluster_in_two(vectors=[[1.0, 0.0], [0.99, 0.01], [0.0, 1.0], [0.01, 0.99]])
-
-    assert set(split.assignments) == {0, 1}
-    assert len(split.centroids) == 2
-
-
 @pytest.mark.anyio
 async def test_local_lab_writes_cluster_report_without_database(tmp_path: Path) -> None:
     alpha = tmp_path / "alpha.md"
@@ -73,27 +65,6 @@ async def test_local_lab_writes_cluster_report_without_database(tmp_path: Path) 
     assert [chunk.id for chunk in loaded.chunks] == [chunk.id for chunk in lab.chunks]
     assert [cluster.id for cluster in loaded.clusters] == [cluster.id for cluster in lab.clusters]
     assert len(loaded.context("Alpha")) == 2
-
-
-@pytest.mark.anyio
-async def test_local_lab_splits_at_cap_and_writes_evidence_report(tmp_path: Path) -> None:
-    sources = []
-    for ordinal in range(3):
-        source = tmp_path / f"alpha-{ordinal}.md"
-        source.write_text(f"# Alpha\n\nAlpha knowledge {ordinal}.", encoding="utf-8")
-        sources.append(source)
-    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), threshold=0.9, cluster_size_cap=2)
-
-    await lab.ingest(sources)
-    report_dir = tmp_path / "report"
-    lab.write_evaluation_report(report_dir, [{"id": "alpha", "prompt": "Alpha"}])
-
-    assert len(lab.clusters) == 2
-    assert sorted(cluster.member_count for cluster in lab.clusters) == [1, 2]
-    report = json.loads((report_dir / "evaluation-report.json").read_text(encoding="utf-8"))
-    assert report["configuration"]["cluster_size_cap"] == 2
-    assert len(report["prompts"][0]["selected_chunks"]) == 3
-    assert report["metrics_status"]["recall_precision_ndcg"] == "pending_gold_dataset"
 
 
 @pytest.mark.anyio

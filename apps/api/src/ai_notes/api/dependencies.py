@@ -57,7 +57,6 @@ def get_workspace_service() -> WorkspaceService:
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
             cluster_threshold=settings.topic_cluster_similarity_threshold,
-            cluster_max_members=settings.topic_cluster_max_members,
         )
     except (FileNotFoundError, RuntimeError):
         embeddings = None

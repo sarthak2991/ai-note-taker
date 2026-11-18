@@ -39,13 +39,9 @@ from ai_notes.integrations.generative_ai import (
 )
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.retrieval import (
-    RetrievalService,
-    assign_nearest_centroid,
-    split_cluster_in_two,
-)
+from ai_notes.services.retrieval import RetrievalService, assign_nearest_centroid
 
-KNOWLEDGE_BASE_FORMAT_VERSION = 2
+KNOWLEDGE_BASE_FORMAT_VERSION = 1
 
 
 @dataclass
@@ -89,7 +85,6 @@ class LocalKnowledgeLab:
 
     encoder: EmbeddingEncoder
     threshold: float = 0.78
-    cluster_size_cap: int = 20
     embedding_batch_size: int = 8
     converter: DoclingDocumentConverter = field(
         default_factory=lambda: DoclingDocumentConverter(
@@ -154,31 +149,9 @@ class LocalKnowledgeLab:
                         centroid=assignment.centroid,
                     )
                     self.clusters.append(cluster)
-                elif self.clusters[assignment.cluster_index].member_count < self.cluster_size_cap:
+                else:
                     cluster = self.clusters[assignment.cluster_index]
                     cluster.centroid = assignment.centroid
-                else:
-                    cluster = self._split_cluster(
-                        parent=self.clusters[assignment.cluster_index],
-                        incoming=LocalChunk(
-                            id=_chunk_id(path, ordinal),
-                            source_path=str(path),
-                            source_name=path.name,
-                            source_revision=_file_revision(path),
-                            ordinal=ordinal,
-                            text=part.text,
-                            section_path=tuple(part.path),
-                            line_start=part.line_start,
-                            line_end=part.line_end,
-                            page_start=part.page_start,
-                            page_end=part.page_end,
-                            vector=vector,
-                            cluster_id="",
-                            cluster_similarity=0.0,
-                        ),
-                    )
-                    self._record_timing(path, "cluster", stage_started)
-                    continue
                 cluster.member_count += 1
                 self.chunks.append(
                     LocalChunk(
@@ -213,7 +186,7 @@ class LocalKnowledgeLab:
         """Load an inspect-generated index without reprocessing its source files."""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload["format_version"] not in {1, KNOWLEDGE_BASE_FORMAT_VERSION}:
+            if payload["format_version"] != KNOWLEDGE_BASE_FORMAT_VERSION:
                 raise ValueError("unsupported_local_knowledge_base_format")
             clusters = [LocalCluster(**cluster) for cluster in payload["clusters"]]
             chunks = [
@@ -223,51 +196,11 @@ class LocalKnowledgeLab:
             return cls(
                 encoder=encoder,
                 threshold=float(payload["cluster_threshold"]),
-                cluster_size_cap=int(payload.get("cluster_size_cap", 20)),
                 clusters=clusters,
                 chunks=chunks,
             )
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise ValueError("invalid_local_knowledge_base") from error
-
-    def _split_cluster(self, *, parent: LocalCluster, incoming: LocalChunk) -> LocalCluster:
-        """Replace an overflowing local cluster with exactly two semantic children."""
-        members = [chunk for chunk in self.chunks if chunk.cluster_id == parent.id]
-        split = split_cluster_in_two(
-            vectors=[chunk.vector for chunk in members] + [incoming.vector]
-        )
-        sibling = LocalCluster(
-            id=f"cluster-{len(self.clusters) + 1:03d}",
-            label="Untitled topic",
-            centroid=split.centroids[1],
-        )
-        self.clusters.append(sibling)
-        parent.centroid = split.centroids[0]
-        parent.member_count = 0
-        sibling.member_count = 0
-        for index, chunk in enumerate(members + [incoming]):
-            child = parent if split.assignments[index] == 0 else sibling
-            chunk.cluster_id = child.id
-            chunk.cluster_similarity = RetrievalService._cosine(
-                tuple(chunk.vector), tuple(child.centroid)
-            )
-            child.member_count += 1
-        parent.label = _cluster_label(
-            next(
-                chunk.section_path
-                for chunk in members + [incoming]
-                if chunk.cluster_id == parent.id
-            )
-        )
-        sibling.label = _cluster_label(
-            next(
-                chunk.section_path
-                for chunk in members + [incoming]
-                if chunk.cluster_id == sibling.id
-            )
-        )
-        self.chunks.append(incoming)
-        return parent
 
     def _record_timing(self, path: Path, stage: str, started: float) -> None:
         self.timings.append(
@@ -360,7 +293,6 @@ class LocalKnowledgeLab:
                 {
                     "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
                     "cluster_threshold": self.threshold,
-                    "cluster_size_cap": self.cluster_size_cap,
                     "clusters": [asdict(cluster) for cluster in self.clusters],
                     "chunks": [asdict(chunk) for chunk in self.chunks],
                 },
@@ -369,96 +301,6 @@ class LocalKnowledgeLab:
             encoding="utf-8",
         )
         (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
-
-    def write_evaluation_report(self, output_dir: Path, prompts: list[dict[str, str]]) -> None:
-        """Write label-free evidence provenance for later gold-set scoring."""
-        output_dir.mkdir(parents=True, exist_ok=True)
-        prompt_rows: list[dict[str, object]] = []
-        for item in prompts:
-            prompt = item["prompt"]
-            query = tuple(self.encoder.encode(prompt))
-            ranked = sorted(
-                self.clusters,
-                key=lambda cluster: RetrievalService._cosine(query, tuple(cluster.centroid)),
-                reverse=True,
-            )[:5]
-            selected = self.context(prompt)
-            prompt_rows.append(
-                {
-                    "id": item.get("id", prompt),
-                    "prompt": prompt,
-                    "selected_cluster_ids": [cluster.id for cluster in ranked],
-                    "selected_chunks": [
-                        {
-                            "chunk_id": chunk.id,
-                            "cluster_id": chunk.cluster_id,
-                            "source_path": chunk.source_path,
-                            "section_path": list(chunk.section_path),
-                            "line_start": chunk.line_start,
-                            "line_end": chunk.line_end,
-                            "text": chunk.text,
-                        }
-                        for chunk in selected
-                    ],
-                    "evidence_diversity": {
-                        "distinct_sources": len({chunk.source_path for chunk in selected}),
-                        "distinct_sections": len(
-                            {(chunk.source_path, chunk.section_path) for chunk in selected}
-                        ),
-                    },
-                }
-            )
-        payload = {
-            "report_version": 1,
-            "configuration": {
-                "cluster_threshold": self.threshold,
-                "cluster_size_cap": self.cluster_size_cap,
-            },
-            "cluster_summary": [
-                {
-                    "cluster_id": cluster.id,
-                    "label": cluster.label,
-                    "member_count": cluster.member_count,
-                }
-                for cluster in self.clusters
-            ],
-            "metrics_status": {
-                "evidence_diversity": "available",
-                "citation_entailment": "review against selected_chunks",
-                "recall_precision_ndcg": "pending_gold_dataset",
-                "note_outcome_metrics": "pending_expected_results",
-            },
-            "prompts": prompt_rows,
-        }
-        (output_dir / "evaluation-report.json").write_text(
-            json.dumps(payload, indent=2), encoding="utf-8"
-        )
-        lines = [
-            "# Cluster Cap Evaluation Report",
-            "",
-            f"- Cluster size cap: {self.cluster_size_cap}",
-            f"- Similarity threshold: {self.threshold}",
-            "",
-            "## Gold-label status",
-            "",
-            "Recall, precision, nDCG, and note outcomes are pending the golden dataset.",
-            "",
-            "## Evidence packets",
-        ]
-        for row in prompt_rows:
-            lines.extend(
-                ["", f"### {row['id']}", "", f"Prompt: {row['prompt']}", "", "Selected chunks:"]
-            )
-            lines.extend(
-                "- `"
-                + str(chunk["chunk_id"])
-                + "` — "
-                + str(chunk["source_path"])
-                + " / "
-                + " > ".join(chunk["section_path"])
-                for chunk in row["selected_chunks"]
-            )
-        (output_dir / "evaluation-report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def _html_report(self) -> str:
         members = {cluster.id: [] for cluster in self.clusters}
@@ -675,17 +517,6 @@ def _parser() -> argparse.ArgumentParser:
         help="Chunks embedded per local model call; use 8 for an 8 GB machine.",
     )
     parser.add_argument("--cluster-threshold", type=float, default=0.78)
-    parser.add_argument(
-        "--cluster-size-cap",
-        type=int,
-        default=20,
-        help="Maximum members before a matching cluster is split into two children.",
-    )
-    parser.add_argument(
-        "--evaluation-prompts",
-        type=Path,
-        help='JSON array of {"id": "...", "prompt": "..."} objects for evidence reports.',
-    )
     parser.add_argument("--prompt")
     parser.add_argument("--qwen-base-url")
     parser.add_argument("--qwen-model", default="qwen3-1.7b")
@@ -702,8 +533,6 @@ async def _main_async(args: argparse.Namespace) -> int:
         raise ValueError("local_knowledge_base_cannot_be_combined_with_sources")
     if not args.knowledge_base and not args.sources:
         raise ValueError("local_lab_requires_sources_or_knowledge_base")
-    if args.cluster_size_cap < 2:
-        raise ValueError("local_cluster_size_cap_must_be_at_least_two")
     if args.embedding_batch_size < 1:
         raise ValueError("local_embedding_batch_size_must_be_positive")
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
@@ -716,16 +545,10 @@ async def _main_async(args: argparse.Namespace) -> int:
         lab = LocalKnowledgeLab(
             encoder=encoder,
             threshold=args.cluster_threshold,
-            cluster_size_cap=args.cluster_size_cap,
             embedding_batch_size=args.embedding_batch_size,
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)
-    evaluation_prompts = _load_evaluation_prompts(args.evaluation_prompts)
-    if args.prompt:
-        evaluation_prompts.append({"id": f"{args.action}-prompt", "prompt": args.prompt})
-    if evaluation_prompts:
-        lab.write_evaluation_report(args.output_dir, evaluation_prompts)
     if args.action == "inspect":
         print(f"Wrote local cluster report and knowledge base: {args.output_dir}")
         return 0
@@ -747,27 +570,6 @@ async def _main_async(args: argparse.Namespace) -> int:
     )
     print(f"Wrote local note artifact: {result}")
     return 0
-
-
-def _load_evaluation_prompts(path: Path | None) -> list[dict[str, str]]:
-    if path is None:
-        return []
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, list):
-            raise ValueError
-        prompts = [
-            {"id": str(item.get("id", item["prompt"])), "prompt": str(item["prompt"])}
-            for item in payload
-            if isinstance(item, dict)
-            and isinstance(item.get("prompt"), str)
-            and item["prompt"].strip()
-        ]
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-        raise ValueError("invalid_evaluation_prompts") from error
-    if not prompts:
-        raise ValueError("evaluation_prompts_empty")
-    return prompts
 
 
 def main() -> None:

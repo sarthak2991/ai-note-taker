@@ -58,7 +58,6 @@ class Settings(BaseSettings):
     content_embedding_model_revision: str = "local-v1"
     content_retrieval_limit: int = 8
     topic_cluster_similarity_threshold: float = Field(default=0.78, ge=0.0, le=1.0)
-    topic_cluster_max_members: int = Field(default=20, ge=2, le=200)
     create_topic_shortlist_limit: int = Field(default=20, ge=1, le=50)
     create_topic_limit: int = Field(default=5, ge=1, le=10)
     create_topic_chunks_per_topic: int = Field(default=4, ge=1, le=10)

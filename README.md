@@ -96,20 +96,6 @@ Without `--apply`, create/update writes only `.local/lab-output/note_proposal.js
 for review. Local-Qwen note actions require a server; the bundled model file is
 not itself a running inference server.
 
-To produce a cap-comparison evidence report before gold labels are available, pass a
-JSON array of prompt objects such as `[{"id":"launch","prompt":"Create a launch brief"}]`:
-
-```bash
-.venv/bin/python -m ai_notes.local_lab inspect ./samples \
-  --cluster-size-cap 20 --evaluation-prompts .local/evaluation-prompts.json \
-  --output-dir .local/lab-output
-```
-
-This writes `evaluation-report.json` and `evaluation-report.md`. They retain the
-exact selected chunk IDs, locations, and text for each prompt, along with evidence
-diversity. Recall, precision, nDCG, and note-outcome fields remain explicitly
-pending until a golden dataset supplies relevant evidence and expected outcomes.
-
 In another terminal, start the Expo client:
 
 ```bash
