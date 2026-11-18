@@ -14,10 +14,10 @@ from datetime import UTC, datetime, timedelta
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
+    DoclingDocumentConverter,
     DocumentConversionError,
     DocumentConversionRetryableError,
     DocumentConversionUnavailableError,
-    PaddleOcrDocumentConverter,
 )
 from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
 from sqlalchemy import and_, or_, select
@@ -246,10 +246,8 @@ def build_worker(settings: Settings) -> ExtractionWorker:
         onboarding=onboarding,
         ingestion=IngestionService(
             embeddings=embeddings,
-            document_converter=PaddleOcrDocumentConverter(
-                base_url=settings.paddle_ocr_base_url,
-                model=settings.paddle_ocr_model,
-                cache_dir=settings.paddle_ocr_cache_dir,
+            document_converter=DoclingDocumentConverter(
+                artifacts_path=settings.docling_artifacts_path,
                 reuse_pipeline=True,
             ),
         ),

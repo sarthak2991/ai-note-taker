@@ -24,7 +24,7 @@ from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
     PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
-    PaddleOcrDocumentConverter,
+    DoclingDocumentConverter,
     chunk_document,
     extract_native_text,
     extract_pdf_document,
@@ -85,10 +85,8 @@ class LocalKnowledgeLab:
 
     encoder: EmbeddingEncoder
     threshold: float = 0.78
-    converter: PaddleOcrDocumentConverter = field(
-        default_factory=lambda: PaddleOcrDocumentConverter(
-            base_url="http://127.0.0.1:8081/v1",
-            model="PaddleOCR-VL-1.6",
+    converter: DoclingDocumentConverter = field(
+        default_factory=lambda: DoclingDocumentConverter(
             reuse_pipeline=True,
         )
     )

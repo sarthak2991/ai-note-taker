@@ -1,4 +1,4 @@
-"""Provider-neutral ingestion contracts for native text and PaddleOCR conversions."""
+"""Provider-neutral ingestion contracts for native text and Docling conversions."""
 
 from __future__ import annotations
 
@@ -7,18 +7,18 @@ import logging
 from datetime import UTC, datetime
 
 from ai_kit.documents import (
+    DOCLING_EXTRACTOR_VERSION,
     GOOGLE_DOCUMENT_MIME_TYPE,
     NATIVE_EXTRACTOR_VERSION,
-    PADDLE_OCR_EXTRACTOR_VERSION,
     PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
+    DoclingDocumentConverter,
     DocumentConversionError,
     DocumentConversionRetryableError,
     DocumentConversionUnavailableError,
     ExtractedDocument,
     ExtractedSection,
     MarkdownDocumentConverter,
-    PaddleOcrDocumentConverter,
     checksum,
     chunk_document,
     extract_native_text,
@@ -33,12 +33,12 @@ from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
 __all__ = [
-    "PADDLE_OCR_EXTRACTOR_VERSION",
+    "DOCLING_EXTRACTOR_VERSION",
     "PDF_MIME_TYPES",
     "GOOGLE_DOCUMENT_MIME_TYPE",
     "NATIVE_EXTRACTOR_VERSION",
     "TEXT_MIME_TYPES",
-    "PaddleOcrDocumentConverter",
+    "DoclingDocumentConverter",
     "DocumentConversionError",
     "DocumentConversionRetryableError",
     "DocumentConversionUnavailableError",
@@ -83,7 +83,7 @@ class IngestionService:
         if (note_version_id is None) == (attachment_id is None):
             raise ValueError("exactly_one_source_required")
         extractor_version = extractor_version or (
-            PADDLE_OCR_EXTRACTOR_VERSION
+            DOCLING_EXTRACTOR_VERSION
             if mime_type in PDF_MIME_TYPES
             else NATIVE_EXTRACTOR_VERSION
         )
@@ -133,7 +133,7 @@ class IngestionService:
                 document = extract_native_text(raw, mime_type=job.mime_type)
             elif job.mime_type in PDF_MIME_TYPES:
                 if self.document_converter is None:
-                    raise DocumentConversionUnavailableError("paddleocr_not_configured")
+                    raise DocumentConversionUnavailableError("docling_not_configured")
                 document = await asyncio.to_thread(
                     extract_pdf_document,
                     raw,

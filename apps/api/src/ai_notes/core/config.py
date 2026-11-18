@@ -49,9 +49,7 @@ class Settings(BaseSettings):
     local_qwen_timeout_seconds: float = 120.0
     local_qwen_context_tokens: int = 3072
     local_qwen_rule_context_characters: int = 10_000
-    paddle_ocr_base_url: str = "http://127.0.0.1:8081/v1"
-    paddle_ocr_model: str = "PaddleOCR-VL-1.6"
-    paddle_ocr_cache_dir: str = ".local/models/paddleocr"
+    docling_artifacts_path: str = ".local/models/docling"
     assistant_max_context_characters: int = 120_000
     content_embedding_model_path: str = (
         ".local/models/huggingface/BAAI-bge-small-en-v1.5"

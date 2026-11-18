@@ -6,9 +6,9 @@ imports. Applications provide prompts, persistence, authorization, and domain sc
 
 from ai_kit.config import ChatProviderConfig, EmbeddingModelConfig
 from ai_kit.documents import (
+    DoclingDocumentConverter,
     ExtractedDocument,
     ExtractedSection,
-    PaddleOcrDocumentConverter,
     chunk_document,
     extract_native_text,
     supports_ingestion_mime_type,
@@ -23,7 +23,7 @@ from ai_kit.openai_compatible import (
 
 __all__ = [
     "ChatProviderConfig",
-    "PaddleOcrDocumentConverter",
+    "DoclingDocumentConverter",
     "EmbeddingEncoder",
     "EmbeddingModelConfig",
     "ExtractedDocument",

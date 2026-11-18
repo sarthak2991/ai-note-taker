@@ -1,7 +1,6 @@
 """Provider-neutral document extraction and structure-aware chunking."""
 
 import hashlib
-import os
 import re
 import tempfile
 import unicodedata
@@ -11,7 +10,7 @@ from pathlib import Path
 TEXT_MIME_TYPES = {"text/markdown", "text/plain", "text/x-markdown"}
 GOOGLE_DOCUMENT_MIME_TYPE = "application/vnd.google-apps.document"
 NATIVE_EXTRACTOR_VERSION = "native-text-v1"
-PADDLE_OCR_EXTRACTOR_VERSION = "paddleocr-vl-1.6-markdown-v1"
+DOCLING_EXTRACTOR_VERSION = "docling-rapidocr-codeformulav2-markdown-v1"
 MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
 PDF_MIME_TYPES = {"application/pdf"}
 CHUNK_TARGET_CHARACTERS = 1_280
@@ -57,8 +56,8 @@ class MarkdownDocumentConverter:
         raise NotImplementedError
 
 
-class PaddleOcrDocumentConverter(MarkdownDocumentConverter):
-    """PaddleOCR-VL PDF adapter using a separate llama.cpp VLM endpoint."""
+class DoclingDocumentConverter(MarkdownDocumentConverter):
+    """Docling PDF adapter with RapidOCR text and CodeFormulaV2 enrichment."""
 
     _EXTENSIONS = {
         "application/pdf": ".pdf",
@@ -67,39 +66,49 @@ class PaddleOcrDocumentConverter(MarkdownDocumentConverter):
     def __init__(
         self,
         *,
-        base_url: str,
-        model: str,
-        cache_dir: str = ".local/models/paddleocr",
+        artifacts_path: str = ".local/models/docling",
         reuse_pipeline: bool = False,
     ) -> None:
-        """Configure the PaddleOCR client and its separate llama.cpp VLM server."""
-        self._base_url = base_url.rstrip("/")
-        self._model = model.strip()
-        self._cache_dir = cache_dir
+        """Configure a low-memory, local Docling document conversion pipeline."""
+        self._artifacts_path = artifacts_path
         self._reuse_pipeline = reuse_pipeline
         self._pipeline = None
 
     def _build_pipeline(self):
-        """Build a CPU layout client that delegates VLM inference to llama.cpp."""
-        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", self._cache_dir)
+        """Build a sequential Docling pipeline for 8 GB memory-constrained workers."""
         try:
-            from paddleocr import PaddleOCRVL
+            from docling.datamodel.base_models import InputFormat
+            from docling.datamodel.pipeline_options import (
+                AcceleratorOptions,
+                CodeFormulaVlmOptions,
+                PdfPipelineOptions,
+                RapidOcrOptions,
+            )
+            from docling.document_converter import DocumentConverter, PdfFormatOption
         except ImportError as error:
-            raise DocumentConversionUnavailableError("paddleocr_unavailable") from error
-        if not self._base_url or not self._model:
-            raise DocumentConversionUnavailableError("paddleocr_llama_server_not_configured")
-        return PaddleOCRVL(
-            pipeline_version="v1.6",
-            device="cpu",
-            vl_rec_backend="llama-cpp-server",
-            vl_rec_server_url=self._base_url,
-            vl_rec_api_model_name=self._model,
-            vl_rec_max_concurrency=1,
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_chart_recognition=False,
-            use_seal_recognition=False,
-            use_ocr_for_image_block=False,
+            raise DocumentConversionUnavailableError("docling_unavailable") from error
+        options = PdfPipelineOptions(
+            artifacts_path=self._artifacts_path,
+            accelerator_options=AcceleratorOptions(num_threads=1),
+            do_ocr=True,
+            do_formula_enrichment=True,
+            do_table_structure=True,
+            generate_page_images=False,
+            generate_picture_images=False,
+            ocr_options=RapidOcrOptions(lang=["iso:en"], model_size="small"),
+            code_formula_options=CodeFormulaVlmOptions.from_preset(
+                "codeformulav2",
+                max_size=1280,
+                expansion_factor=0.08,
+                stop_on_repetition=True,
+            ),
+            ocr_batch_size=1,
+            layout_batch_size=1,
+            table_batch_size=1,
+            queue_max_size=1,
+        )
+        return DocumentConverter(
+            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
         )
 
     def _pipeline_for_conversion(self):
@@ -118,33 +127,17 @@ class PaddleOcrDocumentConverter(MarkdownDocumentConverter):
         if "." not in name.rsplit("/", 1)[-1]:
             name = f"{name}{self._EXTENSIONS[mime_type]}"
         try:
-            pipeline = self._pipeline_for_conversion()
-            with tempfile.TemporaryDirectory(prefix="ai-notes-paddle-") as temporary_directory:
+            converter = self._pipeline_for_conversion()
+            with tempfile.TemporaryDirectory(prefix="ai-notes-docling-") as temporary_directory:
                 source_path = Path(temporary_directory) / Path(name).name
-                output_directory = Path(temporary_directory) / "markdown"
-                output_directory.mkdir()
                 source_path.write_bytes(raw)
-                pages = list(pipeline.predict(input=str(source_path)))
-                results = pipeline.restructure_pages(
-                    pages,
-                    merge_tables=False,
-                    relevel_titles=True,
-                    concatenate_pages=True,
-                )
-                for result in results:
-                    result.save_to_markdown(save_path=output_directory, pretty=False)
-                markdown_parts = []
-                for path in sorted(output_directory.glob("*.md")):
-                    rendered = path.read_text(encoding="utf-8").strip()
-                    if rendered:
-                        markdown_parts.append(rendered)
-                markdown = "\n\n".join(markdown_parts)
+                markdown = converter.convert(str(source_path)).document.export_to_markdown()
         except DocumentConversionUnavailableError:
             raise
         except Exception as error:
-            raise DocumentConversionRetryableError("paddleocr_conversion_failed") from error
+            raise DocumentConversionRetryableError("docling_conversion_failed") from error
         if not markdown.strip():
-            raise DocumentConversionError("paddleocr_empty_output")
+            raise DocumentConversionError("docling_empty_output")
         return markdown
 
 
@@ -229,8 +222,8 @@ def extract_pdf_document(
     markdown = converter.convert(raw=raw, filename=filename, mime_type=mime_type)
     parsed = extract_native_text(markdown.encode("utf-8"), mime_type="text/markdown")
     return ExtractedDocument(
-        extractor_name="paddleocr-vl",
-        extractor_version=PADDLE_OCR_EXTRACTOR_VERSION,
+        extractor_name="docling",
+        extractor_version=DOCLING_EXTRACTOR_VERSION,
         text=parsed.text,
         sections=parsed.sections,
     )

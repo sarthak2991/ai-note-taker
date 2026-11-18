@@ -72,7 +72,7 @@ written into Markdown after explicit `--apply`:
 
 To create from an already inspected knowledge base, omit the source path and pass
 the generated index. This still loads the local embedding model to rank the prompt,
-but skips reading sources, PaddleOCR conversion, chunking, and source embedding:
+but skips reading sources, Docling conversion, chunking, and source embedding:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab create \
@@ -199,28 +199,16 @@ script to `/usr/local/bin/ai-notes-deployment-controller`, install the unit at
 The controller accepts only the API's fixed claim/update protocol; a newer queued
 operation terminates the controller's current Compose child and supersedes it.
 
-PDF uploads are converted to Markdown with PaddleOCR-VL before entering the normal
+PDF uploads are converted to Markdown with Docling before entering the normal
 chunking and retrieval pipeline. Image sources are rejected. The `document` extra
 above is required wherever those conversions run.
 
 Uploads are limited to 25 MB. Supported sources are Markdown, plain text, Google
-Docs, and PDFs; image sources are rejected. PaddleOCR-VL 1.6 performs PDF text,
-formula, and layout extraction. Its VLM runs in a separate llama.cpp server while
-the worker retains only its CPU layout client.
-
-Start a separate PaddleOCR-VL llama.cpp server; do not reuse the Qwen server:
-
-```bash
-llama-server \
-  -m /path/to/PaddleOCR-VL-1.6-GGUF.gguf \
-  --mmproj /path/to/PaddleOCR-VL-1.6-GGUF-mmproj.gguf \
-  --port 8081 --host 127.0.0.1 --temp 0
-```
-
-Set `AI_NOTES_PADDLE_OCR_BASE_URL=http://127.0.0.1:8081/v1` and
-`AI_NOTES_PADDLE_OCR_MODEL=PaddleOCR-VL-1.6`. PaddleOCR's downloaded layout
-models are stored under `.local/models/paddleocr`; the worker limits VLM requests
-to one at a time.
+Docs, and PDFs; image sources are rejected. Docling uses RapidOCR for PDF text and
+CodeFormulaV2 for detected formula regions before emitting Markdown. The worker
+processes one PDF stage at a time, retains no rendered page/picture images, and
+stores downloaded model artifacts in `.local/models/docling` by default. This
+keeps the default PDF path within the current 8 GB memory constraint.
 
 For local PostgreSQL verification, start the repository service and run the
 migrations against it:

@@ -1,6 +1,4 @@
-import sys
 from collections.abc import AsyncIterator
-from types import SimpleNamespace
 
 import pytest
 from ai_kit.documents import MAX_DOCUMENT_BYTES
@@ -22,11 +20,11 @@ from ai_notes.db.models import (
 )
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.services.ingestion import (
-    PADDLE_OCR_EXTRACTOR_VERSION,
+    DOCLING_EXTRACTOR_VERSION,
+    DoclingDocumentConverter,
     DocumentConversionError,
     DocumentConversionUnavailableError,
     IngestionService,
-    PaddleOcrDocumentConverter,
     chunk_document,
     extract_native_text,
     extract_pdf_document,
@@ -72,78 +70,64 @@ class FakeDocumentConverter:
 
 class UnavailableDocumentConverter:
     def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
-        raise DocumentConversionUnavailableError("paddleocr_unavailable")
+        raise DocumentConversionUnavailableError("docling_unavailable")
 
 
-def test_paddleocr_rejects_documents_larger_than_upload_limit() -> None:
+def test_docling_rejects_documents_larger_than_upload_limit() -> None:
     with pytest.raises(DocumentConversionError, match="document_too_large"):
-        PaddleOcrDocumentConverter(
-            base_url="http://paddle.test/v1", model="PaddleOCR-VL-1.6"
-        ).convert(
+        DoclingDocumentConverter().convert(
             raw=b"x" * (MAX_DOCUMENT_BYTES + 1),
             filename="large.pdf",
             mime_type="application/pdf",
         )
 
 
-def test_paddleocr_configures_a_separate_llama_cpp_server(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
+def test_docling_uses_rapidocr_and_codeformulav2_with_sequential_batches() -> None:
+    from docling.datamodel.base_models import InputFormat
 
-    class FakePaddleOCRVL:
-        def __init__(self, **kwargs: object) -> None:
-            captured.update(kwargs)
+    converter = DoclingDocumentConverter(artifacts_path=".local/models/docling-test")
+    pipeline = converter._build_pipeline()
+    options = pipeline.format_to_options[InputFormat.PDF].pipeline_options
 
-    monkeypatch.setitem(sys.modules, "paddleocr", SimpleNamespace(PaddleOCRVL=FakePaddleOCRVL))
-    converter = PaddleOcrDocumentConverter(
-        base_url="http://127.0.0.1:8081/v1",
-        model="PaddleOCR-VL-1.6",
-        cache_dir=".local/models/paddleocr-test",
-    )
-
-    converter._build_pipeline()
-
-    assert captured["pipeline_version"] == "v1.6"
-    assert captured["vl_rec_backend"] == "llama-cpp-server"
-    assert captured["vl_rec_server_url"] == "http://127.0.0.1:8081/v1"
-    assert captured["vl_rec_api_model_name"] == "PaddleOCR-VL-1.6"
-    assert captured["vl_rec_max_concurrency"] == 1
-    assert captured["use_doc_orientation_classify"] is False
-    assert captured["use_doc_unwarping"] is False
+    assert options.do_ocr is True
+    assert options.do_formula_enrichment is True
+    assert options.ocr_options.lang == ["iso:en-Latn"]
+    assert options.ocr_options.model_size == "small"
+    assert options.code_formula_options.model_spec.name == "CodeFormulaV2"
+    assert options.code_formula_options.max_size == 1280
+    assert options.code_formula_options.expansion_factor == 0.08
+    assert options.ocr_batch_size == options.layout_batch_size == options.table_batch_size == 1
+    assert options.queue_max_size == 1
+    assert options.generate_page_images is False
+    assert options.generate_picture_images is False
 
 
-def test_paddleocr_uses_llama_server_and_reuses_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
-    class FakeResult:
-        def save_to_markdown(self, *, save_path: object, pretty: bool) -> None:
-            from pathlib import Path
+def test_docling_reuses_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeDocument:
+        def export_to_markdown(self) -> str:
+            return "# Converted\n\n$E=mc^2$"
 
-            assert pretty is False
-            Path(save_path, "result.md").write_text("# Converted\n\n$E=mc^2$", encoding="utf-8")
+    class FakeConversionResult:
+        document = FakeDocument()
 
-    class FakePipeline:
+    class FakeConverter:
         def __init__(self) -> None:
             self.sources: list[str] = []
 
-        def predict(self, *, input: str) -> list[FakeResult]:
-            self.sources.append(input)
-            return [FakeResult()]
+        def convert(self, source: str) -> FakeConversionResult:
+            self.sources.append(source)
+            return FakeConversionResult()
 
-        def restructure_pages(self, pages: list[FakeResult], **_: object) -> list[FakeResult]:
-            return pages
-
-    pipeline = FakePipeline()
+    pipeline = FakeConverter()
     builds = 0
 
-    def build_pipeline(_: PaddleOcrDocumentConverter) -> FakePipeline:
+    def build_pipeline(_: DoclingDocumentConverter) -> FakeConverter:
         nonlocal builds
         builds += 1
         return pipeline
 
-    monkeypatch.setattr(PaddleOcrDocumentConverter, "_build_pipeline", build_pipeline)
-    converter = PaddleOcrDocumentConverter(
-        base_url="http://paddle.test/v1", model="PaddleOCR-VL-1.6", reuse_pipeline=True
-    )
+    monkeypatch.setattr(DoclingDocumentConverter, "_build_pipeline", build_pipeline)
+    converter = DoclingDocumentConverter(reuse_pipeline=True)
 
     converter.convert(raw=b"first", filename="first.pdf", mime_type="application/pdf")
     markdown = converter.convert(raw=b"second", filename="second.pdf", mime_type="application/pdf")
@@ -321,7 +305,7 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
 
 
 @pytest.mark.anyio
-async def test_paddleocr_pdf_ingestion_persists_markdown_chunks(
+async def test_docling_pdf_ingestion_persists_markdown_chunks(
     db_session: AsyncSession,
 ) -> None:
     user = User(google_subject="pdf-user", email="pdf@example.com")
@@ -359,7 +343,7 @@ async def test_paddleocr_pdf_ingestion_persists_markdown_chunks(
         )
     )
 
-    assert job.extractor_version == PADDLE_OCR_EXTRACTOR_VERSION
+    assert job.extractor_version == DOCLING_EXTRACTOR_VERSION
     assert job.status == extraction.status == "indexed"
     assert chunks[0].section_path == ["Invoice"]
     assert chunks[0].text == "Payment is due Friday."
@@ -368,7 +352,7 @@ async def test_paddleocr_pdf_ingestion_persists_markdown_chunks(
 
 
 @pytest.mark.anyio
-async def test_paddleocr_unavailable_marks_job_retryable(db_session: AsyncSession) -> None:
+async def test_docling_unavailable_marks_job_retryable(db_session: AsyncSession) -> None:
     user = User(google_subject="pdf-user", email="pdf@example.com")
     workspace = Workspace(name="PDFs")
     db_session.add_all((user, workspace))
@@ -394,7 +378,7 @@ async def test_paddleocr_unavailable_marks_job_retryable(db_session: AsyncSessio
         await service.index_job(db_session, job=job, raw=b"pdf-bytes", filename="scan.pdf")
 
     assert job.status == "failed_retryable"
-    assert job.error_code == "paddleocr_unavailable"
+    assert job.error_code == "docling_unavailable"
 
 
 @pytest.mark.anyio
