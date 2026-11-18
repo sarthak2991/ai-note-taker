@@ -40,37 +40,6 @@ class RetrievedChunk:
     line_end: int | None
 
 
-@dataclass(frozen=True)
-class CentroidAssignment:
-    """Legacy local-lab-only centroid calculation; production does not cluster chunks."""
-
-    cluster_index: int | None
-    similarity: float
-    centroid: list[float]
-
-
-def assign_nearest_centroid(
-    *, vector: list[float], centroids: list[list[float]], member_counts: list[int], threshold: float
-) -> CentroidAssignment:
-    if len(centroids) != len(member_counts):
-        raise ValueError("centroid_member_count_mismatch")
-    best_index = max(
-        range(len(centroids)),
-        key=lambda index: RetrievalService._cosine(tuple(vector), tuple(centroids[index])),
-        default=None,
-    )
-    if best_index is None:
-        return CentroidAssignment(None, 1.0, list(vector))
-    similarity = RetrievalService._cosine(tuple(vector), tuple(centroids[best_index]))
-    if similarity < threshold:
-        return CentroidAssignment(None, 1.0, list(vector))
-    count = member_counts[best_index]
-    return CentroidAssignment(best_index, similarity, [
-        ((value * count) + incoming) / (count + 1)
-        for value, incoming in zip(centroids[best_index], vector, strict=True)
-    ])
-
-
 class ChunkEmbeddingService:
     """Persists normalized local embeddings without making model access a network dependency."""
 

@@ -47,19 +47,19 @@ PostgreSQL supports multiple workers through row-level job locking.
 ## Local ingestion and note-action lab
 
 For development evaluation without Drive or the application database, run the
-same local extraction, chunking, embedding, and a development-only centroid-clustering experiment
-against files on disk:
+same local extraction, chunking, embedding, and heading-aware Qwen chunk-card
+generation used by the worker against files on disk:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab inspect ./samples \
-  --cluster-size-cap 20 --embedding-batch-size 8 --output-dir .local/lab-output
+  --qwen-base-url http://127.0.0.1:8080/v1 \
+  --embedding-batch-size 8 --output-dir .local/lab-output
 ```
 
-This writes `report.html`, Excel-openable `clusters.csv`, `chunks.csv`, and
-`timings.csv`, plus `knowledge-base.json` for reuse without re-running extraction
-or chunk embeddings. A matching cluster that reaches `--cluster-size-cap` is
-bisected when its next member arrives. The knowledge base contains extracted source
-chunks, so keep it local like the source material.
+This writes `report.html`, Excel-openable `cards.csv`, `chunks.csv`, and
+`timings.csv`, plus `knowledge-base.json` for reuse without re-running extraction,
+chunk embeddings, or card generation. The knowledge base contains extracted source
+chunks and local-Qwen card summaries, so keep it local like the source material.
 `--embedding-batch-size` defaults to 8, a conservative setting for the local 8 GB
 runtime; it batches only chunk embeddings and leaves PDF conversion sequential.
 It never creates Drive files, queues jobs, or writes chunk-card records to the app
@@ -93,8 +93,8 @@ but skips reading sources, Docling conversion, chunking, and source embedding:
 ```
 
 Without `--apply`, create/update writes only `.local/lab-output/note_proposal.json`
-for review. Local-Qwen note actions require a server; the bundled model file is
-not itself a running inference server.
+for review. The lab requires the local-Qwen server for its heading-aware ingestion;
+the bundled model file is not itself a running inference server.
 
 In another terminal, start the Expo client:
 

@@ -77,8 +77,8 @@ ai-note-taker/
   with bounded exponential backoff. `services/retrieval.py`
   performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
-  command-line harness. It reuses production extraction, chunking, and embedding,
-  and retains a development-only centroid experiment for local HTML/CSV reports; it can write
+  command-line harness. It reuses production extraction, chunking, embedding, heading-aware
+  local-Qwen chunk-card generation, and evidence selection for local HTML/CSV reports; it can write
   approval-style local-Qwen note proposals to local Markdown only after explicit apply.
   It reuses one Docling pipeline across its sequential PDF sources, and its
   report includes per-source stage timings, total ingestion duration, and a reusable
@@ -263,7 +263,7 @@ flowchart TD
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
-    LL[Local lab CLI] -->|extract, chunk, embed, and experimental cluster report| LR[Local HTML/CSV report]
+    LL[Local lab CLI] -->|extract, chunk, embed, generate cards, and select evidence| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
     MV -->|read-only| W

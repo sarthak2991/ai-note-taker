@@ -5,7 +5,6 @@ import pytest
 from ai_notes.integrations.generative_ai import GeneratedProposal, GeneratedResult, SectionPatch
 from ai_notes.local_lab import LocalKnowledgeLab, run_note_action
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.retrieval import assign_nearest_centroid
 
 
 class FakeEmbeddingEncoder:
@@ -24,27 +23,35 @@ class FakeEmbeddingEncoder:
         return tuple(self.encode(text) for text in texts)
 
 
-def test_centroid_assignment_matches_online_mean() -> None:
-    assignment = assign_nearest_centroid(
-        vector=[0.8, 0.2],
-        centroids=[[1.0, 0.0]],
-        member_counts=[2],
-        threshold=0.7,
-    )
+class FakeChunkCardProvider:
+    provider_name = "local_qwen"
+    model = "test-qwen"
 
-    assert assignment.cluster_index == 0
-    assert assignment.similarity > 0.7
-    assert assignment.centroid == pytest.approx([0.9333333333, 0.0666666667])
+    def __init__(self) -> None:
+        self.batches: list[list[dict[str, object]]] = []
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        self.batches.append(chunks)
+        return [
+            {
+                "chunk_id": chunk["chunk_id"],
+                "description": f"Card for {chunk['heading']}",
+                "importance": "core",
+                "coverage_roles": ["mechanism"],
+            }
+            for chunk in chunks
+        ]
 
 
 @pytest.mark.anyio
-async def test_local_lab_writes_cluster_report_without_database(tmp_path: Path) -> None:
+async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_path: Path) -> None:
     alpha = tmp_path / "alpha.md"
     beta = tmp_path / "beta.md"
     alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
     beta.write_text("# Beta\n\nBeta knowledge.", encoding="utf-8")
     encoder = FakeEmbeddingEncoder()
-    lab = LocalKnowledgeLab(encoder=encoder, threshold=0.9, embedding_batch_size=8)
+    cards = FakeChunkCardProvider()
+    lab = LocalKnowledgeLab(encoder=encoder, card_provider=cards, embedding_batch_size=8)
 
     await lab.ingest([alpha, beta])
     report_dir = tmp_path / "report"
@@ -52,18 +59,25 @@ async def test_local_lab_writes_cluster_report_without_database(tmp_path: Path) 
 
     assert len(lab.chunks) == 2
     assert encoder.batch_sizes == [8, 8]
-    assert len(lab.clusters) == 2
-    assert (report_dir / "clusters.csv").read_text(encoding="utf-8").count("cluster-") == 2
-    assert "Local knowledge clusters" in (report_dir / "report.html").read_text(encoding="utf-8")
+    assert len(cards.batches) == 1
+    assert all(chunk.description.startswith("Card for") for chunk in lab.chunks)
+    assert (report_dir / "cards.csv").read_text(encoding="utf-8").count("mechanism") == 2
+    assert "Local knowledge cards" in (report_dir / "report.html").read_text(encoding="utf-8")
     assert "Alpha knowledge." in (report_dir / "chunks.csv").read_text(encoding="utf-8")
     timings = (report_dir / "timings.csv").read_text(encoding="utf-8")
     assert "total_ingestion" in timings
     assert "extract" in timings
     assert "Ingestion timing" in (report_dir / "report.html").read_text(encoding="utf-8")
     knowledge_base = report_dir / "knowledge-base.json"
-    loaded = LocalKnowledgeLab.load_knowledge_base(knowledge_base, encoder=FakeEmbeddingEncoder())
+    loaded = LocalKnowledgeLab.load_knowledge_base(
+        knowledge_base,
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=FakeChunkCardProvider(),
+    )
     assert [chunk.id for chunk in loaded.chunks] == [chunk.id for chunk in lab.chunks]
-    assert [cluster.id for cluster in loaded.clusters] == [cluster.id for cluster in lab.clusters]
+    assert [chunk.description for chunk in loaded.chunks] == [
+        chunk.description for chunk in lab.chunks
+    ]
     assert len(loaded.context("Alpha")) == 2
 
 
@@ -73,12 +87,9 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
 ) -> None:
     source = tmp_path / "source.md"
     source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
-    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), threshold=0.9)
-    await lab.ingest([source])
-
-    class FakeProvider:
+    class FakeProvider(FakeChunkCardProvider):
         def __init__(self, **_: object) -> None:
-            pass
+            super().__init__()
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
             sources = kwargs["sources"]
@@ -114,6 +125,8 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
             return GeneratedResult(kind="proposal", proposal=proposal)
 
     monkeypatch.setattr("ai_notes.local_lab.LocalQwenChatProvider", FakeProvider)
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeProvider())
+    await lab.ingest([source])
     output_dir = tmp_path / "output"
     notes_dir = tmp_path / "notes"
     created = await run_note_action(

@@ -28,9 +28,89 @@ class ChunkCardProvider(Protocol):
 
 
 @dataclass(frozen=True)
+class ChunkCardData:
+    """Portable card output shared by database and local-lab ingestion."""
+
+    description: str
+    importance: str
+    coverage_roles: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CardSelectionCandidate:
+    """A persistence-neutral candidate for heading-aware evidence selection."""
+
+    section_path: tuple[str, ...]
+    description: str
+    importance: str
+    ordinal: int
+    source_order: str
+    value: object
+
+
+@dataclass(frozen=True)
 class CardContext:
     labels: tuple[str, ...]
     chunks: tuple[tuple[ContentChunk, str | None, str | None, str, str, str], ...]
+
+
+async def describe_chunk_cards(
+    provider: ChunkCardProvider, *, chunks: list[dict[str, object]], batch_size: int = 6
+) -> dict[str, ChunkCardData]:
+    """Describe chunks in bounded batches without choosing a persistence mechanism."""
+    if batch_size < 1:
+        raise ValueError("chunk_card_batch_size_must_be_positive")
+    cards: dict[str, ChunkCardData] = {}
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start : start + batch_size]
+        output = await provider.describe_chunks(chunks=batch)
+        by_id = {str(value["chunk_id"]): value for value in output}
+        for chunk in batch:
+            chunk_id = str(chunk["chunk_id"])
+            card = by_id.get(chunk_id)
+            if card is None:
+                raise ValueError("missing_chunk_card")
+            cards[chunk_id] = ChunkCardData(
+                description=str(card["description"]),
+                importance=str(card["importance"]),
+                coverage_roles=tuple(str(role) for role in card["coverage_roles"]),
+            )
+    return cards
+
+
+def select_card_candidates(
+    candidates: list[CardSelectionCandidate], *, instruction: str, max_chunks_per_heading: int = 5
+) -> list[CardSelectionCandidate]:
+    """Apply the production card relevance, importance, and heading-coverage policy."""
+    if max_chunks_per_heading < 1:
+        raise ValueError("max_chunks_per_heading_must_be_positive")
+    terms = set(instruction.casefold().split())
+    weights = {"core": 3, "supporting": 2, "boilerplate": 1}
+    ranked = sorted(
+        candidates,
+        key=lambda candidate: (
+            weights.get(candidate.importance, 0),
+            len(
+                terms
+                & set(
+                    (candidate.description + " " + " ".join(candidate.section_path))
+                    .casefold()
+                    .split()
+                )
+            ),
+            -candidate.ordinal,
+        ),
+        reverse=True,
+    )
+    counts: dict[tuple[str, ...], int] = {}
+    selected = []
+    for candidate in ranked:
+        heading = candidate.section_path or ("Untitled",)
+        if counts.get(heading, 0) >= max_chunks_per_heading:
+            continue
+        counts[heading] = counts.get(heading, 0) + 1
+        selected.append(candidate)
+    return sorted(selected, key=lambda candidate: (candidate.source_order, candidate.ordinal))
 
 
 class ChunkCardService:
@@ -51,35 +131,32 @@ class ChunkCardService:
             )
             if exists is None:
                 pending.append(chunk)
-        for start in range(0, len(pending), self.batch_size):
-            batch = pending[start : start + self.batch_size]
-            output = await self.provider.describe_chunks(
-                chunks=[
-                    {
-                        "chunk_id": chunk.id,
-                        "heading": " > ".join(chunk.section_path or ()),
-                        "text": chunk.text,
-                    }
-                    for chunk in batch
-                ]
-            )
-            by_id = {str(value["chunk_id"]): value for value in output}
-            for chunk in batch:
-                card = by_id.get(chunk.id)
-                if card is None:
-                    raise ValueError("missing_chunk_card")
-                session.add(
-                    ChunkCard(
-                        workspace_id=chunk.workspace_id,
-                        content_chunk_id=chunk.id,
-                        model_name=self.provider.provider_name,
-                        model_revision=self.provider.model,
-                        input_checksum=chunk.content_checksum,
-                        description=str(card["description"]),
-                        importance=str(card["importance"]),
-                        coverage_roles=list(card["coverage_roles"]),
-                    )
+        cards = await describe_chunk_cards(
+            self.provider,
+            chunks=[
+                {
+                    "chunk_id": chunk.id,
+                    "heading": " > ".join(chunk.section_path or ()),
+                    "text": chunk.text,
+                }
+                for chunk in pending
+            ],
+            batch_size=self.batch_size,
+        )
+        for chunk in pending:
+            card = cards[chunk.id]
+            session.add(
+                ChunkCard(
+                    workspace_id=chunk.workspace_id,
+                    content_chunk_id=chunk.id,
+                    model_name=self.provider.provider_name,
+                    model_revision=self.provider.model,
+                    input_checksum=chunk.content_checksum,
+                    description=card.description,
+                    importance=card.importance,
+                    coverage_roles=list(card.coverage_roles),
                 )
+            )
 
 
 class CardContextBuilder:
@@ -102,41 +179,30 @@ class CardContextBuilder:
         rows = await self._rows(session, workspace_id, note_revisions, attachment_revisions)
         if not rows:
             return None
-        terms = set(instruction.casefold().split())
-        weights = {"core": 3, "supporting": 2, "boilerplate": 1}
-        ranked = sorted(
-            rows,
-            key=lambda row: (
-                weights.get(row[1].importance, 0),
-                len(
-                    terms
-                    & set(
-                        (row[1].description + " " + " ".join(row[0].section_path or ()))
-                        .casefold()
-                        .split()
-                    )
-                ),
-                -row[0].ordinal,
-            ),
-            reverse=True,
+        selected = select_card_candidates(
+            [
+                CardSelectionCandidate(
+                    section_path=tuple(row[0].section_path or ()),
+                    description=row[1].description,
+                    importance=row[1].importance,
+                    ordinal=row[0].ordinal,
+                    source_order=row[5],
+                    value=row,
+                )
+                for row in rows
+            ],
+            instruction=instruction,
+            max_chunks_per_heading=self.max_chunks_per_heading,
         )
-        counts: dict[tuple[str, ...], int] = {}
-        selected = []
-        for row in ranked:
-            heading = tuple(row[0].section_path or ("Untitled",))
-            if counts.get(heading, 0) >= self.max_chunks_per_heading:
-                continue
-            counts[heading] = counts.get(heading, 0) + 1
-            selected.append(row)
-        selected.sort(key=lambda row: (row[5], row[0].ordinal))
+        selected_rows = [candidate.value for candidate in selected]
         labels = tuple(
-            dict.fromkeys(" > ".join(row[0].section_path or ("Untitled",)) for row in selected)
+            dict.fromkeys(" > ".join(row[0].section_path or ("Untitled",)) for row in selected_rows)
         )
         return CardContext(
             labels,
             tuple(
                 (chunk, note_id, attachment_id, source_type, revision_id, card.description)
-                for chunk, card, note_id, attachment_id, source_type, revision_id in selected
+                for chunk, card, note_id, attachment_id, source_type, revision_id in selected_rows
             ),
         )
 

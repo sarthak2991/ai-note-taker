@@ -1,9 +1,4 @@
-"""Local-only ingestion and note-action harness for evaluation.
-
-This module intentionally has no database, Drive, or HTTP API dependency. It
-uses the production document extraction, chunking, embedding, and online
-nearest-centroid assignment primitives, then writes inspectable local artifacts.
-"""
+"""Local-only harness for the production ingestion and note-creation algorithm."""
 
 from __future__ import annotations
 
@@ -13,6 +8,7 @@ import csv
 import hashlib
 import html
 import json
+import logging
 import mimetypes
 import re
 import time
@@ -39,17 +35,15 @@ from ai_notes.integrations.generative_ai import (
 )
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.retrieval import RetrievalService, assign_nearest_centroid
+from ai_notes.services.chunk_cards import (
+    CardSelectionCandidate,
+    ChunkCardProvider,
+    describe_chunk_cards,
+    select_card_candidates,
+)
 
-KNOWLEDGE_BASE_FORMAT_VERSION = 1
-
-
-@dataclass
-class LocalCluster:
-    id: str
-    label: str
-    centroid: list[float]
-    member_count: int = 0
+KNOWLEDGE_BASE_FORMAT_VERSION = 2
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -66,8 +60,9 @@ class LocalChunk:
     page_start: int | None
     page_end: int | None
     vector: list[float]
-    cluster_id: str
-    cluster_similarity: float
+    description: str
+    importance: str
+    coverage_roles: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -81,22 +76,21 @@ class LocalStageTiming:
 
 @dataclass
 class LocalKnowledgeLab:
-    """In-memory equivalent of the production extraction-to-cluster path."""
+    """In-memory equivalent of the production extraction-to-card path."""
 
     encoder: EmbeddingEncoder
-    threshold: float = 0.78
+    card_provider: ChunkCardProvider
     embedding_batch_size: int = 8
     converter: DoclingDocumentConverter = field(
         default_factory=lambda: DoclingDocumentConverter(
             reuse_pipeline=True,
         )
     )
-    clusters: list[LocalCluster] = field(default_factory=list)
     chunks: list[LocalChunk] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
 
     async def ingest(self, paths: Iterable[Path]) -> None:
-        """Extract, chunk, embed, and assign local files without durable state."""
+        """Extract, chunk, embed, and describe local files without durable state."""
         if self.embedding_batch_size < 1:
             raise ValueError("local_embedding_batch_size_must_be_positive")
         ingestion_started = time.perf_counter()
@@ -135,24 +129,6 @@ class LocalKnowledgeLab:
                 vector = list(encoded_vector)
                 if not vector:
                     raise ValueError(f"empty_embedding:{path.name}:{ordinal}")
-                stage_started = time.perf_counter()
-                assignment = assign_nearest_centroid(
-                    vector=vector,
-                    centroids=[cluster.centroid for cluster in self.clusters],
-                    member_counts=[cluster.member_count for cluster in self.clusters],
-                    threshold=self.threshold,
-                )
-                if assignment.cluster_index is None:
-                    cluster = LocalCluster(
-                        id=f"cluster-{len(self.clusters) + 1:03d}",
-                        label=_cluster_label(part.path),
-                        centroid=assignment.centroid,
-                    )
-                    self.clusters.append(cluster)
-                else:
-                    cluster = self.clusters[assignment.cluster_index]
-                    cluster.centroid = assignment.centroid
-                cluster.member_count += 1
                 self.chunks.append(
                     LocalChunk(
                         id=_chunk_id(path, ordinal),
@@ -167,12 +143,40 @@ class LocalKnowledgeLab:
                         page_start=part.page_start,
                         page_end=part.page_end,
                         vector=vector,
-                        cluster_id=cluster.id,
-                        cluster_similarity=assignment.similarity,
+                        description="",
+                        importance="",
+                        coverage_roles=(),
                     )
                 )
-                self._record_timing(path, "cluster", stage_started)
             self._record_timing(path, "total", source_started)
+        describe_started = time.perf_counter()
+        cards = await describe_chunk_cards(
+            self.card_provider,
+            chunks=[
+                {
+                    "chunk_id": chunk.id,
+                    "heading": " > ".join(chunk.section_path),
+                    "text": chunk.text,
+                }
+                for chunk in self.chunks
+            ],
+        )
+        for chunk in self.chunks:
+            card = cards[chunk.id]
+            chunk.description = card.description
+            chunk.importance = card.importance
+            chunk.coverage_roles = card.coverage_roles
+        logger.info(
+            "Local chunk cards generated scope=system operation_id=local_lab chunk_count=%s",
+            len(self.chunks),
+        )
+        self.timings.append(
+            LocalStageTiming(
+                source_path="",
+                stage="describe",
+                seconds=time.perf_counter() - describe_started,
+            )
+        )
         self.timings.append(
             LocalStageTiming(
                 source_path="",
@@ -182,21 +186,27 @@ class LocalKnowledgeLab:
         )
 
     @classmethod
-    def load_knowledge_base(cls, path: Path, *, encoder: EmbeddingEncoder) -> LocalKnowledgeLab:
+    def load_knowledge_base(
+        cls, path: Path, *, encoder: EmbeddingEncoder, card_provider: ChunkCardProvider
+    ) -> LocalKnowledgeLab:
         """Load an inspect-generated index without reprocessing its source files."""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if payload["format_version"] != KNOWLEDGE_BASE_FORMAT_VERSION:
                 raise ValueError("unsupported_local_knowledge_base_format")
-            clusters = [LocalCluster(**cluster) for cluster in payload["clusters"]]
             chunks = [
-                LocalChunk(**{**chunk, "section_path": tuple(chunk["section_path"])})
+                LocalChunk(
+                    **{
+                        **chunk,
+                        "section_path": tuple(chunk["section_path"]),
+                        "coverage_roles": tuple(chunk["coverage_roles"]),
+                    }
+                )
                 for chunk in payload["chunks"]
             ]
             return cls(
                 encoder=encoder,
-                threshold=float(payload["cluster_threshold"]),
-                clusters=clusters,
+                card_provider=card_provider,
                 chunks=chunks,
             )
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
@@ -214,45 +224,48 @@ class LocalKnowledgeLab:
     def context(
         self, prompt: str, *, topic_limit: int = 5, chunks_per_topic: int = 4
     ) -> list[LocalChunk]:
-        """Mirror create-note cluster ranking, retaining chunks as the evidence."""
-        query = list(self.encoder.encode(prompt))
-        ranked = sorted(
-            self.clusters,
-            key=lambda cluster: RetrievalService._cosine(tuple(query), tuple(cluster.centroid)),
-            reverse=True,
-        )[:topic_limit]
-        selected_ids = {cluster.id for cluster in ranked}
-        selected: list[LocalChunk] = []
-        for cluster in ranked:
-            members = [chunk for chunk in self.chunks if chunk.cluster_id == cluster.id]
-            members.sort(key=lambda chunk: chunk.cluster_similarity, reverse=True)
-            selected.extend(members[:chunks_per_topic])
-        if not selected_ids:
-            return []
-        return selected
+        """Mirror production heading-aware card selection, retaining chunk evidence."""
+        del topic_limit, chunks_per_topic
+        return [
+            candidate.value
+            for candidate in select_card_candidates(
+                [
+                    CardSelectionCandidate(
+                        section_path=chunk.section_path,
+                        description=chunk.description,
+                        importance=chunk.importance,
+                        ordinal=chunk.ordinal,
+                        source_order=chunk.source_revision,
+                        value=chunk,
+                    )
+                    for chunk in self.chunks
+                ],
+                instruction=prompt,
+            )
+        ]
 
     def write_report(self, output_dir: Path) -> None:
-        """Write Excel-openable CSVs plus a self-contained HTML cluster browser."""
+        """Write inspectable local card, chunk, and timing artifacts."""
         output_dir.mkdir(parents=True, exist_ok=True)
         _write_csv(
-            output_dir / "clusters.csv",
+            output_dir / "cards.csv",
             [
                 {
-                    "cluster_id": cluster.id,
-                    "label": cluster.label,
-                    "member_count": cluster.member_count,
+                    "chunk_id": chunk.id,
+                    "heading": " > ".join(chunk.section_path),
+                    "description": chunk.description,
+                    "importance": chunk.importance,
+                    "coverage_roles": ", ".join(chunk.coverage_roles),
                 }
-                for cluster in self.clusters
+                for chunk in self.chunks
             ],
-            ["cluster_id", "label", "member_count"],
+            ["chunk_id", "heading", "description", "importance", "coverage_roles"],
         )
         _write_csv(
             output_dir / "chunks.csv",
             [
                 {
                     "chunk_id": chunk.id,
-                    "cluster_id": chunk.cluster_id,
-                    "cluster_similarity": f"{chunk.cluster_similarity:.6f}",
                     "source_path": chunk.source_path,
                     "section_path": " > ".join(chunk.section_path),
                     "line_start": chunk.line_start or "",
@@ -265,8 +278,6 @@ class LocalKnowledgeLab:
             ],
             [
                 "chunk_id",
-                "cluster_id",
-                "cluster_similarity",
                 "source_path",
                 "section_path",
                 "line_start",
@@ -292,8 +303,6 @@ class LocalKnowledgeLab:
             json.dumps(
                 {
                     "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
-                    "cluster_threshold": self.threshold,
-                    "clusters": [asdict(cluster) for cluster in self.clusters],
                     "chunks": [asdict(chunk) for chunk in self.chunks],
                 },
                 indent=2,
@@ -303,25 +312,23 @@ class LocalKnowledgeLab:
         (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
 
     def _html_report(self) -> str:
-        members = {cluster.id: [] for cluster in self.clusters}
-        for chunk in self.chunks:
-            members.setdefault(chunk.cluster_id, []).append(chunk)
         cards = "".join(
             "<section class='cluster'>"
-            f"<h2>{html.escape(cluster.label)}</h2>"
-            f"<p><code>{html.escape(cluster.id)}</code> · {cluster.member_count} chunks</p>"
-            + "".join(
-                "<article><strong>"
-                + html.escape(chunk.source_name)
-                + "</strong><small>"
-                + html.escape(" > ".join(chunk.section_path) or "No heading")
-                + f" · similarity {chunk.cluster_similarity:.3f}</small><pre>"
-                + html.escape(chunk.text)
-                + "</pre></article>"
-                for chunk in members.get(cluster.id, [])
-            )
+            + "<h2>"
+            + html.escape(" > ".join(chunk.section_path) or "Untitled")
+            + "</h2><p><strong>"
+            + html.escape(chunk.importance)
+            + "</strong> · "
+            + html.escape(", ".join(chunk.coverage_roles) or "no coverage roles")
+            + "</p><article><strong>"
+            + html.escape(chunk.source_name)
+            + "</strong><small>"
+            + html.escape(chunk.description)
+            + "</small><pre>"
+            + html.escape(chunk.text)
+            + "</pre></article>"
             + "</section>"
-            for cluster in self.clusters
+            for chunk in self.chunks
         )
         styles = """body{font:16px system-ui;margin:2rem;background:#f7f7f8;color:#1d1d21}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:1rem}
@@ -332,7 +339,7 @@ pre{white-space:pre-wrap;font:13px ui-monospace;margin:0}
 table{border-collapse:collapse;background:white;margin:1rem 0}
 th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         summary = (
-            f"{len(self.chunks)} chunks across {len(self.clusters)} clusters. "
+            f"{len(self.chunks)} heading-aware chunk cards. "
             "CSV files in this folder open in Excel. Timings begin after embedding-model loading."
         )
         timing_rows = "".join(
@@ -345,8 +352,8 @@ th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         )
         return (
             '<!doctype html><html><head><meta charset="utf-8">'
-            "<title>Local knowledge clusters</title><style>"
-            f"{styles}</style></head><body><h1>Local knowledge clusters</h1><p>{summary}</p>"
+            "<title>Local knowledge cards</title><style>"
+            f"{styles}</style></head><body><h1>Local knowledge cards</h1><p>{summary}</p>"
             "<h2>Ingestion timing</h2><table><thead><tr><th>Source</th><th>Stage</th>"
             "<th>Seconds</th></tr></thead><tbody>"
             f"{timing_rows}</tbody></table>"
@@ -467,10 +474,6 @@ def _mime_type(path: Path) -> str:
     return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
 
-def _cluster_label(path: tuple[str, ...]) -> str:
-    return (path[-1].strip() if path and path[-1].strip() else "Untitled topic")[:255]
-
-
 def _chunk_id(path: Path, ordinal: int) -> str:
     digest = hashlib.sha256(f"{path.resolve()}:{ordinal}".encode()).hexdigest()[:12]
     return f"chunk-{digest}"
@@ -516,7 +519,6 @@ def _parser() -> argparse.ArgumentParser:
         default=8,
         help="Chunks embedded per local model call; use 8 for an 8 GB machine.",
     )
-    parser.add_argument("--cluster-threshold", type=float, default=0.78)
     parser.add_argument("--prompt")
     parser.add_argument("--qwen-base-url")
     parser.add_argument("--qwen-model", default="qwen3-1.7b")
@@ -535,25 +537,36 @@ async def _main_async(args: argparse.Namespace) -> int:
         raise ValueError("local_lab_requires_sources_or_knowledge_base")
     if args.embedding_batch_size < 1:
         raise ValueError("local_embedding_batch_size_must_be_positive")
+    if not args.qwen_base_url:
+        raise ValueError("local_lab_requires_qwen_base_url_for_heading_aware_cards")
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
+    provider = LocalQwenChatProvider(
+        base_url=args.qwen_base_url,
+        model=args.qwen_model,
+        timeout_seconds=120,
+    )
     if args.knowledge_base:
         if args.action == "inspect":
             raise ValueError("local_inspect_requires_sources")
-        lab = LocalKnowledgeLab.load_knowledge_base(args.knowledge_base, encoder=encoder)
+        lab = LocalKnowledgeLab.load_knowledge_base(
+            args.knowledge_base,
+            encoder=encoder,
+            card_provider=provider,
+        )
         print(f"Loaded local knowledge base: {args.knowledge_base}")
     else:
         lab = LocalKnowledgeLab(
             encoder=encoder,
-            threshold=args.cluster_threshold,
+            card_provider=provider,
             embedding_batch_size=args.embedding_batch_size,
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)
     if args.action == "inspect":
-        print(f"Wrote local cluster report and knowledge base: {args.output_dir}")
+        print(f"Wrote local card report and knowledge base: {args.output_dir}")
         return 0
-    if not args.prompt or not args.qwen_base_url:
-        raise ValueError("local_note_actions_require_prompt_and_qwen_base_url")
+    if not args.prompt:
+        raise ValueError("local_note_actions_require_prompt")
     if args.action == "update" and args.target_note is None:
         raise ValueError("local_update_requires_target_note")
     route = AssistantRoute.CREATE_NOTE if args.action == "create" else AssistantRoute.UPDATE_NOTE
