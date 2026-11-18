@@ -52,7 +52,7 @@ against files on disk:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab inspect ./samples \
-  --cluster-size-cap 20 --output-dir .local/lab-output
+  --cluster-size-cap 20 --embedding-batch-size 8 --output-dir .local/lab-output
 ```
 
 This writes `report.html`, Excel-openable `clusters.csv`, `chunks.csv`, and
@@ -60,6 +60,8 @@ This writes `report.html`, Excel-openable `clusters.csv`, `chunks.csv`, and
 or chunk embeddings. A matching cluster that reaches `--cluster-size-cap` is
 bisected when its next member arrives. The knowledge base contains extracted source
 chunks, so keep it local like the source material.
+`--embedding-batch-size` defaults to 8, a conservative setting for the local 8 GB
+runtime; it batches only chunk embeddings and leaves PDF conversion sequential.
 It never creates Drive files, queues jobs, or writes cluster records to the app
 database. To exercise local-Qwen-backed note proposals, point at an already
 running OpenAI-compatible local Qwen server. Proposals remain local and are only

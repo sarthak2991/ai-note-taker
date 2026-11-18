@@ -10,10 +10,19 @@ from ai_notes.services.retrieval import assign_nearest_centroid, split_cluster_i
 
 
 class FakeEmbeddingEncoder:
+    def __init__(self) -> None:
+        self.batch_sizes: list[int] = []
+
     def encode(self, text: str) -> tuple[float, ...]:
         if "Alpha" in text:
             return (1.0, 0.0)
         return (0.0, 1.0)
+
+    def encode_many(
+        self, texts: list[str], *, batch_size: int = 8
+    ) -> tuple[tuple[float, ...], ...]:
+        self.batch_sizes.append(batch_size)
+        return tuple(self.encode(text) for text in texts)
 
 
 def test_centroid_assignment_matches_online_mean() -> None:
@@ -42,13 +51,15 @@ async def test_local_lab_writes_cluster_report_without_database(tmp_path: Path) 
     beta = tmp_path / "beta.md"
     alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
     beta.write_text("# Beta\n\nBeta knowledge.", encoding="utf-8")
-    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), threshold=0.9)
+    encoder = FakeEmbeddingEncoder()
+    lab = LocalKnowledgeLab(encoder=encoder, threshold=0.9, embedding_batch_size=8)
 
     await lab.ingest([alpha, beta])
     report_dir = tmp_path / "report"
     lab.write_report(report_dir)
 
     assert len(lab.chunks) == 2
+    assert encoder.batch_sizes == [8, 8]
     assert len(lab.clusters) == 2
     assert (report_dir / "clusters.csv").read_text(encoding="utf-8").count("cluster-") == 2
     assert "Local knowledge clusters" in (report_dir / "report.html").read_text(encoding="utf-8")

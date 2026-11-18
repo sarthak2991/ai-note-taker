@@ -90,6 +90,7 @@ class LocalKnowledgeLab:
     encoder: EmbeddingEncoder
     threshold: float = 0.78
     cluster_size_cap: int = 20
+    embedding_batch_size: int = 8
     converter: DoclingDocumentConverter = field(
         default_factory=lambda: DoclingDocumentConverter(
             reuse_pipeline=True,
@@ -101,6 +102,8 @@ class LocalKnowledgeLab:
 
     async def ingest(self, paths: Iterable[Path]) -> None:
         """Extract, chunk, embed, and assign local files without durable state."""
+        if self.embedding_batch_size < 1:
+            raise ValueError("local_embedding_batch_size_must_be_positive")
         ingestion_started = time.perf_counter()
         for path in _expand_paths(paths):
             source_started = time.perf_counter()
@@ -125,10 +128,16 @@ class LocalKnowledgeLab:
             stage_started = time.perf_counter()
             parts = list(chunk_document(document))
             self._record_timing(path, "chunk", stage_started)
-            for ordinal, part in enumerate(parts):
-                stage_started = time.perf_counter()
-                vector = list(self.encoder.encode(retrieval_text(part.path, part.text)))
-                self._record_timing(path, "embed", stage_started)
+            stage_started = time.perf_counter()
+            vectors = self.encoder.encode_many(
+                [retrieval_text(part.path, part.text) for part in parts],
+                batch_size=self.embedding_batch_size,
+            )
+            self._record_timing(path, "embed", stage_started)
+            if len(vectors) != len(parts):
+                raise ValueError(f"embedding_count_mismatch:{path.name}")
+            for ordinal, (part, encoded_vector) in enumerate(zip(parts, vectors, strict=True)):
+                vector = list(encoded_vector)
                 if not vector:
                     raise ValueError(f"empty_embedding:{path.name}:{ordinal}")
                 stage_started = time.perf_counter()
@@ -659,6 +668,12 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(".local/models/huggingface/BAAI-bge-small-en-v1.5"),
     )
+    parser.add_argument(
+        "--embedding-batch-size",
+        type=int,
+        default=8,
+        help="Chunks embedded per local model call; use 8 for an 8 GB machine.",
+    )
     parser.add_argument("--cluster-threshold", type=float, default=0.78)
     parser.add_argument(
         "--cluster-size-cap",
@@ -689,6 +704,8 @@ async def _main_async(args: argparse.Namespace) -> int:
         raise ValueError("local_lab_requires_sources_or_knowledge_base")
     if args.cluster_size_cap < 2:
         raise ValueError("local_cluster_size_cap_must_be_at_least_two")
+    if args.embedding_batch_size < 1:
+        raise ValueError("local_embedding_batch_size_must_be_positive")
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
     if args.knowledge_base:
         if args.action == "inspect":
@@ -700,6 +717,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             encoder=encoder,
             threshold=args.cluster_threshold,
             cluster_size_cap=args.cluster_size_cap,
+            embedding_batch_size=args.embedding_batch_size,
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)
