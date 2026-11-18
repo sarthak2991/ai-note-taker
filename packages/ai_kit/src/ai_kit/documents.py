@@ -15,6 +15,7 @@ MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
 PDF_MIME_TYPES = {"application/pdf"}
 CHUNK_TARGET_CHARACTERS = 1_280
 CHUNK_OVERLAP_CHARACTERS = 160
+_DOCUMENT_TAG_PATTERN = re.compile(r"</?(?:doc|document)\b[^>]*>", flags=re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -148,20 +149,27 @@ def checksum(value: str | bytes) -> str:
 
 def retrieval_text(section_path: tuple[str, ...], text: str) -> str:
     heading = " > ".join(part for part in section_path if part)
-    return f"{heading}\n{text}" if heading else text
+    return clean_extracted_text(f"{heading} {text}") if heading else text
 
 
 def normalize_text(raw: bytes) -> str:
     text = raw.decode("utf-8-sig")
     text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
-    return "\n".join(line.rstrip() for line in text.split("\n")).strip()
+    text = _DOCUMENT_TAG_PATTERN.sub("", text)
+    return "\n".join(" ".join(line.split()) for line in text.split("\n")).strip()
+
+
+def clean_extracted_text(text: str) -> str:
+    """Remove conversion artifacts and collapse layout whitespace for retrieval input."""
+    return " ".join(_DOCUMENT_TAG_PATTERN.sub("", text).split())
 
 
 def extract_native_text(raw: bytes, *, mime_type: str) -> ExtractedDocument:
     if mime_type not in TEXT_MIME_TYPES and mime_type != GOOGLE_DOCUMENT_MIME_TYPE:
         raise ValueError("unsupported_mime_type")
-    text = normalize_text(raw)
-    lines = text.splitlines() or [""]
+    source_text = normalize_text(raw)
+    text = clean_extracted_text(source_text)
+    lines = source_text.splitlines() or [""]
     headings: list[str] = []
     sections: list[ExtractedSection] = []
     start_line = 1
@@ -171,7 +179,7 @@ def extract_native_text(raw: bytes, *, mime_type: str) -> ExtractedDocument:
     def finish(end_line: int, end_character: int) -> None:
         first_content = next((index for index, value in enumerate(current) if value.strip()), 0)
         leading = "\n".join(current[:first_content])
-        body = "\n".join(current[first_content:]).strip()
+        body = clean_extracted_text("\n".join(current[first_content:]))
         if body:
             sections.append(
                 ExtractedSection(
@@ -200,7 +208,7 @@ def extract_native_text(raw: bytes, *, mime_type: str) -> ExtractedDocument:
         else:
             current.append(line)
         offset += len(line) + 1
-    finish(len(lines), len(text))
+    finish(len(lines), len(source_text))
     if not sections and text:
         sections.append(ExtractedSection((), text, 1, len(lines), 0, len(text)))
     return ExtractedDocument("native-text", NATIVE_EXTRACTOR_VERSION, text, tuple(sections))

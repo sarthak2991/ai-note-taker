@@ -63,7 +63,9 @@ ai-note-taker/
   exposes folder, topic, tag, link/backlink, and rule operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
-  text plus Docling PDF-to-Markdown extraction. The worker uses RapidOCR for text
+  text plus Docling PDF-to-Markdown extraction. Before chunks or embeddings are created,
+  the shared document layer removes document wrapper tags and collapses layout whitespace.
+  The worker uses RapidOCR for text
   and CodeFormulaV2 for detected formulas, with one-item stage batches and no
   retained rendered images to fit the current 8 GB memory constraint; image sources are rejected. It then
   performs Unicode normalization,
@@ -260,7 +262,7 @@ flowchart TD
     W -->|sequential text/layout extraction| DL[Docling + RapidOCR]
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL
-    DL -->|normalize, chunk, embed, and cluster| PG
+    DL -->|remove doc tags and layout whitespace; chunk, embed, and cluster| PG
     LL[Local lab CLI] -->|extract, chunk, embed, cluster, and timing report| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
@@ -336,7 +338,7 @@ stateDiagram-v2
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
-    Extract --> Chunks: native text or PDF Docling Markdown normalized, cited, and embedded
+    Extract --> Chunks: native text or PDF Docling Markdown cleaned of doc tags/layout whitespace, cited, and embedded
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
     Library --> AskAI: choose Notes, General, or Combined

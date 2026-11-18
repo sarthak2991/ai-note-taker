@@ -69,3 +69,15 @@ def test_document_chunking_is_configurable_without_application_models() -> None:
 
     assert len(chunks) >= 2
     assert all(chunk.path == ("Decisions",) for chunk in chunks)
+
+
+def test_document_extraction_removes_doc_tags_and_layout_whitespace() -> None:
+    document = extract_native_text(
+        b"<doc id='source-1'>\n# Decisions\n\n Alpha\tparagraph. \n\nBeta paragraph.\n</doc>",
+        mime_type="text/markdown",
+    )
+
+    chunks = chunk_document(document)
+
+    assert document.text == "# Decisions Alpha paragraph. Beta paragraph."
+    assert [chunk.text for chunk in chunks] == ["Alpha paragraph. Beta paragraph."]

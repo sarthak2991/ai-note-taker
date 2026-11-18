@@ -54,7 +54,11 @@ def test_markdown_extraction_preserves_heading_and_line_locator() -> None:
 
 
 class FakeEmbeddingEncoder:
+    def __init__(self) -> None:
+        self.inputs: list[str] = []
+
     def encode(self, text: str) -> tuple[float, ...]:
+        self.inputs.append(text)
         return (1.0, float(len(text)))
 
 
@@ -206,7 +210,7 @@ async def test_worker_claims_and_indexes_pending_job(db_session: AsyncSession) -
     assert job.status == "indexed"
     assert job.attempt_count == 1
     assert extraction is not None
-    assert extraction.extracted_text == "# Worker\n\nIndexed asynchronously."
+    assert extraction.extracted_text == "# Worker Indexed asynchronously."
 
 
 @pytest.mark.anyio
@@ -252,9 +256,10 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     version = NoteVersion(note_id=note.id, drive_revision_id="revision-1")
     db_session.add(version)
     await db_session.flush()
+    encoder = FakeEmbeddingEncoder()
     service = IngestionService(
         embeddings=ChunkEmbeddingService(
-            encoder=FakeEmbeddingEncoder(), model_name="test-model", model_revision="test-v1"
+            encoder=encoder, model_name="test-model", model_revision="test-v1"
         )
     )
     job = await service.enqueue(
@@ -278,7 +283,9 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     )
 
     extraction = await service.index_native_job(
-        db_session, job=job, raw=b"# Roadmap\n\nShip ingestion safely."
+        db_session,
+        job=job,
+        raw=b"<doc id='roadmap'>\n# Roadmap\n\nShip\t ingestion\n safely.\n</doc>",
     )
     await db_session.commit()
     chunks = list(
@@ -291,7 +298,10 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     assert len(chunks) == 1
     assert chunks[0].section_path == ["Roadmap"]
     assert chunks[0].line_start == 3
-    assert chunks[0].search_text == "Roadmap\nShip ingestion safely."
+    assert extraction.extracted_text == "# Roadmap Ship ingestion safely."
+    assert chunks[0].text == "Ship ingestion safely."
+    assert chunks[0].search_text == "Roadmap Ship ingestion safely."
+    assert encoder.inputs == ["Roadmap Ship ingestion safely."]
     embedding = await db_session.scalar(
         select(ContentEmbedding).where(ContentEmbedding.content_chunk_id == chunks[0].id)
     )
