@@ -158,6 +158,27 @@ class PerSelectedNoteUpdateProvider(FakeProvider):
 
 
 class FakeWorkspaceRetrievalService:
+    async def retrieve(
+        self, *_: object, revisions_by_note_id: dict[str, str], prompt: str, **__: object
+    ) -> list[RetrievedChunk]:
+        section = "Timeline" if "timeline" in prompt.casefold() else "Plan"
+        return [
+            RetrievedChunk(
+                chunk_id=f"chunk-{note_id}",
+                note_id=note_id,
+                attachment_id=None,
+                source_type="note",
+                drive_file_id=f"drive-{note_id}",
+                name="Plan.md",
+                revision_id=revision_id,
+                text=f"Relevant {section} evidence.",
+                section_path=(section,),
+                line_start=1,
+                line_end=2,
+            )
+            for note_id, revision_id in revisions_by_note_id.items()
+        ]
+
     async def retrieve_workspace(self, *_: object, **__: object) -> list[RetrievedChunk]:
         return [
             RetrievedChunk(
@@ -480,6 +501,7 @@ async def test_read_only_answer_persists_audit_and_validated_citation(
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
     result = await service.submit(
@@ -542,6 +564,7 @@ async def test_selected_note_updates_create_independent_approvals(
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
     results = await service.submit_note_updates(
@@ -581,6 +604,7 @@ async def test_update_keeps_targets_separate_from_supporting_sources(
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
     result = await service.submit(
@@ -597,6 +621,95 @@ async def test_update_keeps_targets_separate_from_supporting_sources(
     assert [source.note_id for source in provider.sources] == ["note-1", "note-2"]
     approval = await db_session.get(ApprovalRequest, result.approval_id)
     assert approval is not None and approval.target_id == "note-1"
+
+
+@pytest.mark.anyio
+async def test_update_sends_only_the_semantically_matched_target_section(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.content = "# Plan\nShip this week.\n\n# Timeline\nReview next month.\n"
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content=None,
+                tag_ids=(),
+                preview="Update the plan.",
+                reason="Requested update.",
+                source_refs=("source-1",),
+                patches=(SectionPatch("Plan", "replace", "Ship on Friday."),),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the plan.",
+        note_ids=["note-1"],
+        explicit_route="/update",
+    )
+
+    assert [source.content for source in provider.sources] == ["# Plan\nShip this week."]
+    assert "Timeline" not in provider.sources[0].content
+
+
+@pytest.mark.anyio
+async def test_update_without_a_semantic_match_can_propose_a_new_section(
+    db_session: AsyncSession,
+) -> None:
+    class EmptyRetrievalService:
+        async def retrieve(self, *_: object, **__: object) -> list[RetrievedChunk]:
+            return []
+
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.content = "# Plan\nShip this week.\n\n## Risks\nMonitor quality.\n"
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content=None,
+                tag_ids=(),
+                preview="Add decisions.",
+                reason="Requested update.",
+                source_refs=("source-1",),
+                patches=(SectionPatch("Decisions", "add", "Approve the launch."),),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=EmptyRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Add the launch decision.",
+        note_ids=["note-1"],
+        explicit_route="/update",
+    )
+
+    assert "No semantically matching section was found" in provider.sources[0].content
+    assert "- Plan" in provider.sources[0].content
+    assert "  - Risks" in provider.sources[0].content
 
 
 @pytest.mark.anyio
@@ -772,6 +885,7 @@ async def test_write_proposal_requires_approval_then_executes(
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
     result = await service.submit(
@@ -831,6 +945,7 @@ async def test_section_patches_create_independent_approvals_for_one_note(
                 ),
             )
         ),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
     await service.submit(
@@ -919,6 +1034,7 @@ async def test_update_sends_all_resolved_rule_text_to_groq_in_precedence_order(
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
     await service.submit(
@@ -986,6 +1102,7 @@ async def test_approval_detects_changed_drive_revision(db_session: AsyncSession)
                 ),
             )
         ),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
     result = await service.submit(
         db_session,
@@ -1034,6 +1151,7 @@ async def test_stale_section_patch_merges_when_another_section_changed(
                 ),
             )
         ),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
     result = await service.submit(
         db_session,
@@ -1090,6 +1208,7 @@ async def test_stale_section_patch_conflicts_when_its_section_changed(
                 ),
             )
         ),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
     result = await service.submit(
         db_session,
@@ -1331,3 +1450,47 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
     assert result.answer == "Grounded answer"
     assert result.metadata == {"total_tokens": 12, "model": "second-model"}
     assert calls == ["first-model", "second-model"]
+
+
+@pytest.mark.anyio
+async def test_groq_create_prompt_requires_markdown_note_content() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.read().decode())
+        assert "Create-note content must be valid Markdown" in payload["messages"][0]["content"]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"kind":"proposal","answer":null,"citations":[],"proposal":'
+                                '{"operation":"create_note","target_id":null,"name":"Plan.md",'
+                                '"content":"# Plan","tag_ids":[],"preview":"Create note.",'
+                                '"reason":"Requested.","source_refs":[],"patches":[]}}'
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://api.groq.com"
+    )
+    provider = GroqChatProvider(
+        api_key="secret",
+        models=["test-model"],
+        base_url="https://api.groq.com/openai/v1",
+        client=client,
+    )
+    result = await provider.generate(
+        prompt="Create a plan",
+        route=AssistantRoute.CREATE_NOTE,
+        sources=[],
+        instructions=[],
+        safety_identifier="opaque",
+    )
+    await client.aclose()
+
+    assert result.proposal is not None and result.proposal.content == "# Plan"

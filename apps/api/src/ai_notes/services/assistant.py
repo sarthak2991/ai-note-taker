@@ -27,7 +27,7 @@ from ai_notes.integrations.generative_ai import (
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
-from ai_notes.services.retrieval import RetrievalService
+from ai_notes.services.retrieval import RetrievalService, RetrievedChunk
 from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
@@ -242,6 +242,8 @@ class AssistantService:
             attachment_ids=unique_attachment_ids,
             prompt=prompt,
             grounding_scope=grounding_scope,
+            route=route,
+            target_note_ids=set(unique_note_ids),
             require_indexed=route == AssistantRoute.CREATE_NOTE,
         )
         topic_labels: tuple[str, ...] = ()
@@ -900,6 +902,12 @@ class AssistantService:
             source = next((value for value in sources if value.note_id == proposal.target_id), None)
             if source is None:
                 raise GenerativeAiError("Groq targeted a note outside the selected context.")
+        before_content = source.content if source else None
+        if route == AssistantRoute.UPDATE_NOTE and proposal.target_id:
+            target = await self.workspace_service.get_note(
+                session, user=user, workspace=workspace, note_id=proposal.target_id
+            )
+            before_content = target.content
         proposals = self._independently_approvable_proposals(proposal)
         run.result_metadata = {
             **(run.result_metadata or {}),
@@ -918,7 +926,7 @@ class AssistantService:
             if source:
                 stored["before"] = {
                     "name": source.name,
-                    "content": source.content,
+                    "content": before_content,
                     "revision_id": source.revision_id,
                 }
             approvals.append(
@@ -1035,6 +1043,8 @@ class AssistantService:
         attachment_ids: list[str],
         prompt: str,
         grounding_scope: str,
+        route: AssistantRoute = AssistantRoute.ANSWER_FROM_NOTES,
+        target_note_ids: set[str] | None = None,
         require_indexed: bool = False,
     ) -> list[GroundingSource]:
         if grounding_scope == "workspace":
@@ -1042,6 +1052,7 @@ class AssistantService:
                 session, user=user, workspace=workspace, prompt=prompt
             )
         sources: list[GroundingSource] = []
+        selected_notes: list[tuple[int, NoteView]] = []
         total = 0
         for index, note_id in enumerate(note_ids, start=1):
             note = await self.workspace_service.get_note(
@@ -1060,20 +1071,24 @@ class AssistantService:
                     f"{note.name} is still indexing. "
                     "Wait for indexing to finish before creating a note."
                 )
-            content = note.content or ""
-            total += len(content)
-            if total > self.max_context_characters:
-                raise AssistantError("Selected note content exceeds the assistant context limit.")
-            sources.append(
-                GroundingSource(
-                    ref=f"source-{index}",
-                    note_id=note.id,
-                    drive_file_id=note.drive_file_id,
-                    name=note.name,
-                    revision_id=note.revision_id,
-                    content=content,
+            selected_notes.append((index, note))
+            if route != AssistantRoute.UPDATE_NOTE:
+                content = note.content or ""
+                total += len(content)
+                if total > self.max_context_characters:
+                    raise AssistantError(
+                        "Selected note content exceeds the assistant context limit."
+                    )
+                sources.append(
+                    GroundingSource(
+                        ref=f"source-{index}",
+                        note_id=note.id,
+                        drive_file_id=note.drive_file_id,
+                        name=note.name,
+                        revision_id=note.revision_id,
+                        content=content,
+                    )
                 )
-            )
         attachments = {
             attachment.id: attachment
             for attachment in [
@@ -1105,6 +1120,76 @@ class AssistantService:
                     f"{unindexed_attachment.name} is still indexing. "
                     "Wait for indexing to finish before creating a note."
                 )
+        if route == AssistantRoute.UPDATE_NOTE:
+            if self.retrieval_service is None:
+                raise AssistantUnavailableError("Update grounding is unavailable on this server.")
+            retrieved = await self.retrieval_service.retrieve(
+                session,
+                workspace_id=workspace.id,
+                prompt=prompt,
+                revisions_by_note_id={
+                    note.id: note.revision_id
+                    for _, note in selected_notes
+                    if note.revision_id is not None
+                },
+                revisions_by_attachment_id={},
+                limit=self.retrieval_limit,
+            )
+            relevant_chunks: dict[str, list[RetrievedChunk]] = {}
+            for chunk in retrieved:
+                if chunk.note_id:
+                    relevant_chunks.setdefault(chunk.note_id, []).append(chunk)
+            for index, note in selected_notes:
+                chunks = relevant_chunks.get(note.id, [])
+                if not chunks:
+                    if note.id in (target_note_ids or set()):
+                        sources.append(
+                            GroundingSource(
+                                ref=f"source-{index}",
+                                note_id=note.id,
+                                drive_file_id=note.drive_file_id,
+                                name=note.name,
+                                revision_id=note.revision_id,
+                                content=(
+                                    "No semantically matching section was found. "
+                                    "Propose an add patch only.\n\nExisting headings:\n"
+                                    + self._markdown_heading_outline(note.content or "")
+                                ),
+                            )
+                        )
+                    continue
+                seen_paths: set[tuple[str, ...]] = set()
+                for section_index, chunk in enumerate(chunks, start=1):
+                    if chunk.section_path in seen_paths:
+                        continue
+                    seen_paths.add(chunk.section_path)
+                    section = self._markdown_section_for_path(
+                        note.content or "", chunk.section_path
+                    )
+                    content = section or chunk.text
+                    total += len(content)
+                    if total > self.max_context_characters:
+                        raise AssistantError(
+                            "Relevant update sections exceed the assistant context limit."
+                        )
+                    sources.append(
+                        GroundingSource(
+                            ref=(
+                                f"source-{index}"
+                                if section_index == 1
+                                else f"source-{index}-section-{section_index}"
+                            ),
+                            note_id=note.id,
+                            drive_file_id=note.drive_file_id,
+                            name=note.name,
+                            revision_id=note.revision_id,
+                            content=content,
+                            section_path=chunk.section_path,
+                            line_start=chunk.line_start,
+                            line_end=chunk.line_end,
+                        )
+                    )
+            return sources
         if self.retrieval_service and (sources or attachments):
             retrieved = await self.retrieval_service.retrieve(
                 session,
@@ -1143,6 +1228,40 @@ class AssistantService:
                     )
                 )
         return sources
+
+    @staticmethod
+    def _markdown_section_for_path(content: str, path: tuple[str, ...]) -> str | None:
+        """Return the Markdown section identified by an indexed chunk's heading path."""
+        if not content or not path:
+            return None
+        headings = list(re.finditer(r"(?m)^(?P<hashes>#{1,6})\s+(?P<title>.+?)\s*$", content))
+        stack: list[tuple[int, str]] = []
+        for index, heading in enumerate(headings):
+            level = len(heading.group("hashes"))
+            title = heading.group("title").strip()
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, title))
+            heading_path = tuple(value for _, value in stack)
+            if heading_path != path:
+                continue
+            end = len(content)
+            for following in headings[index + 1 :]:
+                if len(following.group("hashes")) <= level:
+                    end = following.start()
+                    break
+            return content[heading.start() : end].strip()
+        return None
+
+    @staticmethod
+    def _markdown_heading_outline(content: str) -> str:
+        """Return a compact outline when an update should add a new section."""
+        headings = re.findall(r"(?m)^(#{1,6})\s+(.+?)\s*$", content)
+        if not headings:
+            return "(no Markdown headings)"
+        return "\n".join(
+            f"{'  ' * (len(hashes) - 1)}- {title.strip()}" for hashes, title in headings
+        )
 
     async def _workspace_sources(
         self,

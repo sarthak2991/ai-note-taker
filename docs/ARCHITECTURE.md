@@ -97,7 +97,9 @@ ai-note-taker/
   operations. `services/assistant.py` accepts only explicit `/create` and `/update`
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI has users select up to ten sources before an
-  action, with `/update` targets selected separately from its supporting indexed-note context
+  action, with `/update` targets selected separately from its supporting indexed-note context;
+  semantic retrieval maps matching target chunks back to their Markdown heading sections rather
+  than sending whole selected notes to Groq.
   (attachments/uploads are not accepted) and `/create` accepting indexed PDF knowledge only;
   destinations stored with their approval. Workspace settings can define an editable
   default instruction when `/create` has no user text. Otherwise the
@@ -341,7 +343,7 @@ stateDiagram-v2
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: resolved scope and operation policy
     UpdateSource[Command /update] --> ScopeFilter: selected indexed note sources only
-    ScopeFilter --> GroqJudge: Groq uses clusters, chunks, and embeddings to emit cited section patches
+    ScopeFilter --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
     GroqJudge --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status

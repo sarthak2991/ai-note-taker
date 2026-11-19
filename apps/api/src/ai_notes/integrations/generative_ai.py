@@ -227,8 +227,14 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             "trash_note, create_topic, and assign_tags. Update-note proposals must include the "
             "source_refs that support the change. For update_note, prefer patches: each patch has "
             "a Markdown heading section, add/replace/remove operation, and replacement section "
-            "body."
+            "body. If a source says no semantically matching section was found, return an add "
+            "patch rather than replacing the document."
         )
+        if route == AssistantRoute.CREATE_NOTE:
+            system += (
+                " Create-note content must be valid Markdown: use a clear # title, meaningful "
+                "## headings, concise paragraphs or lists, and no HTML."
+            )
         history_text = "\n".join(conversation_context or []) or "(no earlier conversation)"
         if sources:
             sections.append(f"SOURCES:\n{source_text}")
