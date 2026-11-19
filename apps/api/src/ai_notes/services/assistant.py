@@ -24,8 +24,6 @@ from ai_notes.integrations.generative_ai import (
     GenerativeAiError,
     GenerativeAiProvider,
     GroundingSource,
-    LocalQwenChatProvider,
-    RuleForCombination,
     SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
@@ -130,9 +128,7 @@ class AssistantService:
         max_context_characters: int = 120_000,
         retrieval_service: RetrievalService | None = None,
         retrieval_limit: int = 8,
-        rule_combiner: LocalQwenChatProvider | None = None,
         rule_context_characters: int = 10_000,
-        update_provider: GenerativeAiProvider | None = None,
         card_context_builder: CardContextBuilder | None = None,
         create_evidence_batch_characters: int = 40_000,
     ) -> None:
@@ -142,9 +138,7 @@ class AssistantService:
         self.max_context_characters = max_context_characters
         self.retrieval_service = retrieval_service
         self.retrieval_limit = retrieval_limit
-        self.rule_combiner = rule_combiner
         self.rule_context_characters = rule_context_characters
-        self.update_provider = update_provider or provider
         self.card_context_builder = card_context_builder
         self.create_evidence_batch_characters = create_evidence_batch_characters
 
@@ -184,9 +178,7 @@ class AssistantService:
             create_parent_id is not None or create_knowledge_scope is not None
         ) and route != AssistantRoute.CREATE_NOTE:
             raise AssistantError("A destination can only be selected when creating a note.")
-        active_provider = provider or (
-            self.update_provider if route == AssistantRoute.UPDATE_NOTE else self.provider
-        )
+        active_provider = provider or self.provider
         if grounding_scope not in {"selected", "workspace"}:
             raise AssistantError("Grounding scope must be selected or workspace.")
         if grounding_scope == "workspace" and route not in READ_ROUTES:
@@ -198,6 +190,11 @@ class AssistantService:
                 dict.fromkeys([*unique_note_ids, *unique_source_note_ids])
             )
         unique_attachment_ids = list(dict.fromkeys(attachment_ids or []))
+        if route == AssistantRoute.UPDATE_NOTE and unique_attachment_ids:
+            raise AssistantError(
+                "Attachments and uploads cannot be used for direct note updates. "
+                "Select indexed notes instead."
+            )
         if len(unique_source_note_ids) + len(unique_attachment_ids) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
         if route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}:
@@ -343,12 +340,7 @@ class AssistantService:
                 run.input_references = [
                     *references,
                     {
-                        "rule_combiner": self.rule_combiner.provider_name
-                        if self.rule_combiner
-                        else "unconfigured",
-                        "rule_combiner_model": self.rule_combiner.model
-                        if self.rule_combiner
-                        else "unconfigured",
+                        "rule_resolution": "deterministic",
                         "effective_instruction_count": len(instructions),
                     },
                 ]
@@ -686,7 +678,7 @@ class AssistantService:
         attachment_id: str,
         include_global: bool = False,
     ) -> list[AssistantReply]:
-        """Create independent local-Qwen patch proposals for qualified note candidates."""
+        """Create independent Groq patch proposals for qualified note candidates."""
         if self.retrieval_service is None:
             raise AssistantUnavailableError("Upload suggestions require the local retrieval model.")
         attachment = await self.workspace_service.get_attachment(
@@ -792,6 +784,11 @@ class AssistantService:
         unique_note_ids = list(dict.fromkeys(note_ids))
         if not unique_note_ids:
             raise AssistantError("Select at least one note for this assistant action.")
+        if attachment_ids:
+            raise AssistantError(
+                "Attachments and uploads cannot be used for direct note updates. "
+                "Select indexed notes instead."
+            )
         unique_source_note_ids = list(dict.fromkeys(source_note_ids or []))
         if len(unique_note_ids) + len(unique_source_note_ids) + len(attachment_ids or []) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
@@ -1408,30 +1405,16 @@ class AssistantService:
     ) -> list[str]:
         """Return model-ready policy for proposal generation.
 
-        The database resolver establishes applicability and precedence.  The
-        local model only consolidates the already ordered text for Groq.
+        The database resolver establishes applicability and precedence; the
+        ordered rule text is passed directly to Groq without model rewriting.
         """
+        instructions = [rule.instruction for rule in rules if rule.instruction.strip()]
         if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
-            return [rule.instruction for rule in rules if rule.instruction.strip()]
-        if not rules:
-            return []
-        if self.rule_combiner is None:
-            raise AssistantUnavailableError("Local Qwen rule combiner is not configured.")
-        candidates = [
-            RuleForCombination(
-                id=rule.id,
-                version=rule.version,
-                scope_type=rule.scope_type,
-                priority=rule.priority,
-                instruction=rule.instruction,
-            )
-            for rule in rules
-            if rule.instruction.strip()
-        ]
-        character_count = sum(len(candidate.instruction) for candidate in candidates)
+            return instructions
+        character_count = sum(len(instruction) for instruction in instructions)
         if character_count > self.rule_context_characters:
-            raise AssistantError("Applicable rules exceed the local Qwen context limit.")
-        return await self.rule_combiner.combine_rules(operation=route.value, rules=candidates)
+            raise AssistantError("Applicable rules exceed the assistant context limit.")
+        return instructions
 
     async def _execute(
         self,

@@ -174,10 +174,10 @@ Groq generates assistant answers and new-note proposals. For `/create`, the API 
 the selected current revisions' persisted semantic clusters against the request. Matching
 clusters contribute only nearby `core` and `supporting` chunks; when none match, all such
 chunks are covered. The API packs selected evidence into bounded Groq drafts and merges them
-into one cited approval proposal when necessary. A locally hosted Qwen
-server consolidates ordered global, folder, and note rules, then generates
-cited section-patch proposals for AI note updates, including upload enrichment.
-Qwen is required for those policy-bearing update requests.
+into one cited approval proposal when necessary. For `/update`, the API sends
+the deterministic global, folder, and note rule order directly to Groq, which
+generates cited section-patch proposals, including upload enrichment. No local
+Qwen server is required by production assistant requests.
 Users may optionally save a personal Groq key in the authenticated workspace;
 it is encrypted at rest and preferred for that user's assistant requests.
 The application-neutral document extraction/chunking, OpenAI-compatible

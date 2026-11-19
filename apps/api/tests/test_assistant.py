@@ -137,18 +137,6 @@ class BatchedCreateProvider(FakeProvider):
         )
 
 
-class FakeRuleCombiner:
-    provider_name = "local_qwen"
-    model = "test-qwen"
-
-    def __init__(self) -> None:
-        self.calls: list[dict[str, object]] = []
-
-    async def combine_rules(self, **values: object) -> list[str]:
-        self.calls.append(values)
-        return ["Use the effective local policy."]
-
-
 class PerSelectedNoteUpdateProvider(FakeProvider):
     async def generate(self, **values: object) -> GeneratedResult:
         sources = values["sources"]
@@ -910,7 +898,7 @@ async def test_section_patches_create_independent_approvals_for_one_note(
 
 
 @pytest.mark.anyio
-async def test_update_combines_all_resolved_rule_text_with_local_qwen_before_groq(
+async def test_update_sends_all_resolved_rule_text_to_groq_in_precedence_order(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
@@ -956,13 +944,9 @@ async def test_update_combines_all_resolved_rule_text_with_local_qwen_before_gro
             ),
         )
     )
-    update_provider = FakeProvider(provider.result)
-    combiner = FakeRuleCombiner()
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=provider,
-        rule_combiner=combiner,  # type: ignore[arg-type]
-        update_provider=update_provider,
     )
 
     await service.submit(
@@ -974,21 +958,44 @@ async def test_update_combines_all_resolved_rule_text_with_local_qwen_before_gro
         explicit_route="update_note",
     )
 
-    combined = combiner.calls[0]["rules"]
-    assert [rule.instruction for rule in combined] == [  # type: ignore[union-attr]
+    assert provider.calls[0]["instructions"] == [
         "Use US English.",
         "Use British spelling for this note.",
     ]
-    assert provider.calls == []
-    assert update_provider.calls[0]["instructions"] == ["Use the effective local policy."]
     run = await db_session.scalar(select(AiRun).order_by(AiRun.created_at.desc()))
     assert run is not None
     assert {"rule_id": "global-rule", "rule_version": 1} in run.input_references
-    assert any("rule_combiner" in value for value in run.input_references)
+    assert {
+        "rule_resolution": "deterministic",
+        "effective_instruction_count": 2,
+    } in run.input_references
 
 
 @pytest.mark.anyio
-async def test_upload_suggestion_proposes_only_an_approval_gated_note_update(
+async def test_update_rejects_attachments_before_calling_groq(db_session: AsyncSession) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(GeneratedResult(kind="answer", answer="Should not run."))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    with pytest.raises(AssistantError, match="Attachments and uploads cannot"):
+        await service.submit(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Update this note",
+            note_ids=["note-1"],
+            attachment_ids=["attachment-1"],
+            explicit_route="update_note",
+        )
+
+    assert provider.calls == []
+
+
+@pytest.mark.anyio
+async def test_upload_suggestion_is_rejected_for_note_updates(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
@@ -1036,20 +1043,15 @@ async def test_upload_suggestion_proposes_only_an_approval_gated_note_update(
         retrieval_service=retrieval,  # type: ignore[arg-type]
     )
 
-    result = await service.suggest_attachment_update(
-        db_session,
-        user=user,
-        workspace=workspace,
-        attachment_id=attachment.id,
-    )
+    with pytest.raises(AssistantError, match="Attachments and uploads cannot"):
+        await service.suggest_attachment_update(
+            db_session,
+            user=user,
+            workspace=workspace,
+            attachment_id=attachment.id,
+        )
 
-    assert result is not None and result.kind == "proposal"
-    assert result.approval_id is not None
-    assert workspace_service.executed == []
-    approval = await db_session.get(ApprovalRequest, result.approval_id)
-    assert approval is not None
-    assert approval.expected_drive_revision_id == "revision-1"
-    assert "chunk-upload-chunk" in approval.proposal["source_refs"]
+    assert provider.calls == []
     assert retrieval.workspace_kwargs["viewer_user_id"] == user.id
     assert retrieval.workspace_kwargs["candidate_scope"] == "personal"
     assert retrieval.workspace_kwargs["note_only"] is True

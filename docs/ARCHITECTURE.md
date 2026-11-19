@@ -47,7 +47,7 @@ ai-note-taker/
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
   records plus personal/folder/global Drive scope metadata, app-owned note references,
   versions/extractions, idempotent ingestion jobs,
-  citation-aware chunks, embedding state, revision-scoped heading-aware Qwen cards,
+  citation-aware chunks, embedding state, revision-scoped heading-aware Groq cards,
   topics/tags/links, rules, AI audit
   records, and approvals. It intentionally has no Drive file/folder mirror;
   `db/session.py` owns the async SQLAlchemy engine and session factory.
@@ -96,12 +96,13 @@ ai-note-taker/
   operations. `services/assistant.py` accepts only explicit `/create` and `/update`
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI has users select up to ten note/file sources before an
-  action, with `/update` targets selected separately from its supporting context and `/create`
+  action, with `/update` targets selected separately from its supporting indexed-note context
+  (attachments/uploads are not accepted) and `/create`
   destinations stored with their approval. Workspace settings can define an editable
   default instruction when `/create` has no user text. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
-  It loads selected Drive notes, resolves global/folder/note rules, uses local Qwen to
-  combine update policy and produce section patches, persists AI audit records, validates
+  It loads selected Drive notes, resolves global/folder/note rules deterministically, and uses
+  Groq to produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
   `/create` requires an indexed current revision for every selected source; it scores only
   those revisions' semantic-cluster centroids against the request, then selects nearby
@@ -256,9 +257,8 @@ flowchart TD
     S -->|native Docs with outline headings; files and folders| D
     D -->|current revisions| S
     S --> R[Deterministic global/folder/note rule resolution]
-    R --> AK[ai_kit configurable model transport]
-    AK --> C[Local Qwen policy combiner]
-    C -->|update policy and cited section patches| A
+    R --> C[Groq policy-bearing update proposal]
+    C -->|cited section patches| A
     S -->|enqueue job| J[(Idempotent extraction job)]
     S -->|renew changes watch when configured| D
     J --> PG
@@ -339,13 +339,9 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: resolved scope and operation policy
-    Extract --> UploadSuggestion: indexed attachment
-    UploadSuggestion --> ScopeFilter: personal, folder-only, or global-only candidates
-    UploadSuggestion --> IncludeGlobal: folder user selects Include global notes
-    IncludeGlobal --> ScopeFilter: folder plus global candidates
-    ScopeFilter --> ChunkMatch: aggregate chunk evidence by note
-    ChunkMatch --> LocalJudge: local Qwen emits cited section patches
-    LocalJudge --> Approval: one independent update proposal per note
+    UpdateSource --> ScopeFilter: indexed note sources only
+    ScopeFilter --> GroqJudge: Groq emits cited section patches
+    GroqJudge --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry

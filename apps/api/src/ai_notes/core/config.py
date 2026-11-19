@@ -54,11 +54,7 @@ class Settings(BaseSettings):
     groq_free_requests_per_minute: int = Field(default=30, ge=1)
     groq_free_requests_per_day: int = Field(default=1_000, ge=1)
     groq_ingestion_output_tokens_per_chunk: int = Field(default=120, ge=20, le=500)
-    local_qwen_base_url: str | None = None
-    local_qwen_model: str = "qwen3-1.7b"
-    local_qwen_timeout_seconds: float = 120.0
-    local_qwen_context_tokens: int = 3072
-    local_qwen_rule_context_characters: int = 10_000
+    assistant_rule_context_characters: int = 10_000
     docling_artifacts_path: str = ".local/models/docling"
     assistant_max_context_characters: int = 120_000
     content_embedding_model_path: str = ".local/models/huggingface/BAAI-bge-small-en-v1.5"

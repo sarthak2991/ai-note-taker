@@ -18,7 +18,7 @@ from ai_notes.core.security import (
 )
 from ai_notes.db.models import User, Workspace, WorkspaceMember
 from ai_notes.db.session import get_session
-from ai_notes.integrations.generative_ai import GroqChatProvider, LocalQwenChatProvider
+from ai_notes.integrations.generative_ai import GroqChatProvider
 from ai_notes.integrations.groq_chunk_cards import GroqChunkCardProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
@@ -137,17 +137,7 @@ def get_assistant_service() -> AssistantService:
         retrieval_service=get_retrieval_service(),
         retrieval_limit=settings.content_retrieval_limit,
         card_context_builder=get_card_context_builder(),
-        rule_combiner=LocalQwenChatProvider(
-            base_url=settings.local_qwen_base_url,
-            model=settings.local_qwen_model,
-            timeout_seconds=settings.local_qwen_timeout_seconds,
-        ),
-        rule_context_characters=settings.local_qwen_rule_context_characters,
-        update_provider=LocalQwenChatProvider(
-            base_url=settings.local_qwen_base_url,
-            model=settings.local_qwen_model,
-            timeout_seconds=settings.local_qwen_timeout_seconds,
-        ),
+        rule_context_characters=settings.assistant_rule_context_characters,
         create_evidence_batch_characters=settings.create_evidence_batch_characters,
     )
 

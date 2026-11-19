@@ -32,7 +32,6 @@ import {
   submitSelectedNoteUpdates,
   synchronizeNotes,
   saveGroqCredential,
-  suggestAttachmentNoteUpdate,
   updateNote,
   updateRule,
   updateWorkspaceAiSettings,
@@ -299,23 +298,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     }
   };
 
-  const suggestAttachmentUpdate = async (attachment: Attachment, includeGlobal = false) => {
-    setBusy(true);
-    try {
-      const suggestion = await suggestAttachmentNoteUpdate(sessionToken, attachment.id, includeGlobal);
-      if (!suggestion.match_found || !suggestion.results.length) {
-        setMessage('No suitable indexed note was found; the upload remains standalone.');
-      } else {
-        setAssistantResult(suggestion.results[0]);
-        setMessage(`${suggestion.results.length} proposed note update(s) are ready for review.`);
-      }
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Upload suggestion failed.');
-      setBusy(false);
-    }
-  };
-
   const upload = async (
     knowledgeScope?: 'personal' | 'folder' | 'global',
     parentId?: string,
@@ -472,7 +454,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         prompt: requestPrompt.trim(),
         note_ids: noteIds ?? (selected ? [selected.id] : []),
         ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
-        attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
+        attachment_ids: route === '/update' ? [] : sourceAttachmentIds ?? selectedAttachmentIds,
         ...(destination?.parentId ? { parent_id: destination.parentId } : {}),
         ...(destination?.knowledgeScope ? { knowledge_scope: destination.knowledgeScope } : {}),
         grounding_scope: 'selected',
@@ -506,7 +488,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     const requestPrompt = promptOverride ?? assistantPrompt;
     setActionNoteIds(route === '/update' && selected ? [selected.id] : []);
     setActionSourceNoteIds([]);
-    setActionSourceAttachmentIds(selectedAttachmentIds);
+    setActionSourceAttachmentIds(route === '/update' ? [] : selectedAttachmentIds);
     setActionDestination({ knowledgeScope: 'personal' });
     setPendingNoteAction({ route, prompt: requestPrompt.trim() });
   };
@@ -622,7 +604,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           prompt: pendingNoteAction.prompt,
           note_ids: actionNoteIds,
           source_note_ids: actionSourceNoteIds,
-          attachment_ids: actionSourceAttachmentIds,
         });
         setMessage(`Review ${result.results.length} update proposals before approving them.`);
         setPendingNoteAction(null);
@@ -639,7 +620,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       pendingNoteAction.prompt,
       actionNoteIds,
       actionSourceNoteIds,
-      actionSourceAttachmentIds,
+      pendingNoteAction.route === '/update' ? [] : actionSourceAttachmentIds,
       pendingNoteAction.route === '/create' ? actionDestination : undefined,
     );
     if (submitted) setPendingNoteAction(null);
@@ -819,22 +800,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                   </Text>
                 </View>
                 <View style={styles.attachmentActions}>
-                  {attachment.extraction_status === 'indexed' ? (
-                    <Pressable
-                      onPress={() => void suggestAttachmentUpdate(attachment)}
-                      style={styles.textButton}
-                    >
-                      <Text style={styles.textButtonLabel}>Suggest update</Text>
-                    </Pressable>
-                  ) : null}
-                  {attachment.extraction_status === 'indexed' && attachment.knowledge_scope === 'folder' ? (
-                    <Pressable
-                      onPress={() => void suggestAttachmentUpdate(attachment, true)}
-                      style={styles.textButton}
-                    >
-                      <Text style={styles.textButtonLabel}>Include global notes</Text>
-                    </Pressable>
-                  ) : null}
                   {attachment.extraction_status !== 'unsupported' ? (
                     <Pressable
                       onPress={() => void reindex('attachment', attachment.id)}
@@ -973,7 +938,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             <Text style={styles.subheading}>Sources</Text>
             <Text style={styles.helper}>
               {pendingNoteAction.route === '/update'
-                ? 'Choose supporting notes or files. Update targets are included automatically.'
+                ? 'Choose supporting indexed notes. Update targets are included automatically.'
                 : 'Choose notes or files for the new-note proposal. Existing notes will not be changed.'}
             </Text>
             {notes.filter((note) => !note.trashed).map((note) => {
@@ -992,7 +957,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                 </Pressable>
               );
             })}
-            {attachments.filter((attachment) => !attachment.trashed).map((attachment) => {
+            {pendingNoteAction.route === '/create' && attachments.filter((attachment) => !attachment.trashed).map((attachment) => {
               const selectedAsSource = actionSourceAttachmentIds.includes(attachment.id);
               return (
                 <Pressable
@@ -1008,8 +973,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                 </Pressable>
               );
             })}
-            {!notes.some((note) => !note.trashed) && !attachments.some((attachment) => !attachment.trashed) ? (
-              <Text style={styles.empty}>No notes or files are available as sources.</Text>
+            {!notes.some((note) => !note.trashed) && (pendingNoteAction.route === '/update' || !attachments.some((attachment) => !attachment.trashed)) ? (
+              <Text style={styles.empty}>No notes are available as sources.</Text>
             ) : null}
             {pendingNoteAction.route === '/create' ? (
               <>
