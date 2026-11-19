@@ -229,6 +229,9 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
         name="Plan.md",
         content="# First",
     )
+    created_record = await db_session.get(Note, created.id)
+    assert created_record is not None
+    assert created_record.is_app_created is True
     loaded = await service.get_note(
         db_session, user=user, workspace=workspace, note_id=created.id
     )
@@ -535,6 +538,11 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
     assert result.notes_added == 1
     assert result.attachments_added == 1
     assert result.items_seen == 3
+    imported_note = await db_session.scalar(
+        select(Note).where(Note.drive_file_id != "root")
+    )
+    assert imported_note is not None
+    assert imported_note.is_app_created is False
 
 
 @pytest.mark.anyio

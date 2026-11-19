@@ -238,6 +238,7 @@ class Note(Base):
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
     drive_file_id: Mapped[str] = mapped_column(String(255))
     created_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    is_app_created: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     knowledge_scope: Mapped[str] = mapped_column(String(20), default="personal", index=True)
     scope_folder_id: Mapped[str | None] = mapped_column(String(255), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

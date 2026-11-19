@@ -488,7 +488,13 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     const requestPrompt = promptOverride ?? assistantPrompt;
     setActionNoteIds(route === '/update' && selected ? [selected.id] : []);
     setActionSourceNoteIds([]);
-    setActionSourceAttachmentIds(route === '/update' ? [] : selectedAttachmentIds);
+    setActionSourceAttachmentIds(
+      route === '/create'
+        ? selectedAttachmentIds.filter(
+          (id) => attachments.find((attachment) => attachment.id === id)?.mime_type === 'application/pdf',
+        )
+        : [],
+    );
     setActionDestination({ knowledgeScope: 'personal' });
     setPendingNoteAction({ route, prompt: requestPrompt.trim() });
   };
@@ -939,9 +945,9 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             <Text style={styles.helper}>
               {pendingNoteAction.route === '/update'
                 ? 'Choose supporting indexed notes. Update targets are included automatically.'
-                : 'Choose notes or files for the new-note proposal. Existing notes will not be changed.'}
+                : 'Choose indexed PDF knowledge for the new-note proposal. Existing notes are not create sources.'}
             </Text>
-            {notes.filter((note) => !note.trashed).map((note) => {
+            {pendingNoteAction.route === '/update' && notes.filter((note) => !note.trashed).map((note) => {
               const selectedAsSource = actionSourceNoteIds.includes(note.id);
               return (
                 <Pressable
@@ -957,7 +963,9 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                 </Pressable>
               );
             })}
-            {pendingNoteAction.route === '/create' && attachments.filter((attachment) => !attachment.trashed).map((attachment) => {
+            {pendingNoteAction.route === '/create' && attachments
+              .filter((attachment) => !attachment.trashed && attachment.mime_type === 'application/pdf')
+              .map((attachment) => {
               const selectedAsSource = actionSourceAttachmentIds.includes(attachment.id);
               return (
                 <Pressable
@@ -973,8 +981,11 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                 </Pressable>
               );
             })}
-            {!notes.some((note) => !note.trashed) && (pendingNoteAction.route === '/update' || !attachments.some((attachment) => !attachment.trashed)) ? (
-              <Text style={styles.empty}>No notes are available as sources.</Text>
+            {pendingNoteAction.route === '/update' && !notes.some((note) => !note.trashed) ? (
+              <Text style={styles.empty}>No indexed notes are available as sources.</Text>
+            ) : null}
+            {pendingNoteAction.route === '/create' && !attachments.some((attachment) => !attachment.trashed && attachment.mime_type === 'application/pdf') ? (
+              <Text style={styles.empty}>No indexed PDFs are available as sources.</Text>
             ) : null}
             {pendingNoteAction.route === '/create' ? (
               <>

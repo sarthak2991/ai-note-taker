@@ -17,8 +17,6 @@ from ai_notes.db.models import (
     ContentChunk,
     ContentEmbedding,
     ContentExtraction,
-    Note,
-    NoteVersion,
 )
 
 
@@ -335,24 +333,8 @@ class CardContextBuilder:
             ChunkCard.model_revision.in_(self.models),
         ]
         result = []
-        if note_revisions:
-            rows = await session.execute(
-                select(ContentChunk, ChunkCard, Note, NoteVersion)
-                .join(ChunkCard, ChunkCard.content_chunk_id == ContentChunk.id)
-                .join(ContentExtraction, ContentExtraction.id == ContentChunk.content_extraction_id)
-                .join(NoteVersion, NoteVersion.id == ContentExtraction.note_version_id)
-                .join(Note, Note.id == NoteVersion.note_id)
-                .where(
-                    *base,
-                    Note.id.in_(note_revisions),
-                    NoteVersion.drive_revision_id.in_(note_revisions.values()),
-                    ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
-                )
-            )
-            result.extend(
-                (chunk, card, note.id, None, "note", version.drive_revision_id)
-                for chunk, card, note, version in rows
-            )
+        # Notes deliberately have no generated cards or clusters. Their raw
+        # chunks remain first-class retrieval and creation evidence.
         if attachment_revisions:
             rows = await session.execute(
                 select(ContentChunk, ChunkCard, Attachment, ContentExtraction)

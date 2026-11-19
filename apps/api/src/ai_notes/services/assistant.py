@@ -195,6 +195,17 @@ class AssistantService:
                 "Attachments and uploads cannot be used for direct note updates. "
                 "Select indexed notes instead."
             )
+        if route == AssistantRoute.CREATE_NOTE and unique_source_note_ids:
+            raise AssistantError(
+                "Notes cannot be used as create sources. Select indexed PDFs instead."
+            )
+        if route == AssistantRoute.CREATE_NOTE:
+            for attachment_id in unique_attachment_ids:
+                attachment = await self.workspace_service.get_attachment(
+                    session, user=user, workspace=workspace, attachment_id=attachment_id
+                )
+                if attachment.mime_type != "application/pdf":
+                    raise AssistantError("Only indexed PDFs can be used as create sources.")
         if len(unique_source_note_ids) + len(unique_attachment_ids) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
         if route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}:

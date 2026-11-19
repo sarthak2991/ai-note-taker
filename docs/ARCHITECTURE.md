@@ -70,11 +70,12 @@ ai-note-taker/
   retained rendered images to fit the current 8 GB memory constraint; image sources are rejected. It then
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
-  idempotent jobs, local embedding persistence, and Groq heading-aware cards. Card requests carry
-  the extracted Markdown document outline and contiguous heading chunks; the worker packs work to
-  the active Free-tier model budget, splitting an oversized section only at chunk boundaries, and
-  defers safely when Groq capacity is unavailable. Revision-scoped semantic clusters combine
-  stored chunk vectors with Groq card descriptions and deterministic representative-card labels.
+  idempotent jobs, and local embedding persistence. App-created notes are mutable output
+  artifacts and keep only canonical chunks and embeddings for direct retrieval. Imported
+  supported documents (including synced Google Docs, Markdown, plain text, and attachments)
+  enter the derived knowledge index: Groq heading-aware cards carry the extracted Markdown
+  outline and contiguous chunks, and revision-scoped semantic clusters combine their vectors
+  with card descriptions and deterministic representative-card labels.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, fetches the current Drive
   revision using backend-only OAuth credentials, and retries transient failures
@@ -95,17 +96,17 @@ ai-note-taker/
 - `apps/api/src/ai_notes/services/assistant_routes.py` defines typed assistant
   operations. `services/assistant.py` accepts only explicit `/create` and `/update`
   commands for note changes, supplying a safe default instruction when their prompt is
-  blank; the mobile UI has users select up to ten note/file sources before an
+  blank; the mobile UI has users select up to ten sources before an
   action, with `/update` targets selected separately from its supporting indexed-note context
-  (attachments/uploads are not accepted) and `/create`
+  (attachments/uploads are not accepted) and `/create` accepting indexed PDF knowledge only;
   destinations stored with their approval. Workspace settings can define an editable
   default instruction when `/create` has no user text. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
   It loads selected Drive notes, resolves global/folder/note rules deterministically, and uses
   Groq to produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
-  `/create` requires an indexed current revision for every selected source; it scores only
-  those revisions' semantic-cluster centroids against the request, then selects nearby
+  `/create` requires indexed PDF knowledge; it scores only those PDF revisions'
+  semantic-cluster centroids against the request, then selects nearby
   `core`/`supporting` chunks. If no cluster qualifies, it safely covers every
   `core`/`supporting` chunk. Evidence is packed into bounded Groq drafts and merged into
   one cited proposal when a single call would exceed the configured batch budget; an unindexed
@@ -282,8 +283,8 @@ flowchart TD
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
-    Q -->|/create note| TC[Selected-revision cluster query]
-    DL --> GC[Groq section-card dispatcher: 20B primary, 120B fallback]
+    Q -->|/create note| TC[Selected-PDF cluster query]
+    DL --> GC[Imported-document Groq section-card dispatcher: 20B primary, 120B fallback]
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
@@ -292,7 +293,7 @@ flowchart TD
     WS --> Q
     AK --> X[Groq draft dispatcher and citation-preserving merge]
     Q -->|/update note| C
-    Q -->|Notes: selected sources or implicit workspace retrieval| X
+    Q -->|Notes: direct note chunks plus PDF knowledge retrieval| X
     Q -->|General: bounded conversation context| X
     Q -->|Combined: grounded and general drafts, then cited synthesis| X
     X -->|structured proposal or answer| S
@@ -346,6 +347,8 @@ stateDiagram-v2
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: native text or PDF Docling Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Chunks --> GC: imported supported document; generate cards and semantic clusters
+    Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
     Library --> AskAI: choose Notes, General, or Combined
@@ -364,7 +367,7 @@ stateDiagram-v2
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
-    ActionSelection --> TopicSelect: /create scores selected-revision clusters against its instruction
+    ActionSelection --> TopicSelect: /create scores selected-PDF clusters against its instruction
     TopicSelect --> RuleCombine: matching clusters retain nearby core/supporting chunks; no match covers all core/supporting chunks
     RuleCombine --> RuleCombine: Groq drafts bounded evidence batches and merges one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target

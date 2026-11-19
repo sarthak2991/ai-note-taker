@@ -29,7 +29,7 @@ from ai_kit.documents import (
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob
+from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob, Note, NoteVersion
 from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.chunk_clusters import ChunkClusterService
 from ai_notes.services.retrieval import ChunkEmbeddingService
@@ -224,9 +224,12 @@ class IngestionService:
         await session.flush()
         if self.embeddings:
             await self.embeddings.index(session, chunks=chunks)
-        if self.chunk_cards:
+        derived_knowledge = await self._uses_derived_knowledge(session, job=job)
+        # App-created notes are mutable output artifacts. All imported supported
+        # documents and attachments enter the cards-and-clusters knowledge index.
+        if derived_knowledge and self.chunk_cards:
             await self.chunk_cards.describe(session, chunks=chunks)
-        if self.embeddings and self.chunk_cards:
+        if derived_knowledge and self.embeddings and self.chunk_cards:
             await ChunkClusterService().rebuild(
                 session, extraction_id=extraction.id, workspace_id=job.workspace_id
             )
@@ -265,3 +268,15 @@ class IngestionService:
         job.error_code = None
         job.claimed_at = None
         job.completed_at = None
+
+    @staticmethod
+    async def _uses_derived_knowledge(session: AsyncSession, *, job: ExtractionJob) -> bool:
+        """Keep app-created note artifacts out of generated knowledge structures."""
+        if job.attachment_id:
+            return True
+        is_app_created = await session.scalar(
+            select(Note.is_app_created)
+            .join(NoteVersion, NoteVersion.note_id == Note.id)
+            .where(NoteVersion.id == job.note_version_id)
+        )
+        return is_app_created is False

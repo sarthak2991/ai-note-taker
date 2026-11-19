@@ -1266,14 +1266,14 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
         workspace=workspace,
         prompt="Create a note",
         note_ids=[],
-        source_note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
         create_parent_id="folder-1",
         explicit_route="create_note",
     )
 
     assert result.kind == "proposal"
     assert result.approval_id is not None
-    assert [source.note_id for source in provider.sources] == ["note-1"]
+    assert provider.sources == []
     approval = await db_session.get(ApprovalRequest, result.approval_id)
     assert approval is not None and approval.proposal["parent_id"] == "folder-1"
     assert workspace_service.executed == []
@@ -1309,19 +1309,18 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
 
 
 @pytest.mark.anyio
-async def test_create_note_waits_for_selected_sources_to_finish_indexing(
+async def test_create_note_rejects_note_sources(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
     workspace_service = FakeWorkspaceService()
-    workspace_service.note_extraction_status = "pending"
     provider = FakeProvider(GeneratedResult(kind="answer", answer="Should not be generated."))
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=provider,
     )
 
-    with pytest.raises(AssistantError, match="still indexing"):
+    with pytest.raises(AssistantError, match="Notes cannot be used"):
         await service.submit(
             db_session,
             user=user,
@@ -1366,7 +1365,7 @@ async def test_create_without_instruction_uses_workspace_default(
         workspace=workspace,
         prompt="",
         note_ids=[],
-        source_note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
         explicit_route="create_note",
     )
 

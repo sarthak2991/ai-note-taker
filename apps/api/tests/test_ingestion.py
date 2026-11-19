@@ -10,6 +10,7 @@ from ai_notes.db.models import (
     Attachment,
     Base,
     ChunkCard,
+    ChunkCluster,
     ContentChunk,
     ContentEmbedding,
     ContentExtraction,
@@ -283,7 +284,12 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     workspace = Workspace(name="Ingestion")
     db_session.add_all((user, workspace))
     await db_session.flush()
-    note = Note(workspace_id=workspace.id, drive_file_id="drive-1", created_by_user_id=user.id)
+    note = Note(
+        workspace_id=workspace.id,
+        drive_file_id="drive-1",
+        created_by_user_id=user.id,
+        is_app_created=True,
+    )
     db_session.add(note)
     await db_session.flush()
     version = NoteVersion(note_id=note.id, drive_revision_id="revision-1")
@@ -345,14 +351,57 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     card = await db_session.scalar(
         select(ChunkCard).where(ChunkCard.content_chunk_id == chunks[0].id)
     )
-    assert card is not None
-    assert card.description == "Explains safe ingestion under the Roadmap heading."
-    assert card.importance == "core"
-    assert card.coverage_roles == ["mechanism"]
+    assert card is None
     assert await db_session.scalar(
         select(ContentExtraction).where(ContentExtraction.id == extraction.id)
     )
     assert len(list(await db_session.scalars(select(ExtractionJob)))) == 1
+
+
+@pytest.mark.anyio
+async def test_synced_note_builds_cards_and_clusters(db_session: AsyncSession) -> None:
+    user = User(google_subject="synced-user", email="synced@example.com")
+    workspace = Workspace(name="Synced")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(
+        workspace_id=workspace.id,
+        drive_file_id="external-google-doc",
+        created_by_user_id=user.id,
+        is_app_created=False,
+    )
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="external-v1")
+    db_session.add(version)
+    await db_session.flush()
+    service = IngestionService(
+        embeddings=ChunkEmbeddingService(
+            encoder=FakeEmbeddingEncoder(), model_name="test-model", model_revision="test-v1"
+        ),
+        chunk_cards=ChunkCardService(provider=FakeChunkCardProvider()),
+    )
+    job = await service.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id=version.drive_revision_id,
+        mime_type="application/vnd.google-apps.document",
+    )
+
+    extraction = await service.index_native_job(
+        db_session, job=job, raw=b"# Imported plan\n\nExternal knowledge."
+    )
+
+    chunk = await db_session.scalar(
+        select(ContentChunk).where(ContentChunk.content_extraction_id == extraction.id)
+    )
+    assert chunk is not None
+    assert await db_session.scalar(select(ChunkCard).where(ChunkCard.content_chunk_id == chunk.id))
+    assert await db_session.scalar(
+        select(ChunkCluster).where(ChunkCluster.content_extraction_id == extraction.id)
+    )
 
 
 @pytest.mark.anyio
@@ -363,28 +412,31 @@ async def test_chunk_cards_keep_section_chunks_and_document_outline_together(
     workspace = Workspace(name="Outline")
     db_session.add_all((user, workspace))
     await db_session.flush()
-    note = Note(
+    attachment = Attachment(
         workspace_id=workspace.id, drive_file_id="outline-drive", created_by_user_id=user.id
     )
-    db_session.add(note)
-    await db_session.flush()
-    version = NoteVersion(note_id=note.id, drive_revision_id="outline-v1")
-    db_session.add(version)
+    db_session.add(attachment)
     await db_session.flush()
     provider = RecordingChunkCardProvider()
-    service = IngestionService(chunk_cards=ChunkCardService(provider=provider, batch_size=8))
+    service = IngestionService(
+        chunk_cards=ChunkCardService(provider=provider, batch_size=8),
+        document_converter=FakeDocumentConverter(
+            markdown="# Plan\n\nOne.\n\n## Risks\nTwo.\n\n## Delivery\nThree."
+        ),
+    )
     job = await service.enqueue(
         db_session,
         workspace_id=workspace.id,
-        note_version_id=version.id,
-        attachment_id=None,
-        source_revision_id=version.drive_revision_id,
-        mime_type="text/markdown",
+        note_version_id=None,
+        attachment_id=attachment.id,
+        source_revision_id="outline-v1",
+        mime_type="application/pdf",
     )
-    await service.index_native_job(
+    await service.index_job(
         db_session,
         job=job,
-        raw=b"# Plan\n\nOne.\n\n## Risks\nTwo.\n\n## Delivery\nThree.",
+        raw=b"pdf",
+        filename="outline.pdf",
     )
 
     assert len(provider.batches) == 1
@@ -403,26 +455,29 @@ async def test_chunk_cards_split_oversized_section_at_chunk_boundaries(
     workspace = Workspace(name="Split")
     db_session.add_all((user, workspace))
     await db_session.flush()
-    note = Note(workspace_id=workspace.id, drive_file_id="split-drive", created_by_user_id=user.id)
-    db_session.add(note)
-    await db_session.flush()
-    version = NoteVersion(note_id=note.id, drive_revision_id="split-v1")
-    db_session.add(version)
+    attachment = Attachment(
+        workspace_id=workspace.id, drive_file_id="split-drive", created_by_user_id=user.id
+    )
+    db_session.add(attachment)
     await db_session.flush()
     provider = TwoChunkProvider()
-    service = IngestionService(chunk_cards=ChunkCardService(provider=provider, batch_size=24))
+    service = IngestionService(
+        chunk_cards=ChunkCardService(provider=provider, batch_size=24),
+        document_converter=FakeDocumentConverter(markdown="# Large\n\n" + "detail " * 800),
+    )
     job = await service.enqueue(
         db_session,
         workspace_id=workspace.id,
-        note_version_id=version.id,
-        attachment_id=None,
-        source_revision_id=version.drive_revision_id,
-        mime_type="text/markdown",
+        note_version_id=None,
+        attachment_id=attachment.id,
+        source_revision_id="split-v1",
+        mime_type="application/pdf",
     )
-    await service.index_native_job(
+    await service.index_job(
         db_session,
         job=job,
-        raw=b"# Large\n\n" + b"detail " * 800,
+        raw=b"pdf",
+        filename="split.pdf",
     )
 
     assert len(provider.batches) >= 2

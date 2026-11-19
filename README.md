@@ -170,11 +170,13 @@ user explicitly selects. AI changes produce persisted previews and are applied
 only after approval; Drive revision checks reject stale proposals. The API key
 must never be placed in an Expo environment variable.
 
-Groq generates assistant answers and new-note proposals. For `/create`, the API scores
-the selected current revisions' persisted semantic clusters against the request. Matching
-clusters contribute only nearby `core` and `supporting` chunks; when none match, all such
-chunks are covered. The API packs selected evidence into bounded Groq drafts and merges them
-into one cited approval proposal when necessary. For `/update`, the API sends
+Groq generates assistant answers and new-note proposals. Native notes retain canonical chunks
+and embeddings for direct retrieval; they do not receive generated cards or clusters. Indexed
+PDF attachments form the derived knowledge index used by `/create`: the API scores their
+semantic clusters against the request and sends the matching canonical PDF chunks to Groq.
+Matching clusters contribute only nearby `core` and `supporting` chunks; when none match, all
+such PDF chunks are covered. The API packs selected evidence into bounded Groq drafts and merges
+them into one cited approval proposal when necessary. For `/update`, the API sends
 the deterministic global, folder, and note rule order directly to Groq, which
 generates cited section-patch proposals, including upload enrichment. No local
 Qwen server is required by production assistant requests.

@@ -161,6 +161,7 @@ class WorkspaceService:
             workspace_id=workspace.id,
             drive_file_id=item.id,
             created_by_user_id=user.id,
+            is_app_created=True,
             knowledge_scope=resolved_scope,
             scope_folder_id=destination,
         )
@@ -647,6 +648,7 @@ class WorkspaceService:
                     workspace_id=workspace.id,
                     drive_file_id=item.id,
                     created_by_user_id=owner_id or user.id,
+                    is_app_created=False,
                     knowledge_scope=scope,
                     scope_folder_id=folder_id,
                     deleted_at=datetime.now(UTC) if item.trashed else None,
