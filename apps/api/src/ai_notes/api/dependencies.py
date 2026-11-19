@@ -102,7 +102,12 @@ def get_card_context_builder() -> CardContextBuilder | None:
     try:
         if not settings.groq_api_key:
             return None
-        return CardContextBuilder(provider_name="groq", model=tuple(settings.groq_ingestion_models))
+        return CardContextBuilder(
+            provider_name="groq",
+            model=tuple(settings.groq_ingestion_models),
+            cluster_similarity_threshold=settings.create_cluster_similarity_threshold,
+            chunk_similarity_threshold=settings.create_chunk_similarity_threshold,
+        )
     except RuntimeError:
         return None
 
@@ -143,6 +148,7 @@ def get_assistant_service() -> AssistantService:
             model=settings.local_qwen_model,
             timeout_seconds=settings.local_qwen_timeout_seconds,
         ),
+        create_evidence_batch_characters=settings.create_evidence_batch_characters,
     )
 
 

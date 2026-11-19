@@ -158,6 +158,9 @@ Configure the server-side Groq integration in `apps/api/.env`:
 AI_NOTES_GROQ_API_KEY=your-groq-api-key
 AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
 AI_NOTES_LOCAL_QWEN_BASE_URL=http://127.0.0.1:8080/v1
+AI_NOTES_CREATE_CLUSTER_SIMILARITY_THRESHOLD=0.42
+AI_NOTES_CREATE_CHUNK_SIMILARITY_THRESHOLD=0.35
+AI_NOTES_CREATE_EVIDENCE_BATCH_CHARACTERS=40000
 ```
 
 New notes are native Google Docs. Markdown `#` through `######` headings are
@@ -167,7 +170,11 @@ user explicitly selects. AI changes produce persisted previews and are applied
 only after approval; Drive revision checks reject stale proposals. The API key
 must never be placed in an Expo environment variable.
 
-Groq generates assistant answers and new-note proposals. A locally hosted Qwen
+Groq generates assistant answers and new-note proposals. For `/create`, the API scores
+the selected current revisions' persisted semantic clusters against the request. Matching
+clusters contribute only nearby `core` and `supporting` chunks; when none match, all such
+chunks are covered. The API packs selected evidence into bounded Groq drafts and merges them
+into one cited approval proposal when necessary. A locally hosted Qwen
 server consolidates ordered global, folder, and note rules, then generates
 cited section-patch proposals for AI note updates, including upload enrichment.
 Qwen is required for those policy-bearing update requests.

@@ -61,12 +61,13 @@ class Settings(BaseSettings):
     local_qwen_rule_context_characters: int = 10_000
     docling_artifacts_path: str = ".local/models/docling"
     assistant_max_context_characters: int = 120_000
-    content_embedding_model_path: str = (
-        ".local/models/huggingface/BAAI-bge-small-en-v1.5"
-    )
+    content_embedding_model_path: str = ".local/models/huggingface/BAAI-bge-small-en-v1.5"
     content_embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     content_embedding_model_revision: str = "local-v1"
     content_retrieval_limit: int = 8
+    create_cluster_similarity_threshold: float = Field(default=0.42, ge=-1, le=1)
+    create_chunk_similarity_threshold: float = Field(default=0.35, ge=-1, le=1)
+    create_evidence_batch_characters: int = Field(default=40_000, ge=4_000, le=100_000)
     ingestion_worker_poll_seconds: float = 2.0
     ingestion_worker_lease_seconds: int = 900
     ingestion_worker_max_attempts: int = 5
@@ -83,9 +84,7 @@ class Settings(BaseSettings):
             raise ValueError("drive_notification_callback_url must use HTTPS.")
         return value
 
-    def google_oauth_client_for_platform(
-        self, platform: str
-    ) -> GoogleOAuthClientSettings | None:
+    def google_oauth_client_for_platform(self, platform: str) -> GoogleOAuthClientSettings | None:
         return self.google_oauth_clients.get(platform)
 
     def allows_google_oauth_client(self, *, client_id: str, redirect_uri: str) -> bool:

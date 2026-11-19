@@ -103,7 +103,11 @@ ai-note-taker/
   It loads selected Drive notes, resolves global/folder/note rules, uses local Qwen to
   combine update policy and produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
-  `/create` requires an indexed current revision for every selected source; an unindexed
+  `/create` requires an indexed current revision for every selected source; it scores only
+  those revisions' semantic-cluster centroids against the request, then selects nearby
+  `core`/`supporting` chunks. If no cluster qualifies, it safely covers every
+  `core`/`supporting` chunk. Evidence is packed into bounded Groq drafts and merged into
+  one cited proposal when a single call would exceed the configured batch budget; an unindexed
   selection queues or observes background ingestion and delays the proposal.
   It executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
@@ -278,15 +282,15 @@ flowchart TD
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
-    Q -->|/create note| TC[Hybrid candidate retrieval]
+    Q -->|/create note| TC[Selected-revision cluster query]
     DL --> GC[Groq section-card dispatcher: 20B primary, 120B fallback]
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
-    TC --> LQ[Persisted Groq chunk cards and heading-coverage planner]
-    LQ -->|ordered cited evidence packet| AK
+    TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
+    LQ -->|bounded cited evidence batches| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
-    AK --> X[Groq or compatible provider dispatcher]
+    AK --> X[Groq draft dispatcher and citation-preserving merge]
     Q -->|/update note| C
     Q -->|Notes: selected sources or implicit workspace retrieval| X
     Q -->|General: bounded conversation context| X
@@ -364,8 +368,9 @@ stateDiagram-v2
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
-    ActionSelection --> TopicSelect: /create retrieves cards, enforces heading coverage, and orders cited chunks
-    TopicSelect --> RuleCombine: Groq drafts section evidence and merges the create proposal
+    ActionSelection --> TopicSelect: /create scores selected-revision clusters against its instruction
+    TopicSelect --> RuleCombine: matching clusters retain nearby core/supporting chunks; no match covers all core/supporting chunks
+    RuleCombine --> RuleCombine: Groq drafts bounded evidence batches and merges one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
     RuleCombine --> Approval: one cited approval per changed section
     Approval --> Sync: matching revision or safe section rebase, update, then re-ingest

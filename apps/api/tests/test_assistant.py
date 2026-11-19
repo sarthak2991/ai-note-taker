@@ -19,7 +19,10 @@ from ai_notes.db.models import (
     Attachment,
     Base,
     ChunkCard,
+    ChunkCluster,
+    ChunkClusterMember,
     ContentChunk,
+    ContentEmbedding,
     ContentExtraction,
     Rule,
     User,
@@ -113,6 +116,27 @@ class FakeProvider:
         return self.result
 
 
+class BatchedCreateProvider(FakeProvider):
+    async def generate(self, **values: object) -> GeneratedResult:
+        self.sources = values["sources"]  # type: ignore[assignment]
+        self.calls.append(values)
+        call_number = len(self.calls)
+        refs = tuple(source.ref for source in self.sources)
+        return GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="create_note",
+                target_id=None,
+                name="Generated.md",
+                content=f"# Draft {call_number}",
+                tag_ids=(),
+                preview="Create a note.",
+                reason="Requested.",
+                source_refs=(refs[0],) if call_number < 3 else ("batch-1", "batch-2"),
+            ),
+        )
+
+
 class FakeRuleCombiner:
     provider_name = "local_qwen"
     model = "test-qwen"
@@ -186,7 +210,7 @@ async def test_card_context_orders_selected_core_evidence_by_source_order() -> N
             search_text=f"{heading} evidence",
         )
 
-    builder = CardContextBuilder(provider_name="local_qwen", model="test", max_chunks_per_heading=2)
+    builder = CardContextBuilder(provider_name="groq", model="test")
 
     async def rows(
         *_: object,
@@ -228,8 +252,117 @@ async def test_card_context_orders_selected_core_evidence_by_source_order() -> N
     )
 
     assert context is not None
-    assert [item[0].ordinal for item in context.chunks] == [1, 2, 3]
+    assert [item[0].ordinal for item in context.chunks] == [1, 2]
     assert context.chunks[0][-1] == "Useful first detail"
+
+
+@pytest.mark.anyio
+async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chunks() -> None:
+    def chunk(identifier: str, ordinal: int) -> ContentChunk:
+        return ContentChunk(
+            id=identifier,
+            workspace_id="workspace",
+            content_extraction_id="extraction",
+            ordinal=ordinal,
+            text=f"Evidence {ordinal}",
+            section_path=["Plan"],
+            page_start=None,
+            page_end=None,
+            line_start=None,
+            line_end=None,
+            character_start=0,
+            character_end=10,
+            content_checksum=f"checksum-{ordinal}",
+            search_text=f"Plan evidence {ordinal}",
+        )
+
+    close, distant = chunk("close", 1), chunk("distant", 2)
+    cluster = ChunkCluster(
+        id="cluster",
+        workspace_id="workspace",
+        content_extraction_id="extraction",
+        centroid_vector=[1.0, 0.0],
+        representative_chunk_id=close.id,
+        label="Delivery plan",
+        member_count=2,
+    )
+    memberships = [
+        (
+            cluster,
+            ChunkClusterMember(
+                chunk_cluster_id=cluster.id, content_chunk_id=close.id, similarity=1
+            ),
+            ContentEmbedding(
+                workspace_id="workspace",
+                content_chunk_id=close.id,
+                model_name="test",
+                model_revision="test",
+                input_checksum="checksum-1",
+                status="indexed",
+                vector_data=[0.9, 0.1],
+            ),
+        ),
+        (
+            cluster,
+            ChunkClusterMember(
+                chunk_cluster_id=cluster.id, content_chunk_id=distant.id, similarity=1
+            ),
+            ContentEmbedding(
+                workspace_id="workspace",
+                content_chunk_id=distant.id,
+                model_name="test",
+                model_revision="test",
+                input_checksum="checksum-2",
+                status="indexed",
+                vector_data=[0.1, 0.9],
+            ),
+        ),
+    ]
+
+    class FakeClusterSession:
+        async def execute(self, *_: object) -> list[tuple[object, object, object]]:
+            return memberships
+
+    builder = CardContextBuilder(
+        provider_name="groq",
+        model="test",
+        cluster_similarity_threshold=0.8,
+        chunk_similarity_threshold=0.5,
+    )
+
+    async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, str, None, str, str]]:
+        return [
+            (
+                close,
+                ChunkCard(description="Close", importance="core", coverage_roles=[]),
+                "note",
+                None,
+                "note",
+                "r1",
+            ),
+            (
+                distant,
+                ChunkCard(description="Distant", importance="supporting", coverage_roles=[]),
+                "note",
+                None,
+                "note",
+                "r1",
+            ),
+        ]
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build(
+        FakeClusterSession(),  # type: ignore[arg-type]
+        workspace_id="workspace",
+        instruction="delivery plan",
+        note_revisions={},
+        attachment_revisions={},
+        query_vector=(1.0, 0.0),
+    )
+
+    assert context is not None
+    assert [item[0].id for item in context.chunks] == ["close"]
+    assert context.labels == ("Delivery plan",)
 
 
 class FakeUploadSuggestionRetrievalService(FakeWorkspaceRetrievalService):
@@ -1142,6 +1275,35 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
     approval = await db_session.get(ApprovalRequest, result.approval_id)
     assert approval is not None and approval.proposal["parent_id"] == "folder-1"
     assert workspace_service.executed == []
+
+
+@pytest.mark.anyio
+async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> None:
+    provider = BatchedCreateProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        create_evidence_batch_characters=10,
+    )
+    sources = [
+        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x" * 8)
+        for value in range(1, 3)
+    ]
+
+    result = await service._generate_create_proposal(
+        provider=provider,
+        prompt="Create a note",
+        sources=sources,
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        conversation_context=[],
+    )
+
+    assert len(provider.calls) == 3
+    assert result.proposal is not None
+    assert result.proposal.source_refs == ("chunk-1", "chunk-2")
+    assert result.metadata["create_evidence_batches"] == 2
 
 
 @pytest.mark.anyio

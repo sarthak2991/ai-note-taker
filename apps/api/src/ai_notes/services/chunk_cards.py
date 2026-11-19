@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -11,7 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_notes.db.models import (
     Attachment,
     ChunkCard,
+    ChunkCluster,
+    ChunkClusterMember,
     ContentChunk,
+    ContentEmbedding,
     ContentExtraction,
     Note,
     NoteVersion,
@@ -197,14 +201,20 @@ class ChunkCardService:
 
 
 class CardContextBuilder:
-    """Uses request relevance plus intrinsic importance; chunks remain the only evidence."""
+    """Select cited create-note evidence from revision-scoped semantic clusters."""
 
     def __init__(
-        self, *, provider_name: str, model: str | tuple[str, ...], max_chunks_per_heading: int = 5
+        self,
+        *,
+        provider_name: str,
+        model: str | tuple[str, ...],
+        cluster_similarity_threshold: float = 0.42,
+        chunk_similarity_threshold: float = 0.35,
     ) -> None:
         self.provider_name = provider_name
         self.models = (model,) if isinstance(model, str) else model
-        self.max_chunks_per_heading = max_chunks_per_heading
+        self.cluster_similarity_threshold = cluster_similarity_threshold
+        self.chunk_similarity_threshold = chunk_similarity_threshold
 
     async def build(
         self,
@@ -214,27 +224,16 @@ class CardContextBuilder:
         instruction: str,
         note_revisions: dict[str, str],
         attachment_revisions: dict[str, str],
+        query_vector: tuple[float, ...] = (),
     ) -> CardContext | None:
         rows = await self._rows(session, workspace_id, note_revisions, attachment_revisions)
         if not rows:
             return None
-        selected = select_card_candidates(
-            [
-                CardSelectionCandidate(
-                    section_path=tuple(row[0].section_path or ()),
-                    description=row[1].description,
-                    importance=row[1].importance,
-                    ordinal=row[0].ordinal,
-                    source_order=row[5],
-                    value=row,
-                )
-                for row in rows
-            ],
-            instruction=instruction,
-            max_chunks_per_heading=self.max_chunks_per_heading,
+        selected, cluster_labels = await self._select_cluster_evidence(
+            session, rows=rows, query_vector=query_vector
         )
         selected_rows = [candidate.value for candidate in selected]
-        labels = tuple(
+        labels = cluster_labels or tuple(
             dict.fromkeys(" > ".join(row[0].section_path or ("Untitled",)) for row in selected_rows)
         )
         return CardContext(
@@ -243,6 +242,84 @@ class CardContextBuilder:
                 (chunk, note_id, attachment_id, source_type, revision_id, card.description)
                 for chunk, card, note_id, attachment_id, source_type, revision_id in selected_rows
             ),
+        )
+
+    async def _select_cluster_evidence(self, session: AsyncSession, *, rows, query_vector):
+        """Use relevant clusters; retain complete core/supporting coverage if none match."""
+        candidates = [
+            CardSelectionCandidate(
+                section_path=tuple(row[0].section_path or ()),
+                description=row[1].description,
+                importance=row[1].importance,
+                ordinal=row[0].ordinal,
+                source_order=row[5],
+                value=row,
+            )
+            for row in rows
+            if row[1].importance in {"core", "supporting"}
+        ]
+        if not candidates:
+            return [], ()
+        # A missing local embedding must not make a selected document disappear.
+        if not query_vector:
+            return sorted(candidates, key=lambda value: (value.source_order, value.ordinal)), ()
+        chunk_ids = [candidate.value[0].id for candidate in candidates]
+        memberships = list(
+            await session.execute(
+                select(ChunkCluster, ChunkClusterMember, ContentEmbedding)
+                .join(ChunkClusterMember, ChunkClusterMember.chunk_cluster_id == ChunkCluster.id)
+                .outerjoin(
+                    ContentEmbedding,
+                    (ContentEmbedding.content_chunk_id == ChunkClusterMember.content_chunk_id)
+                    & (ContentEmbedding.status == "indexed"),
+                )
+                .where(ChunkClusterMember.content_chunk_id.in_(chunk_ids))
+            )
+        )
+        cluster_scores: dict[str, float] = {}
+        cluster_labels: dict[str, str] = {}
+        chunk_scores: dict[str, float] = {}
+        chunk_clusters: dict[str, str] = {}
+        for cluster, member, embedding in memberships:
+            cluster_score = self._cosine(query_vector, tuple(cluster.centroid_vector or ()))
+            cluster_scores[cluster.id] = cluster_score
+            cluster_labels[cluster.id] = cluster.label
+            if embedding and embedding.vector_data:
+                chunk_scores[member.content_chunk_id] = max(
+                    chunk_scores.get(member.content_chunk_id, -1.0),
+                    self._cosine(query_vector, tuple(embedding.vector_data)),
+                )
+            chunk_clusters[member.content_chunk_id] = cluster.id
+        selected_cluster_ids = {
+            cluster_id
+            for cluster_id, score in cluster_scores.items()
+            if score >= self.cluster_similarity_threshold
+        }
+        if not selected_cluster_ids:
+            return sorted(candidates, key=lambda value: (value.source_order, value.ordinal)), ()
+        selected = [
+            candidate
+            for candidate in candidates
+            if chunk_clusters.get(candidate.value[0].id) in selected_cluster_ids
+            and chunk_scores.get(candidate.value[0].id, -1.0) >= self.chunk_similarity_threshold
+        ]
+        # A relevant cluster with no individually close core/supporting chunks is not evidence.
+        return (
+            sorted(selected, key=lambda value: (value.source_order, value.ordinal)),
+            tuple(cluster_labels[value] for value in selected_cluster_ids),
+        )
+
+    @staticmethod
+    def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
+        if not left or len(left) != len(right):
+            return -1.0
+        denominator = math.sqrt(sum(value * value for value in left)) * math.sqrt(
+            sum(value * value for value in right)
+        )
+        return (
+            sum(a * b for a, b in zip(left, right, strict=True)) / denominator
+            if denominator
+            else -1.0
         )
 
     async def _rows(

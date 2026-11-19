@@ -134,6 +134,7 @@ class AssistantService:
         rule_context_characters: int = 10_000,
         update_provider: GenerativeAiProvider | None = None,
         card_context_builder: CardContextBuilder | None = None,
+        create_evidence_batch_characters: int = 40_000,
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
@@ -145,6 +146,7 @@ class AssistantService:
         self.rule_context_characters = rule_context_characters
         self.update_provider = update_provider or provider
         self.card_context_builder = card_context_builder
+        self.create_evidence_batch_characters = create_evidence_batch_characters
 
     async def submit(
         self,
@@ -252,6 +254,9 @@ class AssistantService:
                     for source in sources
                     if source.attachment_id and source.revision_id
                 },
+                query_vector=(
+                    self.retrieval_service.encode_query(prompt) if self.retrieval_service else ()
+                ),
             )
             if topic_context:
                 source_metadata = {
@@ -392,6 +397,16 @@ class AssistantService:
                     conversation_context=conversation_context,
                     allow_general_knowledge=True,
                 )
+            elif route == AssistantRoute.CREATE_NOTE:
+                generated = await self._generate_create_proposal(
+                    provider=active_provider,
+                    prompt=prompt,
+                    sources=sources,
+                    instructions=instructions,
+                    safety_identifier=safety_identifier,
+                    api_key=provider_api_key,
+                    conversation_context=conversation_context,
+                )
             else:
                 generated = await active_provider.generate(
                     prompt=prompt,
@@ -440,6 +455,121 @@ class AssistantService:
             raise
         self._log("Assistant request processing completed", workspace, user, run.id)
         return reply
+
+    async def _generate_create_proposal(
+        self,
+        *,
+        provider: GenerativeAiProvider,
+        prompt: str,
+        sources: list[GroundingSource],
+        instructions: list[str],
+        safety_identifier: str,
+        api_key: str | None,
+        conversation_context: list[str],
+    ) -> GeneratedResult:
+        """Draft bounded evidence batches, then merge them into one approvable proposal."""
+        batches = self._source_batches(sources)
+        if len(batches) == 1:
+            return await provider.generate(
+                prompt=prompt,
+                route=AssistantRoute.CREATE_NOTE,
+                sources=sources,
+                instructions=instructions,
+                safety_identifier=safety_identifier,
+                api_key=api_key,
+                conversation_context=conversation_context,
+            )
+        drafts: list[GeneratedProposal] = []
+        batch_refs: dict[str, tuple[str, ...]] = {}
+        for index, batch in enumerate(batches, start=1):
+            result = await provider.generate(
+                prompt=prompt,
+                route=AssistantRoute.CREATE_NOTE,
+                sources=batch,
+                instructions=instructions,
+                safety_identifier=safety_identifier,
+                api_key=api_key,
+                conversation_context=[],
+            )
+            if result.kind != "proposal" or result.proposal is None:
+                raise GenerativeAiError("Groq did not return a create-note draft.")
+            drafts.append(result.proposal)
+            batch_refs[f"batch-{index}"] = tuple(source.ref for source in batch)
+        merge_sources = [
+            GroundingSource(
+                ref=f"batch-{index}",
+                note_id=None,
+                drive_file_id="generated-batch",
+                name=f"Grounded draft {index}",
+                revision_id="draft",
+                content=(
+                    f"DRAFT:\n{draft.content or draft.preview or ''}\n\n"
+                    f"ORIGINAL SOURCE REFS: {', '.join(batch_refs[f'batch-{index}'])}"
+                ),
+                source_type="draft",
+            )
+            for index, draft in enumerate(drafts, start=1)
+        ]
+        merged = await provider.generate(
+            prompt=(
+                f"Create one coherent note for this request: {prompt}\n"
+                "Merge the grounded drafts without adding unsupported facts. Cite only batch refs "
+                "that support the merged content."
+            ),
+            route=AssistantRoute.CREATE_NOTE,
+            sources=merge_sources,
+            instructions=instructions,
+            safety_identifier=safety_identifier,
+            api_key=api_key,
+            conversation_context=conversation_context,
+        )
+        if merged.kind != "proposal" or merged.proposal is None:
+            raise GenerativeAiError("Groq did not return a merged create-note proposal.")
+        unknown_refs = set(merged.proposal.source_refs) - set(batch_refs)
+        if unknown_refs:
+            raise GenerativeAiError("Groq cited an unknown create-note draft.")
+        original_refs = tuple(
+            dict.fromkeys(
+                reference
+                for batch_ref in merged.proposal.source_refs
+                for reference in batch_refs[batch_ref]
+            )
+        )
+        proposal = GeneratedProposal(
+            operation=merged.proposal.operation,
+            target_id=merged.proposal.target_id,
+            name=merged.proposal.name,
+            content=merged.proposal.content,
+            tag_ids=merged.proposal.tag_ids,
+            preview=merged.proposal.preview,
+            reason=merged.proposal.reason,
+            source_refs=original_refs,
+            patches=merged.proposal.patches,
+        )
+        return GeneratedResult(
+            kind=merged.kind,
+            answer=merged.answer,
+            citations=merged.citations,
+            proposal=proposal,
+            metadata={**merged.metadata, "create_evidence_batches": len(batches)},
+        )
+
+    def _source_batches(self, sources: list[GroundingSource]) -> list[list[GroundingSource]]:
+        if not sources:
+            return [[]]
+        batches: list[list[GroundingSource]] = []
+        batch: list[GroundingSource] = []
+        characters = 0
+        for source in sources:
+            size = len(source.content)
+            if batch and characters + size > self.create_evidence_batch_characters:
+                batches.append(batch)
+                batch, characters = [], 0
+            batch.append(source)
+            characters += size
+        if batch:
+            batches.append(batch)
+        return batches
 
     @staticmethod
     def _is_default_create_request(raw_prompt: str, explicit_route: str | None) -> bool:

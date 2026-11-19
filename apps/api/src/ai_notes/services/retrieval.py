@@ -96,6 +96,13 @@ class RetrievalService:
         self.model_name = model_name
         self.model_revision = model_revision
 
+    def encode_query(self, prompt: str) -> tuple[float, ...]:
+        """Return the local semantic query vector without making retrieval mandatory."""
+        try:
+            return tuple(self.encoder.encode(prompt))
+        except Exception:
+            return ()
+
     async def retrieve(
         self,
         session: AsyncSession,
