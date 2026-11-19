@@ -16,14 +16,12 @@ from ai_notes.db.models import (
     AiProviderCredential,
     AiRun,
     ApprovalRequest,
-    Attachment,
     Base,
     ChunkCard,
     ChunkCluster,
     ChunkClusterMember,
     ContentChunk,
     ContentEmbedding,
-    ContentExtraction,
     Rule,
     User,
     Workspace,
@@ -351,32 +349,6 @@ async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chu
     assert context is not None
     assert [item[0].id for item in context.chunks] == ["close"]
     assert context.labels == ("Delivery plan",)
-
-
-class FakeUploadSuggestionRetrievalService(FakeWorkspaceRetrievalService):
-    def __init__(self) -> None:
-        self.workspace_kwargs: dict[str, object] = {}
-
-    async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
-        self.workspace_kwargs = kwargs
-        return await super().retrieve_workspace()
-
-    async def retrieve(self, *_: object, **__: object) -> list[RetrievedChunk]:
-        return [
-            RetrievedChunk(
-                chunk_id="upload-chunk",
-                note_id=None,
-                attachment_id="attachment-1",
-                source_type="attachment",
-                drive_file_id="drive-attachment-1",
-                name="Meeting notes.pdf",
-                revision_id="attachment-revision-1",
-                text="The launch date is Friday.",
-                section_path=(),
-                line_start=1,
-                line_end=1,
-            )
-        ]
 
 
 @pytest.fixture
@@ -992,69 +964,6 @@ async def test_update_rejects_attachments_before_calling_groq(db_session: AsyncS
         )
 
     assert provider.calls == []
-
-
-@pytest.mark.anyio
-async def test_upload_suggestion_is_rejected_for_note_updates(
-    db_session: AsyncSession,
-) -> None:
-    user, workspace = await context(db_session)
-    attachment = Attachment(
-        id="attachment-1",
-        workspace_id=workspace.id,
-        drive_file_id="drive-attachment-1",
-        created_by_user_id=user.id,
-    )
-    db_session.add(attachment)
-    await db_session.flush()
-    db_session.add(
-        ContentExtraction(
-            attachment_id=attachment.id,
-            source_revision_id="attachment-revision-1",
-            status="indexed",
-            extracted_text="The launch date is Friday.",
-            section_map=[],
-            content_checksum="test-checksum",
-            extractor_version="test",
-            completed_at=datetime.now(UTC),
-        )
-    )
-    await db_session.commit()
-    workspace_service = FakeWorkspaceService()
-    provider = FakeProvider(
-        GeneratedResult(
-            kind="proposal",
-            proposal=GeneratedProposal(
-                operation="update_note",
-                target_id="note-1",
-                name=None,
-                content="# Plan\nShip the assistant on Friday.",
-                tag_ids=(),
-                preview="Add the launch date to the plan.",
-                reason="The indexed upload supplies the date.",
-                source_refs=("source-1", "chunk-upload-chunk"),
-            ),
-        )
-    )
-    retrieval = FakeUploadSuggestionRetrievalService()
-    service = AssistantService(
-        workspace_service=workspace_service,  # type: ignore[arg-type]
-        provider=provider,
-        retrieval_service=retrieval,  # type: ignore[arg-type]
-    )
-
-    with pytest.raises(AssistantError, match="Attachments and uploads cannot"):
-        await service.suggest_attachment_update(
-            db_session,
-            user=user,
-            workspace=workspace,
-            attachment_id=attachment.id,
-        )
-
-    assert provider.calls == []
-    assert retrieval.workspace_kwargs["viewer_user_id"] == user.id
-    assert retrieval.workspace_kwargs["candidate_scope"] == "personal"
-    assert retrieval.workspace_kwargs["note_only"] is True
 
 
 @pytest.mark.anyio

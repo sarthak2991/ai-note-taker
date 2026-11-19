@@ -340,8 +340,8 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: resolved scope and operation policy
-    UpdateSource --> ScopeFilter: indexed note sources only
-    ScopeFilter --> GroqJudge: Groq emits cited section patches
+    UpdateSource[Command /update] --> ScopeFilter: selected indexed note sources only
+    ScopeFilter --> GroqJudge: Groq uses clusters, chunks, and embeddings to emit cited section patches
     GroqJudge --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
@@ -372,7 +372,7 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: Groq drafts bounded evidence batches and merges one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
     RuleCombine --> Approval: one cited approval per changed section
-    Approval --> Sync: matching revision or safe section rebase, update, then re-ingest
+    Approval --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards/clusters
     Approval --> ApprovalConflict: stale full-document or overlapping section change
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel

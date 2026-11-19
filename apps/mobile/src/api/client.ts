@@ -137,11 +137,6 @@ export type AssistantBatchResult = {
   results: AssistantResult[];
 };
 
-export type AttachmentSuggestion = {
-  match_found: boolean;
-  results: AssistantResult[];
-};
-
 export type Approval = {
   id: string;
   status: string;
@@ -957,19 +952,6 @@ export function submitSelectedNoteUpdates(
   return requestJson<AssistantBatchResult>(
     '/api/v1/assistant/requests/updates',
     authorizedJson('POST', sessionToken, payload),
-    fetcher,
-  );
-}
-
-export function suggestAttachmentNoteUpdate(
-  sessionToken: string,
-  attachmentId: string,
-  includeGlobal = false,
-  fetcher: Fetcher = fetch,
-): Promise<AttachmentSuggestion> {
-  return requestJson<AttachmentSuggestion>(
-    `/api/v1/assistant/attachments/${attachmentId}/suggest-note-update${includeGlobal ? '?include_global=true' : ''}`,
-    authorizedJson('POST', sessionToken),
     fetcher,
   );
 }

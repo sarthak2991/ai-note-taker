@@ -62,11 +62,6 @@ class AssistantResponse(BaseModel):
     response_mode: str = "notes"
 
 
-class AttachmentSuggestionResponse(BaseModel):
-    match_found: bool
-    results: list[AssistantResponse] = Field(default_factory=list)
-
-
 class AssistantBatchResponse(BaseModel):
     results: list[AssistantResponse] = Field(default_factory=list)
 
@@ -210,48 +205,6 @@ async def submit_selected_note_updates(
                 )
                 for result in results
             ]
-        )
-    except Exception as error:
-        _raise_api_error(error)
-
-
-@router.post(
-    "/attachments/{attachment_id}/suggest-note-update",
-    response_model=AttachmentSuggestionResponse,
-)
-async def suggest_attachment_note_update(
-    attachment_id: str,
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    operations: AssistantOperations,
-    include_global: bool = False,
-) -> AttachmentSuggestionResponse:
-    try:
-        results = await operations.suggest_attachment_updates(
-            session,
-            user=auth.user,
-            workspace=auth.workspace,
-            attachment_id=attachment_id,
-            include_global=include_global,
-        )
-        if not results:
-            return AttachmentSuggestionResponse(match_found=False)
-        return AttachmentSuggestionResponse(
-            match_found=True,
-            results=[
-                AssistantResponse(
-                    conversation_id=result.conversation_id,
-                    run_id=result.run_id,
-                    route=result.route,
-                    kind=result.kind,
-                    answer=result.answer,
-                    citations=[_citation(value) for value in result.citations],
-                    approval_id=result.approval_id,
-                    proposal=result.proposal,
-                    response_mode=result.response_mode,
-                )
-                for result in results
-            ],
         )
     except Exception as error:
         _raise_api_error(error)
