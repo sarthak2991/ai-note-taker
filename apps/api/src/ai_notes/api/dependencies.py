@@ -19,6 +19,7 @@ from ai_notes.core.security import (
 from ai_notes.db.models import User, Workspace, WorkspaceMember
 from ai_notes.db.session import get_session
 from ai_notes.integrations.generative_ai import GroqChatProvider, LocalQwenChatProvider
+from ai_notes.integrations.groq_chunk_cards import GroqChunkCardProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.chunk_cards import CardContextBuilder, ChunkCardService
@@ -61,13 +62,19 @@ def get_workspace_service() -> WorkspaceService:
         embeddings = None
     cards = (
         ChunkCardService(
-            provider=LocalQwenChatProvider(
-                base_url=settings.local_qwen_base_url,
-                model=settings.local_qwen_model,
-                timeout_seconds=settings.local_qwen_timeout_seconds,
+            provider=GroqChunkCardProvider(
+                api_key=settings.groq_api_key.get_secret_value() if settings.groq_api_key else None,
+                models=settings.groq_ingestion_models,
+                base_url=settings.groq_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                tokens_per_minute=settings.groq_free_tokens_per_minute,
+                tokens_per_day=settings.groq_free_tokens_per_day,
+                requests_per_minute=settings.groq_free_requests_per_minute,
+                requests_per_day=settings.groq_free_requests_per_day,
+                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
             )
         )
-        if settings.local_qwen_base_url
+        if settings.groq_api_key
         else None
     )
     return WorkspaceService(
@@ -93,9 +100,9 @@ def get_retrieval_service() -> RetrievalService | None:
 def get_card_context_builder() -> CardContextBuilder | None:
     settings = get_settings()
     try:
-        if not settings.local_qwen_base_url:
+        if not settings.groq_api_key:
             return None
-        return CardContextBuilder(provider_name="local_qwen", model=settings.local_qwen_model)
+        return CardContextBuilder(provider_name="groq", model=tuple(settings.groq_ingestion_models))
     except RuntimeError:
         return None
 

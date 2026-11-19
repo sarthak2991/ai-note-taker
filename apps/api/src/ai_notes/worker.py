@@ -27,8 +27,8 @@ from ai_notes.core.config import Settings, get_settings
 from ai_notes.core.logging import configure_logging
 from ai_notes.db.models import Attachment, ExtractionJob, Note, NoteVersion, User
 from ai_notes.db.session import session_factory
-from ai_notes.integrations.generative_ai import LocalQwenChatProvider
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
+from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
 from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingError, OnboardingService
@@ -94,7 +94,9 @@ class ExtractionWorker:
                 .where(
                     or_(
                         and_(
-                            ExtractionJob.status.in_(("pending", "failed_retryable")),
+                            ExtractionJob.status.in_(
+                                ("pending", "failed_retryable", "waiting_ai_quota")
+                            ),
                             ExtractionJob.available_at <= now,
                         ),
                         and_(
@@ -168,6 +170,8 @@ class ExtractionWorker:
                     actor_email,
                     job.id,
                 )
+            except ChunkCardQuotaError as error:
+                await self._defer_for_ai_quota(session, job, error.retry_after_seconds, actor_email)
             except (DocumentConversionUnavailableError, DocumentConversionRetryableError):
                 await self._retry(session, job, "conversion_retryable", actor_email)
             except DocumentConversionError:
@@ -217,6 +221,25 @@ class ExtractionWorker:
             delay,
         )
 
+    async def _defer_for_ai_quota(
+        self, session: AsyncSession, job: ExtractionJob, delay_seconds: int, actor_email: str
+    ) -> None:
+        now = datetime.now(UTC)
+        job.status = "waiting_ai_quota"
+        job.error_code = "groq_ingestion_quota_unavailable"
+        job.available_at = now + timedelta(seconds=max(1, delay_seconds))
+        job.claimed_at = None
+        job.completed_at = None
+        job.attempt_count = max(0, job.attempt_count - 1)
+        await session.commit()
+        logger.info(
+            "AI quota wait scheduled workspace_id=%s actor_email=%s job_id=%s delay_seconds=%s",
+            job.workspace_id,
+            actor_email,
+            job.id,
+            delay_seconds,
+        )
+
     async def _fail_permanently(
         self, session: AsyncSession, job: ExtractionJob, error_code: str, actor_email: str | None
     ) -> None:
@@ -248,13 +271,21 @@ def build_worker(settings: Settings) -> ExtractionWorker:
             embeddings=embeddings,
             chunk_cards=(
                 ChunkCardService(
-                    provider=LocalQwenChatProvider(
-                        base_url=settings.local_qwen_base_url,
-                        model=settings.local_qwen_model,
-                        timeout_seconds=settings.local_qwen_timeout_seconds,
+                    provider=GroqChunkCardProvider(
+                        api_key=settings.groq_api_key.get_secret_value()
+                        if settings.groq_api_key
+                        else None,
+                        models=settings.groq_ingestion_models,
+                        base_url=settings.groq_base_url,
+                        timeout_seconds=settings.groq_timeout_seconds,
+                        tokens_per_minute=settings.groq_free_tokens_per_minute,
+                        tokens_per_day=settings.groq_free_tokens_per_day,
+                        requests_per_minute=settings.groq_free_requests_per_minute,
+                        requests_per_day=settings.groq_free_requests_per_day,
+                        output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
                     )
                 )
-                if settings.local_qwen_base_url
+                if settings.groq_api_key
                 else None
             ),
             document_converter=DoclingDocumentConverter(

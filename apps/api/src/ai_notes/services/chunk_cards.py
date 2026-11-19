@@ -26,6 +26,8 @@ class ChunkCardProvider(Protocol):
         self, *, chunks: list[dict[str, object]]
     ) -> list[dict[str, object]]: ...
 
+    def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool: ...
+
 
 @dataclass(frozen=True)
 class ChunkCardData:
@@ -34,6 +36,7 @@ class ChunkCardData:
     description: str
     importance: str
     coverage_roles: tuple[str, ...]
+    model_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,12 +60,44 @@ class CardContext:
 async def describe_chunk_cards(
     provider: ChunkCardProvider, *, chunks: list[dict[str, object]], batch_size: int = 6
 ) -> dict[str, ChunkCardData]:
-    """Describe chunks in bounded batches without choosing a persistence mechanism."""
+    """Describe complete heading sections in bounded, provider-aware batches."""
     if batch_size < 1:
         raise ValueError("chunk_card_batch_size_must_be_positive")
     cards: dict[str, ChunkCardData] = {}
-    for start in range(0, len(chunks), batch_size):
-        batch = chunks[start : start + batch_size]
+    outline = tuple(dict.fromkeys(str(chunk.get("heading") or "Untitled") for chunk in chunks))
+    by_heading: dict[str, list[dict[str, object]]] = {}
+    for chunk in chunks:
+        by_heading.setdefault(str(chunk.get("heading") or "Untitled"), []).append(chunk)
+    batch: list[dict[str, object]] = []
+    for section in by_heading.values():
+        # A section is preferred as one unit, but a Free-tier request may not
+        # fit all of it. Add contiguous chunks until the next one would exceed
+        # the active model budget, then carry the remainder to the next call.
+        for source_chunk in section:
+            chunk = {**source_chunk, "document_outline": outline}
+            candidate = batch + [chunk]
+            estimate = sum(max(1, len(str(value["text"])) // 4) for value in candidate)
+            accepts = getattr(provider, "can_accept", lambda **_: True)
+            if batch and (
+                len(candidate) > batch_size
+                or not accepts(estimated_input_tokens=estimate, chunk_count=len(candidate))
+            ):
+                output = await provider.describe_chunks(chunks=batch)
+                by_id = {str(value["chunk_id"]): value for value in output}
+                for value in batch:
+                    chunk_id = str(value["chunk_id"])
+                    card = by_id.get(chunk_id)
+                    if card is None:
+                        raise ValueError("missing_chunk_card")
+                    cards[chunk_id] = ChunkCardData(
+                        str(card["description"]),
+                        str(card["importance"]),
+                        tuple(str(role) for role in card["coverage_roles"]),
+                        str(card.get("_model")) if card.get("_model") else None,
+                    )
+                batch = []
+            batch.append(chunk)
+    if batch:
         output = await provider.describe_chunks(chunks=batch)
         by_id = {str(value["chunk_id"]): value for value in output}
         for chunk in batch:
@@ -71,9 +106,10 @@ async def describe_chunk_cards(
             if card is None:
                 raise ValueError("missing_chunk_card")
             cards[chunk_id] = ChunkCardData(
-                description=str(card["description"]),
-                importance=str(card["importance"]),
-                coverage_roles=tuple(str(role) for role in card["coverage_roles"]),
+                str(card["description"]),
+                str(card["importance"]),
+                tuple(str(role) for role in card["coverage_roles"]),
+                str(card.get("_model")) if card.get("_model") else None,
             )
     return cards
 
@@ -114,18 +150,19 @@ def select_card_candidates(
 
 
 class ChunkCardService:
-    def __init__(self, *, provider: ChunkCardProvider, batch_size: int = 6) -> None:
+    def __init__(self, *, provider: ChunkCardProvider, batch_size: int = 24) -> None:
         self.provider = provider
         self.batch_size = batch_size
 
     async def describe(self, session: AsyncSession, *, chunks: list[ContentChunk]) -> None:
         pending = []
+        model_revisions = tuple(getattr(self.provider, "models", (self.provider.model,)))
         for chunk in chunks:
             exists = await session.scalar(
                 select(ChunkCard).where(
                     ChunkCard.content_chunk_id == chunk.id,
                     ChunkCard.model_name == self.provider.provider_name,
-                    ChunkCard.model_revision == self.provider.model,
+                    ChunkCard.model_revision.in_(model_revisions),
                     ChunkCard.input_checksum == chunk.content_checksum,
                 )
             )
@@ -150,7 +187,7 @@ class ChunkCardService:
                     workspace_id=chunk.workspace_id,
                     content_chunk_id=chunk.id,
                     model_name=self.provider.provider_name,
-                    model_revision=self.provider.model,
+                    model_revision=card.model_revision or self.provider.model,
                     input_checksum=chunk.content_checksum,
                     description=card.description,
                     importance=card.importance,
@@ -162,9 +199,11 @@ class ChunkCardService:
 class CardContextBuilder:
     """Uses request relevance plus intrinsic importance; chunks remain the only evidence."""
 
-    def __init__(self, *, provider_name: str, model: str, max_chunks_per_heading: int = 5) -> None:
+    def __init__(
+        self, *, provider_name: str, model: str | tuple[str, ...], max_chunks_per_heading: int = 5
+    ) -> None:
         self.provider_name = provider_name
-        self.model = model
+        self.models = (model,) if isinstance(model, str) else model
         self.max_chunks_per_heading = max_chunks_per_heading
 
     async def build(
@@ -216,7 +255,7 @@ class CardContextBuilder:
         base = [
             ChunkCard.workspace_id == workspace_id,
             ChunkCard.model_name == self.provider_name,
-            ChunkCard.model_revision == self.model,
+            ChunkCard.model_revision.in_(self.models),
         ]
         result = []
         if note_revisions:

@@ -44,6 +44,16 @@ class Settings(BaseSettings):
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_models: list[str] = Field(default_factory=lambda: ["openai/gpt-oss-20b"])
     groq_timeout_seconds: float = 120.0
+    groq_ingestion_models: list[str] = Field(
+        default_factory=lambda: ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    )
+    # Groq Free-plan published baseline. Operators may lower these to match the
+    # account Limits page; live response headers further constrain dispatch.
+    groq_free_tokens_per_minute: int = Field(default=8_000, ge=1)
+    groq_free_tokens_per_day: int = Field(default=200_000, ge=1)
+    groq_free_requests_per_minute: int = Field(default=30, ge=1)
+    groq_free_requests_per_day: int = Field(default=1_000, ge=1)
+    groq_ingestion_output_tokens_per_chunk: int = Field(default=120, ge=20, le=500)
     local_qwen_base_url: str | None = None
     local_qwen_model: str = "qwen3-1.7b"
     local_qwen_timeout_seconds: float = 120.0

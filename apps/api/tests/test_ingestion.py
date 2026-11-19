@@ -20,6 +20,7 @@ from ai_notes.db.models import (
     Workspace,
 )
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
+from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
 from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.ingestion import (
     DOCLING_EXTRACTOR_VERSION,
@@ -78,6 +79,20 @@ class FakeChunkCardProvider:
             }
             for chunk in chunks
         ]
+
+
+class RecordingChunkCardProvider(FakeChunkCardProvider):
+    def __init__(self) -> None:
+        self.batches: list[list[dict[str, object]]] = []
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        self.batches.append(chunks)
+        return await super().describe_chunks(chunks=chunks)
+
+
+class TwoChunkProvider(RecordingChunkCardProvider):
+    def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+        return chunk_count <= 2
 
 
 class FakeDocumentConverter:
@@ -338,6 +353,104 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
         select(ContentExtraction).where(ContentExtraction.id == extraction.id)
     )
     assert len(list(await db_session.scalars(select(ExtractionJob)))) == 1
+
+
+@pytest.mark.anyio
+async def test_chunk_cards_keep_section_chunks_and_document_outline_together(
+    db_session: AsyncSession,
+) -> None:
+    user = User(google_subject="outline-user", email="outline@example.com")
+    workspace = Workspace(name="Outline")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(
+        workspace_id=workspace.id, drive_file_id="outline-drive", created_by_user_id=user.id
+    )
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="outline-v1")
+    db_session.add(version)
+    await db_session.flush()
+    provider = RecordingChunkCardProvider()
+    service = IngestionService(chunk_cards=ChunkCardService(provider=provider, batch_size=8))
+    job = await service.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id=version.drive_revision_id,
+        mime_type="text/markdown",
+    )
+    await service.index_native_job(
+        db_session,
+        job=job,
+        raw=b"# Plan\n\nOne.\n\n## Risks\nTwo.\n\n## Delivery\nThree.",
+    )
+
+    assert len(provider.batches) == 1
+    batch = provider.batches[0]
+    assert {tuple(chunk["document_outline"]) for chunk in batch} == {
+        ("Plan", "Plan > Risks", "Plan > Delivery")
+    }
+    assert [chunk["heading"] for chunk in batch] == ["Plan", "Plan > Risks", "Plan > Delivery"]
+
+
+@pytest.mark.anyio
+async def test_chunk_cards_split_oversized_section_at_chunk_boundaries(
+    db_session: AsyncSession,
+) -> None:
+    user = User(google_subject="split-user", email="split@example.com")
+    workspace = Workspace(name="Split")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(workspace_id=workspace.id, drive_file_id="split-drive", created_by_user_id=user.id)
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="split-v1")
+    db_session.add(version)
+    await db_session.flush()
+    provider = TwoChunkProvider()
+    service = IngestionService(chunk_cards=ChunkCardService(provider=provider, batch_size=24))
+    job = await service.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id=version.drive_revision_id,
+        mime_type="text/markdown",
+    )
+    await service.index_native_job(
+        db_session,
+        job=job,
+        raw=b"# Large\n\n" + b"detail " * 800,
+    )
+
+    assert len(provider.batches) >= 2
+    assert all(len(batch) <= 2 for batch in provider.batches)
+    assert all(chunk["heading"] == "Large" for batch in provider.batches for chunk in batch)
+
+
+@pytest.mark.anyio
+async def test_worker_defers_groq_quota_without_consuming_an_attempt(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+
+    class QuotaIngestion:
+        async def index_job(self, *args: object, **kwargs: object) -> None:
+            raise ChunkCardQuotaError(30)
+
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=QuotaIngestion(),  # type: ignore[arg-type]
+        drive=FakeWorkerDrive(raw=b"# Quota\n\nDeferred."),  # type: ignore[arg-type]
+    )
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "waiting_ai_quota"
+    assert job.error_code == "groq_ingestion_quota_unavailable"
+    assert job.attempt_count == 0
 
 
 @pytest.mark.anyio

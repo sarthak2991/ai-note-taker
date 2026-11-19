@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob
 from ai_notes.services.chunk_cards import ChunkCardService
+from ai_notes.services.chunk_clusters import ChunkClusterService
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
 __all__ = [
@@ -86,9 +87,7 @@ class IngestionService:
         if (note_version_id is None) == (attachment_id is None):
             raise ValueError("exactly_one_source_required")
         extractor_version = extractor_version or (
-            DOCLING_EXTRACTOR_VERSION
-            if mime_type in PDF_MIME_TYPES
-            else NATIVE_EXTRACTOR_VERSION
+            DOCLING_EXTRACTOR_VERSION if mime_type in PDF_MIME_TYPES else NATIVE_EXTRACTOR_VERSION
         )
         source_key = (
             f"note-version:{note_version_id}" if note_version_id else f"attachment:{attachment_id}"
@@ -221,14 +220,16 @@ class IngestionService:
                 search_text=retrieval_text(part.path, part.text),
             )
             chunks.append(chunk)
-            session.add(
-                chunk
-            )
+            session.add(chunk)
         await session.flush()
         if self.embeddings:
             await self.embeddings.index(session, chunks=chunks)
         if self.chunk_cards:
             await self.chunk_cards.describe(session, chunks=chunks)
+        if self.embeddings and self.chunk_cards:
+            await ChunkClusterService().rebuild(
+                session, extraction_id=extraction.id, workspace_id=job.workspace_id
+            )
         now = datetime.now(UTC)
         extraction.status, extraction.completed_at = "indexed", now
         job.status, job.completed_at, job.error_code = "indexed", now, None

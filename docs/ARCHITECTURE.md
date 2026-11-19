@@ -70,7 +70,11 @@ ai-note-taker/
   retained rendered images to fit the current 8 GB memory constraint; image sources are rejected. It then
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
-  idempotent jobs, local embedding persistence, and local-Qwen heading-aware cards.
+  idempotent jobs, local embedding persistence, and Groq heading-aware cards. Card requests carry
+  the extracted Markdown document outline and contiguous heading chunks; the worker packs work to
+  the active Free-tier model budget, splitting an oversized section only at chunk boundaries, and
+  defers safely when Groq capacity is unavailable. Revision-scoped semantic clusters combine
+  stored chunk vectors with Groq card descriptions and deterministic representative-card labels.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, fetches the current Drive
   revision using backend-only OAuth credentials, and retries transient failures
@@ -201,8 +205,8 @@ permissions, audit records, and approvals.
 
 The current implementation indexes native text plus locally converted Docling PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
-embeddings when the bundled local model is available, generates revision-scoped local-Qwen
-importance cards, and uses hybrid retrieval
+embeddings when the bundled local model is available, generates revision-scoped Groq GPT-OSS
+heading-aware cards from the document outline and complete sections, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
@@ -275,7 +279,10 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC[Hybrid candidate retrieval]
-    TC --> LQ[Local Qwen chunk cards and heading-coverage planner]
+    DL --> GC[Groq section-card dispatcher: 20B primary, 120B fallback]
+    GC -->|quota unavailable| J
+    GC --> SC[Hybrid revision-scoped semantic clusters]
+    TC --> LQ[Persisted Groq chunk cards and heading-coverage planner]
     LQ -->|ordered cited evidence packet| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
@@ -354,6 +361,8 @@ stateDiagram-v2
     AddToNote --> RuleCombine: /update generates one proposal per selected note
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
+    IndexPending --> QuotaWait: Groq card capacity is unavailable
+    QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create retrieves cards, enforces heading coverage, and orders cited chunks
     TopicSelect --> RuleCombine: Groq drafts section evidence and merges the create proposal
