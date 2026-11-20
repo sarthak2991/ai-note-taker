@@ -85,6 +85,11 @@ class ApprovalDecisionRequest(BaseModel):
     approve: bool
 
 
+class BatchApprovalDecisionRequest(BaseModel):
+    approval_ids: list[str] = Field(min_length=1, max_length=100)
+    approve: bool
+
+
 class GroqCredentialRequest(BaseModel):
     api_key: str = Field(min_length=8, max_length=512)
 
@@ -103,6 +108,8 @@ class ApprovalResponse(BaseModel):
     proposal: dict[str, object]
     created_at: datetime
     decided_at: datetime | None
+    error_code: str | None
+    error_message: str | None
 
 
 def _citation(value: Citation) -> CitationResponse:
@@ -315,6 +322,26 @@ async def decide_approval(
             approve=payload.approve,
         )
         return _approval(result)
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/approvals/batch-decision", response_model=list[ApprovalResponse])
+async def decide_batch_approvals(
+    payload: BatchApprovalDecisionRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+) -> list[ApprovalResponse]:
+    try:
+        values = await operations.decide_note_approvals(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            approval_ids=payload.approval_ids,
+            approve=payload.approve,
+        )
+        return [_approval(value) for value in values]
     except Exception as error:
         _raise_api_error(error)
 

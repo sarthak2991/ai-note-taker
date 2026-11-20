@@ -174,7 +174,8 @@ ai-note-taker/
   an operational summary, and topic/tag controls plus full global/folder/note rule
   management (operation targeting, edit, enable/disable, and deletion)
   controls plus selected-source or workspace-grounded assistant and approval controls for an
-  authenticated workspace.
+  authenticated workspace. Pending section proposals can be accepted/rejected as atomic per-note
+  batches; up to three distinct notes run concurrently with visible progress.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
@@ -301,8 +302,8 @@ flowchart TD
     Q -->|Combined: grounded and general drafts, then cited synthesis| X
     X -->|structured proposal or answer| S
     S -->|answer, citations, or preview| M
-    M -->|approve or reject| A[Approval service]
-    A -->|validated approved change| S
+    M -->|approve/reject one, or batch pending patches by note| A[Approval service]
+    A -->|atomically claim proposals; one Docs write per note| S
 ```
 
 ### Current and planned user journey
@@ -377,10 +378,12 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: Groq drafts bounded evidence batches and merges one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
     RuleCombine --> Approval: one cited approval per changed section
-    Approval --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards/clusters
+    Approval --> BatchByNote: bulk action groups same-note patches, claims them atomically, and writes each note once; up to three notes run concurrently
+    BatchByNote --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards/clusters
     Approval --> ApprovalConflict: stale full-document or overlapping section change
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
+    BatchByNote --> Recovery: uncertain cross-system outcome is recovery_required; do not automatically retry
     Sync --> Reconcile: workspace open or manual sync
     Reconcile --> Extract: changed current revision
     Library --> Recovery: interrupted approval detected

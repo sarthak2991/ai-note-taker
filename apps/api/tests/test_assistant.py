@@ -1037,6 +1037,41 @@ async def test_section_patches_create_independent_approvals_for_one_note(
 
 
 @pytest.mark.anyio
+async def test_batch_note_approvals_apply_independent_sections_in_one_write(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.content = "# Plan\nOriginal plan.\n\n# Timeline\nOriginal timeline.\n"
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+    before = {"name": "Plan.md", "content": workspace_service.content, "revision_id": "revision-1"}
+    approvals = [
+        ApprovalRequest(
+            workspace_id=workspace.id, requested_by_user_id=user.id, operation="update_note",
+            target_type="note", target_id="note-1", expected_drive_revision_id="revision-1",
+            proposal={"operation": "update_note", "target_id": "note-1", "name": None,
+                      "content": None, "tag_ids": [], "preview": "", "reason": "", "source_refs": ["source-1"],
+                      "patches": [{"section": section, "operation": "replace", "content": content}], "before": before},
+        )
+        for section, content in (("Plan", "Updated plan."), ("Timeline", "Updated timeline."))
+    ]
+    db_session.add_all(approvals)
+    await db_session.commit()
+
+    result = await service.decide_note_approvals(
+        db_session, user=user, workspace=workspace, approval_ids=[value.id for value in approvals], approve=True
+    )
+
+    assert [value.status for value in result] == ["executed", "executed"]
+    assert workspace_service.executed == [(
+        "update_note", ("note-1", "# Plan\nUpdated plan.\n# Timeline\nUpdated timeline.\n")
+    )]
+
+
+@pytest.mark.anyio
 async def test_update_sends_all_resolved_rule_text_to_groq_in_precedence_order(
     db_session: AsyncSession,
 ) -> None:

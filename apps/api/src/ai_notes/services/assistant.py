@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
@@ -874,6 +874,92 @@ class AssistantService:
         self._log("Assistant proposal execution completed", workspace, user, approval.id)
         return approval
 
+    async def decide_note_approvals(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        approval_ids: list[str],
+        approve: bool,
+    ) -> list[ApprovalRequest]:
+        """Decide one note's proposals together, writing its content at most once."""
+        unique_ids = list(dict.fromkeys(approval_ids))
+        approvals = list(await session.scalars(
+            select(ApprovalRequest).where(
+                ApprovalRequest.workspace_id == workspace.id,
+                ApprovalRequest.id.in_(unique_ids),
+            )
+        ))
+        if len(approvals) != len(unique_ids):
+            raise AssistantNotFoundError("Approval request not found.")
+        if any(approval.status != "pending" for approval in approvals):
+            raise AssistantConflictError("Approval request has already been decided.")
+        target_ids = {approval.target_id for approval in approvals}
+        if (
+            len(target_ids) != 1
+            or any(approval.target_type != "note" or approval.operation != "update_note" for approval in approvals)
+        ):
+            raise AssistantError("A batch must contain pending updates for one note.")
+        now = datetime.now(UTC)
+        claimed = await session.execute(
+            update(ApprovalRequest)
+            .where(ApprovalRequest.id.in_(unique_ids), ApprovalRequest.status == "pending")
+            .values(status="executing", decided_by_user_id=user.id, decided_at=now,
+                    error_code=None, error_message=None)
+        )
+        if claimed.rowcount != len(unique_ids):
+            await session.rollback()
+            raise AssistantConflictError("An approval is already being processed.")
+        await session.commit()
+        if not approve:
+            for approval in approvals:
+                approval.status = "rejected"
+            await session.commit()
+            self._log("Batch approval rejection completed", workspace, user, approvals[0].target_id)
+            return approvals
+        try:
+            proposals = [self._validated_stored_proposal(approval.proposal) for approval in approvals]
+            if any(not proposal.patches or proposal.content is not None or proposal.name is not None for proposal in proposals):
+                raise AssistantError("Batch approvals must contain section-only patches.")
+            sections = [patch.section.casefold() for proposal in proposals for patch in proposal.patches]
+            if len(sections) != len(set(sections)):
+                raise AssistantConflictError("Batch approvals contain overlapping note sections.")
+            current = await self.workspace_service.get_note(
+                session, user=user, workspace=workspace, note_id=approvals[0].target_id
+            )
+            for approval, proposal in zip(approvals, proposals, strict=True):
+                if approval.expected_drive_revision_id != current.revision_id:
+                    self._validate_stale_section_patch_proposal(
+                        proposal=proposal, stored_proposal=approval.proposal, current_content=current.content
+                    )
+            patches = tuple(patch for proposal in proposals for patch in proposal.patches)
+            content = self._apply_section_patches(current.content or "", patches)
+            await self.workspace_service.update_note(
+                session, user=user, workspace=workspace, note_id=approvals[0].target_id,
+                content=content, expected_revision_id=current.revision_id,
+            )
+        except AssistantConflictError:
+            for approval in approvals:
+                approval.status = "pending"
+                approval.decided_by_user_id = None
+                approval.decided_at = None
+            await session.commit()
+            raise
+        except Exception:
+            for approval in approvals:
+                approval.status = "recovery_required"
+                approval.error_code = "batch_execution_uncertain"
+                approval.error_message = "Could not confirm this note update. Do not retry automatically."
+            await session.commit()
+            self._log("Batch approval recovery required", workspace, user, approvals[0].target_id)
+            raise
+        for approval in approvals:
+            approval.status = "executed"
+        await session.commit()
+        self._log("Batch approval execution completed", workspace, user, approvals[0].target_id)
+        return approvals
+
     async def _persist_result(
         self,
         session: AsyncSession,
@@ -1657,6 +1743,22 @@ class AssistantService:
         current_content: str | None,
     ) -> GeneratedProposal:
         """Rebase only independent section patches onto a newer Drive revision."""
+        AssistantService._validate_stale_section_patch_proposal(
+            proposal=proposal, stored_proposal=stored_proposal, current_content=current_content
+        )
+        return replace(
+            proposal,
+            content=AssistantService._apply_section_patches(current_content, proposal.patches),
+            patches=(),
+        )
+
+    @staticmethod
+    def _validate_stale_section_patch_proposal(
+        *,
+        proposal: GeneratedProposal,
+        stored_proposal: dict[str, object],
+        current_content: str | None,
+    ) -> None:
         before = stored_proposal.get("before")
         base_content = before.get("content") if isinstance(before, dict) else None
         if (
@@ -1671,19 +1773,13 @@ class AssistantService:
         for patch in proposal.patches:
             base_section = AssistantService._section_snapshot(base_content, patch.section)
             current_section = AssistantService._section_snapshot(current_content, patch.section)
-            if patch.operation == "add":
-                unchanged = base_section is None and current_section is None
-            else:
-                unchanged = base_section is not None and current_section == base_section
+            unchanged = (
+                base_section is None and current_section is None
+                if patch.operation == "add"
+                else base_section is not None and current_section == base_section
+            )
             if not unchanged:
-                raise AssistantConflictError(
-                    "A proposed target section changed after this proposal was created."
-                )
-        return replace(
-            proposal,
-            content=AssistantService._apply_section_patches(current_content, proposal.patches),
-            patches=(),
-        )
+                raise AssistantConflictError("A proposed target section changed after this proposal was created.")
 
     @staticmethod
     def _section_snapshot(content: str, section: str) -> str | None:

@@ -26,7 +26,6 @@ class RecordingGoogleGateway(GoogleDriveGateway):
             item,
             {"body": {"content": [{"endIndex": 1}]}},
             {},
-            {},
             item,
         ]
 
@@ -102,14 +101,10 @@ async def test_native_google_doc_creation_applies_outline_heading_styles() -> No
     create_payload = gateway.calls[0][2]["json"]
     assert isinstance(create_payload, dict)
     assert create_payload["mimeType"] == GOOGLE_DOCUMENT_MIME_TYPE
-    insert_payload = gateway.calls[2][2]["json"]
-    assert isinstance(insert_payload, dict)
-    assert insert_payload["requests"] == [
-        {"insertText": {"location": {"index": 1}, "text": "Overview\nDetails\n"}}
-    ]
-    style_payload = gateway.calls[3][2]["json"]
-    assert isinstance(style_payload, dict)
-    assert style_payload["requests"] == [
+    batch_payload = gateway.calls[2][2]["json"]
+    assert isinstance(batch_payload, dict)
+    assert batch_payload["requests"] == [
+        {"insertText": {"location": {"index": 1}, "text": "Overview\nDetails\n"}},
         {
             "updateParagraphStyle": {
                 "range": {"startIndex": 1, "endIndex": 10},

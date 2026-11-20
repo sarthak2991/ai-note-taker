@@ -457,30 +457,23 @@ class GoogleDriveGateway:
             )
         if rendered:
             requests.append({"insertText": {"location": {"index": 1}, "text": rendered}})
+        if headings:
+            requests.extend(
+                {
+                    "updateParagraphStyle": {
+                        "range": {"startIndex": start, "endIndex": end},
+                        "paragraphStyle": {"namedStyleType": style},
+                        "fields": "namedStyleType",
+                    }
+                }
+                for start, end, style in headings
+            )
         if requests:
             await self._request(
                 "POST",
                 f"{GOOGLE_DOCS_ENDPOINT}/{file_id}:batchUpdate",
                 access_token,
                 json={"requests": requests},
-            )
-        if headings:
-            await self._request(
-                "POST",
-                f"{GOOGLE_DOCS_ENDPOINT}/{file_id}:batchUpdate",
-                access_token,
-                json={
-                    "requests": [
-                        {
-                            "updateParagraphStyle": {
-                                "range": {"startIndex": start, "endIndex": end},
-                                "paragraphStyle": {"namedStyleType": style},
-                                "fields": "namedStyleType",
-                            }
-                        }
-                        for start, end, style in headings
-                    ]
-                },
             )
         return await self.get_item(access_token, file_id)
 

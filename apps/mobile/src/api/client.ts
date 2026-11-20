@@ -156,6 +156,8 @@ export type Approval = {
   proposal: Record<string, unknown>;
   created_at: string;
   decided_at: string | null;
+  error_code: string | null;
+  error_message: string | null;
 };
 
 export type GroqCredentialStatus = { configured: boolean };
@@ -1013,6 +1015,19 @@ export function decideApproval(
   return requestJson<Approval>(
     `/api/v1/assistant/approvals/${approvalId}/decision`,
     authorizedJson('POST', sessionToken, { approve }),
+    fetcher,
+  );
+}
+
+export function decideNoteApprovals(
+  sessionToken: string,
+  approvalIds: string[],
+  approve: boolean,
+  fetcher: Fetcher = fetch,
+): Promise<Approval[]> {
+  return requestJson<Approval[]>(
+    '/api/v1/assistant/approvals/batch-decision',
+    authorizedJson('POST', sessionToken, { approval_ids: approvalIds, approve }),
     fetcher,
   );
 }

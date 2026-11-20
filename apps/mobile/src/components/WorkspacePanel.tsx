@@ -8,6 +8,7 @@ import {
   createTag,
   createTopic,
   decideApproval,
+  decideNoteApprovals,
   deleteRule,
   dismissInterruptedApproval,
   deleteGroqCredential,
@@ -50,6 +51,7 @@ import {
   type UpdateCandidate,
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
+import { groupApprovalsByNote, pendingNoteApprovals, runWithConcurrency } from './approval-actions';
 
 type Props = {
   sessionToken: string;
@@ -101,6 +103,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [actionDestination, setActionDestination] = useState<{ parentId?: string; knowledgeScope?: 'personal' | 'global' }>({ knowledgeScope: 'personal' });
   const [newFolderName, setNewFolderName] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [approvalProgress, setApprovalProgress] = useState<{ complete: number; total: number } | null>(null);
   const [groqApiKey, setGroqApiKey] = useState('');
   const [hasGroqCredential, setHasGroqCredential] = useState(false);
   const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
@@ -708,6 +711,39 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     }
   };
 
+  const reviewAllPendingNoteApprovals = async (approve: boolean) => {
+    const approvalGroups = groupApprovalsByNote(approvals);
+    if (!approvalGroups.length) return;
+
+    setBusy(true);
+    setApprovalProgress({ complete: 0, total: approvalGroups.length });
+    const failures: Error[] = [];
+    try {
+      await runWithConcurrency(approvalGroups, 3, async (group) => {
+        try {
+          await decideNoteApprovals(sessionToken, group.map((approval) => approval.id), approve);
+        } catch (error) {
+          failures.push(error instanceof Error ? error : new Error('Bulk approval decision failed.'));
+        } finally {
+          setApprovalProgress((value) => value && { ...value, complete: value.complete + 1 });
+        }
+      });
+      await refresh();
+      setMessage(
+        failures.length
+          ? `${approvalGroups.length - failures.length} notes completed; ${failures.length} need review.`
+          : approve
+            ? `Approved changes in ${approvalGroups.length} notes.`
+            : `Rejected changes in ${approvalGroups.length} notes.`,
+      );
+    } catch (error) {
+      await refresh();
+      setMessage(error instanceof Error ? error.message : 'Bulk approval decision failed.');
+    } finally {
+      setApprovalProgress(null);
+    }
+  };
+
   const dismissInterrupted = async (approvalId: string) => {
     setBusy(true);
     try {
@@ -1121,6 +1157,29 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             ) : null}
           </View>
         ) : null}
+        {pendingNoteApprovals(approvals).length ? (
+          <View style={styles.approvalBulkActions}>
+            {approvalProgress ? (
+              <View style={styles.approvalProgress}>
+                <ActivityIndicator color={colors.ink} size="small" />
+                <Text style={styles.helper}>Applying {approvalProgress.complete} of {approvalProgress.total} notes</Text>
+              </View>
+            ) : null}
+            <View style={styles.toolbar}>
+              <SmallButton
+                label="Approve all note changes"
+                onPress={() => void reviewAllPendingNoteApprovals(true)}
+                disabled={busy}
+              />
+              <SmallButton
+                label="Reject all note changes"
+                onPress={() => void reviewAllPendingNoteApprovals(false)}
+                secondary
+                disabled={busy}
+              />
+            </View>
+          </View>
+        ) : null}
         {approvals.filter((value) => value.status === 'pending').map((approval) => (
           <ApprovalReview
             approval={approval}
@@ -1135,6 +1194,12 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
               This change may have been interrupted. It will not be retried automatically to avoid a duplicate Drive action.
             </Text>
             <SmallButton label="Dismiss safely" onPress={() => void dismissInterrupted(approval.id)} secondary />
+          </View>
+        ))}
+        {approvals.filter((value) => value.status === 'failed').map((approval) => (
+          <View key={approval.id} style={styles.approvalCard}>
+            <Text style={styles.subheading}>AI change could not be applied</Text>
+            <Text style={styles.helper}>{approval.error_message ?? 'Submit a fresh proposal to try again.'}</Text>
           </View>
         ))}
       </View>
@@ -1489,6 +1554,8 @@ const styles = StyleSheet.create({
   heading: { color: colors.ink, fontSize: 28, fontWeight: '800', marginTop: spacing.xs },
   subheading: { color: colors.ink, fontSize: 18, fontWeight: '800' },
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  approvalBulkActions: { gap: spacing.xs },
+  approvalProgress: { alignItems: 'center', flexDirection: 'row', gap: spacing.xs },
   smallButton: {
     backgroundColor: colors.ink,
     borderRadius: radius.md,
