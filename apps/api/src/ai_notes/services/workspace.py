@@ -391,6 +391,21 @@ class WorkspaceService:
             raise WorkspaceItemNotFoundError("Attachment is trashed.")
         return await self._attachment_with_extraction_status(session, attachment, item)
 
+    async def get_attachment_bytes(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_id: str,
+    ) -> tuple[AttachmentView, bytes]:
+        """Return a user-authorized attachment only for an in-flight provider request."""
+        attachment = await self.get_attachment(
+            session, user=user, workspace=workspace, attachment_id=attachment_id
+        )
+        token, _ = await self._drive_context(session, user, workspace)
+        return attachment, await self.drive.download(token, attachment.drive_file_id)
+
     async def get_note(
         self,
         session: AsyncSession,

@@ -19,10 +19,8 @@ from ai_notes.core.security import (
 from ai_notes.db.models import User, Workspace, WorkspaceMember
 from ai_notes.db.session import get_session
 from ai_notes.integrations.generative_ai import GroqChatProvider
-from ai_notes.integrations.groq_chunk_cards import GroqChunkCardProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
-from ai_notes.services.chunk_cards import CardContextBuilder, ChunkCardService
 from ai_notes.services.docker_operations import DockerOperationsService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingService
@@ -60,26 +58,9 @@ def get_workspace_service() -> WorkspaceService:
         )
     except (FileNotFoundError, RuntimeError):
         embeddings = None
-    cards = (
-        ChunkCardService(
-            provider=GroqChunkCardProvider(
-                api_key=settings.groq_api_key.get_secret_value() if settings.groq_api_key else None,
-                models=settings.groq_ingestion_models,
-                base_url=settings.groq_base_url,
-                timeout_seconds=settings.groq_timeout_seconds,
-                tokens_per_minute=settings.groq_free_tokens_per_minute,
-                tokens_per_day=settings.groq_free_tokens_per_day,
-                requests_per_minute=settings.groq_free_requests_per_minute,
-                requests_per_day=settings.groq_free_requests_per_day,
-                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
-            )
-        )
-        if settings.groq_api_key
-        else None
-    )
     return WorkspaceService(
         onboarding=get_onboarding_service(),
-        ingestion=IngestionService(embeddings=embeddings, chunk_cards=cards),
+        ingestion=IngestionService(embeddings=embeddings),
     )
 
 
@@ -97,21 +78,6 @@ def get_retrieval_service() -> RetrievalService | None:
 
 
 @lru_cache
-def get_card_context_builder() -> CardContextBuilder | None:
-    settings = get_settings()
-    try:
-        if not settings.groq_api_key:
-            return None
-        return CardContextBuilder(
-            provider_name="groq",
-            model=tuple(settings.groq_ingestion_models),
-            cluster_similarity_threshold=settings.create_cluster_similarity_threshold,
-            chunk_similarity_threshold=settings.create_chunk_similarity_threshold,
-        )
-    except RuntimeError:
-        return None
-
-
 @lru_cache
 def get_ai_credential_service() -> AiCredentialService:
     settings = get_settings()
@@ -127,8 +93,14 @@ def get_assistant_service() -> AssistantService:
     return AssistantService(
         workspace_service=get_workspace_service(),
         provider=GroqChatProvider(
-            api_key=settings.groq_api_key.get_secret_value() if settings.groq_api_key else None,
+            api_key=None,
             models=settings.groq_models,
+            base_url=settings.groq_base_url,
+            timeout_seconds=settings.groq_timeout_seconds,
+        ),
+        vision_provider=GroqChatProvider(
+            api_key=None,
+            models=settings.groq_vision_models,
             base_url=settings.groq_base_url,
             timeout_seconds=settings.groq_timeout_seconds,
         ),
@@ -136,7 +108,6 @@ def get_assistant_service() -> AssistantService:
         max_context_characters=settings.assistant_max_context_characters,
         retrieval_service=get_retrieval_service(),
         retrieval_limit=settings.content_retrieval_limit,
-        card_context_builder=get_card_context_builder(),
         rule_context_characters=settings.assistant_rule_context_characters,
         create_evidence_batch_characters=settings.create_evidence_batch_characters,
     )

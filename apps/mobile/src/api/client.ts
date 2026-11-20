@@ -136,6 +136,15 @@ export type AssistantResult = {
 export type AssistantBatchResult = {
   results: AssistantResult[];
 };
+export type UpdateCandidate = {
+  chunk_id: string;
+  note_id: string;
+  name: string;
+  section_path: string[];
+  line_start: number | null;
+  line_end: number | null;
+  excerpt: string;
+};
 
 export type Approval = {
   id: string;
@@ -923,6 +932,7 @@ export function submitAssistantRequest(
     note_ids?: string[];
     source_note_ids?: string[];
     attachment_ids?: string[];
+    selected_chunk_ids?: string[];
     parent_id?: string;
     knowledge_scope?: 'personal' | 'global';
     grounding_scope?: 'selected' | 'workspace';
@@ -946,12 +956,39 @@ export function submitSelectedNoteUpdates(
     note_ids: string[];
     source_note_ids?: string[];
     attachment_ids?: string[];
+    selected_chunk_ids?: string[];
   },
   fetcher: Fetcher = fetch,
 ): Promise<AssistantBatchResult> {
   return requestJson<AssistantBatchResult>(
     '/api/v1/assistant/requests/updates',
     authorizedJson('POST', sessionToken, payload),
+    fetcher,
+  );
+}
+
+export function retrieveUpdateCandidates(
+  sessionToken: string,
+  prompt: string,
+  fetcher: Fetcher = fetch,
+): Promise<UpdateCandidate[]> {
+  return requestJson<UpdateCandidate[]>(
+    '/api/v1/assistant/requests/update-candidates',
+    authorizedJson('POST', sessionToken, { prompt }),
+    fetcher,
+  );
+}
+
+// Retained while the attachment suggestion endpoint is rolled into update candidates.
+export function suggestAttachmentNoteUpdate(
+  sessionToken: string,
+  attachmentId: string,
+  includeGlobal: boolean,
+  fetcher: Fetcher = fetch,
+): Promise<{ match_found: boolean; results: unknown[] }> {
+  return requestJson(
+    `/api/v1/assistant/attachments/${attachmentId}/suggest-note-update?include_global=${includeGlobal}`,
+    authorizedJson('POST', sessionToken),
     fetcher,
   );
 }

@@ -22,6 +22,7 @@ from ai_notes.integrations.generative_ai import (
     GenerativeAiError,
     GenerativeAiProvider,
     GroundingSource,
+    ImageInput,
     SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
@@ -116,12 +117,24 @@ class AssistantReply:
     response_mode: str = "notes"
 
 
+@dataclass(frozen=True)
+class UpdateCandidate:
+    chunk_id: str
+    note_id: str
+    name: str
+    section_path: tuple[str, ...]
+    line_start: int | None
+    line_end: int | None
+    excerpt: str
+
+
 class AssistantService:
     def __init__(
         self,
         *,
         workspace_service: WorkspaceService,
         provider: GenerativeAiProvider,
+        vision_provider: GenerativeAiProvider | None = None,
         credential_service: AiCredentialService | None = None,
         max_context_characters: int = 120_000,
         retrieval_service: RetrievalService | None = None,
@@ -132,6 +145,7 @@ class AssistantService:
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
+        self.vision_provider = vision_provider
         self.credential_service = credential_service
         self.max_context_characters = max_context_characters
         self.retrieval_service = retrieval_service
@@ -150,6 +164,7 @@ class AssistantService:
         note_ids: list[str],
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
+        selected_chunk_ids: list[str] | None = None,
         create_parent_id: str | None = None,
         create_knowledge_scope: str | None = None,
         grounding_scope: str = "selected",
@@ -188,11 +203,26 @@ class AssistantService:
                 dict.fromkeys([*unique_note_ids, *unique_source_note_ids])
             )
         unique_attachment_ids = list(dict.fromkeys(attachment_ids or []))
+        images: list[ImageInput] = []
         if route == AssistantRoute.UPDATE_NOTE and unique_attachment_ids:
-            raise AssistantError(
-                "Attachments and uploads cannot be used for direct note updates. "
-                "Select indexed notes instead."
-            )
+            if self.vision_provider is None:
+                raise AssistantUnavailableError("Image updates are unavailable on this server.")
+            if len(unique_attachment_ids) > 3:
+                raise AssistantError("Select at most 3 images for an update.")
+            image_bytes = 0
+            for attachment_id in unique_attachment_ids:
+                attachment, image = await self.workspace_service.get_attachment_bytes(
+                    session, user=user, workspace=workspace, attachment_id=attachment_id
+                )
+                if not attachment.mime_type.startswith("image/"):
+                    raise AssistantError("Only image attachments can be used for direct note updates.")
+                if len(image) > 20 * 1024 * 1024:
+                    raise AssistantError(f"{attachment.name} exceeds the 20 MB image limit.")
+                image_bytes += len(image)
+                if image_bytes > 20 * 1024 * 1024:
+                    raise AssistantError("Selected images exceed Groq's 20 MB request limit.")
+                images.append(ImageInput(mime_type=attachment.mime_type, data=image))
+            active_provider = self.vision_provider
         if route == AssistantRoute.CREATE_NOTE and unique_source_note_ids:
             raise AssistantError(
                 "Notes cannot be used as create sources. Select indexed PDFs instead."
@@ -244,6 +274,7 @@ class AssistantService:
             grounding_scope=grounding_scope,
             route=route,
             target_note_ids=set(unique_note_ids),
+            selected_chunk_ids=set(selected_chunk_ids or ()),
             require_indexed=route == AssistantRoute.CREATE_NOTE,
         )
         topic_labels: tuple[str, ...] = ()
@@ -356,12 +387,17 @@ class AssistantService:
                     },
                 ]
                 await session.commit()
-            api_key = (
-                await self.credential_service.groq_key(session, user=user)
-                if self.credential_service
-                else None
-            )
-            provider_api_key = api_key if active_provider.provider_name == "groq" else None
+            provider_api_key: str | None = None
+            if active_provider.provider_name == "groq":
+                provider_api_key = (
+                    await self.credential_service.groq_key(session, user=user)
+                    if self.credential_service
+                    else None
+                )
+                if not provider_api_key:
+                    raise AssistantUnavailableError(
+                        "Add your personal Groq API key before using the assistant."
+                    )
             safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
             if route == AssistantRoute.COMBINED_ANSWER:
                 note_answer = await active_provider.generate(
@@ -372,6 +408,7 @@ class AssistantService:
                     safety_identifier=safety_identifier,
                     api_key=provider_api_key,
                     conversation_context=conversation_context,
+                    images=images,
                 )
                 general_answer = await active_provider.generate(
                     prompt=prompt,
@@ -420,6 +457,7 @@ class AssistantService:
                     api_key=provider_api_key,
                     conversation_context=conversation_context,
                     allow_general_knowledge=route == AssistantRoute.GENERAL_ANSWER,
+                    images=images,
                 )
             reply = await self._persist_result(
                 session,
@@ -616,6 +654,48 @@ class AssistantService:
             return route, normalized_prompt, response_mode
         return AssistantRoute.ANSWER_FROM_NOTES, normalized_prompt, "notes"
 
+    async def update_candidates(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        prompt: str,
+        limit: int = 12,
+    ) -> list[UpdateCandidate]:
+        """Return permission-checked, chunk-level targets before an update is drafted."""
+        if self.retrieval_service is None:
+            raise AssistantUnavailableError("Update target retrieval is unavailable on this server.")
+        retrieved = await self.retrieval_service.retrieve_workspace(
+            session,
+            workspace_id=workspace.id,
+            prompt=prompt,
+            limit=limit,
+            viewer_user_id=user.id,
+            note_only=True,
+        )
+        candidates: list[UpdateCandidate] = []
+        for chunk in retrieved:
+            if not chunk.note_id:
+                continue
+            # Drive-backed access is re-checked before exposing the candidate.
+            note = await self.workspace_service.get_note(
+                session, user=user, workspace=workspace, note_id=chunk.note_id
+            )
+            candidates.append(
+                UpdateCandidate(
+                    chunk_id=chunk.chunk_id,
+                    note_id=note.id,
+                    name=note.name,
+                    section_path=chunk.section_path,
+                    line_start=chunk.line_start,
+                    line_end=chunk.line_end,
+                    excerpt=chunk.text[:500],
+                )
+            )
+        self._log("Update candidates retrieved", workspace, user, str(len(candidates)))
+        return candidates
+
     async def submit_note_updates(
         self,
         session: AsyncSession,
@@ -626,16 +706,12 @@ class AssistantService:
         note_ids: list[str],
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
+        selected_chunk_ids: list[str] | None = None,
     ) -> list[AssistantReply]:
         """Create one independently approvable update proposal for each selected note."""
         unique_note_ids = list(dict.fromkeys(note_ids))
         if not unique_note_ids:
             raise AssistantError("Select at least one note for this assistant action.")
-        if attachment_ids:
-            raise AssistantError(
-                "Attachments and uploads cannot be used for direct note updates. "
-                "Select indexed notes instead."
-            )
         unique_source_note_ids = list(dict.fromkeys(source_note_ids or []))
         if len(unique_note_ids) + len(unique_source_note_ids) + len(attachment_ids or []) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
@@ -651,6 +727,7 @@ class AssistantService:
                     note_ids=[note_id],
                     source_note_ids=unique_source_note_ids,
                     attachment_ids=attachment_ids,
+                    selected_chunk_ids=selected_chunk_ids,
                     grounding_scope="selected",
                     explicit_route=AssistantRoute.UPDATE_NOTE.value,
                 )
@@ -1045,6 +1122,7 @@ class AssistantService:
         grounding_scope: str,
         route: AssistantRoute = AssistantRoute.ANSWER_FROM_NOTES,
         target_note_ids: set[str] | None = None,
+        selected_chunk_ids: set[str] | None = None,
         require_indexed: bool = False,
     ) -> list[GroundingSource]:
         if grounding_scope == "workspace":
@@ -1133,8 +1211,10 @@ class AssistantService:
                     if note.revision_id is not None
                 },
                 revisions_by_attachment_id={},
-                limit=self.retrieval_limit,
+                limit=max(self.retrieval_limit, len(selected_chunk_ids or ())),
             )
+            if selected_chunk_ids:
+                retrieved = [chunk for chunk in retrieved if chunk.chunk_id in selected_chunk_ids]
             relevant_chunks: dict[str, list[RetrievedChunk]] = {}
             for chunk in retrieved:
                 if chunk.note_id:

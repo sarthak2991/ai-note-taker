@@ -36,6 +36,14 @@ class GroundingSource:
 
 
 @dataclass(frozen=True)
+class ImageInput:
+    """A bounded image supplied to a vision-capable update request."""
+
+    mime_type: str
+    data: bytes
+
+
+@dataclass(frozen=True)
 class GeneratedCitation:
     source_ref: str
 
@@ -95,6 +103,7 @@ class GenerativeAiProvider(Protocol):
         api_key: str | None = None,
         conversation_context: list[str] | None = None,
         allow_general_knowledge: bool = False,
+        images: list[ImageInput] | None = None,
     ) -> GeneratedResult: ...
 
 
@@ -191,6 +200,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         api_key: str | None = None,
         conversation_context: list[str] | None = None,
         allow_general_knowledge: bool = False,
+        images: list[ImageInput] | None = None,
     ) -> GeneratedResult:
         active_key = api_key or self.api_key
         if not active_key:
@@ -242,10 +252,24 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             sections.append(f"CONVERSATION:\n{history_text}")
         sections.append(f"REQUEST:\n{prompt}")
         user = "\n\n".join(sections)
+        user_content: str | list[dict[str, object]] = user
+        if images:
+            import base64
+
+            user_content = [{"type": "text", "text": user}]
+            user_content.extend(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{image.mime_type};base64,{base64.b64encode(image.data).decode('ascii')}"
+                    },
+                }
+                for image in images
+            )
         payload = {
             "temperature": 0,
             "response_format": {"type": "json_object"},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_content}],
         }
         response_data, model = await self._dispatch(payload, active_key)
         raw_text = self._output_text(response_data)

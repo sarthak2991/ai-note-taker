@@ -26,6 +26,7 @@ import {
   listTopics,
   reindexAttachment,
   reindexNote,
+  retrieveUpdateCandidates,
   revertNoteRevision,
   setNoteTrashed,
   submitAssistantRequest,
@@ -46,6 +47,7 @@ import {
   type Rule,
   type Tag,
   type Topic,
+  type UpdateCandidate,
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
 
@@ -94,6 +96,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [actionNoteIds, setActionNoteIds] = useState<string[]>([]);
   const [actionSourceNoteIds, setActionSourceNoteIds] = useState<string[]>([]);
   const [actionSourceAttachmentIds, setActionSourceAttachmentIds] = useState<string[]>([]);
+  const [updateCandidates, setUpdateCandidates] = useState<UpdateCandidate[]>([]);
+  const [selectedCandidateChunkIds, setSelectedCandidateChunkIds] = useState<string[]>([]);
   const [actionDestination, setActionDestination] = useState<{ parentId?: string; knowledgeScope?: 'personal' | 'global' }>({ knowledgeScope: 'personal' });
   const [newFolderName, setNewFolderName] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
@@ -442,6 +446,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     noteIds?: string[],
     sourceNoteIds?: string[],
     sourceAttachmentIds?: string[],
+    selectedChunkIds?: string[],
     destination?: { parentId?: string; knowledgeScope?: 'personal' | 'global' },
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
@@ -454,7 +459,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         prompt: requestPrompt.trim(),
         note_ids: noteIds ?? (selected ? [selected.id] : []),
         ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
-        attachment_ids: route === '/update' ? [] : sourceAttachmentIds ?? selectedAttachmentIds,
+        ...(selectedChunkIds ? { selected_chunk_ids: selectedChunkIds } : {}),
+        attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
         ...(destination?.parentId ? { parent_id: destination.parentId } : {}),
         ...(destination?.knowledgeScope ? { knowledge_scope: destination.knowledgeScope } : {}),
         grounding_scope: 'selected',
@@ -486,17 +492,28 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
 
   const beginNoteAction = (route: PendingNoteAction['route'], promptOverride?: string) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
-    setActionNoteIds(route === '/update' && selected ? [selected.id] : []);
+    setActionNoteIds([]);
+    setUpdateCandidates([]);
+    setSelectedCandidateChunkIds([]);
     setActionSourceNoteIds([]);
     setActionSourceAttachmentIds(
       route === '/create'
         ? selectedAttachmentIds.filter(
           (id) => attachments.find((attachment) => attachment.id === id)?.mime_type === 'application/pdf',
         )
-        : [],
+        : selectedAttachmentIds.filter((id) => attachments.find((attachment) => attachment.id === id)?.mime_type.startsWith('image/')),
     );
     setActionDestination({ knowledgeScope: 'personal' });
     setPendingNoteAction({ route, prompt: requestPrompt.trim() });
+    if (route === '/update' && requestPrompt.trim()) {
+      void retrieveUpdateCandidates(sessionToken, requestPrompt.trim())
+        .then((candidates) => {
+          setUpdateCandidates(candidates);
+          setSelectedCandidateChunkIds(candidates.map((candidate) => candidate.chunk_id));
+          setActionNoteIds([...new Set(candidates.map((candidate) => candidate.note_id))].slice(0, 10));
+        })
+        .catch((error) => setMessage(error instanceof Error ? error.message : 'Update target retrieval failed.'));
+    }
   };
 
   const toggleActionNote = (noteId: string) => {
@@ -508,6 +525,12 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       }
       return [...ids, noteId];
     });
+  };
+
+  const toggleCandidateChunk = (candidate: UpdateCandidate) => {
+    setSelectedCandidateChunkIds((ids) => ids.includes(candidate.chunk_id)
+      ? ids.filter((id) => id !== candidate.chunk_id)
+      : [...ids, candidate.chunk_id]);
   };
 
   const sourceCount = (sourceNoteIds: string[], sourceAttachmentIds: string[]) => (
@@ -582,7 +605,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       return [...ids, attachmentId];
     });
     const attachment = attachments.find((value) => value.id === attachmentId);
-    if (attachment && !actionSourceAttachmentIds.includes(attachmentId)) {
+    if (attachment && !actionSourceAttachmentIds.includes(attachmentId) && pendingNoteAction?.route === '/create') {
       void queueSourceIndexing(attachment, 'attachment');
     }
   };
@@ -610,6 +633,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           prompt: pendingNoteAction.prompt,
           note_ids: actionNoteIds,
           source_note_ids: actionSourceNoteIds,
+          attachment_ids: actionSourceAttachmentIds,
+          selected_chunk_ids: selectedCandidateChunkIds,
         });
         setMessage(`Review ${result.results.length} update proposals before approving them.`);
         setPendingNoteAction(null);
@@ -626,7 +651,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       pendingNoteAction.prompt,
       actionNoteIds,
       actionSourceNoteIds,
-      pendingNoteAction.route === '/update' ? [] : actionSourceAttachmentIds,
+      actionSourceAttachmentIds,
+      pendingNoteAction.route === '/update' ? selectedCandidateChunkIds : undefined,
       pendingNoteAction.route === '/create' ? actionDestination : undefined,
     );
     if (submitted) setPendingNoteAction(null);
@@ -921,8 +947,21 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
               <>
                 <Text style={styles.subheading}>Notes to update</Text>
                 <Text style={styles.helper}>
-                  Choose notes to update. Each selected note receives its own proposal and approval.
+                  Suggested notes are preselected. Select or deselect notes and matching sections before proposing.
                 </Text>
+                {updateCandidates.map((candidate) => (
+                  <Pressable
+                    accessibilityLabel={`Toggle suggested section ${candidate.name}`}
+                    key={candidate.chunk_id}
+                    onPress={() => toggleCandidateChunk(candidate)}
+                    style={styles.noteRow}
+                  >
+                    <View style={styles.noteCopy}>
+                      <Text style={styles.noteName}>{candidate.name} — {candidate.section_path.join(' > ') || 'Document'}</Text>
+                      <Text style={styles.noteMeta}>{selectedCandidateChunkIds.includes(candidate.chunk_id) ? 'Selected evidence section' : 'Excluded evidence section'} · {candidate.excerpt}</Text>
+                    </View>
+                  </Pressable>
+                ))}
                 {notes.length ? notes.filter((note) => !note.trashed).map((note) => {
                   const selectedForAction = actionNoteIds.includes(note.id);
                   return (
@@ -963,6 +1002,24 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                 </Pressable>
               );
             })}
+            {pendingNoteAction.route === '/update' && attachments
+              .filter((attachment) => !attachment.trashed && attachment.mime_type.startsWith('image/'))
+              .map((attachment) => {
+                const selectedAsImage = actionSourceAttachmentIds.includes(attachment.id);
+                return (
+                  <Pressable
+                    accessibilityLabel={`Use ${attachment.name} as an image for update`}
+                    key={`update-image-${attachment.id}`}
+                    onPress={() => toggleActionSourceAttachment(attachment.id)}
+                    style={styles.noteRow}
+                  >
+                    <View style={styles.noteCopy}>
+                      <Text style={styles.noteName}>{attachment.name}</Text>
+                      <Text style={styles.noteMeta}>{selectedAsImage ? 'Selected image (Qwen vision)' : 'Use image for update'}</Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
             {pendingNoteAction.route === '/create' && attachments
               .filter((attachment) => !attachment.trashed && attachment.mime_type === 'application/pdf')
               .map((attachment) => {
@@ -1032,7 +1089,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         <Text style={styles.helper}>
           {hasGroqCredential
             ? 'A personal Groq key is active for your assistant requests.'
-            : 'Optional: add your own Groq key for your assistant requests.'}
+            : 'Add your personal Groq key to use assistant requests.'}
         </Text>
         <TextInput
           accessibilityLabel="Personal Groq API key"

@@ -47,7 +47,7 @@ ai-note-taker/
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
   records plus personal/folder/global Drive scope metadata, app-owned note references,
   versions/extractions, idempotent ingestion jobs,
-  citation-aware chunks, embedding state, revision-scoped heading-aware Groq cards,
+  citation-aware chunks, embedding state, and revision-scoped heading-aware card metadata,
   topics/tags/links, rules, AI audit
   records, and approvals. It intentionally has no Drive file/folder mirror;
   `db/session.py` owns the async SQLAlchemy engine and session factory.
@@ -73,9 +73,9 @@ ai-note-taker/
   idempotent jobs, and local embedding persistence. App-created notes are mutable output
   artifacts and keep only canonical chunks and embeddings for direct retrieval. Imported
   supported documents (including synced Google Docs, Markdown, plain text, and attachments)
-  enter the derived knowledge index: Groq heading-aware cards carry the extracted Markdown
-  outline and contiguous chunks, and revision-scoped semantic clusters combine their vectors
-  with card descriptions and deterministic representative-card labels.
+  enter the derived knowledge index through citation-aware chunks and local embeddings.
+  Background ingestion does not make shared-provider calls; Groq calls are made only from a
+  user request with that user's encrypted personal credential.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, fetches the current Drive
   revision using backend-only OAuth credentials, and retries transient failures
@@ -97,15 +97,16 @@ ai-note-taker/
   operations. `services/assistant.py` accepts only explicit `/create` and `/update`
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI has users select up to ten sources before an
-  action, with `/update` targets selected separately from its supporting indexed-note context;
-  semantic retrieval maps matching target chunks back to their Markdown heading sections rather
-  than sending whole selected notes to Groq.
-  (attachments/uploads are not accepted) and `/create` accepting indexed PDF knowledge only;
+  action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
+  the direct query or Add-to-Note context, then users select targets and evidence sections.
+  Semantic retrieval maps matching target chunks back to their Markdown heading sections rather
+  than sending whole selected notes to Groq. Image-bearing updates are bounded and routed to Qwen;
+  `/create` continues to accept indexed PDF knowledge only;
   destinations stored with their approval. Workspace settings can define an editable
   default instruction when `/create` has no user text. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
   It loads selected Drive notes, resolves global/folder/note rules deterministically, and uses
-  Groq to produce section patches, persists AI audit records, validates
+  Groq with the requesting user's personal key to produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
   `/create` requires indexed PDF knowledge; it scores only those PDF revisions'
   semantic-cluster centroids against the request, then selects nearby
@@ -129,7 +130,7 @@ ai-note-taker/
   `generative_ai.py` provides the model-independent
   contract and Groq Chat Completions adapter with structured output validation,
   per-model cooldown fallback, and bounded retries. `ai_credentials.py` encrypts
-  optional per-user Groq API keys and prefers them to the server key.
+  the required per-user Groq API key; no shared server Groq key is configured.
 - `packages/ai_kit/` is an independently installable Python package
   containing application-neutral document extraction/chunking, configuration,
   OpenAI-compatible JSON chat transport with bounded model fallback, and local
@@ -342,8 +343,10 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: resolved scope and operation policy
-    UpdateSource[Command /update] --> ScopeFilter: selected indexed note sources only
-    ScopeFilter --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
+    UpdateSource[Command /update] --> CandidateSearch: query or Add-to-Note context retrieves note sections
+    CandidateSearch --> ScopeFilter: user selects or deselects targets and evidence sections
+    ScopeFilter --> VisionRoute: images route to Qwen within image and rate limits; text stays on Groq
+    VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
     GroqJudge --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status

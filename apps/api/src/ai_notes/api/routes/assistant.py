@@ -29,6 +29,7 @@ class AssistantRequest(BaseModel):
     note_ids: list[str] = Field(default_factory=list, max_length=10)
     source_note_ids: list[str] = Field(default_factory=list, max_length=10)
     attachment_ids: list[str] = Field(default_factory=list, max_length=10)
+    selected_chunk_ids: list[str] = Field(default_factory=list, max_length=24)
     parent_id: str | None = Field(default=None, max_length=255)
     knowledge_scope: str | None = Field(default=None, pattern="^(personal|global)$")
     grounding_scope: str = Field(default="selected", pattern="^(selected|workspace)$")
@@ -64,6 +65,20 @@ class AssistantResponse(BaseModel):
 
 class AssistantBatchResponse(BaseModel):
     results: list[AssistantResponse] = Field(default_factory=list)
+
+
+class UpdateCandidateResponse(BaseModel):
+    chunk_id: str
+    note_id: str
+    name: str
+    section_path: list[str] = Field(default_factory=list)
+    line_start: int | None = None
+    line_end: int | None = None
+    excerpt: str
+
+
+class UpdateCandidateRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=20_000)
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -150,6 +165,7 @@ async def submit_assistant_request(
             note_ids=payload.note_ids,
             source_note_ids=payload.source_note_ids,
             attachment_ids=payload.attachment_ids,
+            selected_chunk_ids=payload.selected_chunk_ids,
             create_parent_id=payload.parent_id,
             create_knowledge_scope=payload.knowledge_scope,
             grounding_scope=payload.grounding_scope,
@@ -189,6 +205,7 @@ async def submit_selected_note_updates(
             note_ids=payload.note_ids,
             source_note_ids=payload.source_note_ids,
             attachment_ids=payload.attachment_ids,
+            selected_chunk_ids=payload.selected_chunk_ids,
         )
         return AssistantBatchResponse(
             results=[
@@ -206,6 +223,33 @@ async def submit_selected_note_updates(
                 for result in results
             ]
         )
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/requests/update-candidates", response_model=list[UpdateCandidateResponse])
+async def retrieve_update_candidates(
+    payload: UpdateCandidateRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+) -> list[UpdateCandidateResponse]:
+    try:
+        candidates = await operations.update_candidates(
+            session, user=auth.user, workspace=auth.workspace, prompt=payload.prompt
+        )
+        return [
+            UpdateCandidateResponse(
+                chunk_id=value.chunk_id,
+                note_id=value.note_id,
+                name=value.name,
+                section_path=list(value.section_path),
+                line_start=value.line_start,
+                line_end=value.line_end,
+                excerpt=value.excerpt,
+            )
+            for value in candidates
+        ]
     except Exception as error:
         _raise_api_error(error)
 

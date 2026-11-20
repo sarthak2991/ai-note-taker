@@ -35,7 +35,12 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
-from ai_notes.services.assistant import AssistantConflictError, AssistantError, AssistantService
+from ai_notes.services.assistant import (
+    AssistantConflictError,
+    AssistantError,
+    AssistantService,
+    AssistantUnavailableError,
+)
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.retrieval import RetrievedChunk
@@ -76,6 +81,9 @@ class FakeWorkspaceService:
             extraction_status="indexed",
         )
 
+    async def get_attachment_bytes(self, *_: object, attachment_id: str, **__: object) -> tuple[AttachmentView, bytes]:
+        return await self.get_attachment(attachment_id=attachment_id), b"\x89PNG\r\n\x1a\n"
+
     async def resolve_rules(self, *_: object, **__: object) -> list[object]:
         return self.rules
 
@@ -112,6 +120,11 @@ class FakeProvider:
         self.sources = values["sources"]  # type: ignore[assignment]
         self.calls.append(values)
         return self.result
+
+
+class MissingPersonalGroqCredential:
+    async def groq_key(self, *_: object, **__: object) -> None:
+        return None
 
 
 class BatchedCreateProvider(FakeProvider):
@@ -742,6 +755,45 @@ async def test_notes_mode_implicitly_searches_workspace_without_selection(
 
 
 @pytest.mark.anyio
+async def test_update_candidates_are_note_sections(db_session: AsyncSession) -> None:
+    user, workspace = await context(db_session)
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer")),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    candidates = await service.update_candidates(
+        db_session, user=user, workspace=workspace, prompt="Update the plan"
+    )
+
+    assert [(value.note_id, value.section_path) for value in candidates] == [("note-1", ("Plan",))]
+
+
+@pytest.mark.anyio
+async def test_groq_assistant_requires_a_personal_key(db_session: AsyncSession) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(GeneratedResult(kind="answer", answer="Never called."))
+    provider.provider_name = "groq"
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        credential_service=MissingPersonalGroqCredential(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AssistantUnavailableError, match="personal Groq API key"):
+        await service.submit(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Summarize this.",
+            note_ids=["note-1"],
+            response_mode="notes",
+        )
+    assert provider.calls == []
+
+
+@pytest.mark.anyio
 async def test_general_mode_uses_no_note_sources_and_records_mode(
     db_session: AsyncSession,
 ) -> None:
@@ -1060,7 +1112,7 @@ async def test_update_sends_all_resolved_rule_text_to_groq_in_precedence_order(
 
 
 @pytest.mark.anyio
-async def test_update_rejects_attachments_before_calling_groq(db_session: AsyncSession) -> None:
+async def test_update_rejects_images_when_vision_is_not_configured(db_session: AsyncSession) -> None:
     user, workspace = await context(db_session)
     provider = FakeProvider(GeneratedResult(kind="answer", answer="Should not run."))
     service = AssistantService(
@@ -1068,7 +1120,7 @@ async def test_update_rejects_attachments_before_calling_groq(db_session: AsyncS
         provider=provider,
     )
 
-    with pytest.raises(AssistantError, match="Attachments and uploads cannot"):
+    with pytest.raises(AssistantError, match="Image updates are unavailable"):
         await service.submit(
             db_session,
             user=user,

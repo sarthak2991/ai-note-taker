@@ -28,8 +28,7 @@ from ai_notes.core.logging import configure_logging
 from ai_notes.db.models import Attachment, ExtractionJob, Note, NoteVersion, User
 from ai_notes.db.session import session_factory
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
-from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
-from ai_notes.services.chunk_cards import ChunkCardService
+from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingError, OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService
@@ -269,25 +268,6 @@ def build_worker(settings: Settings) -> ExtractionWorker:
         onboarding=onboarding,
         ingestion=IngestionService(
             embeddings=embeddings,
-            chunk_cards=(
-                ChunkCardService(
-                    provider=GroqChunkCardProvider(
-                        api_key=settings.groq_api_key.get_secret_value()
-                        if settings.groq_api_key
-                        else None,
-                        models=settings.groq_ingestion_models,
-                        base_url=settings.groq_base_url,
-                        timeout_seconds=settings.groq_timeout_seconds,
-                        tokens_per_minute=settings.groq_free_tokens_per_minute,
-                        tokens_per_day=settings.groq_free_tokens_per_day,
-                        requests_per_minute=settings.groq_free_requests_per_minute,
-                        requests_per_day=settings.groq_free_requests_per_day,
-                        output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
-                    )
-                )
-                if settings.groq_api_key
-                else None
-            ),
             document_converter=DoclingDocumentConverter(
                 artifacts_path=settings.docling_artifacts_path,
                 reuse_pipeline=True,
