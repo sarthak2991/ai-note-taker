@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     session_signing_key: SecretStr | None = None
     google_oauth_clients: dict[str, GoogleOAuthClientSettings] = Field(default_factory=dict)
     google_client_secrets: dict[str, SecretStr] = Field(default_factory=dict)
+    groq_api_key: SecretStr | None = None
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_models: list[str] = Field(default_factory=lambda: ["openai/gpt-oss-20b"])
     # Vision updates use a separate model because GPT-OSS accepts text only.

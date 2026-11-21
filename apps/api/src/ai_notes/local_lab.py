@@ -28,11 +28,15 @@ from ai_kit.documents import (
 )
 from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
 
+from ai_notes.core.config import Settings
 from ai_notes.integrations.generative_ai import (
     GeneratedProposal,
+    GenerativeAiProvider,
+    GroqChatProvider,
     GroundingSource,
     LocalQwenChatProvider,
 )
+from ai_notes.integrations.groq_chunk_cards import GroqChunkCardProvider
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import ChunkCardProvider, describe_chunk_cards
@@ -405,8 +409,7 @@ async def run_note_action(
     lab: LocalKnowledgeLab,
     route: AssistantRoute,
     prompt: str,
-    qwen_base_url: str,
-    qwen_model: str,
+    provider: GenerativeAiProvider,
     output_dir: Path,
     notes_dir: Path,
     target_note: Path | None = None,
@@ -430,7 +433,6 @@ async def run_note_action(
             encoder=lab.encoder,
         )
         prompt = f"{prompt}\n\nFor update_note, set target_id exactly to: {target_id}"
-    provider = LocalQwenChatProvider(base_url=qwen_base_url, model=qwen_model, timeout_seconds=120)
     if route == AssistantRoute.CREATE_NOTE:
         # Reuse production batching and draft-merging behavior for local evaluation.
         workflow = AssistantService(
@@ -723,6 +725,18 @@ def _parser() -> argparse.ArgumentParser:
         help="Chunks embedded per local model call; use 8 for an 8 GB machine.",
     )
     parser.add_argument("--prompt")
+    parser.add_argument(
+        "--provider",
+        choices=("groq", "local-qwen"),
+        default="groq",
+        help="Model provider for the lab; Groq mirrors production and is the default.",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=Path(".env.production"),
+        help="Environment file for the Groq key and production model settings.",
+    )
     parser.add_argument("--qwen-base-url")
     parser.add_argument("--qwen-model", default="qwen3-1.7b")
     parser.add_argument("--notes-dir", type=Path, default=Path(".local/lab-notes"))
@@ -748,27 +762,22 @@ async def _main_async(args: argparse.Namespace) -> int:
         raise ValueError("local_embedding_batch_size_must_be_positive")
     if args.create_evidence_batch_characters < 1:
         raise ValueError("local_create_evidence_batch_characters_must_be_positive")
-    if not args.qwen_base_url:
-        raise ValueError("local_lab_requires_qwen_base_url_for_heading_aware_cards")
+    settings = Settings(_env_file=args.env_file)
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
-    provider = LocalQwenChatProvider(
-        base_url=args.qwen_base_url,
-        model=args.qwen_model,
-        timeout_seconds=120,
-    )
+    card_provider, proposal_provider = _lab_providers(args, settings)
     if args.knowledge_base:
         if args.action == "inspect":
             raise ValueError("local_inspect_requires_sources")
         lab = LocalKnowledgeLab.load_knowledge_base(
             args.knowledge_base,
             encoder=encoder,
-            card_provider=provider,
+            card_provider=card_provider,
         )
         print(f"Loaded local knowledge base: {args.knowledge_base}")
     else:
         lab = LocalKnowledgeLab(
             encoder=encoder,
-            card_provider=provider,
+            card_provider=card_provider,
             embedding_batch_size=args.embedding_batch_size,
         )
         await lab.ingest(args.sources)
@@ -785,8 +794,7 @@ async def _main_async(args: argparse.Namespace) -> int:
         lab=lab,
         route=route,
         prompt=args.prompt,
-        qwen_base_url=args.qwen_base_url,
-        qwen_model=args.qwen_model,
+        provider=proposal_provider,
         output_dir=args.output_dir,
         notes_dir=args.notes_dir,
         target_note=getattr(args, "target_note", None),
@@ -795,6 +803,43 @@ async def _main_async(args: argparse.Namespace) -> int:
     )
     print(f"Wrote local note artifact: {result}")
     return 0
+
+
+def _lab_providers(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[ChunkCardProvider, GenerativeAiProvider]:
+    """Create production Groq providers, with local Qwen as an explicit opt-in."""
+    if args.provider == "local-qwen":
+        if not args.qwen_base_url:
+            raise ValueError("local_lab_requires_qwen_base_url_for_local_qwen")
+        provider = LocalQwenChatProvider(
+            base_url=args.qwen_base_url,
+            model=args.qwen_model,
+            timeout_seconds=settings.groq_timeout_seconds,
+        )
+        return provider, provider
+    api_key = settings.groq_api_key.get_secret_value() if settings.groq_api_key else None
+    if not api_key:
+        raise ValueError("local_lab_requires_groq_api_key")
+    return (
+        GroqChunkCardProvider(
+            api_key=api_key,
+            models=settings.groq_ingestion_models,
+            base_url=settings.groq_base_url,
+            timeout_seconds=settings.groq_timeout_seconds,
+            tokens_per_minute=settings.groq_free_tokens_per_minute,
+            tokens_per_day=settings.groq_free_tokens_per_day,
+            requests_per_minute=settings.groq_free_requests_per_minute,
+            requests_per_day=settings.groq_free_requests_per_day,
+            output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+        ),
+        GroqChatProvider(
+            api_key=api_key,
+            models=settings.groq_models,
+            base_url=settings.groq_base_url,
+            timeout_seconds=settings.groq_timeout_seconds,
+        ),
+    )
 
 
 def main() -> None:

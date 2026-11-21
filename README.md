@@ -62,7 +62,6 @@ revision-scoped create-evidence workflow used by production against files on dis
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab inspect ./samples \
-  --qwen-base-url http://127.0.0.1:8080/v1 \
   --embedding-batch-size 8 --output-dir .local/lab-output
 ```
 
@@ -73,6 +72,8 @@ knowledge base contains extracted source chunks, vectors, card summaries, and
 clusters, so keep it local like the source material.
 `--embedding-batch-size` defaults to 8, a conservative setting for the local 8 GB
 runtime; it batches only chunk embeddings and leaves PDF conversion sequential.
+The lab reads `AI_NOTES_GROQ_API_KEY` and the production Groq model settings
+from `.env.production` by default (use `--env-file` to select another file).
 Create mirrors production's PDF-style cluster thresholds: it retains only
 `core`/`supporting` chunks from relevant clusters (or all of those chunks when no
 cluster qualifies), batches oversized evidence, and merges its drafts into one
@@ -80,14 +81,12 @@ cited proposal. Update indexes the selected local Markdown note in memory and
 uses production's SQLite lexical/cosine reciprocal-rank retrieval before sending
 matching Markdown sections to the model. It never creates Drive files, queues
 jobs, enforces workspace permissions/rules, records approvals, or writes
-chunk-card records to the app database. To exercise local-Qwen-backed note
-proposals, point at an already running OpenAI-compatible local Qwen server.
-Proposals remain local and are only written into Markdown after explicit `--apply`:
+chunk-card records to the app database. Proposals remain local and are only
+written into Markdown after explicit `--apply`:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab create ./samples \
   --prompt "Create a launch brief" \
-  --qwen-base-url http://127.0.0.1:8080/v1 \
   --notes-dir .local/lab-notes --apply
 ```
 
@@ -103,19 +102,17 @@ but skips reading sources, Docling conversion, chunking, and source embedding:
 .venv/bin/python -m ai_notes.local_lab create \
   --knowledge-base .local/lab-output/knowledge-base.json \
   --prompt "Create a launch brief" \
-  --qwen-base-url http://127.0.0.1:8080/v1 \
   --notes-dir .local/lab-notes --apply
 
 .venv/bin/python -m ai_notes.local_lab update ./samples \
   --target-note .local/lab-notes/launch-brief.md \
   --prompt "Add the latest risks" \
-  --qwen-base-url http://127.0.0.1:8080/v1 \
   --notes-dir .local/lab-notes --apply
 ```
 
 Without `--apply`, create/update writes only `.local/lab-output/note_proposal.json`
-for review. The lab requires the local-Qwen server for its heading-aware ingestion;
-the bundled model file is not itself a running inference server.
+for review. Local Qwen remains available only for isolated offline experiments:
+pass `--provider local-qwen --qwen-base-url http://127.0.0.1:8080/v1`.
 
 In another terminal, start the Expo client:
 

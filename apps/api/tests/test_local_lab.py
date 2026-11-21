@@ -2,8 +2,15 @@ from pathlib import Path
 
 import pytest
 
-from ai_notes.integrations.generative_ai import GeneratedProposal, GeneratedResult, SectionPatch
-from ai_notes.local_lab import LocalKnowledgeLab, _update_sources, run_note_action
+from ai_notes.core.config import Settings
+from ai_notes.integrations.generative_ai import (
+    GeneratedProposal,
+    GeneratedResult,
+    GroqChatProvider,
+    SectionPatch,
+)
+from ai_notes.integrations.groq_chunk_cards import GroqChunkCardProvider
+from ai_notes.local_lab import LocalKnowledgeLab, _lab_providers, _update_sources, run_note_action
 from ai_notes.services.assistant_routes import AssistantRoute
 
 
@@ -101,7 +108,7 @@ def test_local_lab_update_retrieval_selects_matching_markdown_section(tmp_path: 
 
 @pytest.mark.anyio
 async def test_local_lab_creates_and_updates_only_local_markdown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     source = tmp_path / "source.md"
     source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
@@ -142,7 +149,6 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
                 )
             return GeneratedResult(kind="proposal", proposal=proposal)
 
-    monkeypatch.setattr("ai_notes.local_lab.LocalQwenChatProvider", FakeProvider)
     lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeProvider())
     await lab.ingest([source])
     output_dir = tmp_path / "output"
@@ -151,8 +157,7 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
         lab=lab,
         route=AssistantRoute.CREATE_NOTE,
         prompt="Create a brief",
-        qwen_base_url="http://local.test/v1",
-        qwen_model="test",
+        provider=FakeProvider(),
         output_dir=output_dir,
         notes_dir=notes_dir,
         apply=True,
@@ -163,8 +168,7 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
         lab=lab,
         route=AssistantRoute.UPDATE_NOTE,
         prompt="Add risks",
-        qwen_base_url="http://local.test/v1",
-        qwen_model="test",
+        provider=FakeProvider(),
         output_dir=output_dir,
         notes_dir=notes_dir,
         target_note=created,
@@ -177,7 +181,7 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
 
 @pytest.mark.anyio
 async def test_local_lab_create_uses_production_evidence_batch_and_merge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     alpha = tmp_path / "alpha.md"
     beta = tmp_path / "beta.md"
@@ -214,7 +218,6 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
                 ),
             )
 
-    monkeypatch.setattr("ai_notes.local_lab.LocalQwenChatProvider", FakeProvider)
     lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeProvider())
     await lab.ingest([alpha, beta])
 
@@ -222,8 +225,7 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
         lab=lab,
         route=AssistantRoute.CREATE_NOTE,
         prompt="Create a brief",
-        qwen_base_url="http://local.test/v1",
-        qwen_model="test",
+        provider=FakeProvider(),
         output_dir=tmp_path / "output",
         notes_dir=tmp_path / "notes",
         create_evidence_batch_characters=1,
@@ -231,3 +233,13 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
 
     assert proposal.name == "note_proposal.json"
     assert calls[-1] == ["batch-1", "batch-2"]
+
+
+def test_local_lab_uses_production_groq_providers_by_default() -> None:
+    settings = Settings(_env_file=None, groq_api_key="test-key")
+    args = type("Args", (), {"provider": "groq", "qwen_base_url": None, "qwen_model": "test"})()
+
+    card_provider, proposal_provider = _lab_providers(args, settings)
+
+    assert isinstance(card_provider, GroqChunkCardProvider)
+    assert isinstance(proposal_provider, GroqChatProvider)
