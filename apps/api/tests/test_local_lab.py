@@ -118,6 +118,51 @@ async def test_local_lab_emits_live_privacy_safe_ingestion_progress(
     assert all("Private source text." not in message for message in messages)
 
 
+@pytest.mark.anyio
+async def test_local_lab_reuses_persisted_pdf_ocr_after_later_ingestion_failure(
+    tmp_path: Path,
+) -> None:
+    class CountingPdfConverter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
+            self.calls += 1
+            return "# Converted\n\nConverted PDF content."
+
+    class FailingChunkCardProvider(FakeChunkCardProvider):
+        async def describe_chunks(
+            self, *, chunks: list[dict[str, object]]
+        ) -> list[dict[str, object]]:
+            raise RuntimeError("card provider unavailable")
+
+    source = tmp_path / "source.pdf"
+    source.write_bytes(b"pdf bytes")
+    converter = CountingPdfConverter()
+    cache_dir = tmp_path / "ocr-cache"
+
+    first_run = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=FailingChunkCardProvider(),
+        converter=converter,
+        ocr_cache_dir=cache_dir,
+    )
+    with pytest.raises(RuntimeError, match="card provider unavailable"):
+        await first_run.ingest([source])
+
+    retry = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=FakeChunkCardProvider(),
+        converter=converter,
+        ocr_cache_dir=cache_dir,
+    )
+    await retry.ingest([source])
+
+    assert converter.calls == 1
+    assert len(list(cache_dir.glob("*.json"))) == 1
+    assert [chunk.text for chunk in retry.chunks] == ["Converted PDF content."]
+
+
 def test_local_lab_update_retrieval_selects_matching_markdown_section(tmp_path: Path) -> None:
     note = tmp_path / "target.md"
     note.write_text("# Alpha\n\nAlpha details.\n\n# Beta\n\nBeta details.", encoding="utf-8")

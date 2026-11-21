@@ -19,6 +19,9 @@ class ChunkCardQuotaError(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
 
 
+MAX_DOCUMENT_OUTLINE_CHARACTERS = 16_000
+
+
 @dataclass(frozen=True)
 class GroqModelLimit:
     model: str
@@ -116,7 +119,15 @@ class GroqChunkCardProvider:
         )
         if model is None:
             raise ChunkCardQuotaError(60)
-        outline = chunks[0].get("document_outline", ()) if chunks else ()
+        outline = _bounded_outline(chunks)
+        request_chunks = [
+            {
+                "chunk_id": str(chunk["chunk_id"]),
+                "heading": str(chunk.get("heading") or "Untitled"),
+                "text": str(chunk.get("text") or ""),
+            }
+            for chunk in chunks
+        ]
         card_schema = {
             "type": "object",
             "additionalProperties": False,
@@ -162,7 +173,10 @@ class GroqChunkCardProvider:
                 },
                 {
                     "role": "user",
-                    "content": f"DOCUMENT OUTLINE: {list(outline)}\nSECTION CHUNKS: {chunks}",
+                    "content": "DOCUMENT OUTLINE: "
+                    + json.dumps(outline, ensure_ascii=False)
+                    + "\nSECTION CHUNKS: "
+                    + json.dumps(request_chunks, ensure_ascii=False),
                 },
             ],
         }
@@ -222,3 +236,16 @@ class GroqChunkCardProvider:
             for card in output.cards
             if card.chunk_id in {str(chunk["chunk_id"]) for chunk in chunks}
         ]
+
+
+def _bounded_outline(chunks: list[dict[str, object]]) -> list[str]:
+    """Keep context useful while preventing a large outline from dominating a request."""
+    source_outline = chunks[0].get("document_outline", ()) if chunks else ()
+    active_headings = [str(chunk.get("heading") or "Untitled") for chunk in chunks]
+    outline: list[str] = []
+    for heading in dict.fromkeys([*active_headings, *(str(item) for item in source_outline)]):
+        projected_size = len(json.dumps([*outline, heading], ensure_ascii=False))
+        if outline and projected_size > MAX_DOCUMENT_OUTLINE_CHARACTERS:
+            break
+        outline.append(heading)
+    return outline

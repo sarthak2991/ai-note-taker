@@ -93,7 +93,7 @@ ai-note-taker/
   records for seven days.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
   command-line harness. It reuses production extraction, chunking, embedding, heading-aware
-  Groq chunk-card and proposal providers, revision-scoped cluster selection, bounded create-draft merging,
+  Groq chunk-card and proposal providers, bounded card payloads, revision-scoped cluster selection, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports; it can write approval-style
   Groq note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
   override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
@@ -102,6 +102,8 @@ ai-note-taker/
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report includes per-source stage timings, total ingestion duration, and a reusable
   local knowledge-base index containing its chunks, vectors, and experimental clusters.
+  Successful PDF OCR results are persisted immediately as a content-addressed local
+  cache, so later embedding or card-generation failures can retry without another OCR call.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
@@ -292,6 +294,7 @@ flowchart TD
     W -->|source-owner key; v2 Fast tier PDF OCR and Markdown conversion| DL[LlamaParse]
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
+    LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     LL -->|/create: production thresholds and bounded draft merge| LQ[Groq proposal]
@@ -307,7 +310,7 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC[Selected-PDF cluster query]
-    DL --> GC[Imported-document Groq section-card dispatcher: source-owner key; 20B primary, 120B fallback]
+    DL --> GC[Imported-document Groq card dispatcher: bounded outline/payload; source-owner key]
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]

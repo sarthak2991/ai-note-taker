@@ -11,6 +11,7 @@ import json
 import logging
 import mimetypes
 import re
+import tempfile
 import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -18,8 +19,11 @@ from pathlib import Path
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
+    LLAMA_PARSE_EXTRACTOR_VERSION,
     PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
+    ExtractedDocument,
+    ExtractedSection,
     LlamaParseDocumentConverter,
     MarkdownDocumentConverter,
     chunk_document,
@@ -45,6 +49,7 @@ from ai_notes.services.chunk_cards import ChunkCardProvider, describe_chunk_card
 from ai_notes.services.retrieval import rank_local_hybrid_candidates
 
 KNOWLEDGE_BASE_FORMAT_VERSION = 3
+OCR_CACHE_FORMAT_VERSION = 1
 logger = logging.getLogger(__name__)
 
 
@@ -95,6 +100,7 @@ class LocalKnowledgeLab:
     card_provider: ChunkCardProvider
     embedding_batch_size: int = 8
     converter: MarkdownDocumentConverter | None = None
+    ocr_cache_dir: Path | None = None
     chunks: list[LocalChunk] = field(default_factory=list)
     clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
@@ -136,13 +142,7 @@ class LocalKnowledgeLab:
             if mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=mime_type)
             elif mime_type in PDF_MIME_TYPES:
-                document = await asyncio.to_thread(
-                    extract_pdf_document,
-                    raw,
-                    mime_type=mime_type,
-                    filename=path.name,
-                    converter=self.converter or LlamaParseDocumentConverter(api_key=None),
-                )
+                document = await self._extract_pdf(path, raw, mime_type)
             else:
                 raise ValueError(f"unsupported_local_mime_type:{path.name}:{mime_type}")
             self._record_timing(path, "extract", stage_started)
@@ -312,6 +312,38 @@ class LocalKnowledgeLab:
                 seconds=time.perf_counter() - started,
             )
         )
+
+    async def _extract_pdf(self, path: Path, raw: bytes, mime_type: str) -> ExtractedDocument:
+        """Reuse a validated local OCR result before spending another provider call."""
+        cache_path = self._ocr_cache_path(raw)
+        if cache_path is not None:
+            cached = _load_ocr_cache(cache_path, raw)
+            if cached is not None:
+                logger.info(
+                    "Local OCR cache hit scope=system operation_id=local_lab source_name=%s",
+                    path.name,
+                )
+                return cached
+        document = await asyncio.to_thread(
+            extract_pdf_document,
+            raw,
+            mime_type=mime_type,
+            filename=path.name,
+            converter=self.converter or LlamaParseDocumentConverter(api_key=None),
+        )
+        if cache_path is not None:
+            _write_ocr_cache(cache_path, raw, document)
+            logger.info(
+                "Local OCR cache saved scope=system operation_id=local_lab source_name=%s",
+                path.name,
+            )
+        return document
+
+    def _ocr_cache_path(self, raw: bytes) -> Path | None:
+        if self.ocr_cache_dir is None:
+            return None
+        checksum = hashlib.sha256(raw).hexdigest()
+        return self.ocr_cache_dir / f"{checksum}.json"
 
     def context(
         self, prompt: str, *, topic_limit: int = 5, chunks_per_topic: int = 4
@@ -752,6 +784,62 @@ def _file_revision(path: Path) -> str:
     return f"local-{stat.st_mtime_ns}-{stat.st_size}"
 
 
+def _load_ocr_cache(path: Path, raw: bytes) -> ExtractedDocument | None:
+    """Return a matching OCR cache entry, treating malformed entries as misses."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            payload["format_version"] != OCR_CACHE_FORMAT_VERSION
+            or payload["source_checksum"] != hashlib.sha256(raw).hexdigest()
+            or payload["extractor_version"] != LLAMA_PARSE_EXTRACTOR_VERSION
+        ):
+            return None
+        document = payload["document"]
+        return ExtractedDocument(
+            extractor_name=document["extractor_name"],
+            extractor_version=document["extractor_version"],
+            text=document["text"],
+            sections=tuple(
+                ExtractedSection(
+                    path=tuple(section["path"]),
+                    text=section["text"],
+                    line_start=section["line_start"],
+                    line_end=section["line_end"],
+                    character_start=section["character_start"],
+                    character_end=section["character_end"],
+                    page_start=section.get("page_start"),
+                    page_end=section.get("page_end"),
+                )
+                for section in document["sections"]
+            ),
+        )
+    except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _write_ocr_cache(path: Path, raw: bytes, document: ExtractedDocument) -> None:
+    """Atomically persist derived OCR text before later local stages can fail."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format_version": OCR_CACHE_FORMAT_VERSION,
+        "source_checksum": hashlib.sha256(raw).hexdigest(),
+        "extractor_version": LLAMA_PARSE_EXTRACTOR_VERSION,
+        "document": asdict(document),
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.stem}-",
+        suffix=".tmp",
+        delete=False,
+    ) as temporary_file:
+        json.dump(payload, temporary_file, ensure_ascii=False)
+        temporary_file.write("\n")
+        temporary_path = Path(temporary_file.name)
+    temporary_path.replace(path)
+
+
 def _safe_note_name(name: str) -> str:
     stem = re.sub(r"[^A-Za-z0-9._ -]+", "-", name).strip(" .-") or "Untitled"
     return stem if stem.casefold().endswith(".md") else f"{stem}.md"
@@ -776,6 +864,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Reuse an inspect-generated knowledge-base.json without re-ingesting sources.",
     )
     parser.add_argument("--output-dir", type=Path, default=Path(".local/lab-output"))
+    parser.add_argument(
+        "--ocr-cache-dir",
+        type=Path,
+        help="Persist PDF OCR results here; defaults to <output-dir>/ocr-cache.",
+    )
     parser.add_argument(
         "--embedding-model",
         type=Path,
@@ -850,6 +943,7 @@ async def _main_async(args: argparse.Namespace) -> int:
                 ),
                 language=settings.llama_parse_language,
             ),
+            ocr_cache_dir=args.ocr_cache_dir or args.output_dir / "ocr-cache",
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)
