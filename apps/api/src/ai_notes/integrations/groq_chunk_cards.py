@@ -141,7 +141,7 @@ class GroqChunkCardProvider:
                         "required": ["chunk_id", "description", "importance", "coverage_roles"],
                         "properties": {
                             "chunk_id": {"type": "string"},
-                            "description": {"type": "string"},
+                            "description": {"type": "string", "minLength": 1, "maxLength": 800},
                             "importance": {
                                 "type": "string",
                                 "enum": ["core", "supporting", "boilerplate"],
@@ -171,6 +171,7 @@ class GroqChunkCardProvider:
                         '"description":"...","importance":'
                         '"core|supporting|boilerplate","coverage_roles":'
                         '["definition|mechanism|example|limitation|conclusion"]}]}. '
+                        "Keep each description between 1 and 800 characters. "
                         "Choose at most four coverage roles per card. "
                         "Create one factual card per supplied chunk. Use the document outline "
                         "and section context; never copy source text or invent IDs."
