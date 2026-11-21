@@ -71,6 +71,13 @@ async def test_groq_chunk_cards_sends_one_bounded_outline_not_one_per_chunk() ->
     assert isinstance(content, str)
     assert "document_outline" not in content
     assert content.count("Current section") == 2
+    system = requests[0]["messages"][0]["content"]
+    assert isinstance(system, str)
+    assert "Choose at most four coverage roles per card." in system
+    schema = requests[0]["response_format"]["json_schema"]["schema"]
+    assert isinstance(schema, dict)
+    roles = schema["properties"]["cards"]["items"]["properties"]["coverage_roles"]
+    assert roles["maxItems"] == 4
     outline_text = content.split("\nSECTION CHUNKS:", maxsplit=1)[0]
     assert len(outline_text) <= MAX_DOCUMENT_OUTLINE_CHARACTERS + len("DOCUMENT OUTLINE: ")
     assert cards[0]["chunk_id"] == "chunk-1"

@@ -146,7 +146,11 @@ class GroqChunkCardProvider:
                                 "type": "string",
                                 "enum": ["core", "supporting", "boilerplate"],
                             },
-                            "coverage_roles": {"type": "array", "items": {"type": "string"}},
+                            "coverage_roles": {
+                                "type": "array",
+                                "maxItems": 4,
+                                "items": {"type": "string"},
+                            },
                         },
                     },
                 }
@@ -167,6 +171,7 @@ class GroqChunkCardProvider:
                         '"description":"...","importance":'
                         '"core|supporting|boilerplate","coverage_roles":'
                         '["definition|mechanism|example|limitation|conclusion"]}]}. '
+                        "Choose at most four coverage roles per card. "
                         "Create one factual card per supplied chunk. Use the document outline "
                         "and section context; never copy source text or invent IDs."
                     ),
