@@ -4,13 +4,12 @@ import httpx
 import pytest
 
 from ai_notes.integrations.groq_chunk_cards import (
-    MAX_DOCUMENT_OUTLINE_CHARACTERS,
     GroqChunkCardProvider,
 )
 
 
 @pytest.mark.anyio
-async def test_groq_chunk_cards_sends_one_bounded_outline_not_one_per_chunk() -> None:
+async def test_groq_chunk_cards_sends_only_each_chunk_scoped_section_path() -> None:
     requests: list[dict[str, object]] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
@@ -53,15 +52,13 @@ async def test_groq_chunk_cards_sends_one_bounded_outline_not_one_per_chunk() ->
         output_tokens_per_chunk=100,
         client=client,
     )
-    outline = tuple(f"Section {index}: {'x' * 100}" for index in range(1_000))
-
     cards = await provider.describe_chunks(
         chunks=[
             {
                 "chunk_id": "chunk-1",
                 "heading": "Current section",
                 "text": "Source text.",
-                "document_outline": outline,
+                "document_outline": tuple(f"Section {index}" for index in range(1_000)),
             }
         ]
     )
@@ -70,7 +67,9 @@ async def test_groq_chunk_cards_sends_one_bounded_outline_not_one_per_chunk() ->
     content = requests[0]["messages"][1]["content"]
     assert isinstance(content, str)
     assert "document_outline" not in content
-    assert content.count("Current section") == 2
+    assert "DOCUMENT OUTLINE" not in content
+    assert content.count("Current section") == 1
+    assert '"section_path": "Current section"' in content
     system = requests[0]["messages"][0]["content"]
     assert isinstance(system, str)
     assert "Keep each description between 1 and 800 characters." in system
@@ -81,6 +80,4 @@ async def test_groq_chunk_cards_sends_one_bounded_outline_not_one_per_chunk() ->
     assert roles["maxItems"] == 4
     description = schema["properties"]["cards"]["items"]["properties"]["description"]
     assert description == {"type": "string", "minLength": 1, "maxLength": 800}
-    outline_text = content.split("\nSECTION CHUNKS:", maxsplit=1)[0]
-    assert len(outline_text) <= MAX_DOCUMENT_OUTLINE_CHARACTERS + len("DOCUMENT OUTLINE: ")
     assert cards[0]["chunk_id"] == "chunk-1"

@@ -31,6 +31,8 @@ class ChunkCardProvider(Protocol):
 
     def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool: ...
 
+    def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int: ...
+
 
 @dataclass(frozen=True)
 class ChunkCardData:
@@ -64,14 +66,13 @@ async def describe_chunk_cards(
     provider: ChunkCardProvider,
     *,
     chunks: list[dict[str, object]],
-    batch_size: int = 6,
+    batch_size: int | None = None,
     on_quota_wait: Callable[[int], Awaitable[None]] | None = None,
 ) -> dict[str, ChunkCardData]:
-    """Describe complete heading sections in bounded, provider-aware batches."""
-    if batch_size < 1:
+    """Describe sections in batches sized from the provider's complete request estimate."""
+    if batch_size is not None and batch_size < 1:
         raise ValueError("chunk_card_batch_size_must_be_positive")
     cards: dict[str, ChunkCardData] = {}
-    outline = tuple(dict.fromkeys(str(chunk.get("heading") or "Untitled") for chunk in chunks))
     by_heading: dict[str, list[dict[str, object]]] = {}
     for chunk in chunks:
         by_heading.setdefault(str(chunk.get("heading") or "Untitled"), []).append(chunk)
@@ -81,12 +82,17 @@ async def describe_chunk_cards(
         # fit all of it. Add contiguous chunks until the next one would exceed
         # the active model budget, then carry the remainder to the next call.
         for source_chunk in section:
-            chunk = {**source_chunk, "document_outline": outline}
+            chunk = dict(source_chunk)
             candidate = batch + [chunk]
-            estimate = sum(max(1, len(str(value["text"])) // 4) for value in candidate)
+            estimate_request = getattr(provider, "estimate_input_tokens", None)
+            estimate = (
+                estimate_request(chunks=candidate)
+                if callable(estimate_request)
+                else sum(max(1, len(str(value["text"])) // 4) for value in candidate) + 700
+            )
             accepts = getattr(provider, "can_accept", lambda **_: True)
             if batch and (
-                len(candidate) > batch_size
+                (batch_size is not None and len(candidate) > batch_size)
                 or not accepts(estimated_input_tokens=estimate, chunk_count=len(candidate))
             ):
                 await _describe_batch(provider, batch, cards, on_quota_wait)
@@ -163,7 +169,7 @@ def select_card_candidates(
 
 
 class ChunkCardService:
-    def __init__(self, *, provider: ChunkCardProvider, batch_size: int = 24) -> None:
+    def __init__(self, *, provider: ChunkCardProvider, batch_size: int | None = None) -> None:
         self.provider = provider
         self.batch_size = batch_size
 

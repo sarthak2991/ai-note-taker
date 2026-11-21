@@ -25,7 +25,7 @@ from ai_notes.db.models import (
 )
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
-from ai_notes.services.chunk_cards import ChunkCardService
+from ai_notes.services.chunk_cards import ChunkCardService, describe_chunk_cards
 from ai_notes.services.ingestion import (
     LLAMA_PARSE_EXTRACTOR_VERSION,
     DocumentConversionError,
@@ -519,7 +519,7 @@ async def test_synced_note_builds_cards_and_clusters(db_session: AsyncSession) -
 
 
 @pytest.mark.anyio
-async def test_chunk_cards_keep_section_chunks_and_document_outline_together(
+async def test_chunk_cards_keep_only_each_chunk_section_path(
     db_session: AsyncSession,
 ) -> None:
     user = User(google_subject="outline-user", email="outline@example.com")
@@ -555,10 +555,29 @@ async def test_chunk_cards_keep_section_chunks_and_document_outline_together(
 
     assert len(provider.batches) == 1
     batch = provider.batches[0]
-    assert {tuple(chunk["document_outline"]) for chunk in batch} == {
-        ("Plan", "Plan > Risks", "Plan > Delivery")
-    }
+    assert all("document_outline" not in chunk for chunk in batch)
     assert [chunk["heading"] for chunk in batch] == ["Plan", "Plan > Risks", "Plan > Delivery"]
+
+
+@pytest.mark.anyio
+async def test_chunk_cards_dynamically_pack_more_than_six_when_budget_allows() -> None:
+    class DynamicBudgetProvider(RecordingChunkCardProvider):
+        def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
+            return len(chunks) * 10
+
+        def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+            return estimated_input_tokens <= 70
+
+    provider = DynamicBudgetProvider()
+    chunks = [
+        {"chunk_id": f"chunk-{index}", "heading": "Plan", "text": "detail"}
+        for index in range(7)
+    ]
+
+    cards = await describe_chunk_cards(provider, chunks=chunks)
+
+    assert len(cards) == 7
+    assert [len(batch) for batch in provider.batches] == [7]
 
 
 @pytest.mark.anyio

@@ -19,9 +19,6 @@ class ChunkCardQuotaError(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
 
 
-MAX_DOCUMENT_OUTLINE_CHARACTERS = 16_000
-
-
 @dataclass(frozen=True)
 class GroqModelLimit:
     model: str
@@ -89,6 +86,11 @@ class GroqChunkCardProvider:
             self._eligible(model, estimated_input_tokens, chunk_count) for model in self.models
         )
 
+    def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
+        """Estimate the actual serialized prompt, excluding reserved completion tokens."""
+        payload = _request_payload(model=self.model, chunks=chunks)
+        return max(1, len(json.dumps(payload, ensure_ascii=False)) // 4)
+
     def _eligible(self, model: str, input_tokens: int, chunk_count: int) -> bool:
         usage = self._usage[model]
         now = datetime.now(UTC)
@@ -108,7 +110,7 @@ class GroqChunkCardProvider:
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
         if not self.api_key or not self.models:
             raise ChunkCardQuotaError(300)
-        input_tokens = sum(max(1, len(str(chunk.get("text", ""))) // 4) for chunk in chunks) + 700
+        input_tokens = self.estimate_input_tokens(chunks=chunks)
         model = next(
             (
                 candidate
@@ -119,73 +121,7 @@ class GroqChunkCardProvider:
         )
         if model is None:
             raise ChunkCardQuotaError(60)
-        outline = _bounded_outline(chunks)
-        request_chunks = [
-            {
-                "chunk_id": str(chunk["chunk_id"]),
-                "heading": str(chunk.get("heading") or "Untitled"),
-                "text": str(chunk.get("text") or ""),
-            }
-            for chunk in chunks
-        ]
-        card_schema = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["cards"],
-            "properties": {
-                "cards": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["chunk_id", "description", "importance", "coverage_roles"],
-                        "properties": {
-                            "chunk_id": {"type": "string"},
-                            "description": {"type": "string", "minLength": 1, "maxLength": 800},
-                            "importance": {
-                                "type": "string",
-                                "enum": ["core", "supporting", "boilerplate"],
-                            },
-                            "coverage_roles": {
-                                "type": "array",
-                                "maxItems": 4,
-                                "items": {"type": "string"},
-                            },
-                        },
-                    },
-                }
-            },
-        }
-        payload: dict[str, Any] = {
-            "model": model,
-            "temperature": 0,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "chunk_cards", "strict": True, "schema": card_schema},
-            },
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        'Return JSON only: {"cards":[{"chunk_id":"...",'
-                        '"description":"...","importance":'
-                        '"core|supporting|boilerplate","coverage_roles":'
-                        '["definition|mechanism|example|limitation|conclusion"]}]}. '
-                        "Keep each description between 1 and 800 characters. "
-                        "Choose at most four coverage roles per card. "
-                        "Create one factual card per supplied chunk. Use the document outline "
-                        "and section context; never copy source text or invent IDs."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": "DOCUMENT OUTLINE: "
-                    + json.dumps(outline, ensure_ascii=False)
-                    + "\nSECTION CHUNKS: "
-                    + json.dumps(request_chunks, ensure_ascii=False),
-                },
-            ],
-        }
+        payload = _request_payload(model=model, chunks=chunks)
         owns_client = self.client is None
         client = self.client or httpx.AsyncClient(timeout=self.timeout_seconds)
         try:
@@ -244,14 +180,68 @@ class GroqChunkCardProvider:
         ]
 
 
-def _bounded_outline(chunks: list[dict[str, object]]) -> list[str]:
-    """Keep context useful while preventing a large outline from dominating a request."""
-    source_outline = chunks[0].get("document_outline", ()) if chunks else ()
-    active_headings = [str(chunk.get("heading") or "Untitled") for chunk in chunks]
-    outline: list[str] = []
-    for heading in dict.fromkeys([*active_headings, *(str(item) for item in source_outline)]):
-        projected_size = len(json.dumps([*outline, heading], ensure_ascii=False))
-        if outline and projected_size > MAX_DOCUMENT_OUTLINE_CHARACTERS:
-            break
-        outline.append(heading)
-    return outline
+def _request_payload(*, model: str, chunks: list[dict[str, object]]) -> dict[str, Any]:
+    """Build the exact card request used both for token estimation and submission."""
+    request_chunks = [
+        {
+            "chunk_id": str(chunk["chunk_id"]),
+            "section_path": str(chunk.get("heading") or "Untitled"),
+            "text": str(chunk.get("text") or ""),
+        }
+        for chunk in chunks
+    ]
+    card_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["cards"],
+        "properties": {
+            "cards": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["chunk_id", "description", "importance", "coverage_roles"],
+                    "properties": {
+                        "chunk_id": {"type": "string"},
+                        "description": {"type": "string", "minLength": 1, "maxLength": 800},
+                        "importance": {
+                            "type": "string",
+                            "enum": ["core", "supporting", "boilerplate"],
+                        },
+                        "coverage_roles": {
+                            "type": "array",
+                            "maxItems": 4,
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        },
+    }
+    return {
+        "model": model,
+        "temperature": 0,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "chunk_cards", "strict": True, "schema": card_schema},
+        },
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    'Return JSON only: {"cards":[{"chunk_id":"...",'
+                    '"description":"...","importance":'
+                    '"core|supporting|boilerplate","coverage_roles":'
+                    '["definition|mechanism|example|limitation|conclusion"]}]}. '
+                    "Keep each description between 1 and 800 characters. "
+                    "Choose at most four coverage roles per card. "
+                    "Create one factual card per supplied chunk. Use its section path "
+                    "as context; never copy source text or invent IDs."
+                ),
+            },
+            {
+                "role": "user",
+                "content": "SECTION CHUNKS: " + json.dumps(request_chunks, ensure_ascii=False),
+            },
+        ],
+    }

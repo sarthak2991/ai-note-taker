@@ -236,7 +236,8 @@ permissions, audit records, and approvals.
 The current implementation indexes native text plus LlamaParse PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
 embeddings when the bundled local model is available, generates revision-scoped Groq GPT-OSS
-heading-aware cards from the document outline and complete sections, and uses hybrid retrieval
+heading-aware cards from each chunk's scoped heading path and complete sections, dynamically packing
+Groq requests from their serialized prompt and configured quota, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
@@ -315,7 +316,7 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC[Selected-PDF cluster query]
-    DL --> GC[Imported-document Groq card dispatcher: bounded outline/payload; source-owner key]
+    DL --> GC[Imported-document Groq card dispatcher: scoped heading paths; dynamic prompt/quota packing]
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
