@@ -79,7 +79,9 @@ ai-note-taker/
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, fetches the current Drive
   revision using backend-only OAuth credentials, and retries transient failures
-  with bounded exponential backoff. `services/retrieval.py`
+  with bounded exponential backoff. Its distinct PostgreSQL role can read only
+  source/job/derived-index data plus encrypted Google OAuth connections required
+  for Drive token refresh. `services/retrieval.py`
   performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through

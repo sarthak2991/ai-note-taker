@@ -90,6 +90,10 @@ services:
         condition: service_completed_successfully
     volumes:
       - embedding-model:/models:ro
+    environment:
+      AI_NOTES_AUTO_CREATE_SCHEMA: "false"
+      AI_NOTES_CONTENT_EMBEDDING_MODEL_PATH: /models/BAAI-bge-small-en-v1.5
+      AI_NOTES_DATABASE_URL: ${AI_NOTES_INGESTION_DATABASE_URL:?set AI_NOTES_INGESTION_DATABASE_URL in .env.production}
     networks:
       - backend
 

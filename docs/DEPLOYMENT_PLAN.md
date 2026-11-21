@@ -21,10 +21,10 @@ flowchart TD
 - Phase 1: Google Cloud foundation — line 75
 - Phase 2: Production deployment assets — line 177
 - Phase 3: Backend and controller deployment — line 205
-- Phase 4: Vercel frontend — line 334
-- Phase 5: Google OAuth and Drive — line 361
-- Phase 6: Verification and operations — line 376
-- Rollback and recovery — line 401
+- Phase 4: Vercel frontend — line 359
+- Phase 5: Google OAuth and Drive — line 386
+- Phase 6: Verification and operations — line 401
+- Rollback and recovery — line 426
 
 ## Goal and Deployment Decisions
 
@@ -224,6 +224,7 @@ AI_NOTES_ENVIRONMENT=production
 AI_NOTES_API_HOSTNAME=api.<domain>
 AI_NOTES_POSTGRES_PASSWORD=<long-random-password>
 AI_NOTES_DATABASE_URL=postgresql+asyncpg://ai_notes:<password>@postgres:5432/ai_notes
+AI_NOTES_INGESTION_DATABASE_URL=postgresql+asyncpg://ai_notes_ingestion:<distinct-password>@postgres:5432/ai_notes
 AI_NOTES_RETENTION_DATABASE_URL=postgresql+asyncpg://ai_notes_retention:<distinct-password>@postgres:5432/ai_notes
 AI_NOTES_AUTO_CREATE_SCHEMA=false
 AI_NOTES_CORS_ORIGINS=["https://<vercel-project>.vercel.app"]
@@ -249,9 +250,33 @@ docker compose --env-file .env.production -f compose.production.yaml exec -T pos
   psql -U ai_notes -d ai_notes -c "ALTER ROLE ai_notes_retention PASSWORD '<distinct-password>';"
 ```
 
+Provision the ingestion role separately. It can refresh encrypted Google Drive tokens,
+claim extraction jobs, and write derived index data, but cannot access API sessions,
+AI-provider credentials, approvals, deployment controls, or Drive-root records:
+
+```bash
+docker compose --env-file .env.production -f compose.production.yaml exec -T postgres \
+  psql -U ai_notes -d ai_notes < deploy/postgres-ingestion-role.sql
+docker compose --env-file .env.production -f compose.production.yaml exec -T postgres \
+  psql -U ai_notes -d ai_notes -c "ALTER ROLE ai_notes_ingestion PASSWORD '<distinct-password>';"
+```
+
 The retention worker runs every six hours, deletes derived data only after a newer
 revision has been indexed successfully for 24 hours, processes bounded batches,
 and keeps its privacy-safe activity events for seven days.
+
+Route ingestion-worker stdout collected by Cloud Logging into its own seven-day
+bucket. Supply the VM's verified worker-log filter; the example filters the
+worker's privacy-safe extraction lifecycle messages:
+
+```bash
+./deploy/configure-worker-log-retention.sh <project-id> \
+  'resource.type="gce_instance" AND textPayload=~"(Extraction|Document extraction|AI quota)"'
+```
+
+The script creates or updates the `ai-notes-ingestion-worker-7d` bucket with a
+seven-day retention period and its matching sink. Do not include document text,
+tokens, or credentials in the filter or emitted logs.
 
 Generate encryption and signing keys once, retain secure backups, and do not
 rotate them casually: rotation invalidates encrypted OAuth refresh tokens
