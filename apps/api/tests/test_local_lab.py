@@ -11,7 +11,13 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
-from ai_notes.local_lab import LocalKnowledgeLab, _lab_providers, _update_sources, run_note_action
+from ai_notes.local_lab import (
+    LocalKnowledgeLab,
+    LocalRetryingGenerativeAiProvider,
+    _lab_providers,
+    _update_sources,
+    run_note_action,
+)
 from ai_notes.services.assistant_routes import AssistantRoute
 
 
@@ -184,10 +190,116 @@ async def test_local_lab_reuses_successful_groq_card_batches_after_a_retry(tmp_p
 
     assert len(first_provider.batches) == 2
     assert retry_provider.batches == []
-    assert len(list(cache_dir.glob("*.json"))) == 2
+    assert len(list(cache_dir.glob("*.json"))) == 7
     assert [chunk.description for chunk in retry.chunks] == [
         chunk.description for chunk in first_run.chunks
     ]
+
+
+@pytest.mark.anyio
+async def test_local_lab_reuses_groq_cards_when_the_same_source_moves(tmp_path: Path) -> None:
+    class FakeGroqCardProvider(FakeChunkCardProvider):
+        provider_name = "groq"
+        model = "test-groq"
+        models = ("test-groq",)
+
+    first_source = tmp_path / "first" / "source.md"
+    second_source = tmp_path / "second" / "source.md"
+    first_source.parent.mkdir()
+    second_source.parent.mkdir()
+    content = "# Alpha\n\nAlpha knowledge."
+    first_source.write_text(content, encoding="utf-8")
+    second_source.write_text(content, encoding="utf-8")
+    cache_dir = tmp_path / "groq-card-cache"
+    first_provider = FakeGroqCardProvider()
+    first_run = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=first_provider,
+        groq_card_cache_dir=cache_dir,
+    )
+    await first_run.ingest([first_source])
+
+    moved_provider = FakeGroqCardProvider()
+    moved_run = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=moved_provider,
+        groq_card_cache_dir=cache_dir,
+    )
+    await moved_run.ingest([second_source])
+
+    assert len(first_provider.batches) == 1
+    assert moved_provider.batches == []
+    assert first_run.chunks[0].id != moved_run.chunks[0].id
+    assert moved_run.chunks[0].description == first_run.chunks[0].description
+
+
+@pytest.mark.anyio
+async def test_local_lab_retries_any_groq_card_provider_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingGroqCardProvider(FakeChunkCardProvider):
+        provider_name = "groq"
+        model = "test-groq"
+        models = ("test-groq",)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts = 0
+
+        async def describe_chunks(
+            self, *, chunks: list[dict[str, object]]
+        ) -> list[dict[str, object]]:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("provider unavailable")
+            return await super().describe_chunks(chunks=chunks)
+
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("ai_notes.local_lab.asyncio.sleep", sleep)
+    source = tmp_path / "alpha.md"
+    source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    provider = FailingGroqCardProvider()
+
+    await LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=provider).ingest([source])
+
+    assert provider.attempts == 2
+    assert waits == [5]
+
+
+@pytest.mark.anyio
+async def test_local_lab_retries_any_groq_proposal_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingGroqProposalProvider:
+        provider_name = "groq"
+        model = "test-groq"
+
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("provider unavailable")
+            return GeneratedResult(kind="answer", answer="Recovered")
+
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("ai_notes.local_lab.asyncio.sleep", sleep)
+    provider = FailingGroqProposalProvider()
+
+    result = await LocalRetryingGenerativeAiProvider(provider).generate(prompt="retry")  # type: ignore[arg-type]
+
+    assert result.answer == "Recovered"
+    assert provider.attempts == 2
+    assert waits == [5]
 
 
 @pytest.mark.anyio

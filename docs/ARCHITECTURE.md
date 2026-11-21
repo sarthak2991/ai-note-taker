@@ -104,10 +104,10 @@ ai-note-taker/
   local knowledge-base index containing its chunks, vectors, and experimental clusters.
   Successful PDF OCR results are persisted immediately as a content-addressed local
   cache, so later embedding or card-generation failures can retry without another OCR call.
-  Successful Groq card batches are likewise cached by exact prompt input, so a retry
-  resumes from the first uncached paid call.
-  When Groq card capacity is temporarily unavailable, the local process waits for the
-  provider retry window and resumes the incomplete card batch.
+  Successful Groq cards are likewise cached individually by content and model input rather
+  than location-specific chunk IDs, so a retry or moved unchanged source resumes from the
+  first uncached paid call. The local process waits with backoff and retries Groq card or
+  proposal failures until the operator stops it.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
@@ -299,7 +299,7 @@ flowchart TD
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
-    LL -->|exact card input checksum; read/write card outputs| CC[Local Groq card cache]
+    LL -->|content and model checksum; read/write card outputs| CC[Local Groq card cache]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     LL -->|/create: production thresholds and bounded draft merge| LQ[Groq proposal]
@@ -409,8 +409,8 @@ stateDiagram-v2
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
-    LocalLab --> LocalQuotaWait: Groq card capacity unavailable
-    LocalQuotaWait --> LocalLab: retry window elapses; resume current card batch
+    LocalLab --> LocalGroqWait: Groq card or proposal error
+    LocalGroqWait --> LocalLab: retry delay elapses; resume uncached work
     LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown
     LocalUpdate --> LocalProposal
     RuleCombine --> Approval: one cited approval per changed section

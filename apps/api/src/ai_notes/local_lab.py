@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
@@ -37,6 +38,7 @@ from ai_notes.core.config import Settings
 from ai_notes.core.logging import configure_logging
 from ai_notes.integrations.generative_ai import (
     GeneratedProposal,
+    GeneratedResult,
     GenerativeAiProvider,
     GroqChatProvider,
     GroundingSource,
@@ -50,7 +52,7 @@ from ai_notes.services.retrieval import rank_local_hybrid_candidates
 
 KNOWLEDGE_BASE_FORMAT_VERSION = 3
 OCR_CACHE_FORMAT_VERSION = 1
-GROQ_CARD_CACHE_FORMAT_VERSION = 1
+GROQ_CARD_CACHE_FORMAT_VERSION = 3
 logger = logging.getLogger(__name__)
 
 
@@ -95,10 +97,10 @@ class LocalCluster:
 
 @dataclass
 class LocalCachedChunkCardProvider:
-    """Persist successful local card batches so retries do not repay Groq."""
+    """Cache successful Groq cards individually and retry failed calls until stopped."""
 
     provider: ChunkCardProvider
-    cache_dir: Path
+    cache_dir: Path | None
 
     @property
     def provider_name(self) -> str:
@@ -117,26 +119,101 @@ class LocalCachedChunkCardProvider:
         return accepts(estimated_input_tokens=estimated_input_tokens, chunk_count=chunk_count)
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
-        cache_key = _groq_card_cache_key(
-            provider_name=self.provider_name,
-            models=self.models,
-            chunks=chunks,
-        )
-        cache_path = self.cache_dir / f"{cache_key}.json"
-        cached = _load_groq_card_cache(cache_path, cache_key)
-        if cached is not None:
-            logger.info(
-                "Local Groq card cache hit scope=system operation_id=local_lab batch_size=%s",
-                len(chunks),
+        cached_cards: list[dict[str, object]] = []
+        missing_chunks: list[dict[str, object]] = []
+        for chunk in chunks:
+            cache_key = _groq_card_cache_key(
+                provider_name=self.provider_name,
+                models=self.models,
+                chunk=chunk,
             )
-            return cached
-        cards = await self.provider.describe_chunks(chunks=chunks)
-        _write_groq_card_cache(cache_path, cache_key, cards)
-        logger.info(
-            "Local Groq card cache saved scope=system operation_id=local_lab batch_size=%s",
-            len(chunks),
-        )
-        return cards
+            cached = (
+                _load_groq_card_cache(self.cache_dir / f"{cache_key}.json", cache_key, chunk)
+                if self.cache_dir is not None
+                else None
+            )
+            if cached is None:
+                missing_chunks.append(chunk)
+            else:
+                cached_cards.append(cached)
+        if cached_cards:
+            logger.info(
+                "Local Groq card cache hit scope=system operation_id=local_lab card_count=%s",
+                len(cached_cards),
+            )
+        if not missing_chunks:
+            return cached_cards
+        cards = await self._describe_missing_chunks(missing_chunks)
+        cards_by_id = {str(card.get("chunk_id")): card for card in cards}
+        for chunk in missing_chunks:
+            card = cards_by_id[str(chunk["chunk_id"])]
+            cache_key = _groq_card_cache_key(
+                provider_name=self.provider_name,
+                models=self.models,
+                chunk=chunk,
+            )
+            if self.cache_dir is not None:
+                _write_groq_card_cache(self.cache_dir / f"{cache_key}.json", cache_key, chunk, card)
+        if self.cache_dir is not None:
+            logger.info(
+                "Local Groq card cache saved scope=system operation_id=local_lab card_count=%s",
+                len(missing_chunks),
+            )
+        cards_by_id.update({str(card["chunk_id"]): card for card in cached_cards})
+        return [cards_by_id[str(chunk["chunk_id"])] for chunk in chunks]
+
+    async def _describe_missing_chunks(
+        self, chunks: list[dict[str, object]]
+    ) -> list[dict[str, object]]:
+        attempt = 0
+        while True:
+            try:
+                cards = await self.provider.describe_chunks(chunks=chunks)
+                card_ids = {str(card.get("chunk_id")) for card in cards}
+                if any(str(chunk["chunk_id"]) not in card_ids for chunk in chunks):
+                    raise RuntimeError("groq_chunk_card_missing_response")
+                return cards
+            except Exception as error:
+                delay = _groq_retry_delay(error, attempt)
+                logger.warning(
+                    "Local Groq card retry scope=system operation_id=local_lab "
+                    "retry_after_seconds=%s error_type=%s",
+                    delay,
+                    type(error).__name__,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
+
+
+@dataclass
+class LocalRetryingGenerativeAiProvider:
+    """Retry local Groq proposal calls indefinitely until the operator stops the lab."""
+
+    provider: GenerativeAiProvider
+
+    @property
+    def provider_name(self) -> str:
+        return self.provider.provider_name
+
+    @property
+    def model(self) -> str:
+        return self.provider.model
+
+    async def generate(self, **kwargs: Any) -> GeneratedResult:
+        attempt = 0
+        while True:
+            try:
+                return await self.provider.generate(**kwargs)
+            except Exception as error:
+                delay = _groq_retry_delay(error, attempt)
+                logger.warning(
+                    "Local Groq proposal retry scope=system operation_id=local_lab "
+                    "retry_after_seconds=%s error_type=%s",
+                    delay,
+                    type(error).__name__,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
 
 
 @dataclass
@@ -395,7 +472,7 @@ class LocalKnowledgeLab:
         return self.ocr_cache_dir / f"{checksum}.json"
 
     def _card_provider(self) -> ChunkCardProvider:
-        if self.groq_card_cache_dir is None or self.card_provider.provider_name != "groq":
+        if self.card_provider.provider_name != "groq":
             return self.card_provider
         return LocalCachedChunkCardProvider(self.card_provider, self.groq_card_cache_dir)
 
@@ -579,6 +656,8 @@ async def run_note_action(
     """Create an approval-style local proposal, optionally applying it to Markdown."""
     if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
         raise ValueError("unsupported_local_note_action")
+    if provider.provider_name == "groq":
+        provider = LocalRetryingGenerativeAiProvider(provider)
     evidence = lab.context(prompt) if route == AssistantRoute.CREATE_NOTE else []
     sources = [_grounding_source(chunk) for chunk in evidence]
     target_id: str | None = None
@@ -903,14 +982,18 @@ def _write_ocr_cache(path: Path, raw: bytes, document: ExtractedDocument) -> Non
 
 
 def _groq_card_cache_key(
-    *, provider_name: str, models: tuple[str, ...], chunks: list[dict[str, object]]
+    *, provider_name: str, models: tuple[str, ...], chunk: dict[str, object]
 ) -> str:
     cache_input = json.dumps(
         {
             "format_version": GROQ_CARD_CACHE_FORMAT_VERSION,
             "provider_name": provider_name,
             "models": models,
-            "chunks": chunks,
+            "chunk": {
+                "heading": chunk.get("heading"),
+                "text": chunk.get("text"),
+                "document_outline": chunk.get("document_outline"),
+            },
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -919,28 +1002,34 @@ def _groq_card_cache_key(
     return hashlib.sha256(cache_input.encode("utf-8")).hexdigest()
 
 
-def _load_groq_card_cache(path: Path, cache_key: str) -> list[dict[str, object]] | None:
+def _load_groq_card_cache(
+    path: Path, cache_key: str, chunk: dict[str, object]
+) -> dict[str, object] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        cards = payload["cards"]
+        card = payload["card"]
         if (
             payload["format_version"] != GROQ_CARD_CACHE_FORMAT_VERSION
             or payload["cache_key"] != cache_key
-            or not isinstance(cards, list)
-            or not all(isinstance(card, dict) for card in cards)
+            or not isinstance(card, dict)
         ):
             return None
-        return cards
+        return {"chunk_id": str(chunk["chunk_id"]), **card}
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
 
-def _write_groq_card_cache(path: Path, cache_key: str, cards: list[dict[str, object]]) -> None:
+def _write_groq_card_cache(
+    path: Path,
+    cache_key: str,
+    chunk: dict[str, object],
+    card: dict[str, object],
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "format_version": GROQ_CARD_CACHE_FORMAT_VERSION,
         "cache_key": cache_key,
-        "cards": cards,
+        "card": {key: value for key, value in card.items() if key != "chunk_id"},
     }
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -954,6 +1043,13 @@ def _write_groq_card_cache(path: Path, cache_key: str, cards: list[dict[str, obj
         temporary_file.write("\n")
         temporary_path = Path(temporary_file.name)
     temporary_path.replace(path)
+
+
+def _groq_retry_delay(error: Exception, attempt: int) -> int:
+    retry_after_seconds = getattr(error, "retry_after_seconds", None)
+    if isinstance(retry_after_seconds, int) and retry_after_seconds > 0:
+        return retry_after_seconds
+    return min(300, 5 * (2 ** min(attempt, 6)))
 
 
 def _safe_note_name(name: str) -> str:
