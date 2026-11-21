@@ -10,7 +10,7 @@ from ai_notes.integrations.generative_ai import (
     GroqChatProvider,
     SectionPatch,
 )
-from ai_notes.integrations.groq_chunk_cards import GroqChunkCardProvider
+from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
 from ai_notes.local_lab import LocalKnowledgeLab, _lab_providers, _update_sources, run_note_action
 from ai_notes.services.assistant_routes import AssistantRoute
 
@@ -116,6 +116,78 @@ async def test_local_lab_emits_live_privacy_safe_ingestion_progress(
         "Local ingestion complete" in message and "chunk_count=1" in message for message in messages
     )
     assert all("Private source text." not in message for message in messages)
+
+
+@pytest.mark.anyio
+async def test_local_lab_waits_and_retries_the_current_card_batch_after_quota_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class QuotaThenSuccessProvider(FakeChunkCardProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts = 0
+
+        async def describe_chunks(
+            self, *, chunks: list[dict[str, object]]
+        ) -> list[dict[str, object]]:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise ChunkCardQuotaError(7)
+            return await super().describe_chunks(chunks=chunks)
+
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("ai_notes.local_lab.asyncio.sleep", sleep)
+    source = tmp_path / "alpha.md"
+    source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    provider = QuotaThenSuccessProvider()
+
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=provider)
+    await lab.ingest([source])
+
+    assert waits == [7]
+    assert provider.attempts == 2
+    assert len(lab.chunks) == 1
+
+
+@pytest.mark.anyio
+async def test_local_lab_reuses_successful_groq_card_batches_after_a_retry(tmp_path: Path) -> None:
+    class FakeGroqCardProvider(FakeChunkCardProvider):
+        provider_name = "groq"
+        model = "test-groq"
+        models = ("test-groq",)
+
+    source = tmp_path / "topics.md"
+    source.write_text(
+        "\n\n".join(f"# Topic {index}\n\nAlpha knowledge {index}." for index in range(7)),
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / "groq-card-cache"
+    first_provider = FakeGroqCardProvider()
+    first_run = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=first_provider,
+        groq_card_cache_dir=cache_dir,
+    )
+    await first_run.ingest([source])
+
+    retry_provider = FakeGroqCardProvider()
+    retry = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=retry_provider,
+        groq_card_cache_dir=cache_dir,
+    )
+    await retry.ingest([source])
+
+    assert len(first_provider.batches) == 2
+    assert retry_provider.batches == []
+    assert len(list(cache_dir.glob("*.json"))) == 2
+    assert [chunk.description for chunk in retry.chunks] == [
+        chunk.description for chunk in first_run.chunks
+    ]
 
 
 @pytest.mark.anyio

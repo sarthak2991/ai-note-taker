@@ -50,6 +50,7 @@ from ai_notes.services.retrieval import rank_local_hybrid_candidates
 
 KNOWLEDGE_BASE_FORMAT_VERSION = 3
 OCR_CACHE_FORMAT_VERSION = 1
+GROQ_CARD_CACHE_FORMAT_VERSION = 1
 logger = logging.getLogger(__name__)
 
 
@@ -93,6 +94,52 @@ class LocalCluster:
 
 
 @dataclass
+class LocalCachedChunkCardProvider:
+    """Persist successful local card batches so retries do not repay Groq."""
+
+    provider: ChunkCardProvider
+    cache_dir: Path
+
+    @property
+    def provider_name(self) -> str:
+        return self.provider.provider_name
+
+    @property
+    def model(self) -> str:
+        return self.provider.model
+
+    @property
+    def models(self) -> tuple[str, ...]:
+        return tuple(getattr(self.provider, "models", (self.provider.model,)))
+
+    def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+        accepts = getattr(self.provider, "can_accept", lambda **_: True)
+        return accepts(estimated_input_tokens=estimated_input_tokens, chunk_count=chunk_count)
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        cache_key = _groq_card_cache_key(
+            provider_name=self.provider_name,
+            models=self.models,
+            chunks=chunks,
+        )
+        cache_path = self.cache_dir / f"{cache_key}.json"
+        cached = _load_groq_card_cache(cache_path, cache_key)
+        if cached is not None:
+            logger.info(
+                "Local Groq card cache hit scope=system operation_id=local_lab batch_size=%s",
+                len(chunks),
+            )
+            return cached
+        cards = await self.provider.describe_chunks(chunks=chunks)
+        _write_groq_card_cache(cache_path, cache_key, cards)
+        logger.info(
+            "Local Groq card cache saved scope=system operation_id=local_lab batch_size=%s",
+            len(chunks),
+        )
+        return cards
+
+
+@dataclass
 class LocalKnowledgeLab:
     """In-memory equivalent of the production extraction-to-card path."""
 
@@ -101,6 +148,7 @@ class LocalKnowledgeLab:
     embedding_batch_size: int = 8
     converter: MarkdownDocumentConverter | None = None
     ocr_cache_dir: Path | None = None
+    groq_card_cache_dir: Path | None = None
     chunks: list[LocalChunk] = field(default_factory=list)
     clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
@@ -221,7 +269,7 @@ class LocalKnowledgeLab:
             len(self.chunks),
         )
         cards = await describe_chunk_cards(
-            self.card_provider,
+            self._card_provider(),
             chunks=[
                 {
                     "chunk_id": chunk.id,
@@ -230,6 +278,7 @@ class LocalKnowledgeLab:
                 }
                 for chunk in self.chunks
             ],
+            on_quota_wait=self._wait_for_card_quota,
         )
         for chunk in self.chunks:
             card = cards[chunk.id]
@@ -344,6 +393,19 @@ class LocalKnowledgeLab:
             return None
         checksum = hashlib.sha256(raw).hexdigest()
         return self.ocr_cache_dir / f"{checksum}.json"
+
+    def _card_provider(self) -> ChunkCardProvider:
+        if self.groq_card_cache_dir is None or self.card_provider.provider_name != "groq":
+            return self.card_provider
+        return LocalCachedChunkCardProvider(self.card_provider, self.groq_card_cache_dir)
+
+    async def _wait_for_card_quota(self, retry_after_seconds: int) -> None:
+        """Pause the local process so its current card batch can resume safely."""
+        logger.info(
+            "Local card quota waiting scope=system operation_id=local_lab retry_after_seconds=%s",
+            retry_after_seconds,
+        )
+        await asyncio.sleep(retry_after_seconds)
 
     def context(
         self, prompt: str, *, topic_limit: int = 5, chunks_per_topic: int = 4
@@ -840,6 +902,60 @@ def _write_ocr_cache(path: Path, raw: bytes, document: ExtractedDocument) -> Non
     temporary_path.replace(path)
 
 
+def _groq_card_cache_key(
+    *, provider_name: str, models: tuple[str, ...], chunks: list[dict[str, object]]
+) -> str:
+    cache_input = json.dumps(
+        {
+            "format_version": GROQ_CARD_CACHE_FORMAT_VERSION,
+            "provider_name": provider_name,
+            "models": models,
+            "chunks": chunks,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(cache_input.encode("utf-8")).hexdigest()
+
+
+def _load_groq_card_cache(path: Path, cache_key: str) -> list[dict[str, object]] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        cards = payload["cards"]
+        if (
+            payload["format_version"] != GROQ_CARD_CACHE_FORMAT_VERSION
+            or payload["cache_key"] != cache_key
+            or not isinstance(cards, list)
+            or not all(isinstance(card, dict) for card in cards)
+        ):
+            return None
+        return cards
+    except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _write_groq_card_cache(path: Path, cache_key: str, cards: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format_version": GROQ_CARD_CACHE_FORMAT_VERSION,
+        "cache_key": cache_key,
+        "cards": cards,
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.stem}-",
+        suffix=".tmp",
+        delete=False,
+    ) as temporary_file:
+        json.dump(payload, temporary_file, ensure_ascii=False)
+        temporary_file.write("\n")
+        temporary_path = Path(temporary_file.name)
+    temporary_path.replace(path)
+
+
 def _safe_note_name(name: str) -> str:
     stem = re.sub(r"[^A-Za-z0-9._ -]+", "-", name).strip(" .-") or "Untitled"
     return stem if stem.casefold().endswith(".md") else f"{stem}.md"
@@ -868,6 +984,11 @@ def _parser() -> argparse.ArgumentParser:
         "--ocr-cache-dir",
         type=Path,
         help="Persist PDF OCR results here; defaults to <output-dir>/ocr-cache.",
+    )
+    parser.add_argument(
+        "--groq-card-cache-dir",
+        type=Path,
+        help="Persist successful Groq card batches here; defaults to <output-dir>/groq-card-cache.",
     )
     parser.add_argument(
         "--embedding-model",
@@ -944,6 +1065,7 @@ async def _main_async(args: argparse.Namespace) -> int:
                 language=settings.llama_parse_language,
             ),
             ocr_cache_dir=args.ocr_cache_dir or args.output_dir / "ocr-cache",
+            groq_card_cache_dir=(args.groq_card_cache_dir or args.output_dir / "groq-card-cache"),
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)

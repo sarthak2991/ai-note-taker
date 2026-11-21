@@ -75,6 +75,9 @@ LlamaParse conversion. A rerun with the same PDF bytes reuses that local derived
 cache if a later embedding or card-generation stage failed, avoiding another paid OCR
 call. Use `--ocr-cache-dir` to keep the cache separately; deleting the cache forces
 a fresh conversion.
+Successful Groq chunk-card batches are also saved immediately in
+`<output-dir>/groq-card-cache`. A retry reuses each exact successful batch instead
+of paying Groq again; use `--groq-card-cache-dir` to choose a separate location.
 `--embedding-batch-size` defaults to 8, a conservative setting for the local 8 GB
 runtime; it batches only chunk embeddings and leaves PDF conversion sequential.
 The lab reads `AI_NOTES_GROQ_API_KEY` and the production Groq model settings

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -60,7 +61,11 @@ class CardContext:
 
 
 async def describe_chunk_cards(
-    provider: ChunkCardProvider, *, chunks: list[dict[str, object]], batch_size: int = 6
+    provider: ChunkCardProvider,
+    *,
+    chunks: list[dict[str, object]],
+    batch_size: int = 6,
+    on_quota_wait: Callable[[int], Awaitable[None]] | None = None,
 ) -> dict[str, ChunkCardData]:
     """Describe complete heading sections in bounded, provider-aware batches."""
     if batch_size < 1:
@@ -84,36 +89,42 @@ async def describe_chunk_cards(
                 len(candidate) > batch_size
                 or not accepts(estimated_input_tokens=estimate, chunk_count=len(candidate))
             ):
-                output = await provider.describe_chunks(chunks=batch)
-                by_id = {str(value["chunk_id"]): value for value in output}
-                for value in batch:
-                    chunk_id = str(value["chunk_id"])
-                    card = by_id.get(chunk_id)
-                    if card is None:
-                        raise ValueError("missing_chunk_card")
-                    cards[chunk_id] = ChunkCardData(
-                        str(card["description"]),
-                        str(card["importance"]),
-                        tuple(str(role) for role in card["coverage_roles"]),
-                        str(card.get("_model")) if card.get("_model") else None,
-                    )
+                await _describe_batch(provider, batch, cards, on_quota_wait)
                 batch = []
             batch.append(chunk)
     if batch:
-        output = await provider.describe_chunks(chunks=batch)
-        by_id = {str(value["chunk_id"]): value for value in output}
-        for chunk in batch:
-            chunk_id = str(chunk["chunk_id"])
-            card = by_id.get(chunk_id)
-            if card is None:
-                raise ValueError("missing_chunk_card")
-            cards[chunk_id] = ChunkCardData(
-                str(card["description"]),
-                str(card["importance"]),
-                tuple(str(role) for role in card["coverage_roles"]),
-                str(card.get("_model")) if card.get("_model") else None,
-            )
+        await _describe_batch(provider, batch, cards, on_quota_wait)
     return cards
+
+
+async def _describe_batch(
+    provider: ChunkCardProvider,
+    batch: list[dict[str, object]],
+    cards: dict[str, ChunkCardData],
+    on_quota_wait: Callable[[int], Awaitable[None]] | None,
+) -> None:
+    """Describe one batch, optionally letting a local caller wait for provider quota."""
+    while True:
+        try:
+            output = await provider.describe_chunks(chunks=batch)
+            break
+        except RuntimeError as error:
+            retry_after_seconds = getattr(error, "retry_after_seconds", None)
+            if on_quota_wait is None or not isinstance(retry_after_seconds, int):
+                raise
+            await on_quota_wait(max(1, retry_after_seconds))
+    by_id = {str(value["chunk_id"]): value for value in output}
+    for chunk in batch:
+        chunk_id = str(chunk["chunk_id"])
+        card = by_id.get(chunk_id)
+        if card is None:
+            raise ValueError("missing_chunk_card")
+        cards[chunk_id] = ChunkCardData(
+            str(card["description"]),
+            str(card["importance"]),
+            tuple(str(role) for role in card["coverage_roles"]),
+            str(card.get("_model")) if card.get("_model") else None,
+        )
 
 
 def select_card_candidates(
