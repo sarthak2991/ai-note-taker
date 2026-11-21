@@ -40,6 +40,51 @@ class RetrievedChunk:
     line_end: int | None
 
 
+def rank_local_hybrid_candidates[RankedValue](
+    candidates: list[tuple[str, str, tuple[float, ...], RankedValue]],
+    *,
+    prompt: str,
+    encoder: EmbeddingEncoder,
+    limit: int,
+) -> list[RankedValue]:
+    """Apply the SQLite lexical/cosine reciprocal-rank workflow to in-memory chunks.
+
+    This is intentionally database-independent so local evaluation uses the same
+    fallback ranking policy as production SQLite development and test runs.
+    """
+    query_terms = set(re.findall(r"[\w]+", prompt.casefold()))
+    lexical = sorted(
+        candidates,
+        key=lambda candidate: len(query_terms & set(re.findall(r"[\w]+", candidate[1].casefold()))),
+        reverse=True,
+    )[:50]
+    try:
+        query_vector = tuple(encoder.encode(prompt))
+    except Exception:
+        query_vector = ()
+    semantic = sorted(
+        candidates,
+        key=lambda candidate: _cosine(query_vector, candidate[2]),
+        reverse=True,
+    )[:50]
+    ranks: dict[str, float] = {}
+    for ranked in (lexical, semantic):
+        for rank, candidate in enumerate(ranked, start=1):
+            ranks[candidate[0]] = ranks.get(candidate[0], 0) + 1 / (RRF_K + rank)
+    by_id = {candidate[0]: candidate[3] for candidate in candidates}
+    selected_ids = sorted(ranks, key=ranks.__getitem__, reverse=True)[:limit]
+    return [by_id[candidate_id] for candidate_id in selected_ids]
+
+
+def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
+    if not left or len(left) != len(right):
+        return -1.0
+    magnitude = math.sqrt(sum(value * value for value in left)) * math.sqrt(
+        sum(value * value for value in right)
+    )
+    return sum(a * b for a, b in zip(left, right, strict=True)) / magnitude if magnitude else -1.0
+
+
 class ChunkEmbeddingService:
     """Persists normalized local embeddings without making model access a network dependency."""
 

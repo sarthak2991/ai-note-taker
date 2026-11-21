@@ -91,8 +91,10 @@ ai-note-taker/
   records for seven days.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
   command-line harness. It reuses production extraction, chunking, embedding, heading-aware
-  local-Qwen chunk-card generation, and evidence selection for local HTML/CSV reports; it can write
-  approval-style local-Qwen note proposals to local Markdown only after explicit apply.
+  local-Qwen chunk-card generation, revision-scoped cluster selection, bounded create-draft merging,
+  and SQLite-style hybrid update retrieval for local HTML/CSV reports; it can write approval-style
+  local-Qwen note proposals to local Markdown only after explicit apply. It intentionally excludes
+  Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
   It reuses one Docling pipeline across its sequential PDF sources, and its
   report includes per-source stage timings, total ingestion duration, and a reusable
   local knowledge-base index containing its chunks, vectors, and experimental clusters.
@@ -287,8 +289,11 @@ flowchart TD
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
-    LL[Local lab CLI] -->|extract, chunk, embed, generate cards, and select evidence| LR[Local HTML/CSV report]
+    LL[Local lab CLI] -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
+    LL -->|/create: production thresholds and bounded draft merge| LQ[Local Qwen proposal]
+    LL -->|/update: local note SQLite-style hybrid retrieval| LQ
+    LQ -->|explicit apply only| LM[Local Markdown]
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
     MV -->|read-only| W
     PG --> O[Workspace operational metrics]
@@ -391,6 +396,10 @@ stateDiagram-v2
     TopicSelect --> RuleCombine: matching clusters retain nearby core/supporting chunks; no match covers all core/supporting chunks
     RuleCombine --> RuleCombine: Groq drafts bounded evidence batches and merges one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
+    LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
+    LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
+    LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown
+    LocalUpdate --> LocalProposal
     RuleCombine --> Approval: one cited approval per changed section
     Approval --> BatchByNote: bulk action groups same-note patches, claims them atomically, and writes each note once; up to three notes run concurrently
     BatchByNote --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards/clusters

@@ -35,14 +35,10 @@ from ai_notes.integrations.generative_ai import (
 )
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.chunk_cards import (
-    CardSelectionCandidate,
-    ChunkCardProvider,
-    describe_chunk_cards,
-    select_card_candidates,
-)
+from ai_notes.services.chunk_cards import ChunkCardProvider, describe_chunk_cards
+from ai_notes.services.retrieval import rank_local_hybrid_candidates
 
-KNOWLEDGE_BASE_FORMAT_VERSION = 2
+KNOWLEDGE_BASE_FORMAT_VERSION = 3
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +70,17 @@ class LocalStageTiming:
     seconds: float
 
 
+@dataclass(frozen=True)
+class LocalCluster:
+    """In-memory equivalent of one revision-scoped production chunk cluster."""
+
+    id: str
+    source_revision: str
+    label: str
+    centroid: tuple[float, ...]
+    chunk_ids: tuple[str, ...]
+
+
 @dataclass
 class LocalKnowledgeLab:
     """In-memory equivalent of the production extraction-to-card path."""
@@ -87,6 +94,7 @@ class LocalKnowledgeLab:
         )
     )
     chunks: list[LocalChunk] = field(default_factory=list)
+    clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
 
     async def ingest(self, paths: Iterable[Path]) -> None:
@@ -166,6 +174,7 @@ class LocalKnowledgeLab:
             chunk.description = card.description
             chunk.importance = card.importance
             chunk.coverage_roles = card.coverage_roles
+        self.clusters = _build_local_clusters(self.chunks)
         logger.info(
             "Local chunk cards generated scope=system operation_id=local_lab chunk_count=%s",
             len(self.chunks),
@@ -192,7 +201,7 @@ class LocalKnowledgeLab:
         """Load an inspect-generated index without reprocessing its source files."""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload["format_version"] != KNOWLEDGE_BASE_FORMAT_VERSION:
+            if payload["format_version"] not in {2, KNOWLEDGE_BASE_FORMAT_VERSION}:
                 raise ValueError("unsupported_local_knowledge_base_format")
             chunks = [
                 LocalChunk(
@@ -208,6 +217,17 @@ class LocalKnowledgeLab:
                 encoder=encoder,
                 card_provider=card_provider,
                 chunks=chunks,
+                clusters=[
+                    LocalCluster(
+                        id=cluster["id"],
+                        source_revision=cluster["source_revision"],
+                        label=cluster["label"],
+                        centroid=tuple(cluster["centroid"]),
+                        chunk_ids=tuple(cluster["chunk_ids"]),
+                    )
+                    for cluster in payload.get("clusters", [])
+                ]
+                or _build_local_clusters(chunks),
             )
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise ValueError("invalid_local_knowledge_base") from error
@@ -224,25 +244,43 @@ class LocalKnowledgeLab:
     def context(
         self, prompt: str, *, topic_limit: int = 5, chunks_per_topic: int = 4
     ) -> list[LocalChunk]:
-        """Mirror production heading-aware card selection, retaining chunk evidence."""
+        """Mirror production create-note cluster evidence selection."""
         del topic_limit, chunks_per_topic
-        return [
-            candidate.value
-            for candidate in select_card_candidates(
-                [
-                    CardSelectionCandidate(
-                        section_path=chunk.section_path,
-                        description=chunk.description,
-                        importance=chunk.importance,
-                        ordinal=chunk.ordinal,
-                        source_order=chunk.source_revision,
-                        value=chunk,
-                    )
-                    for chunk in self.chunks
-                ],
-                instruction=prompt,
-            )
+        candidates = [chunk for chunk in self.chunks if chunk.importance in {"core", "supporting"}]
+        if not candidates:
+            return []
+        try:
+            query_vector = tuple(self.encoder.encode(prompt))
+        except Exception:
+            query_vector = ()
+        if not query_vector:
+            return _sort_chunks(candidates)
+        chunk_clusters = {
+            chunk_id: cluster
+            for cluster in self.clusters
+            for chunk_id in cluster.chunk_ids
+        }
+        selected_cluster_ids = {
+            cluster.id
+            for cluster in self.clusters
+            if _cosine(query_vector, cluster.centroid) >= 0.42
+        }
+        if not selected_cluster_ids:
+            return _sort_chunks(candidates)
+        selected = [
+            chunk
+            for chunk in candidates
+            if (cluster := chunk_clusters.get(chunk.id)) is not None
+            and cluster.id in selected_cluster_ids
+            and _cosine(query_vector, tuple(chunk.vector)) >= 0.35
         ]
+        logger.info(
+            "Local create evidence selected scope=system operation_id=local_lab "
+            "cluster_count=%s chunk_count=%s",
+            len(selected_cluster_ids),
+            len(selected),
+        )
+        return _sort_chunks(selected)
 
     def write_report(self, output_dir: Path) -> None:
         """Write inspectable local card, chunk, and timing artifacts."""
@@ -304,6 +342,7 @@ class LocalKnowledgeLab:
                 {
                     "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
                     "chunks": [asdict(chunk) for chunk in self.chunks],
+                    "clusters": [asdict(cluster) for cluster in self.clusters],
                 },
                 indent=2,
             ),
@@ -372,37 +411,50 @@ async def run_note_action(
     notes_dir: Path,
     target_note: Path | None = None,
     apply: bool = False,
+    create_evidence_batch_characters: int = 40_000,
 ) -> Path:
     """Create an approval-style local proposal, optionally applying it to Markdown."""
     if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
         raise ValueError("unsupported_local_note_action")
-    evidence = lab.context(prompt)
+    evidence = lab.context(prompt) if route == AssistantRoute.CREATE_NOTE else []
     sources = [_grounding_source(chunk) for chunk in evidence]
     target_id: str | None = None
     if route == AssistantRoute.UPDATE_NOTE:
         if target_note is None or not target_note.is_file():
             raise ValueError("update_requires_existing_target_note")
         target_id = str(target_note.resolve())
-        sources.append(
-            GroundingSource(
-                ref="target-note",
-                note_id=target_id,
-                drive_file_id=target_id,
-                name=target_note.name,
-                revision_id=_file_revision(target_note),
-                content=target_note.read_text(encoding="utf-8"),
-                source_type="note",
-            )
+        sources = _update_sources(
+            target_note=target_note,
+            target_id=target_id,
+            prompt=prompt,
+            encoder=lab.encoder,
         )
         prompt = f"{prompt}\n\nFor update_note, set target_id exactly to: {target_id}"
     provider = LocalQwenChatProvider(base_url=qwen_base_url, model=qwen_model, timeout_seconds=120)
-    result = await provider.generate(
-        prompt=prompt,
-        route=route,
-        sources=sources,
-        instructions=[],
-        safety_identifier="local-lab",
-    )
+    if route == AssistantRoute.CREATE_NOTE:
+        # Reuse production batching and draft-merging behavior for local evaluation.
+        workflow = AssistantService(
+            workspace_service=None,  # type: ignore[arg-type]
+            provider=provider,
+            create_evidence_batch_characters=create_evidence_batch_characters,
+        )
+        result = await workflow._generate_create_proposal(
+            provider=provider,
+            prompt=prompt,
+            sources=sources,
+            instructions=[],
+            safety_identifier="local-lab",
+            api_key=None,
+            conversation_context=[],
+        )
+    else:
+        result = await provider.generate(
+            prompt=prompt,
+            route=route,
+            sources=sources,
+            instructions=[],
+            safety_identifier="local-lab",
+        )
     if result.kind != "proposal" or result.proposal is None:
         raise ValueError("local_model_did_not_return_proposal")
     proposal = result.proposal
@@ -431,6 +483,75 @@ async def run_note_action(
     return target_note
 
 
+def _update_sources(
+    *, target_note: Path, target_id: str, prompt: str, encoder: EmbeddingEncoder
+) -> list[GroundingSource]:
+    """Mirror production update retrieval over a selected note's current revision."""
+    content = target_note.read_text(encoding="utf-8")
+    document = extract_native_text(content.encode(), mime_type="text/markdown")
+    chunks = list(chunk_document(document))
+    vectors = encoder.encode_many(
+        [retrieval_text(chunk.path, chunk.text) for chunk in chunks], batch_size=8
+    )
+    selected = rank_local_hybrid_candidates(
+        [
+            (
+                _chunk_id(target_note, ordinal),
+                retrieval_text(chunk.path, chunk.text),
+                tuple(vector),
+                chunk,
+            )
+            for ordinal, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True))
+        ],
+        prompt=prompt,
+        encoder=encoder,
+        limit=8,
+    )
+    revision = _file_revision(target_note)
+    seen_paths: set[tuple[str, ...]] = set()
+    sources: list[GroundingSource] = []
+    for section_index, chunk in enumerate(selected, start=1):
+        section_path = tuple(chunk.path)
+        if section_path in seen_paths:
+            continue
+        seen_paths.add(section_path)
+        section = AssistantService._markdown_section_for_path(content, section_path)
+        sources.append(
+            GroundingSource(
+                ref="target-note" if section_index == 1 else f"target-note-section-{section_index}",
+                note_id=target_id,
+                drive_file_id=target_id,
+                name=target_note.name,
+                revision_id=revision,
+                content=section or chunk.text,
+                source_type="note",
+                section_path=section_path,
+                line_start=chunk.line_start,
+                line_end=chunk.line_end,
+            )
+        )
+    if sources:
+        logger.info(
+            "Local update sections retrieved scope=system operation_id=local_lab section_count=%s",
+            len(sources),
+        )
+        return sources
+    return [
+        GroundingSource(
+            ref="target-note",
+            note_id=target_id,
+            drive_file_id=target_id,
+            name=target_note.name,
+            revision_id=revision,
+            content=(
+                "No semantically matching section was found. Propose an add patch only.\n\n"
+                "Existing headings:\n" + AssistantService._markdown_heading_outline(content)
+            ),
+            source_type="note",
+        )
+    ]
+
+
 def _grounding_source(chunk: LocalChunk) -> GroundingSource:
     return GroundingSource(
         ref=f"chunk-{chunk.id}",
@@ -444,6 +565,88 @@ def _grounding_source(chunk: LocalChunk) -> GroundingSource:
         section_path=chunk.section_path,
         line_start=chunk.line_start,
         line_end=chunk.line_end,
+    )
+
+
+def _build_local_clusters(chunks: list[LocalChunk]) -> list[LocalCluster]:
+    """Reproduce the production revision-scoped clustering policy in memory."""
+    grouped: dict[str, list[LocalChunk]] = {}
+    for chunk in chunks:
+        grouped.setdefault(chunk.source_revision, []).append(chunk)
+    clusters: list[LocalCluster] = []
+    importance = {"core": 3, "supporting": 2, "boilerplate": 1}
+    for source_revision, source_chunks in grouped.items():
+        groups: list[list[LocalChunk]] = []
+        centroids: list[list[float]] = []
+        for chunk in source_chunks:
+            vector = list(chunk.vector)
+            best_index, best_score = -1, -1.0
+            for index, centroid in enumerate(centroids):
+                representative = groups[index][0]
+                heading_score = 1.0 if chunk.section_path == representative.section_path else 0.0
+                score = (
+                    0.75 * _cosine(tuple(vector), tuple(centroid))
+                    + 0.20 * _description_similarity(chunk.description, representative.description)
+                    + 0.05 * heading_score
+                )
+                if score > best_score:
+                    best_index, best_score = index, score
+            if best_score >= 0.72:
+                groups[best_index].append(chunk)
+                count = len(groups[best_index])
+                centroids[best_index] = [
+                    ((value * (count - 1)) + incoming) / count
+                    for value, incoming in zip(centroids[best_index], vector, strict=True)
+                ]
+            else:
+                groups.append([chunk])
+                centroids.append(vector)
+        for index, (group, centroid) in enumerate(zip(groups, centroids, strict=True)):
+            representative = max(
+                group,
+                key=lambda chunk: (
+                    importance.get(chunk.importance, 0),
+                    _cosine(tuple(chunk.vector), tuple(centroid)),
+                    -chunk.ordinal,
+                ),
+            )
+            clusters.append(
+                LocalCluster(
+                    id=f"{source_revision}:cluster:{index}",
+                    source_revision=source_revision,
+                    label=representative.description,
+                    centroid=tuple(centroid),
+                    chunk_ids=tuple(chunk.id for chunk in group),
+                )
+            )
+    return clusters
+
+
+def _sort_chunks(chunks: list[LocalChunk]) -> list[LocalChunk]:
+    return sorted(chunks, key=lambda chunk: (chunk.source_revision, chunk.ordinal))
+
+
+def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
+    if not left or len(left) != len(right):
+        return -1.0
+    denominator = (
+        sum(value * value for value in left) ** 0.5
+        * sum(value * value for value in right) ** 0.5
+    )
+    return (
+        sum(a * b for a, b in zip(left, right, strict=True)) / denominator
+        if denominator
+        else -1.0
+    )
+
+
+def _description_similarity(left: str, right: str) -> float:
+    left_terms = {part.casefold() for part in left.split() if len(part) > 2}
+    right_terms = {part.casefold() for part in right.split() if len(part) > 2}
+    return (
+        len(left_terms & right_terms) / len(left_terms | right_terms)
+        if left_terms | right_terms
+        else 0.0
     )
 
 
@@ -525,6 +728,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--notes-dir", type=Path, default=Path(".local/lab-notes"))
     parser.add_argument("--target-note", type=Path)
     parser.add_argument(
+        "--create-evidence-batch-characters",
+        type=int,
+        default=40_000,
+        help="Production-equivalent maximum characters per create evidence draft.",
+    )
+    parser.add_argument(
         "--apply", action="store_true", help="Apply the proposal to local Markdown after review."
     )
     return parser
@@ -537,6 +746,8 @@ async def _main_async(args: argparse.Namespace) -> int:
         raise ValueError("local_lab_requires_sources_or_knowledge_base")
     if args.embedding_batch_size < 1:
         raise ValueError("local_embedding_batch_size_must_be_positive")
+    if args.create_evidence_batch_characters < 1:
+        raise ValueError("local_create_evidence_batch_characters_must_be_positive")
     if not args.qwen_base_url:
         raise ValueError("local_lab_requires_qwen_base_url_for_heading_aware_cards")
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
@@ -580,6 +791,7 @@ async def _main_async(args: argparse.Namespace) -> int:
         notes_dir=args.notes_dir,
         target_note=getattr(args, "target_note", None),
         apply=args.apply,
+        create_evidence_batch_characters=args.create_evidence_batch_characters,
     )
     print(f"Wrote local note artifact: {result}")
     return 0

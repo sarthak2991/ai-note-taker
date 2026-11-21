@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from ai_notes.integrations.generative_ai import GeneratedProposal, GeneratedResult, SectionPatch
-from ai_notes.local_lab import LocalKnowledgeLab, run_note_action
+from ai_notes.local_lab import LocalKnowledgeLab, _update_sources, run_note_action
 from ai_notes.services.assistant_routes import AssistantRoute
 
 
@@ -78,7 +78,25 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
     assert [chunk.description for chunk in loaded.chunks] == [
         chunk.description for chunk in lab.chunks
     ]
-    assert len(loaded.context("Alpha")) == 2
+    assert [chunk.source_name for chunk in loaded.context("Alpha")] == ["alpha.md"]
+
+
+def test_local_lab_update_retrieval_selects_matching_markdown_section(tmp_path: Path) -> None:
+    note = tmp_path / "target.md"
+    note.write_text(
+        "# Alpha\n\nAlpha details.\n\n# Beta\n\nBeta details.", encoding="utf-8"
+    )
+
+    sources = _update_sources(
+        target_note=note,
+        target_id="target-note-id",
+        prompt="Alpha",
+        encoder=FakeEmbeddingEncoder(),
+    )
+
+    assert sources[0].section_path == ("Alpha",)
+    assert "Alpha details." in sources[0].content
+    assert all("Beta details." not in source.content for source in sources[:1])
 
 
 @pytest.mark.anyio
@@ -155,3 +173,61 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
     assert updated == created
     assert "# Risks\nLocal risk." in created.read_text(encoding="utf-8")
     assert (output_dir / "note_proposal.json").is_file()
+
+
+@pytest.mark.anyio
+async def test_local_lab_create_uses_production_evidence_batch_and_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alpha = tmp_path / "alpha.md"
+    beta = tmp_path / "beta.md"
+    alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    beta.write_text("# Alpha\n\nAlpha supporting knowledge.", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    class FakeProvider(FakeChunkCardProvider):
+        def __init__(self, **_: object) -> None:
+            super().__init__()
+
+        async def generate(self, **kwargs: object) -> GeneratedResult:
+            sources = kwargs["sources"]
+            assert isinstance(sources, list)
+            refs = [source.ref for source in sources]
+            calls.append(refs)
+            if refs[0].startswith("batch-"):
+                source_refs = tuple(refs)
+                content = "# Merged\n\nMerged local evidence."
+            else:
+                source_refs = (refs[0],)
+                content = "# Draft\n\nDraft local evidence."
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note",
+                    target_id=None,
+                    name="Merged.md",
+                    content=content,
+                    tag_ids=(),
+                    preview="create",
+                    reason="test",
+                    source_refs=source_refs,
+                ),
+            )
+
+    monkeypatch.setattr("ai_notes.local_lab.LocalQwenChatProvider", FakeProvider)
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeProvider())
+    await lab.ingest([alpha, beta])
+
+    proposal = await run_note_action(
+        lab=lab,
+        route=AssistantRoute.CREATE_NOTE,
+        prompt="Create a brief",
+        qwen_base_url="http://local.test/v1",
+        qwen_model="test",
+        output_dir=tmp_path / "output",
+        notes_dir=tmp_path / "notes",
+        create_evidence_batch_characters=1,
+    )
+
+    assert proposal.name == "note_proposal.json"
+    assert calls[-1] == ["batch-1", "batch-2"]

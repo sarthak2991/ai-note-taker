@@ -57,8 +57,8 @@ for seven days, and can be run locally with:
 ## Local ingestion and note-action lab
 
 For development evaluation without Drive or the application database, run the
-same local extraction, chunking, embedding, and heading-aware Qwen chunk-card
-generation used by the worker against files on disk:
+same local extraction, chunking, embedding, heading-aware Qwen chunk-card, and
+revision-scoped create-evidence workflow used by production against files on disk:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab inspect ./samples \
@@ -68,14 +68,21 @@ generation used by the worker against files on disk:
 
 This writes `report.html`, Excel-openable `cards.csv`, `chunks.csv`, and
 `timings.csv`, plus `knowledge-base.json` for reuse without re-running extraction,
-chunk embeddings, or card generation. The knowledge base contains extracted source
-chunks and local-Qwen card summaries, so keep it local like the source material.
+chunk embeddings, card generation, or revision-scoped cluster construction. The
+knowledge base contains extracted source chunks, vectors, card summaries, and
+clusters, so keep it local like the source material.
 `--embedding-batch-size` defaults to 8, a conservative setting for the local 8 GB
 runtime; it batches only chunk embeddings and leaves PDF conversion sequential.
-It never creates Drive files, queues jobs, or writes chunk-card records to the app
-database. To exercise local-Qwen-backed note proposals, point at an already
-running OpenAI-compatible local Qwen server. Proposals remain local and are only
-written into Markdown after explicit `--apply`:
+Create mirrors production's PDF-style cluster thresholds: it retains only
+`core`/`supporting` chunks from relevant clusters (or all of those chunks when no
+cluster qualifies), batches oversized evidence, and merges its drafts into one
+cited proposal. Update indexes the selected local Markdown note in memory and
+uses production's SQLite lexical/cosine reciprocal-rank retrieval before sending
+matching Markdown sections to the model. It never creates Drive files, queues
+jobs, enforces workspace permissions/rules, records approvals, or writes
+chunk-card records to the app database. To exercise local-Qwen-backed note
+proposals, point at an already running OpenAI-compatible local Qwen server.
+Proposals remain local and are only written into Markdown after explicit `--apply`:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab create ./samples \
@@ -83,6 +90,10 @@ written into Markdown after explicit `--apply`:
   --qwen-base-url http://127.0.0.1:8080/v1 \
   --notes-dir .local/lab-notes --apply
 ```
+
+Use `--create-evidence-batch-characters` to deliberately force small evidence
+batches while evaluating draft/merge behavior; its default is the production
+40,000-character budget.
 
 To create from an already inspected knowledge base, omit the source path and pass
 the generated index. This still loads the local embedding model to rank the prompt,
