@@ -73,15 +73,17 @@ ai-note-taker/
   idempotent jobs, and local embedding persistence. App-created notes are mutable output
   artifacts and keep only canonical chunks and embeddings for direct retrieval. Imported
   supported documents (including synced Google Docs, Markdown, plain text, and attachments)
-  enter the derived knowledge index through citation-aware chunks and local embeddings.
-  Background ingestion does not make shared-provider calls; Groq calls are made only from a
-  user request with that user's encrypted personal credential.
+  enter the derived knowledge index through citation-aware chunks and local embeddings. For
+  imported documents, the background worker also creates Groq section cards using the source
+  owner's encrypted personal credential; if no key is configured, it indexes locally without
+  cards or clusters. No shared server Groq credential is used.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, validates the source revision
   from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
   with bounded exponential backoff. Its distinct PostgreSQL role can read only
-  source/job/derived-index data plus encrypted Google OAuth connections required
-  for Drive token refresh. `services/retrieval.py`
+  source/job/derived-index data plus encrypted Google OAuth connections and the
+  source owner's encrypted Groq credential required for Drive refresh and card generation.
+  `services/retrieval.py`
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with a SQLite-safe lexical fallback for lightweight development and tests.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
@@ -307,7 +309,7 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC[Selected-PDF cluster query]
-    DL --> GC[Imported-document Groq section-card dispatcher: 20B primary, 120B fallback]
+    DL --> GC[Imported-document Groq section-card dispatcher: source-owner key; 20B primary, 120B fallback]
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]

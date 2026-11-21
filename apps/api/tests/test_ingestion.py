@@ -223,7 +223,12 @@ async def _worker_job(db_session: AsyncSession) -> ExtractionJob:
     workspace = Workspace(name="Worker")
     db_session.add_all((user, workspace))
     await db_session.flush()
-    note = Note(workspace_id=workspace.id, drive_file_id="drive-worker", created_by_user_id=user.id)
+    note = Note(
+        workspace_id=workspace.id,
+        drive_file_id="drive-worker",
+        created_by_user_id=user.id,
+        is_app_created=False,
+    )
     db_session.add(note)
     await db_session.flush()
     version = NoteVersion(note_id=note.id, drive_revision_id="revision-1")
@@ -262,6 +267,35 @@ async def test_worker_claims_and_indexes_pending_job(db_session: AsyncSession) -
     assert extraction is not None
     assert extraction.extracted_text == "# Worker Indexed asynchronously."
     assert drive.item_reads == 1
+
+
+@pytest.mark.anyio
+async def test_worker_generates_imported_document_cards_with_source_owner_provider(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    provider = RecordingChunkCardProvider()
+    factory_calls: list[tuple[str, str]] = []
+
+    async def chunk_cards_for_user(
+        session: AsyncSession, user: User, workspace_id: str
+    ) -> ChunkCardService:
+        factory_calls.append((user.email, workspace_id))
+        return ChunkCardService(provider=provider)
+
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        chunk_card_service_factory=chunk_cards_for_user,
+        drive=FakeWorkerDrive(raw=b"# Imported\n\nGenerate a card for this document."),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    cards = (await db_session.scalars(select(ChunkCard))).all()
+    assert factory_calls == [("worker@example.com", job.workspace_id)]
+    assert len(provider.batches) == 1
+    assert len(cards) == 1
 
 
 @pytest.mark.anyio

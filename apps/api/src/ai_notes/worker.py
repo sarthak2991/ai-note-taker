@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -25,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_notes.core.config import Settings, get_settings
 from ai_notes.core.logging import configure_logging
+from ai_notes.core.security import TokenCipher
 from ai_notes.db.models import (
     Attachment,
     ContentExtraction,
@@ -35,12 +37,16 @@ from ai_notes.db.models import (
 )
 from ai_notes.db.session import session_factory
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
-from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
+from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
+from ai_notes.services.ai_credentials import AiCredentialService
+from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.ingestion import IngestionService, SourceRevisionSupersededError
 from ai_notes.services.onboarding import OnboardingError, OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
 logger = logging.getLogger(__name__)
+
+ChunkCardServiceFactory = Callable[[AsyncSession, User, str], Awaitable[ChunkCardService | None]]
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,7 @@ class ExtractionWorker:
         sessions: async_sessionmaker[AsyncSession],
         onboarding: OnboardingService,
         ingestion: IngestionService,
+        chunk_card_service_factory: ChunkCardServiceFactory | None = None,
         drive: GoogleDriveGateway | None = None,
         poll_seconds: float = 2.0,
         lease_seconds: int = 900,
@@ -66,6 +73,7 @@ class ExtractionWorker:
         self.sessions = sessions
         self.onboarding = onboarding
         self.ingestion = ingestion
+        self.chunk_card_service_factory = chunk_card_service_factory
         self.drive = drive or onboarding.drive_gateway
         self.poll_seconds = poll_seconds
         self.lease_seconds = lease_seconds
@@ -163,12 +171,18 @@ class ExtractionWorker:
                     if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
                     else await self.drive.download(token, item.id)
                 )
+                chunk_cards = (
+                    await self.chunk_card_service_factory(session, source.user, workspace_id)
+                    if self.chunk_card_service_factory
+                    else None
+                )
                 await self.ingestion.index_job(
                     session,
                     job=job,
                     raw=raw,
                     filename=item.name,
                     actor_email=actor_email,
+                    chunk_cards=chunk_cards,
                 )
                 await self._ensure_database_revision(session, job, stage="finalize")
                 await session.commit()
@@ -351,6 +365,38 @@ def build_worker(settings: Settings) -> ExtractionWorker:
         embeddings = None
         logger.warning("Embedding model unavailable scope=system operation_id=worker_startup")
     onboarding = OnboardingService(settings=settings)
+    credential_service = AiCredentialService(
+        cipher=TokenCipher(
+            settings.token_encryption_key.get_secret_value()
+            if settings.token_encryption_key
+            else None
+        )
+    )
+
+    async def chunk_cards_for_user(
+        session: AsyncSession, user: User, workspace_id: str
+    ) -> ChunkCardService | None:
+        api_key = await credential_service.groq_key(session, user=user)
+        if not api_key:
+            logger.info(
+                "Ingestion cards skipped workspace_id=%s actor_email=%s reason=missing_groq_key",
+                workspace_id,
+                user.email.strip().casefold(),
+            )
+            return None
+        return ChunkCardService(
+            provider=GroqChunkCardProvider(
+                api_key=api_key,
+                models=settings.groq_ingestion_models,
+                base_url=settings.groq_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                tokens_per_minute=settings.groq_free_tokens_per_minute,
+                tokens_per_day=settings.groq_free_tokens_per_day,
+                requests_per_minute=settings.groq_free_requests_per_minute,
+                requests_per_day=settings.groq_free_requests_per_day,
+                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+            )
+        )
     return ExtractionWorker(
         sessions=session_factory,
         onboarding=onboarding,
@@ -361,6 +407,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                 reuse_pipeline=True,
             ),
         ),
+        chunk_card_service_factory=chunk_cards_for_user,
         poll_seconds=settings.ingestion_worker_poll_seconds,
         lease_seconds=settings.ingestion_worker_lease_seconds,
         max_attempts=settings.ingestion_worker_max_attempts,

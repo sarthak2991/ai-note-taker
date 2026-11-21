@@ -127,6 +127,7 @@ class IngestionService:
         raw: bytes,
         filename: str = "source",
         actor_email: str | None = None,
+        chunk_cards: ChunkCardService | None = None,
     ) -> ContentExtraction:
         """Persist one completed revision atomically; lexical chunks appear together."""
         if job.status != "extracting":
@@ -232,9 +233,10 @@ class IngestionService:
         derived_knowledge = await self._uses_derived_knowledge(session, job=job)
         # App-created notes are mutable output artifacts. All imported supported
         # documents and attachments enter the cards-and-clusters knowledge index.
-        if derived_knowledge and self.chunk_cards:
-            await self.chunk_cards.describe(session, chunks=chunks)
-        if derived_knowledge and self.embeddings and self.chunk_cards:
+        active_chunk_cards = chunk_cards or self.chunk_cards
+        if derived_knowledge and active_chunk_cards:
+            await active_chunk_cards.describe(session, chunks=chunks)
+        if derived_knowledge and self.embeddings and active_chunk_cards:
             await ChunkClusterService().rebuild(
                 session, extraction_id=extraction.id, workspace_id=job.workspace_id
             )
