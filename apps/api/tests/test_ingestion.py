@@ -123,33 +123,43 @@ def test_llamaparse_rejects_documents_larger_than_upload_limit() -> None:
         )
 
 
-def test_llamaparse_requests_fast_markdown_output(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_llamaparse_builds_a_v2_client(monkeypatch: pytest.MonkeyPatch) -> None:
     options: dict[str, object] = {}
 
-    class FakeLlamaParse:
+    class FakeLlamaCloud:
         def __init__(self, **kwargs: object) -> None:
             options.update(kwargs)
 
-    monkeypatch.setitem(sys.modules, "llama_parse", SimpleNamespace(LlamaParse=FakeLlamaParse))
+    monkeypatch.setitem(sys.modules, "llama_cloud", SimpleNamespace(LlamaCloud=FakeLlamaCloud))
 
     LlamaParseDocumentConverter(api_key="test-key", language="en")._build_parser()
 
     assert options == {
         "api_key": "test-key",
-        "result_type": "markdown",
-        "language": "en",
-        "fast_mode": True,
-        "verbose": False,
     }
 
 
 def test_llamaparse_reuses_parser_and_returns_markdown(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeDocument:
         text = "# Converted\n\n$E=mc^2$"
+        success = True
+        markdown = text
 
     class FakeParser:
+        class Parsing:
+            def __init__(self, owner: "FakeParser") -> None:
+                self.owner = owner
+
+            def parse(self, **kwargs: object) -> SimpleNamespace:
+                self.owner.sources.append(str(kwargs["upload_file"]))
+                return SimpleNamespace(
+                    markdown_full=None,
+                    markdown=SimpleNamespace(pages=[FakeDocument()]),
+                )
+
         def __init__(self) -> None:
             self.sources: list[str] = []
+            self.parsing = self.Parsing(self)
 
         def load_data(self, source: str) -> list[FakeDocument]:
             self.sources.append(source)

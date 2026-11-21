@@ -65,7 +65,7 @@ ai-note-taker/
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus LlamaParse PDF-to-Markdown extraction. Before chunks or embeddings are created,
   the shared document layer removes document wrapper tags and collapses layout whitespace.
-  LlamaParse Fast Mode performs cloud OCR with the source owner's encrypted personal key
+  LlamaParse v2 Fast tier performs cloud OCR with the source owner's encrypted personal key
   and returns Markdown; image sources are rejected. It then
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
@@ -289,7 +289,7 @@ flowchart TD
     W -->|database revision changed: rollback output, mark superseded, and exit| J
     RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
     RW -->|retain activity events 7 days| PG
-    W -->|source-owner key; Fast Mode PDF OCR and Markdown conversion| DL[LlamaParse]
+    W -->|source-owner key; v2 Fast tier PDF OCR and Markdown conversion| DL[LlamaParse]
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]

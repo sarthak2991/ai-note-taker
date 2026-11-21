@@ -80,7 +80,7 @@ flowchart LR
     D --> J[Persist idempotent extraction job]
     J --> W[Worker claims job]
     W --> M{MIME type}
-    M -->|PDF + source-owner key| P[LlamaParse Fast Mode OCR to Markdown]
+    M -->|PDF + source-owner key| P[LlamaParse v2 Fast tier OCR to Markdown]
     M -->|Markdown or text| T[Decode and normalize]
     M -->|Google Doc| G[Export plain text and normalize]
     M -->|Unsupported/OCR| X[Record terminal status]
@@ -140,7 +140,7 @@ ExtractedDocument
 
 ### PDF conversion via LlamaParse
 
-The converter downloads original PDF bytes from Drive and invokes LlamaParse Fast Mode
+The converter downloads original PDF bytes from Drive and invokes the LlamaParse v2 Fast tier
 with the source owner's encrypted personal API key. The server environment key is used
 only by the local lab, never as a production fallback. The converter writes bytes to an
 ephemeral file only because the provider SDK accepts a file path, then consumes Markdown

@@ -75,19 +75,15 @@ class LlamaParseDocumentConverter(MarkdownDocumentConverter):
         self._parser = None
 
     def _build_parser(self):
-        """Build the cloud parser lazily so API-only processes avoid its import."""
+        """Build the LlamaParse v2 client lazily so API-only processes avoid its import."""
         if not self._api_key:
             raise DocumentConversionUnavailableError("llamaparse_not_configured")
         try:
-            from llama_parse import LlamaParse
+            from llama_cloud import LlamaCloud
         except ImportError as error:
             raise DocumentConversionUnavailableError("llamaparse_unavailable") from error
-        return LlamaParse(
+        return LlamaCloud(
             api_key=self._api_key,
-            result_type="markdown",
-            language=self._language,
-            fast_mode=True,
-            verbose=False,
         )
 
     def _parser_for_conversion(self):
@@ -108,8 +104,18 @@ class LlamaParseDocumentConverter(MarkdownDocumentConverter):
             with tempfile.TemporaryDirectory(prefix="ai-notes-llamaparse-") as temporary_directory:
                 source_path = Path(temporary_directory) / Path(name).name
                 source_path.write_bytes(raw)
-                documents = parser.load_data(str(source_path))
-                markdown = "\n\n".join(document.text for document in documents)
+                result = parser.parsing.parse(
+                    tier="fast",
+                    version="latest",
+                    upload_file=source_path,
+                    expand=["markdown"],
+                    verbose=False,
+                )
+                markdown = result.markdown_full or "\n\n".join(
+                    page.markdown
+                    for page in (result.markdown.pages if result.markdown else [])
+                    if page.success
+                )
         except DocumentConversionUnavailableError:
             raise
         except Exception as error:

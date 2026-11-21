@@ -236,7 +236,7 @@ chunking and retrieval pipeline. Image sources are rejected. The `document` extr
 above is required wherever those conversions run.
 
 Uploads are limited to 25 MB. Supported sources are Markdown, plain text, Google
-Docs, and PDFs; image sources are rejected. LlamaParse Fast Mode performs cloud PDF
+Docs, and PDFs; image sources are rejected. LlamaParse v2 Fast tier performs cloud PDF
 OCR and returns Markdown before normal chunking. Each source owner configures their
 personal LlamaParse key in the app; `AI_NOTES_LLAMA_PARSE_API_KEY` is local-lab-only.
 Source bytes are written only to a temporary file for the provider SDK and are never

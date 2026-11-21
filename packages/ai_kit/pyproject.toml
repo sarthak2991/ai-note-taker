@@ -16,7 +16,7 @@ ml = [
     "sentence-transformers>=3,<6",
 ]
 document = [
-    "llama-parse>=0.6,<1",
+    "llama-cloud>=1,<2",
 ]
 
 [tool.hatch.build.targets.wheel]
