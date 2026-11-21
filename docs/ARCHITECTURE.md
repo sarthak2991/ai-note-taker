@@ -94,7 +94,8 @@ ai-note-taker/
   Groq chunk-card and proposal providers, revision-scoped cluster selection, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports; it can write approval-style
   Groq note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
-  override. It intentionally excludes
+  override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
+  stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
   It reuses one Docling pipeline across its sequential PDF sources, and its
   report includes per-source stage timings, total ingestion duration, and a reusable
@@ -290,7 +291,8 @@ flowchart TD
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
-    LL[Local lab CLI] -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
+    LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
+    LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     LL -->|/create: production thresholds and bounded draft merge| LQ[Groq proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ

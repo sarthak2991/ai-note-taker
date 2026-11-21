@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import pytest
@@ -88,11 +89,38 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
     assert [chunk.source_name for chunk in loaded.context("Alpha")] == ["alpha.md"]
 
 
+@pytest.mark.anyio
+async def test_local_lab_emits_live_privacy_safe_ingestion_progress(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = tmp_path / "alpha.md"
+    source.write_text("# Alpha\n\nPrivate source text.", encoding="utf-8")
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
+    caplog.set_level(logging.INFO, logger="ai_notes.local_lab")
+
+    await lab.ingest([source])
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Local ingestion started" in message and "source_count=1" in message for message in messages
+    )
+    assert any(
+        "Local extraction started" in message and "source_name=alpha.md" in message
+        for message in messages
+    )
+    assert any(
+        "Local embedding started" in message and "chunk_count=1" in message for message in messages
+    )
+    assert any("Local card generation complete" in message for message in messages)
+    assert any(
+        "Local ingestion complete" in message and "chunk_count=1" in message for message in messages
+    )
+    assert all("Private source text." not in message for message in messages)
+
+
 def test_local_lab_update_retrieval_selects_matching_markdown_section(tmp_path: Path) -> None:
     note = tmp_path / "target.md"
-    note.write_text(
-        "# Alpha\n\nAlpha details.\n\n# Beta\n\nBeta details.", encoding="utf-8"
-    )
+    note.write_text("# Alpha\n\nAlpha details.\n\n# Beta\n\nBeta details.", encoding="utf-8")
 
     sources = _update_sources(
         target_note=note,
@@ -112,6 +140,7 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
 ) -> None:
     source = tmp_path / "source.md"
     source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+
     class FakeProvider(FakeChunkCardProvider):
         def __init__(self, **_: object) -> None:
             super().__init__()

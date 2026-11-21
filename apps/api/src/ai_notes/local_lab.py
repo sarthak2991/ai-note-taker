@@ -29,6 +29,7 @@ from ai_kit.documents import (
 from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
 
 from ai_notes.core.config import Settings
+from ai_notes.core.logging import configure_logging
 from ai_notes.integrations.generative_ai import (
     GeneratedProposal,
     GenerativeAiProvider,
@@ -105,14 +106,36 @@ class LocalKnowledgeLab:
         """Extract, chunk, embed, and describe local files without durable state."""
         if self.embedding_batch_size < 1:
             raise ValueError("local_embedding_batch_size_must_be_positive")
+        expanded_paths = _expand_paths(paths)
         ingestion_started = time.perf_counter()
-        for path in _expand_paths(paths):
+        logger.info(
+            "Local ingestion started scope=system operation_id=local_lab source_count=%s",
+            len(expanded_paths),
+        )
+        for path in expanded_paths:
             source_started = time.perf_counter()
             mime_type = _mime_type(path)
+            source_chunk_start = len(self.chunks)
+            logger.info(
+                "Local source ingestion started scope=system operation_id=local_lab "
+                "source_name=%s mime_type=%s",
+                path.name,
+                mime_type,
+            )
             stage_started = time.perf_counter()
             raw = path.read_bytes()
             self._record_timing(path, "read", stage_started)
+            logger.info(
+                "Local source read complete scope=system operation_id=local_lab "
+                "source_name=%s elapsed_seconds=%.3f",
+                path.name,
+                time.perf_counter() - stage_started,
+            )
             stage_started = time.perf_counter()
+            logger.info(
+                "Local extraction started scope=system operation_id=local_lab source_name=%s",
+                path.name,
+            )
             if mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=mime_type)
             elif mime_type in PDF_MIME_TYPES:
@@ -126,15 +149,42 @@ class LocalKnowledgeLab:
             else:
                 raise ValueError(f"unsupported_local_mime_type:{path.name}:{mime_type}")
             self._record_timing(path, "extract", stage_started)
+            logger.info(
+                "Local extraction complete scope=system operation_id=local_lab "
+                "source_name=%s elapsed_seconds=%.3f",
+                path.name,
+                time.perf_counter() - stage_started,
+            )
             stage_started = time.perf_counter()
             parts = list(chunk_document(document))
             self._record_timing(path, "chunk", stage_started)
+            logger.info(
+                "Local chunking complete scope=system operation_id=local_lab "
+                "source_name=%s chunk_count=%s elapsed_seconds=%.3f",
+                path.name,
+                len(parts),
+                time.perf_counter() - stage_started,
+            )
             stage_started = time.perf_counter()
+            logger.info(
+                "Local embedding started scope=system operation_id=local_lab "
+                "source_name=%s chunk_count=%s batch_size=%s",
+                path.name,
+                len(parts),
+                self.embedding_batch_size,
+            )
             vectors = self.encoder.encode_many(
                 [retrieval_text(part.path, part.text) for part in parts],
                 batch_size=self.embedding_batch_size,
             )
             self._record_timing(path, "embed", stage_started)
+            logger.info(
+                "Local embedding complete scope=system operation_id=local_lab "
+                "source_name=%s vector_count=%s elapsed_seconds=%.3f",
+                path.name,
+                len(vectors),
+                time.perf_counter() - stage_started,
+            )
             if len(vectors) != len(parts):
                 raise ValueError(f"embedding_count_mismatch:{path.name}")
             for ordinal, (part, encoded_vector) in enumerate(zip(parts, vectors, strict=True)):
@@ -161,7 +211,18 @@ class LocalKnowledgeLab:
                     )
                 )
             self._record_timing(path, "total", source_started)
+            logger.info(
+                "Local source ingestion complete scope=system operation_id=local_lab "
+                "source_name=%s chunk_count=%s elapsed_seconds=%.3f",
+                path.name,
+                len(self.chunks) - source_chunk_start,
+                time.perf_counter() - source_started,
+            )
         describe_started = time.perf_counter()
+        logger.info(
+            "Local card generation started scope=system operation_id=local_lab chunk_count=%s",
+            len(self.chunks),
+        )
         cards = await describe_chunk_cards(
             self.card_provider,
             chunks=[
@@ -180,8 +241,11 @@ class LocalKnowledgeLab:
             chunk.coverage_roles = card.coverage_roles
         self.clusters = _build_local_clusters(self.chunks)
         logger.info(
-            "Local chunk cards generated scope=system operation_id=local_lab chunk_count=%s",
+            "Local card generation complete scope=system operation_id=local_lab "
+            "chunk_count=%s cluster_count=%s elapsed_seconds=%.3f",
             len(self.chunks),
+            len(self.clusters),
+            time.perf_counter() - describe_started,
         )
         self.timings.append(
             LocalStageTiming(
@@ -196,6 +260,13 @@ class LocalKnowledgeLab:
                 stage="total_ingestion",
                 seconds=time.perf_counter() - ingestion_started,
             )
+        )
+        logger.info(
+            "Local ingestion complete scope=system operation_id=local_lab "
+            "source_count=%s chunk_count=%s elapsed_seconds=%.3f",
+            len(expanded_paths),
+            len(self.chunks),
+            time.perf_counter() - ingestion_started,
         )
 
     @classmethod
@@ -260,9 +331,7 @@ class LocalKnowledgeLab:
         if not query_vector:
             return _sort_chunks(candidates)
         chunk_clusters = {
-            chunk_id: cluster
-            for cluster in self.clusters
-            for chunk_id in cluster.chunk_ids
+            chunk_id: cluster for cluster in self.clusters for chunk_id in cluster.chunk_ids
         }
         selected_cluster_ids = {
             cluster.id
@@ -632,13 +701,10 @@ def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
     if not left or len(left) != len(right):
         return -1.0
     denominator = (
-        sum(value * value for value in left) ** 0.5
-        * sum(value * value for value in right) ** 0.5
+        sum(value * value for value in left) ** 0.5 * sum(value * value for value in right) ** 0.5
     )
     return (
-        sum(a * b for a, b in zip(left, right, strict=True)) / denominator
-        if denominator
-        else -1.0
+        sum(a * b for a, b in zip(left, right, strict=True)) / denominator if denominator else -1.0
     )
 
 
@@ -843,6 +909,8 @@ def _lab_providers(
 
 
 def main() -> None:
+    # Local-lab runs outside the API/worker process, so it owns its console logging.
+    configure_logging("INFO")
     args = _parser().parse_args()
     raise SystemExit(asyncio.run(_main_async(args)))
 
