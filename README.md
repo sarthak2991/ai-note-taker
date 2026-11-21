@@ -44,6 +44,16 @@ current Drive revision with the stored backend credential, and runs extraction,
 chunking, and optional local embeddings. Run exactly one worker with SQLite;
 PostgreSQL supports multiple workers through row-level job locking.
 
+Production also runs a separate retention worker every six hours. It has a
+dedicated PostgreSQL role, no Drive/OAuth configuration, and deletes derived
+index data only after a newer revision has indexed successfully for 24 hours.
+It preserves Drive history and local revision metadata, logs its own activity
+for seven days, and can be run locally with:
+
+```bash
+.venv/bin/python -m ai_notes.retention_worker
+```
+
 ## Local ingestion and note-action lab
 
 For development evaluation without Drive or the application database, run the

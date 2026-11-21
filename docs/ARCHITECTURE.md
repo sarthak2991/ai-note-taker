@@ -81,6 +81,11 @@ ai-note-taker/
   revision using backend-only OAuth credentials, and retries transient failures
   with bounded exponential backoff. `services/retrieval.py`
   performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
+- `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
+  only after a newer source revision has remained successfully indexed through
+  the configured grace period. `retention_worker.py` runs it separately with a
+  limited database role; it has no Drive/OAuth access and retains its activity
+  records for seven days.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
   command-line harness. It reuses production extraction, chunking, embedding, heading-aware
   local-Qwen chunk-card generation, and evidence selection for local HTML/CSV reports; it can write
@@ -273,6 +278,8 @@ flowchart TD
     W -->|backend OAuth token and revision checkpoints| D
     D -->|current source bytes and revision| W
     W -->|revision changes: rollback output, mark superseded, and exit| J
+    RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
+    RW -->|retain activity events 7 days| PG
     W -->|sequential text/layout extraction| DL[Docling + RapidOCR]
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL
@@ -354,6 +361,8 @@ stateDiagram-v2
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: native text or PDF Docling Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Chunks --> Retention: newer revision indexed, then 24-hour grace period
+    Retention --> Chunks: delete stale derived extraction, chunks, embeddings, cards, and clusters
     Chunks --> GC: imported supported document; generate cards and semantic clusters
     Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary

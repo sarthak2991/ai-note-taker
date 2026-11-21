@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     ingestion_worker_poll_seconds: float = 2.0
     ingestion_worker_lease_seconds: int = 900
     ingestion_worker_max_attempts: int = 5
+    retention_worker_interval_seconds: int = Field(default=21_600, ge=60)
+    retention_grace_hours: int = Field(default=24, ge=1)
+    retention_batch_size: int = Field(default=100, ge=1, le=1_000)
+    retention_log_days: int = Field(default=7, ge=1, le=365)
     drive_notification_callback_url: str | None = None
     drive_notification_renewal_seconds: int = 86_400
     cors_origins: list[str] = Field(

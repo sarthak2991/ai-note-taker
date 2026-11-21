@@ -254,6 +254,7 @@ class NoteVersion(Base):
     __tablename__ = "note_versions"
     __table_args__ = (
         UniqueConstraint("note_id", "drive_revision_id", name="uq_note_versions_revision"),
+        Index("ix_note_versions_note_created", "note_id", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -301,6 +302,18 @@ class ContentExtraction(Base):
             "(note_version_id IS NULL AND attachment_id IS NOT NULL)",
             name="ck_content_extractions_one_source",
         ),
+        Index(
+            "ix_content_extractions_note_status_completed",
+            "note_version_id",
+            "status",
+            "completed_at",
+        ),
+        Index(
+            "ix_content_extractions_attachment_status_completed",
+            "attachment_id",
+            "status",
+            "completed_at",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -343,6 +356,13 @@ class ExtractionJob(Base):
             name="uq_extraction_jobs_source_revision_extractor",
         ),
         Index("ix_extraction_jobs_status_available_at", "status", "available_at"),
+        Index("ix_extraction_jobs_note_status", "note_version_id", "status"),
+        Index(
+            "ix_extraction_jobs_attachment_revision_status",
+            "attachment_id",
+            "source_revision_id",
+            "status",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -657,6 +677,13 @@ class AiRun(Base):
 
 class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
+    __table_args__ = (
+        Index(
+            "ix_approval_requests_status_expected_revision",
+            "status",
+            "expected_drive_revision_id",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))

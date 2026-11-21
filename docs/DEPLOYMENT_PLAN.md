@@ -7,7 +7,7 @@ flowchart TD
     A[Prerequisites] --> B[Target architecture]
     B --> C[Phase 1: Google Cloud foundation]
     C --> D[Phase 2: Production deployment assets]
-    D --> E[Phase 3: Backend and controller deployment]
+    D --> E[Phase 3: Backend, retention, and controller deployment]
     E --> F[Phase 4: Vercel frontend]
     F --> G[Phase 5: Google OAuth and Drive]
     G --> H[Phase 6: Verification and operations]
@@ -18,18 +18,18 @@ flowchart TD
 
 - Goal and deployment decisions — line 29
 - Target architecture — line 48
-- Phase 1: Google Cloud foundation — line 73
-- Phase 2: Production deployment assets — line 175
-- Phase 3: Backend and controller deployment — line 203
-- Phase 4: Vercel frontend — line 316
-- Phase 5: Google OAuth and Drive — line 343
-- Phase 6: Verification and operations — line 358
-- Rollback and recovery — line 383
+- Phase 1: Google Cloud foundation — line 75
+- Phase 2: Production deployment assets — line 177
+- Phase 3: Backend and controller deployment — line 205
+- Phase 4: Vercel frontend — line 334
+- Phase 5: Google OAuth and Drive — line 361
+- Phase 6: Verification and operations — line 376
+- Rollback and recovery — line 401
 
 ## Goal and Deployment Decisions
 
 Deploy the Expo web client on Vercel and host the FastAPI API, PostgreSQL
-database, and one durable ingestion worker on a Google Compute Engine (GCE)
+database, one durable ingestion worker, and one low-privilege retention worker on a Google Compute Engine (GCE)
 VM. The worker performs long-running Drive fetches, document conversion, and
 local embedding work, so it must not run as a Vercel function.
 
@@ -54,6 +54,7 @@ flowchart LR
     C --> A[FastAPI API container]
     A --> P[(PostgreSQL container)]
     W[Ingestion worker container] --> P
+    R[Retention worker container] -->|limited derived-index access| P
     W -->|backend OAuth credential| G[Google Drive]
     A --> G
     A --> L[Groq]
@@ -67,7 +68,8 @@ flowchart LR
 | Web frontend | `https://<vercel-project>.vercel.app` | Static Expo web export |
 | Backend API | `https://api.<domain>` | FastAPI, Drive callback, TLS |
 | Database | Docker-internal only | PostgreSQL; never publicly exposed |
-| Worker | Docker-internal only | Extraction and ingestion jobs |
+| Ingestion worker | Docker-internal only | Drive fetch, extraction, and ingestion jobs |
+| Retention worker | Docker-internal only | Six-hour stale derived-index cleanup; no Drive/OAuth access |
 | Backups | Private Cloud Storage bucket | Encrypted PostgreSQL backup copies |
 
 ## Phase 1: Google Cloud Foundation
@@ -180,7 +182,7 @@ live deployment:
 - `apps/api/Dockerfile` builds three Python 3.12 targets: a slim `api` image
   with no OCR or ML libraries, a `worker` image with extraction/ML dependencies,
   and a minimal `model-init` image that only downloads the embedding model;
-- `compose.production.yaml` starts `api`, `worker`, `postgres`, `caddy`, and a
+- `compose.production.yaml` starts `api`, `worker`, `retention-worker`, `postgres`, `caddy`, and a
   one-time `model-init` service; it publishes only Caddy ports 80/443;
 - `Caddyfile` obtains HTTPS certificates for `AI_NOTES_API_HOSTNAME` and
   proxies requests to the API container; and
@@ -222,6 +224,7 @@ AI_NOTES_ENVIRONMENT=production
 AI_NOTES_API_HOSTNAME=api.<domain>
 AI_NOTES_POSTGRES_PASSWORD=<long-random-password>
 AI_NOTES_DATABASE_URL=postgresql+asyncpg://ai_notes:<password>@postgres:5432/ai_notes
+AI_NOTES_RETENTION_DATABASE_URL=postgresql+asyncpg://ai_notes_retention:<distinct-password>@postgres:5432/ai_notes
 AI_NOTES_AUTO_CREATE_SCHEMA=false
 AI_NOTES_CORS_ORIGINS=["https://<vercel-project>.vercel.app"]
 AI_NOTES_DRIVE_NOTIFICATION_CALLBACK_URL=https://api.<domain>/api/v1/drive/notifications
@@ -234,6 +237,21 @@ AI_NOTES_GOOGLE_OAUTH_CLIENTS=<JSON-object>
 AI_NOTES_GOOGLE_CLIENT_SECRETS=<JSON-object keyed by OAuth client ID>
 AI_NOTES_GROQ_API_KEY=<secret>
 ```
+
+After applying migrations, provision the distinct retention role and set its password.
+The role may read revision/job metadata and delete only derived index records and
+its own operational events; it has no access to OAuth connections or Drive credentials:
+
+```bash
+docker compose --env-file .env.production -f compose.production.yaml exec -T postgres \
+  psql -U ai_notes -d ai_notes < deploy/postgres-retention-role.sql
+docker compose --env-file .env.production -f compose.production.yaml exec -T postgres \
+  psql -U ai_notes -d ai_notes -c "ALTER ROLE ai_notes_retention PASSWORD '<distinct-password>';"
+```
+
+The retention worker runs every six hours, deletes derived data only after a newer
+revision has been indexed successfully for 24 hours, processes bounded batches,
+and keeps its privacy-safe activity events for seven days.
 
 Generate encryption and signing keys once, retain secure backups, and do not
 rotate them casually: rotation invalidates encrypted OAuth refresh tokens
