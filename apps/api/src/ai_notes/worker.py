@@ -25,7 +25,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_notes.core.config import Settings, get_settings
 from ai_notes.core.logging import configure_logging
-from ai_notes.db.models import Attachment, ExtractionJob, Note, NoteVersion, User
+from ai_notes.db.models import (
+    Attachment,
+    ContentExtraction,
+    ExtractionJob,
+    Note,
+    NoteVersion,
+    User,
+)
 from ai_notes.db.session import session_factory
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
@@ -139,34 +146,31 @@ class ExtractionWorker:
             workspace_id = job.workspace_id
             log_job_id = job.id
             try:
+                await self._ensure_database_revision(session, job, stage="preflight")
+                if await self._skip_if_already_indexed(session, job, actor_email=actor_email):
+                    return
                 token = await self.onboarding.get_drive_access_token(session, user=source.user)
-                async def checkpoint(stage: str) -> None:
-                    item = await self.drive.get_item(token, source.drive_file_id)
-                    revision = item.revision_id or item.id
-                    if (
-                        item.trashed
-                        or revision != job.source_revision_id
-                        or item.mime_type != job.mime_type
-                    ):
-                        raise SourceRevisionSupersededError(stage)
-
-                await checkpoint("download")
                 item = await self.drive.get_item(token, source.drive_file_id)
+                revision = item.revision_id or item.id
+                if (
+                    item.trashed
+                    or revision != job.source_revision_id
+                    or item.mime_type != job.mime_type
+                ):
+                    raise SourceRevisionSupersededError("download")
                 raw = (
                     (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
                     if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
                     else await self.drive.download(token, item.id)
                 )
-                await checkpoint("index")
                 await self.ingestion.index_job(
                     session,
                     job=job,
                     raw=raw,
                     filename=item.name,
                     actor_email=actor_email,
-                    checkpoint=checkpoint,
                 )
-                await checkpoint("commit")
+                await self._ensure_database_revision(session, job, stage="finalize")
                 await session.commit()
                 logger.info(
                     "Extraction job completed workspace_id=%s actor_email=%s job_id=%s",
@@ -222,6 +226,65 @@ class ExtractionWorker:
         attachment = await session.get(Attachment, job.attachment_id) if job.attachment_id else None
         user = await session.get(User, attachment.created_by_user_id) if attachment else None
         return _JobSource(user, attachment.drive_file_id) if user and attachment else None
+
+    @staticmethod
+    async def _ensure_database_revision(
+        session: AsyncSession, job: ExtractionJob, *, stage: str
+    ) -> None:
+        """Reject jobs superseded by a newer revision already recorded in Postgres."""
+        if job.note_version_id:
+            expected = await session.get(NoteVersion, job.note_version_id)
+            if expected is None or expected.drive_revision_id != job.source_revision_id:
+                raise SourceRevisionSupersededError(stage)
+            current_id = await session.scalar(
+                select(NoteVersion.id)
+                .where(NoteVersion.note_id == expected.note_id)
+                .order_by(NoteVersion.created_at.desc(), NoteVersion.id.desc())
+                .limit(1)
+            )
+            if current_id != job.note_version_id:
+                raise SourceRevisionSupersededError(stage)
+            return
+        if job.attachment_id:
+            current_revision = await session.scalar(
+                select(ExtractionJob.source_revision_id)
+                .where(ExtractionJob.attachment_id == job.attachment_id)
+                .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
+                .limit(1)
+            )
+            if current_revision != job.source_revision_id:
+                raise SourceRevisionSupersededError(stage)
+            return
+        raise SourceRevisionSupersededError(stage)
+
+    @staticmethod
+    async def _skip_if_already_indexed(
+        session: AsyncSession, job: ExtractionJob, *, actor_email: str
+    ) -> bool:
+        """Complete a duplicate job without fetching Drive or rebuilding derived data."""
+        filters = [
+            ContentExtraction.source_revision_id == job.source_revision_id,
+            ContentExtraction.status == "indexed",
+        ]
+        if job.note_version_id:
+            filters.append(ContentExtraction.note_version_id == job.note_version_id)
+        elif job.attachment_id:
+            filters.append(ContentExtraction.attachment_id == job.attachment_id)
+        else:
+            return False
+        existing_id = await session.scalar(select(ContentExtraction.id).where(*filters).limit(1))
+        if existing_id is None:
+            return False
+        now = datetime.now(UTC)
+        job.status, job.error_code, job.completed_at, job.claimed_at = "indexed", None, now, None
+        await session.commit()
+        logger.info(
+            "Extraction duplicate skipped workspace_id=%s actor_email=%s job_id=%s",
+            job.workspace_id,
+            actor_email,
+            job.id,
+        )
+        return True
 
     async def _retry(
         self, session: AsyncSession, job: ExtractionJob, error_code: str, actor_email: str

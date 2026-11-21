@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 from ai_kit.documents import (
@@ -128,11 +127,8 @@ class IngestionService:
         raw: bytes,
         filename: str = "source",
         actor_email: str | None = None,
-        checkpoint: Callable[[str], Awaitable[None]] | None = None,
     ) -> ContentExtraction:
         """Persist one completed revision atomically; lexical chunks appear together."""
-        if checkpoint:
-            await checkpoint("extract")
         if job.status != "extracting":
             job.status, job.claimed_at, job.attempt_count = (
                 "extracting",
@@ -189,8 +185,6 @@ class IngestionService:
                 datetime.now(UTC),
             )
             raise
-        if checkpoint:
-            await checkpoint("chunk")
         extraction = ContentExtraction(
             note_version_id=job.note_version_id,
             attachment_id=job.attachment_id,
@@ -234,24 +228,16 @@ class IngestionService:
             session.add(chunk)
         await session.flush()
         if self.embeddings:
-            if checkpoint:
-                await checkpoint("embed")
             await self.embeddings.index(session, chunks=chunks)
         derived_knowledge = await self._uses_derived_knowledge(session, job=job)
         # App-created notes are mutable output artifacts. All imported supported
         # documents and attachments enter the cards-and-clusters knowledge index.
         if derived_knowledge and self.chunk_cards:
-            if checkpoint:
-                await checkpoint("describe")
             await self.chunk_cards.describe(session, chunks=chunks)
         if derived_knowledge and self.embeddings and self.chunk_cards:
-            if checkpoint:
-                await checkpoint("cluster")
             await ChunkClusterService().rebuild(
                 session, extraction_id=extraction.id, workspace_id=job.workspace_id
             )
-        if checkpoint:
-            await checkpoint("finalize")
         now = datetime.now(UTC)
         extraction.status, extraction.completed_at = "indexed", now
         job.status, job.completed_at, job.error_code = "indexed", now, None

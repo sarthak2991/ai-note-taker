@@ -1,8 +1,9 @@
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 
 import pytest
 from ai_kit.documents import MAX_DOCUMENT_BYTES
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -185,8 +186,10 @@ class FakeWorkerDrive:
         self.raw = raw
         self.revision_id = revision_id
         self.fails = fails
+        self.item_reads = 0
 
     async def get_item(self, token: str, file_id: str) -> DriveItem:
+        self.item_reads += 1
         if self.fails:
             raise GoogleDriveError("unavailable")
         return DriveItem(
@@ -203,17 +206,16 @@ class FakeWorkerDrive:
         return self.raw
 
 
-class RevisionChangingWorkerDrive(FakeWorkerDrive):
-    def __init__(self, *, raw: bytes, change_on_read: int) -> None:
-        super().__init__(raw=raw)
-        self.change_on_read = change_on_read
-        self.item_reads = 0
-
-    async def get_item(self, token: str, file_id: str) -> DriveItem:
-        self.item_reads += 1
-        if self.item_reads >= self.change_on_read:
-            self.revision_id = "revision-2"
-        return await super().get_item(token, file_id)
+class DatabaseRevisionChangingIngestion(IngestionService):
+    async def index_job(self, session: AsyncSession, **kwargs: object) -> ContentExtraction:
+        extraction = await super().index_job(session, **kwargs)  # type: ignore[arg-type]
+        job = kwargs["job"]
+        assert isinstance(job, ExtractionJob) and job.note_version_id is not None
+        version = await session.get(NoteVersion, job.note_version_id)
+        assert version is not None
+        session.add(NoteVersion(note_id=version.note_id, drive_revision_id="revision-2"))
+        await session.flush()
+        return extraction
 
 
 async def _worker_job(db_session: AsyncSession) -> ExtractionJob:
@@ -242,11 +244,12 @@ async def _worker_job(db_session: AsyncSession) -> ExtractionJob:
 @pytest.mark.anyio
 async def test_worker_claims_and_indexes_pending_job(db_session: AsyncSession) -> None:
     job = await _worker_job(db_session)
+    drive = FakeWorkerDrive(raw=b"# Worker\n\nIndexed asynchronously.")
     worker = ExtractionWorker(
         sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
         onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
         ingestion=IngestionService(),
-        drive=FakeWorkerDrive(raw=b"# Worker\n\nIndexed asynchronously."),  # type: ignore[arg-type]
+        drive=drive,  # type: ignore[arg-type]
     )
 
     assert await worker.run_once() is True
@@ -258,6 +261,39 @@ async def test_worker_claims_and_indexes_pending_job(db_session: AsyncSession) -
     assert job.attempt_count == 1
     assert extraction is not None
     assert extraction.extracted_text == "# Worker Indexed asynchronously."
+    assert drive.item_reads == 1
+
+
+@pytest.mark.anyio
+async def test_worker_skips_duplicate_current_revision_without_drive_fetch(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    drive = FakeWorkerDrive(raw=b"# Worker\n\nIndexed asynchronously.")
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=drive,  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    job.status, job.claimed_at = "pending", None
+    job.available_at = datetime.now(UTC)
+    await db_session.commit()
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    extraction_count = await db_session.scalar(
+        select(func.count())
+        .select_from(ContentExtraction)
+        .where(ContentExtraction.note_version_id == job.note_version_id)
+    )
+
+    assert job.status == "indexed"
+    assert drive.item_reads == 1
+    assert extraction_count == 1
 
 
 @pytest.mark.anyio
@@ -278,17 +314,15 @@ async def test_worker_retries_transient_drive_failure(db_session: AsyncSession) 
 
 
 @pytest.mark.anyio
-async def test_worker_rolls_back_when_revision_changes_before_commit(
+async def test_worker_rolls_back_when_database_revision_changes_before_commit(
     db_session: AsyncSession,
 ) -> None:
     job = await _worker_job(db_session)
     worker = ExtractionWorker(
         sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
         onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
-        ingestion=IngestionService(),
-        drive=RevisionChangingWorkerDrive(
-            raw=b"# Worker\n\nDo not index this.", change_on_read=7
-        ),  # type: ignore[arg-type]
+        ingestion=DatabaseRevisionChangingIngestion(),
+        drive=FakeWorkerDrive(raw=b"# Worker\n\nDo not index this."),  # type: ignore[arg-type]
     )
 
     assert await worker.run_once() is True
@@ -673,6 +707,57 @@ async def test_hybrid_retrieval_returns_only_the_requested_current_note_revision
     assert results[0].note_id == note.id
     assert results[0].section_path == ("Deployment",)
     assert results[0].text == "Rotate the production API token."
+
+
+@pytest.mark.anyio
+async def test_sqlite_retrieval_uses_lexical_fallback_when_postgres_fts_is_unavailable(
+    db_session: AsyncSession,
+) -> None:
+    """SQLite development/test databases retain the deterministic lexical fallback."""
+    user = User(google_subject="sqlite-fts", email="sqlite-fts@example.com")
+    workspace = Workspace(name="SQLite FTS fallback")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(
+        workspace_id=workspace.id,
+        drive_file_id="sqlite-fts-note",
+        created_by_user_id=user.id,
+    )
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="sqlite-fts-v1")
+    db_session.add(version)
+    await db_session.flush()
+    encoder = FakeEmbeddingEncoder()
+    ingestion = IngestionService(
+        embeddings=ChunkEmbeddingService(
+            encoder=encoder, model_name="test-model", model_revision="test-v1"
+        )
+    )
+    job = await ingestion.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id=version.drive_revision_id,
+        mime_type="text/markdown",
+    )
+    await ingestion.index_native_job(
+        db_session, job=job, raw=b"# Launch\n\nRotate the production database credential."
+    )
+    await db_session.commit()
+
+    results = await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Which credential needs rotation?",
+        revisions_by_note_id={note.id: version.drive_revision_id},
+    )
+
+    assert len(results) == 1
+    assert results[0].note_id == note.id
 
 
 @pytest.mark.anyio

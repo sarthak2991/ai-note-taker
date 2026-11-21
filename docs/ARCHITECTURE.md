@@ -77,12 +77,13 @@ ai-note-taker/
   Background ingestion does not make shared-provider calls; Groq calls are made only from a
   user request with that user's encrypted personal credential.
   `worker.py` is the separately
-  deployed polling worker: it claims jobs with a lease, fetches the current Drive
-  revision using backend-only OAuth credentials, and retries transient failures
+  deployed polling worker: it claims jobs with a lease, validates the source revision
+  from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
   with bounded exponential backoff. Its distinct PostgreSQL role can read only
   source/job/derived-index data plus encrypted Google OAuth connections required
   for Drive token refresh. `services/retrieval.py`
-  performs revision-scoped lexical/cosine hybrid retrieval for assistant grounding.
+  performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
+  with a SQLite-safe lexical fallback for lightweight development and tests.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
@@ -277,9 +278,9 @@ flowchart TD
     API --> APIIMG[Slim API image: no ML/OCR libraries]
     W[Separate ML ingestion worker] -->|claim with lease and retry| J
     W --> WORKERIMG[ML worker image: OCR and embeddings]
-    W -->|backend OAuth token and revision checkpoints| D
+    W -->|backend OAuth token and one source fetch| D
     D -->|current source bytes and revision| W
-    W -->|revision changes: rollback output, mark superseded, and exit| J
+    W -->|database revision changed: rollback output, mark superseded, and exit| J
     RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
     RW -->|retain activity events 7 days| PG
     W -->|sequential text/layout extraction| DL[Docling + RapidOCR]
@@ -292,7 +293,7 @@ flowchart TD
     MV -->|read-only| W
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Permission and scope-filtered hybrid retrieval]
+    PG --> H[Permission and scope-filtered FTS/cosine hybrid retrieval]
     H -->|chunk evidence and candidate notes| C
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
@@ -362,7 +363,8 @@ stateDiagram-v2
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
-    Extract --> Chunks: native text or PDF Docling Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Extract --> Chunks: current unindexed revision; native text or PDF Docling Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Extract --> Library: current revision already indexed; skip duplicate work
     Chunks --> Retention: newer revision indexed, then 24-hour grace period
     Retention --> Chunks: delete stale derived extraction, chunks, embeddings, cards, and clusters
     Chunks --> GC: imported supported document; generate cards and semantic clusters

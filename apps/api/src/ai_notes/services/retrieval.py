@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 
 from ai_kit.embeddings import EmbeddingEncoder
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
@@ -162,7 +162,7 @@ class RetrievalService:
         rows = [("note", *row) for row in note_rows] + [
             ("attachment", *row) for row in attachment_rows
         ]
-        return self._rank(rows, prompt=prompt, limit=limit)
+        return await self._rank(session, rows, prompt=prompt, limit=limit)
 
     async def retrieve_workspace(
         self,
@@ -300,7 +300,8 @@ class RetrievalService:
                 )
             )
         )
-        results = self._rank(
+        results = await self._rank(
+            session,
             [("note", *row) for row in note_rows]
             + [("attachment", *row) for row in attachment_rows],
             prompt=prompt,
@@ -308,21 +309,26 @@ class RetrievalService:
         )
         return results
 
-    def _rank(
-        self, rows: list[tuple[object, ...]], *, prompt: str, limit: int
+    async def _rank(
+        self, session: AsyncSession, rows: list[tuple[object, ...]], *, prompt: str, limit: int
     ) -> list[RetrievedChunk]:
-        query_terms = set(re.findall(r"[\w]+", prompt.casefold()))
+        lexical_ids = await self._postgres_lexical_ids(session, rows=rows, prompt=prompt)
+        if lexical_ids is None:
+            query_terms = set(re.findall(r"[\w]+", prompt.casefold()))
+            lexical = sorted(
+                rows,
+                key=lambda row: len(
+                    query_terms & set(re.findall(r"[\w]+", row[1].search_text.casefold()))
+                ),
+                reverse=True,
+            )[:50]
+        else:
+            by_id = {row[1].id: row for row in rows}
+            lexical = [by_id[chunk_id] for chunk_id in lexical_ids if chunk_id in by_id]
         try:
             query_vector = self.encoder.encode(prompt)
         except Exception:
             query_vector = ()
-        lexical = sorted(
-            rows,
-            key=lambda row: len(
-                query_terms & set(re.findall(r"[\w]+", row[1].search_text.casefold()))
-            ),
-            reverse=True,
-        )
         semantic = sorted(
             rows,
             key=lambda row: (
@@ -359,6 +365,30 @@ class RetrievalService:
                 )
             )
         return result
+
+    @staticmethod
+    async def _postgres_lexical_ids(
+        session: AsyncSession, *, rows: list[tuple[object, ...]], prompt: str
+    ) -> list[str] | None:
+        """Rank eligible chunks with the stored PostgreSQL tsvector when available.
+
+        SQLite remains the lightweight test/development backend, so it deliberately
+        retains the application-side lexical fallback above.
+        """
+        if not rows or session.bind is None or session.bind.dialect.name != "postgresql":
+            return None
+        search_vector = literal_column("content_chunks.search_vector")
+        query = func.websearch_to_tsquery("english", prompt)
+        result = await session.scalars(
+            select(ContentChunk.id)
+            .where(
+                ContentChunk.id.in_([row[1].id for row in rows]),
+                search_vector.op("@@")(query),
+            )
+            .order_by(func.ts_rank_cd(search_vector, query).desc(), ContentChunk.id)
+            .limit(50)
+        )
+        return list(result)
 
     @staticmethod
     def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
