@@ -203,6 +203,19 @@ class FakeWorkerDrive:
         return self.raw
 
 
+class RevisionChangingWorkerDrive(FakeWorkerDrive):
+    def __init__(self, *, raw: bytes, change_on_read: int) -> None:
+        super().__init__(raw=raw)
+        self.change_on_read = change_on_read
+        self.item_reads = 0
+
+    async def get_item(self, token: str, file_id: str) -> DriveItem:
+        self.item_reads += 1
+        if self.item_reads >= self.change_on_read:
+            self.revision_id = "revision-2"
+        return await super().get_item(token, file_id)
+
+
 async def _worker_job(db_session: AsyncSession) -> ExtractionJob:
     user = User(google_subject="worker-user", email="worker@example.com")
     workspace = Workspace(name="Worker")
@@ -262,6 +275,31 @@ async def test_worker_retries_transient_drive_failure(db_session: AsyncSession) 
     assert job.status == "failed_retryable"
     assert job.error_code == "drive_unavailable"
     assert job.attempt_count == 1
+
+
+@pytest.mark.anyio
+async def test_worker_rolls_back_when_revision_changes_before_commit(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=RevisionChangingWorkerDrive(
+            raw=b"# Worker\n\nDo not index this.", change_on_read=7
+        ),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    extraction = await db_session.scalar(
+        select(ContentExtraction).where(ContentExtraction.note_version_id == job.note_version_id)
+    )
+
+    assert job.status == "superseded"
+    assert job.error_code == "source_revision_changed"
+    assert extraction is None
 
 
 def test_pdf_extractor_rejects_image_sources() -> None:

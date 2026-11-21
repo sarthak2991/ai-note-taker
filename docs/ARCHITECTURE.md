@@ -270,8 +270,9 @@ flowchart TD
     API --> APIIMG[Slim API image: no ML/OCR libraries]
     W[Separate ML ingestion worker] -->|claim with lease and retry| J
     W --> WORKERIMG[ML worker image: OCR and embeddings]
-    W -->|backend OAuth token| D
-    D -->|current source bytes| W
+    W -->|backend OAuth token and revision checkpoints| D
+    D -->|current source bytes and revision| W
+    W -->|revision changes: rollback output, mark superseded, and exit| J
     W -->|sequential text/layout extraction| DL[Docling + RapidOCR]
     DL -->|detected formula regions| CF[CodeFormulaV2]
     CF -->|Markdown response| DL

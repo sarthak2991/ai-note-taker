@@ -20,7 +20,7 @@ from ai_kit.documents import (
     DocumentConversionUnavailableError,
 )
 from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_notes.core.config import Settings, get_settings
@@ -29,7 +29,7 @@ from ai_notes.db.models import Attachment, ExtractionJob, Note, NoteVersion, Use
 from ai_notes.db.session import session_factory
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
-from ai_notes.services.ingestion import IngestionService
+from ai_notes.services.ingestion import IngestionService, SourceRevisionSupersededError
 from ai_notes.services.onboarding import OnboardingError, OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
@@ -136,38 +136,63 @@ class ExtractionWorker:
                 await self._fail_permanently(session, job, "source_not_found", actor_email=None)
                 return
             actor_email = source.user.email.strip().casefold()
+            workspace_id = job.workspace_id
+            log_job_id = job.id
             try:
                 token = await self.onboarding.get_drive_access_token(session, user=source.user)
+                async def checkpoint(stage: str) -> None:
+                    item = await self.drive.get_item(token, source.drive_file_id)
+                    revision = item.revision_id or item.id
+                    if (
+                        item.trashed
+                        or revision != job.source_revision_id
+                        or item.mime_type != job.mime_type
+                    ):
+                        raise SourceRevisionSupersededError(stage)
+
+                await checkpoint("download")
                 item = await self.drive.get_item(token, source.drive_file_id)
-                if item.trashed:
-                    await self._fail_permanently(
-                        session, job, "source_trashed", actor_email=actor_email
-                    )
-                    return
-                revision = item.revision_id or item.id
-                if revision != job.source_revision_id or item.mime_type != job.mime_type:
-                    await self._fail_permanently(
-                        session, job, "source_revision_changed", actor_email=actor_email
-                    )
-                    return
                 raw = (
                     (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
                     if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
                     else await self.drive.download(token, item.id)
                 )
+                await checkpoint("index")
                 await self.ingestion.index_job(
                     session,
                     job=job,
                     raw=raw,
                     filename=item.name,
                     actor_email=actor_email,
+                    checkpoint=checkpoint,
                 )
+                await checkpoint("commit")
                 await session.commit()
                 logger.info(
                     "Extraction job completed workspace_id=%s actor_email=%s job_id=%s",
                     job.workspace_id,
                     actor_email,
                     job.id,
+                )
+            except SourceRevisionSupersededError as error:
+                await session.rollback()
+                await session.execute(
+                    update(ExtractionJob)
+                    .where(ExtractionJob.id == log_job_id, ExtractionJob.status == "extracting")
+                    .values(
+                        status="superseded",
+                        error_code="source_revision_changed",
+                        claimed_at=None,
+                        completed_at=datetime.now(UTC),
+                    )
+                )
+                await session.commit()
+                logger.info(
+                    "Extraction job superseded workspace_id=%s actor_email=%s job_id=%s stage=%s",
+                    workspace_id,
+                    actor_email,
+                    log_job_id,
+                    str(error),
                 )
             except ChunkCardQuotaError as error:
                 await self._defer_for_ai_quota(session, job, error.retry_after_seconds, actor_email)
