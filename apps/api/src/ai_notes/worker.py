@@ -15,10 +15,11 @@ from datetime import UTC, datetime, timedelta
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
-    DoclingDocumentConverter,
     DocumentConversionError,
     DocumentConversionRetryableError,
     DocumentConversionUnavailableError,
+    LlamaParseDocumentConverter,
+    MarkdownDocumentConverter,
 )
 from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
 from sqlalchemy import and_, or_, select, update
@@ -47,6 +48,7 @@ from ai_notes.services.retrieval import ChunkEmbeddingService
 logger = logging.getLogger(__name__)
 
 ChunkCardServiceFactory = Callable[[AsyncSession, User, str], Awaitable[ChunkCardService | None]]
+DocumentConverterFactory = Callable[[AsyncSession, User, str], Awaitable[MarkdownDocumentConverter]]
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,7 @@ class ExtractionWorker:
         onboarding: OnboardingService,
         ingestion: IngestionService,
         chunk_card_service_factory: ChunkCardServiceFactory | None = None,
+        document_converter_factory: DocumentConverterFactory | None = None,
         drive: GoogleDriveGateway | None = None,
         poll_seconds: float = 2.0,
         lease_seconds: int = 900,
@@ -74,6 +77,7 @@ class ExtractionWorker:
         self.onboarding = onboarding
         self.ingestion = ingestion
         self.chunk_card_service_factory = chunk_card_service_factory
+        self.document_converter_factory = document_converter_factory
         self.drive = drive or onboarding.drive_gateway
         self.poll_seconds = poll_seconds
         self.lease_seconds = lease_seconds
@@ -176,6 +180,11 @@ class ExtractionWorker:
                     if self.chunk_card_service_factory
                     else None
                 )
+                document_converter = (
+                    await self.document_converter_factory(session, source.user, workspace_id)
+                    if self.document_converter_factory
+                    else None
+                )
                 await self.ingestion.index_job(
                     session,
                     job=job,
@@ -183,6 +192,7 @@ class ExtractionWorker:
                     filename=item.name,
                     actor_email=actor_email,
                     chunk_cards=chunk_cards,
+                    document_converter=document_converter,
                 )
                 await self._ensure_database_revision(session, job, stage="finalize")
                 await session.commit()
@@ -397,17 +407,29 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                 output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
             )
         )
+
+    async def document_converter_for_user(
+        session: AsyncSession, user: User, workspace_id: str
+    ) -> MarkdownDocumentConverter:
+        api_key = await credential_service.llama_parse_key(session, user=user)
+        if not api_key:
+            logger.info(
+                "PDF conversion deferred workspace_id=%s actor_email=%s "
+                "reason=missing_llamaparse_key",
+                workspace_id,
+                user.email.strip().casefold(),
+            )
+        return LlamaParseDocumentConverter(api_key=api_key, language=settings.llama_parse_language)
+
     return ExtractionWorker(
         sessions=session_factory,
         onboarding=onboarding,
         ingestion=IngestionService(
             embeddings=embeddings,
-            document_converter=DoclingDocumentConverter(
-                artifacts_path=settings.docling_artifacts_path,
-                reuse_pipeline=True,
-            ),
+            document_converter=None,
         ),
         chunk_card_service_factory=chunk_cards_for_user,
+        document_converter_factory=document_converter_for_user,
         poll_seconds=settings.ingestion_worker_poll_seconds,
         lease_seconds=settings.ingestion_worker_lease_seconds,
         max_attempts=settings.ingestion_worker_max_attempts,

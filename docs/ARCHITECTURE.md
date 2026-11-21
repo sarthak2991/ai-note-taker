@@ -63,11 +63,10 @@ ai-note-taker/
   exposes folder, topic, tag, link/backlink, and rule operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
-  text plus Docling PDF-to-Markdown extraction. Before chunks or embeddings are created,
+  text plus LlamaParse PDF-to-Markdown extraction. Before chunks or embeddings are created,
   the shared document layer removes document wrapper tags and collapses layout whitespace.
-  The worker uses RapidOCR for text
-  and CodeFormulaV2 for detected formulas, with one-item stage batches and no
-  retained rendered images to fit the current 8 GB memory constraint; image sources are rejected. It then
+  LlamaParse Fast Mode performs cloud OCR with the source owner's encrypted personal key
+  and returns Markdown; image sources are rejected. It then
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
   idempotent jobs, and local embedding persistence. App-created notes are mutable output
@@ -82,7 +81,8 @@ ai-note-taker/
   from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
   with bounded exponential backoff. Its distinct PostgreSQL role can read only
   source/job/derived-index data plus encrypted Google OAuth connections and the
-  source owner's encrypted Groq credential required for Drive refresh and card generation.
+  source owner's encrypted Groq and LlamaParse credentials required for Drive refresh,
+  card generation, and PDF conversion.
   `services/retrieval.py`
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with a SQLite-safe lexical fallback for lightweight development and tests.
@@ -99,7 +99,7 @@ ai-note-taker/
   override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
-  It reuses one Docling pipeline across its sequential PDF sources, and its
+  It reuses one LlamaParse client across its sequential PDF sources, and its
   report includes per-source stage timings, total ingestion duration, and a reusable
   local knowledge-base index containing its chunks, vectors, and experimental clusters.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
@@ -144,7 +144,7 @@ ai-note-taker/
   `generative_ai.py` provides the model-independent
   contract and Groq Chat Completions adapter with structured output validation,
   per-model cooldown fallback, and bounded retries. `ai_credentials.py` encrypts
-  the required per-user Groq API key; no shared server Groq key is configured.
+  the required per-user Groq and LlamaParse API keys; no shared server fallback is configured.
 - `packages/ai_kit/` is an independently installable Python package
   containing application-neutral document extraction/chunking, configuration,
   OpenAI-compatible JSON chat transport with bounded model fallback, and local
@@ -227,7 +227,7 @@ permissions, audit records, and approvals.
 
 ## Application State Flow
 
-The current implementation indexes native text plus locally converted Docling PDF Markdown
+The current implementation indexes native text plus LlamaParse PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
 embeddings when the bundled local model is available, generates revision-scoped Groq GPT-OSS
 heading-aware cards from the document outline and complete sections, and uses hybrid retrieval
@@ -289,9 +289,7 @@ flowchart TD
     W -->|database revision changed: rollback output, mark superseded, and exit| J
     RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
     RW -->|retain activity events 7 days| PG
-    W -->|sequential text/layout extraction| DL[Docling + RapidOCR]
-    DL -->|detected formula regions| CF[CodeFormulaV2]
-    CF -->|Markdown response| DL
+    W -->|source-owner key; Fast Mode PDF OCR and Markdown conversion| DL[LlamaParse]
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
@@ -373,7 +371,7 @@ stateDiagram-v2
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
-    Extract --> Chunks: current unindexed revision; native text or PDF Docling Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
     Extract --> Library: current revision already indexed; skip duplicate work
     Chunks --> Retention: newer revision indexed, then 24-hour grace period
     Retention --> Chunks: delete stale derived extraction, chunks, embeddings, cards, and clusters

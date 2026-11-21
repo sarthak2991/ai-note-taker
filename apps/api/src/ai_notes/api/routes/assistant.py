@@ -98,6 +98,14 @@ class GroqCredentialStatus(BaseModel):
     configured: bool
 
 
+class LlamaParseCredentialRequest(BaseModel):
+    api_key: str = Field(min_length=8, max_length=512)
+
+
+class LlamaParseCredentialStatus(BaseModel):
+    configured: bool
+
+
 class ApprovalResponse(BaseModel):
     id: str
     status: str
@@ -290,6 +298,39 @@ async def delete_groq_credential(
     credentials: AiCredentials,
 ) -> None:
     await credentials.delete_groq_key(session, user=auth.user)
+
+
+@router.get("/credentials/llamaparse", response_model=LlamaParseCredentialStatus)
+async def llama_parse_credential_status(
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    credentials: AiCredentials,
+) -> LlamaParseCredentialStatus:
+    return LlamaParseCredentialStatus(
+        configured=await credentials.has_llama_parse_key(session, user=auth.user)
+    )
+
+
+@router.put("/credentials/llamaparse", status_code=status.HTTP_204_NO_CONTENT)
+async def save_llama_parse_credential(
+    payload: LlamaParseCredentialRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    credentials: AiCredentials,
+) -> None:
+    try:
+        await credentials.save_llama_parse_key(session, user=auth.user, api_key=payload.api_key)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
+
+
+@router.delete("/credentials/llamaparse", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_llama_parse_credential(
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    credentials: AiCredentials,
+) -> None:
+    await credentials.delete_llama_parse_key(session, user=auth.user)
 
 
 @router.get("/approvals", response_model=list[ApprovalResponse])

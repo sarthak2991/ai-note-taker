@@ -499,6 +499,23 @@ async def test_personal_groq_key_is_encrypted_and_retrieved_for_its_owner(
 
 
 @pytest.mark.anyio
+async def test_personal_llamaparse_key_is_encrypted_and_isolated_from_groq(
+    db_session: AsyncSession,
+) -> None:
+    user, _ = await context(db_session)
+    service = AiCredentialService(cipher=TokenCipher(Fernet.generate_key().decode()))
+
+    await service.save_llama_parse_key(db_session, user=user, api_key="personal-llamaparse-key")
+
+    credentials = list(await db_session.scalars(select(AiProviderCredential)))
+    assert len(credentials) == 1
+    assert credentials[0].provider == "llamaparse"
+    assert credentials[0].encrypted_api_key != "personal-llamaparse-key"
+    assert await service.llama_parse_key(db_session, user=user) == "personal-llamaparse-key"
+    assert await service.groq_key(db_session, user=user) is None
+
+
+@pytest.mark.anyio
 async def test_read_only_answer_persists_audit_and_validated_citation(
     db_session: AsyncSession,
 ) -> None:

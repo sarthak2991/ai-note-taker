@@ -31,7 +31,7 @@ ml = [
     "sentence-transformers>=3,<6",
 ]
 document = [
-    "docling[rapidocr]>=2.142,<3",
+    "llama-parse>=0.6,<1",
 ]
 
 [tool.hatch.build.targets.wheel]

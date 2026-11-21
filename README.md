@@ -96,7 +96,7 @@ batches while evaluating draft/merge behavior; its default is the production
 
 To create from an already inspected knowledge base, omit the source path and pass
 the generated index. This still loads the local embedding model to rank the prompt,
-but skips reading sources, Docling conversion, chunking, and source embedding:
+but skips reading sources, LlamaParse conversion, chunking, and source embedding:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab create \
@@ -198,8 +198,9 @@ them into one cited approval proposal when necessary. For `/update`, the API sen
 the deterministic global, folder, and note rule order directly to Groq, which
 generates cited section-patch proposals, including upload enrichment. No local
 Qwen server is required by production assistant requests.
-Users may optionally save a personal Groq key in the authenticated workspace;
-it is encrypted at rest and preferred for that user's assistant requests.
+Users save their own Groq and LlamaParse keys in the authenticated workspace;
+they are encrypted at rest. Groq keys are required for that user's assistant
+requests and LlamaParse keys are required for that user's PDF extraction.
 The application-neutral document extraction/chunking, OpenAI-compatible
 transport, bounded model fallback, configuration objects, and local embedding
 encoder live in the independently installable `packages/ai_kit`
@@ -230,16 +231,16 @@ script to `/usr/local/bin/ai-notes-deployment-controller`, install the unit at
 The controller accepts only the API's fixed claim/update protocol; a newer queued
 operation terminates the controller's current Compose child and supersedes it.
 
-PDF uploads are converted to Markdown with Docling before entering the normal
+PDF uploads are converted to Markdown with LlamaParse before entering the normal
 chunking and retrieval pipeline. Image sources are rejected. The `document` extra
 above is required wherever those conversions run.
 
 Uploads are limited to 25 MB. Supported sources are Markdown, plain text, Google
-Docs, and PDFs; image sources are rejected. Docling uses RapidOCR for PDF text and
-CodeFormulaV2 for detected formula regions before emitting Markdown. The worker
-processes one PDF stage at a time, retains no rendered page/picture images, and
-stores downloaded model artifacts in `.local/models/docling` by default. This
-keeps the default PDF path within the current 8 GB memory constraint.
+Docs, and PDFs; image sources are rejected. LlamaParse Fast Mode performs cloud PDF
+OCR and returns Markdown before normal chunking. Each source owner configures their
+personal LlamaParse key in the app; `AI_NOTES_LLAMA_PARSE_API_KEY` is local-lab-only.
+Source bytes are written only to a temporary file for the provider SDK and are never
+logged or persisted.
 
 For local PostgreSQL verification, start the repository service and run the
 migrations against it:

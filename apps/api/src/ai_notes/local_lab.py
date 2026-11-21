@@ -20,7 +20,8 @@ from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
     PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
-    DoclingDocumentConverter,
+    LlamaParseDocumentConverter,
+    MarkdownDocumentConverter,
     chunk_document,
     extract_native_text,
     extract_pdf_document,
@@ -93,11 +94,7 @@ class LocalKnowledgeLab:
     encoder: EmbeddingEncoder
     card_provider: ChunkCardProvider
     embedding_batch_size: int = 8
-    converter: DoclingDocumentConverter = field(
-        default_factory=lambda: DoclingDocumentConverter(
-            reuse_pipeline=True,
-        )
-    )
+    converter: MarkdownDocumentConverter | None = None
     chunks: list[LocalChunk] = field(default_factory=list)
     clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
@@ -144,7 +141,7 @@ class LocalKnowledgeLab:
                     raw,
                     mime_type=mime_type,
                     filename=path.name,
-                    converter=self.converter,
+                    converter=self.converter or LlamaParseDocumentConverter(api_key=None),
                 )
             else:
                 raise ValueError(f"unsupported_local_mime_type:{path.name}:{mime_type}")
@@ -845,6 +842,14 @@ async def _main_async(args: argparse.Namespace) -> int:
             encoder=encoder,
             card_provider=card_provider,
             embedding_batch_size=args.embedding_batch_size,
+            converter=LlamaParseDocumentConverter(
+                api_key=(
+                    settings.llama_parse_api_key.get_secret_value()
+                    if settings.llama_parse_api_key
+                    else None
+                ),
+                language=settings.llama_parse_language,
+            ),
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)

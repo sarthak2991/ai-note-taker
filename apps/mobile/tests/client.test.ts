@@ -10,6 +10,7 @@ import {
   getApiHealth,
   getGoogleOAuthPublicConfig,
   getWorkspaceAiSettings,
+  getLlamaParseCredentialStatus,
   getIngestionDocument,
   listIngestionDocuments,
   listOperationalEvents,
@@ -24,6 +25,8 @@ import {
   importDriveFile,
   uploadFile,
   updateWorkspaceAiSettings,
+  saveLlamaParseCredential,
+  deleteLlamaParseCredential,
   type Fetcher,
 } from '../src/api/client';
 
@@ -61,6 +64,29 @@ describe('API client', () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(null, { status: 503 }));
 
     await expect(getApiHealth(fetcher)).rejects.toThrow('Something went wrong. Please try again shortly.');
+  });
+
+  it('manages the personal LlamaParse credential without returning its key', async () => {
+    const fetcher = vi.fn<Fetcher>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ configured: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await expect(getLlamaParseCredentialStatus('app-session', fetcher)).resolves.toEqual({
+      configured: true,
+    });
+    await saveLlamaParseCredential('app-session', 'personal-llamaparse-key', fetcher);
+    await deleteLlamaParseCredential('app-session', fetcher);
+
+    expect(fetcher).toHaveBeenNthCalledWith(
+      2,
+      'http://localhost:8000/api/v1/assistant/credentials/llamaparse',
+      expect.objectContaining({ method: 'PUT' }),
+    );
+    expect(fetcher).toHaveBeenLastCalledWith(
+      'http://localhost:8000/api/v1/assistant/credentials/llamaparse',
+      expect.objectContaining({ method: 'DELETE' }),
+    );
   });
 
   it('uses the API public message and ignores legacy diagnostic details', async () => {

@@ -12,7 +12,9 @@ import {
   deleteRule,
   dismissInterruptedApproval,
   deleteGroqCredential,
+  deleteLlamaParseCredential,
   getGroqCredentialStatus,
+  getLlamaParseCredentialStatus,
   getOperationMetrics,
   getWorkspaceAiSettings,
   getNote,
@@ -34,6 +36,7 @@ import {
   submitSelectedNoteUpdates,
   synchronizeNotes,
   saveGroqCredential,
+  saveLlamaParseCredential,
   updateNote,
   updateRule,
   updateWorkspaceAiSettings,
@@ -106,6 +109,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [approvalProgress, setApprovalProgress] = useState<{ complete: number; total: number } | null>(null);
   const [groqApiKey, setGroqApiKey] = useState('');
   const [hasGroqCredential, setHasGroqCredential] = useState(false);
+  const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
+  const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
   const [showTrash, setShowTrash] = useState(false);
   const [busy, setBusy] = useState(true);
@@ -116,7 +121,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics, aiSettings] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, llamaParseCredential, metrics, aiSettings] = await Promise.all([
         listNotes(sessionToken, showTrash),
         listAttachments(sessionToken, showTrash),
         listFolders(sessionToken),
@@ -125,6 +130,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         listRules(sessionToken),
         listApprovals(sessionToken),
         getGroqCredentialStatus(sessionToken),
+        getLlamaParseCredentialStatus(sessionToken),
         getOperationMetrics(sessionToken),
         getWorkspaceAiSettings(sessionToken),
       ]);
@@ -136,6 +142,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       setRules(nextRules);
       setApprovals(nextApprovals);
       setHasGroqCredential(credential.configured);
+      setHasLlamaParseCredential(llamaParseCredential.configured);
       setOperationMetrics(metrics);
       setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
       setMessage(null);
@@ -157,10 +164,11 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       listRules(sessionToken),
       listApprovals(sessionToken),
       getGroqCredentialStatus(sessionToken),
+      getLlamaParseCredentialStatus(sessionToken),
       getOperationMetrics(sessionToken),
       getWorkspaceAiSettings(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, metrics, aiSettings]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, llamaParseCredential, metrics, aiSettings]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
@@ -170,6 +178,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         setRules(nextRules);
         setApprovals(nextApprovals);
         setHasGroqCredential(credential.configured);
+        setHasLlamaParseCredential(llamaParseCredential.configured);
         setOperationMetrics(metrics);
         setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
         setMessage(null);
@@ -784,6 +793,34 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     }
   };
 
+  const savePersonalLlamaParseKey = async () => {
+    if (!llamaParseApiKey.trim()) return;
+    setBusy(true);
+    try {
+      await saveLlamaParseCredential(sessionToken, llamaParseApiKey);
+      setLlamaParseApiKey('');
+      setHasLlamaParseCredential(true);
+      setMessage('Personal LlamaParse key saved securely.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'LlamaParse key could not be saved.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removePersonalLlamaParseKey = async () => {
+    setBusy(true);
+    try {
+      await deleteLlamaParseCredential(sessionToken);
+      setHasLlamaParseCredential(false);
+      setMessage('Personal LlamaParse key removed.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'LlamaParse key could not be removed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <View style={styles.panel}>
       <View style={styles.headingRow}>
@@ -976,6 +1013,27 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
           <SmallButton label="From notes" onPress={() => setAssistantResponseMode('notes')} secondary={assistantResponseMode !== 'notes'} />
           <SmallButton label="General" onPress={() => setAssistantResponseMode('general')} secondary={assistantResponseMode !== 'general'} />
           <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
+        </View>
+        <Text style={styles.helper}>
+          {hasLlamaParseCredential
+            ? 'A personal LlamaParse key is active for your PDF extraction.'
+            : 'Add your personal LlamaParse key to extract PDFs.'}
+        </Text>
+        <TextInput
+          accessibilityLabel="Personal LlamaParse API key"
+          autoCapitalize="none"
+          autoCorrect={false}
+          onChangeText={setLlamaParseApiKey}
+          placeholder="Personal LlamaParse API key"
+          secureTextEntry
+          style={styles.input}
+          value={llamaParseApiKey}
+        />
+        <View style={styles.toolbar}>
+          <SmallButton label="Save LlamaParse key" onPress={() => void savePersonalLlamaParseKey()} secondary />
+          {hasLlamaParseCredential ? (
+            <SmallButton label="Remove key" onPress={() => void removePersonalLlamaParseKey()} secondary />
+          ) : null}
         </View>
         {pendingNoteAction ? (
           <View style={styles.actionSelection}>

@@ -161,6 +161,7 @@ export type Approval = {
 };
 
 export type GroqCredentialStatus = { configured: boolean };
+export type LlamaParseCredentialStatus = { configured: boolean };
 export type OperationMetrics = {
   total_jobs: number;
   indexed_jobs: number;
@@ -1073,6 +1074,40 @@ export function deleteGroqCredential(
 ): Promise<void> {
   return requestEmpty(
     '/api/v1/assistant/credentials/groq',
+    authorizedJson('DELETE', sessionToken),
+    fetcher,
+  );
+}
+
+export function getLlamaParseCredentialStatus(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<LlamaParseCredentialStatus> {
+  return requestJson<LlamaParseCredentialStatus>(
+    '/api/v1/assistant/credentials/llamaparse',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function saveLlamaParseCredential(
+  sessionToken: string,
+  apiKey: string,
+  fetcher: Fetcher = fetch,
+): Promise<void> {
+  return requestEmpty(
+    '/api/v1/assistant/credentials/llamaparse',
+    authorizedJson('PUT', sessionToken, { api_key: apiKey }),
+    fetcher,
+  );
+}
+
+export function deleteLlamaParseCredential(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<void> {
+  return requestEmpty(
+    '/api/v1/assistant/credentials/llamaparse',
     authorizedJson('DELETE', sessionToken),
     fetcher,
   );

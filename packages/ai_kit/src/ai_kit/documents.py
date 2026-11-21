@@ -10,7 +10,7 @@ from pathlib import Path
 TEXT_MIME_TYPES = {"text/markdown", "text/plain", "text/x-markdown"}
 GOOGLE_DOCUMENT_MIME_TYPE = "application/vnd.google-apps.document"
 NATIVE_EXTRACTOR_VERSION = "native-text-v1"
-DOCLING_EXTRACTOR_VERSION = "docling-rapidocr-codeformulav2-markdown-v1"
+LLAMA_PARSE_EXTRACTOR_VERSION = "llamaparse-markdown-v1"
 MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
 PDF_MIME_TYPES = {"application/pdf"}
 CHUNK_TARGET_CHARACTERS = 1_280
@@ -57,8 +57,8 @@ class MarkdownDocumentConverter:
         raise NotImplementedError
 
 
-class DoclingDocumentConverter(MarkdownDocumentConverter):
-    """Docling PDF adapter with RapidOCR text and CodeFormulaV2 enrichment."""
+class LlamaParseDocumentConverter(MarkdownDocumentConverter):
+    """LlamaParse PDF-to-Markdown adapter."""
 
     _EXTENSIONS = {
         "application/pdf": ".pdf",
@@ -67,57 +67,33 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
     def __init__(
         self,
         *,
-        artifacts_path: str = ".local/models/docling",
-        reuse_pipeline: bool = False,
+        api_key: str | None,
+        language: str = "en",
     ) -> None:
-        """Configure a low-memory, local Docling document conversion pipeline."""
-        self._artifacts_path = artifacts_path
-        self._reuse_pipeline = reuse_pipeline
-        self._pipeline = None
+        self._api_key = api_key
+        self._language = language
+        self._parser = None
 
-    def _build_pipeline(self):
-        """Build a sequential Docling pipeline for 8 GB memory-constrained workers."""
+    def _build_parser(self):
+        """Build the cloud parser lazily so API-only processes avoid its import."""
+        if not self._api_key:
+            raise DocumentConversionUnavailableError("llamaparse_not_configured")
         try:
-            from docling.datamodel.base_models import InputFormat
-            from docling.datamodel.pipeline_options import (
-                AcceleratorOptions,
-                CodeFormulaVlmOptions,
-                PdfPipelineOptions,
-                RapidOcrOptions,
-            )
-            from docling.document_converter import DocumentConverter, PdfFormatOption
+            from llama_parse import LlamaParse
         except ImportError as error:
-            raise DocumentConversionUnavailableError("docling_unavailable") from error
-        options = PdfPipelineOptions(
-            artifacts_path=self._artifacts_path,
-            accelerator_options=AcceleratorOptions(num_threads=1),
-            do_ocr=True,
-            do_formula_enrichment=True,
-            do_table_structure=True,
-            generate_page_images=False,
-            generate_picture_images=False,
-            ocr_options=RapidOcrOptions(lang=["iso:en"], model_size="small"),
-            code_formula_options=CodeFormulaVlmOptions.from_preset(
-                "codeformulav2",
-                max_size=1280,
-                expansion_factor=0.08,
-                stop_on_repetition=True,
-            ),
-            ocr_batch_size=1,
-            layout_batch_size=1,
-            table_batch_size=1,
-            queue_max_size=1,
-        )
-        return DocumentConverter(
-            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
+            raise DocumentConversionUnavailableError("llamaparse_unavailable") from error
+        return LlamaParse(
+            api_key=self._api_key,
+            result_type="markdown",
+            language=self._language,
+            fast_mode=True,
+            verbose=False,
         )
 
-    def _pipeline_for_conversion(self):
-        if not self._reuse_pipeline:
-            return self._build_pipeline()
-        if self._pipeline is None:
-            self._pipeline = self._build_pipeline()
-        return self._pipeline
+    def _parser_for_conversion(self):
+        if self._parser is None:
+            self._parser = self._build_parser()
+        return self._parser
 
     def convert(self, *, raw: bytes, filename: str, mime_type: str) -> str:
         if mime_type not in PDF_MIME_TYPES:
@@ -128,17 +104,18 @@ class DoclingDocumentConverter(MarkdownDocumentConverter):
         if "." not in name.rsplit("/", 1)[-1]:
             name = f"{name}{self._EXTENSIONS[mime_type]}"
         try:
-            converter = self._pipeline_for_conversion()
-            with tempfile.TemporaryDirectory(prefix="ai-notes-docling-") as temporary_directory:
+            parser = self._parser_for_conversion()
+            with tempfile.TemporaryDirectory(prefix="ai-notes-llamaparse-") as temporary_directory:
                 source_path = Path(temporary_directory) / Path(name).name
                 source_path.write_bytes(raw)
-                markdown = converter.convert(str(source_path)).document.export_to_markdown()
+                documents = parser.load_data(str(source_path))
+                markdown = "\n\n".join(document.text for document in documents)
         except DocumentConversionUnavailableError:
             raise
         except Exception as error:
-            raise DocumentConversionRetryableError("docling_conversion_failed") from error
+            raise DocumentConversionRetryableError("llamaparse_conversion_failed") from error
         if not markdown.strip():
-            raise DocumentConversionError("docling_empty_output")
+            raise DocumentConversionError("llamaparse_empty_output")
         return markdown
 
 
@@ -230,8 +207,8 @@ def extract_pdf_document(
     markdown = converter.convert(raw=raw, filename=filename, mime_type=mime_type)
     parsed = extract_native_text(markdown.encode("utf-8"), mime_type="text/markdown")
     return ExtractedDocument(
-        extractor_name="docling",
-        extractor_version=DOCLING_EXTRACTOR_VERSION,
+        extractor_name="llamaparse",
+        extractor_version=LLAMA_PARSE_EXTRACTOR_VERSION,
         text=parsed.text,
         sections=parsed.sections,
     )

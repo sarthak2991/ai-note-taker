@@ -158,7 +158,7 @@ async def test_ingestion_inspector_returns_bounded_chunk_and_embedding_metadata(
             source_key=f"attachment:{attachment.id}",
             source_revision_id="revision-1",
             mime_type="application/pdf",
-            extractor_version="docling-rapidocr-codeformulav2-markdown-v1",
+            extractor_version="llamaparse-markdown-v1",
             status="indexed",
         )
         extraction = ContentExtraction(

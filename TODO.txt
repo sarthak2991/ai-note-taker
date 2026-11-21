@@ -44,11 +44,10 @@ IMPLEMENTED
     - Revision-scoped lexical/cosine hybrid retrieval for selected notes.
     - Assistant grounding with validated citations.
 
-[x] Local PDF and image ingestion
-    - Local Docling PDF/image-to-Markdown conversion for PDF and
-      PNG/JPEG/TIFF/BMP/WEBP uploads.
+[x] PDF ingestion
+    - LlamaParse PDF OCR-to-Markdown conversion for PDF uploads.
     - Converted content reuses the normal Markdown chunking, embedding, and
-      retrieval pipeline; images receive a single-page locator.
+      retrieval pipeline; image uploads remain unsupported.
     - Safe retryable/permanent job failure states and focused conversion tests.
 
 [x] Attachment and image retrieval

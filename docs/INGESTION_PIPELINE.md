@@ -17,22 +17,22 @@ flowchart TD
 ## Quick Line Map
 
 - Purpose and decisions — line 29
-- Boundaries and supported inputs — line 58
-- Ingestion lifecycle — line 74
-- Extraction contracts — line 124
-- Storage and citation-aware chunks — line 176
-- Semantic embeddings and hybrid search — line 211
-- RAG retrieval and citations — line 264
-- Failures, operations, and observability — line 298
-- Delivery slices and acceptance criteria — line 313
+- Boundaries and supported inputs — line 59
+- Ingestion lifecycle — line 75
+- Extraction contracts — line 125
+- Storage and citation-aware chunks — line 177
+- Semantic embeddings and hybrid search — line 212
+- RAG retrieval and citations — line 265
+- Failures, operations, and observability — line 299
+- Delivery slices and acceptance criteria — line 314
 
 ## Purpose and Decisions
 
 This document defines the ingestion pipeline. Its outcome is
 reliable, citation-aware hybrid retrieval that makes workspace documents safe
 to use as grounded context for the assistant. Native text extraction, heading-aware
-chunking, local embeddings, SQLite-safe hybrid retrieval, and Docling
-PDF-to-Markdown conversion with RapidOCR and CodeFormulaV2 enrichment is implemented; image sources
+chunking, local embeddings, SQLite-safe hybrid retrieval, and LlamaParse
+PDF-to-Markdown conversion is implemented; image sources
 are rejected; production PostgreSQL
 full-text/pgvector indexing remains deferred.
 
@@ -41,7 +41,8 @@ The decisions in this document are:
 - Google Drive remains canonical for user-visible files and file metadata.
 - PostgreSQL stores derived extraction data, chunks, lexical indexes, job state,
   and audit-safe processing metadata; it never becomes a Drive mirror.
-- PDFs are converted to Markdown with **Docling, RapidOCR, and CodeFormulaV2**; image sources are
+- PDFs are converted to Markdown with each source owner's encrypted **LlamaParse** key;
+  image sources are
   rejected.
   The remainder of the pipeline consumes that Markdown through the same
   normalization and chunking path as native Markdown documents.
@@ -61,13 +62,13 @@ The decisions in this document are:
 | --- | --- | --- | --- | --- |
 | Markdown (`text/markdown`) | Download media | Normalized Markdown | Heading path and line range | Supported |
 | Plain text (`text/plain`) | Download media | Normalized text/Markdown-compatible blocks | Line range | Supported |
-| PDF (`application/pdf`) | Download media | Docling Markdown with RapidOCR text and CodeFormulaV2 formula extraction | Markdown heading and line range; page mapping deferred | Supported |
+| PDF (`application/pdf`) | Download media | LlamaParse Markdown | Markdown heading and line range; page mapping deferred | Supported |
 | Google Doc | Export as `text/plain` | Normalized plain text | Exported-text line range; Drive file/revision ID | Supported, text-only |
 | PNG/JPEG/TIFF/BMP/WEBP images | No extractor | `unsupported` status | None | Rejected |
 | Audio/video/binary files | No extractor | `unsupported` status | None | Deferred |
 
-Docling is deliberately isolated behind a PDF extractor contract. The rest of
-the system neither depends on Docling-specific types nor treats generated
+LlamaParse is deliberately isolated behind a PDF extractor contract. The rest of
+the system neither depends on LlamaParse-specific types nor treats generated
 Markdown as canonical user content. The PDF stays in Drive; Markdown and page
 mapping are derived records.
 
@@ -79,7 +80,7 @@ flowchart LR
     D --> J[Persist idempotent extraction job]
     J --> W[Worker claims job]
     W --> M{MIME type}
-    M -->|PDF| P[Docling: RapidOCR + CodeFormulaV2 to Markdown]
+    M -->|PDF + source-owner key| P[LlamaParse Fast Mode OCR to Markdown]
     M -->|Markdown or text| T[Decode and normalize]
     M -->|Google Doc| G[Export plain text and normalize]
     M -->|Unsupported/OCR| X[Record terminal status]
@@ -137,22 +138,22 @@ ExtractedDocument
     source_locator
 ```
 
-### PDF conversion via Docling
+### PDF conversion via LlamaParse
 
-The converter downloads original PDF bytes from Drive and invokes Docling. RapidOCR
-extracts text while CodeFormulaV2 converts detected formula regions to LaTeX. The
-worker uses one-item OCR, layout, and table batches, keeps no rendered page or picture
-images, and reuses one pipeline across jobs to respect the 8 GB memory constraint.
-PDF content currently keeps heading/line citations only, because page ranges are not
-inferred from rendered Markdown. Image sources are rejected before an extraction job
-is created.
+The converter downloads original PDF bytes from Drive and invokes LlamaParse Fast Mode
+with the source owner's encrypted personal API key. The server environment key is used
+only by the local lab, never as a production fallback. The converter writes bytes to an
+ephemeral file only because the provider SDK accepts a file path, then consumes Markdown
+through the shared normalization path. It never logs or persists source bytes. PDF content
+currently keeps heading/line citations only, because page ranges are not inferred from
+rendered Markdown. Image sources are rejected before an extraction job is created.
 
-The implementation persists an application-owned Docling extractor-policy
+The implementation persists an application-owned LlamaParse extractor-policy
 version as `extractor_version`. Any intentional conversion-policy change (for
 example, table rendering or OCR configuration) changes that version and
 therefore triggers a clean re-extraction rather than silently mixing outputs.
 
-Docling conversion failures are classified as retryable provider/runtime errors
+LlamaParse conversion failures are classified as retryable provider/runtime errors
 or permanent malformed/unsupported-document errors. The persisted error code
 is safe metadata only; no source text, PDF bytes, or exception payload that may
 contain content is logged.
@@ -316,7 +317,7 @@ full provider payloads, nor source-file bytes.
    extractor and search contracts, migration, state transitions, and tests.
 2. **Native text path:** implement Markdown/plain-text download, normalization,
    structural chunking, and PostgreSQL/SQLite lexical-search adapters.
-3. **Docling PDF path:** complete the isolated source-to-Markdown extractor,
+3. **LlamaParse PDF path:** complete the isolated source-to-Markdown extractor,
    extractor-version tracking, focused PDF/formula regression coverage, and later
    add item-level PDF page provenance mapping.
 4. **Semantic index:** add the local BGE Small provider, pgvector migration,
@@ -330,7 +331,7 @@ full provider payloads, nor source-file bytes.
 
 The milestone is complete when repeated work is idempotent; revision changes
 cannot return stale chunks; Markdown/text, PDF, and Google Docs yield usable
-citations; unauthorized or trashed sources cannot appear; Docling and embedding
+citations; unauthorized or trashed sources cannot appear; LlamaParse and embedding
 failures are observable and retryable when appropriate; PostgreSQL uses indexed
 lexical and vector queries; and all citations returned by the assistant validate
 against supplied retrieval chunks.

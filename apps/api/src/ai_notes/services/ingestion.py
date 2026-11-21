@@ -1,4 +1,4 @@
-"""Provider-neutral ingestion contracts for native text and Docling conversions."""
+"""Provider-neutral ingestion contracts for native text and LlamaParse conversions."""
 
 from __future__ import annotations
 
@@ -7,17 +7,17 @@ import logging
 from datetime import UTC, datetime
 
 from ai_kit.documents import (
-    DOCLING_EXTRACTOR_VERSION,
     GOOGLE_DOCUMENT_MIME_TYPE,
+    LLAMA_PARSE_EXTRACTOR_VERSION,
     NATIVE_EXTRACTOR_VERSION,
     PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
-    DoclingDocumentConverter,
     DocumentConversionError,
     DocumentConversionRetryableError,
     DocumentConversionUnavailableError,
     ExtractedDocument,
     ExtractedSection,
+    LlamaParseDocumentConverter,
     MarkdownDocumentConverter,
     checksum,
     chunk_document,
@@ -35,13 +35,13 @@ from ai_notes.services.chunk_clusters import ChunkClusterService
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
 __all__ = [
-    "DOCLING_EXTRACTOR_VERSION",
+    "LLAMA_PARSE_EXTRACTOR_VERSION",
     "PDF_MIME_TYPES",
     "GOOGLE_DOCUMENT_MIME_TYPE",
     "NATIVE_EXTRACTOR_VERSION",
     "SourceRevisionSupersededError",
     "TEXT_MIME_TYPES",
-    "DoclingDocumentConverter",
+    "LlamaParseDocumentConverter",
     "DocumentConversionError",
     "DocumentConversionRetryableError",
     "DocumentConversionUnavailableError",
@@ -92,7 +92,9 @@ class IngestionService:
         if (note_version_id is None) == (attachment_id is None):
             raise ValueError("exactly_one_source_required")
         extractor_version = extractor_version or (
-            DOCLING_EXTRACTOR_VERSION if mime_type in PDF_MIME_TYPES else NATIVE_EXTRACTOR_VERSION
+            LLAMA_PARSE_EXTRACTOR_VERSION
+            if mime_type in PDF_MIME_TYPES
+            else NATIVE_EXTRACTOR_VERSION
         )
         source_key = (
             f"note-version:{note_version_id}" if note_version_id else f"attachment:{attachment_id}"
@@ -128,6 +130,7 @@ class IngestionService:
         filename: str = "source",
         actor_email: str | None = None,
         chunk_cards: ChunkCardService | None = None,
+        document_converter: MarkdownDocumentConverter | None = None,
     ) -> ContentExtraction:
         """Persist one completed revision atomically; lexical chunks appear together."""
         if job.status != "extracting":
@@ -140,14 +143,15 @@ class IngestionService:
             if job.mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=job.mime_type)
             elif job.mime_type in PDF_MIME_TYPES:
-                if self.document_converter is None:
-                    raise DocumentConversionUnavailableError("docling_not_configured")
+                converter = document_converter or self.document_converter
+                if converter is None:
+                    raise DocumentConversionUnavailableError("llamaparse_not_configured")
                 document = await asyncio.to_thread(
                     extract_pdf_document,
                     raw,
                     mime_type=job.mime_type,
                     filename=filename,
-                    converter=self.document_converter,
+                    converter=converter,
                 )
             else:
                 raise DocumentConversionError("unsupported_mime_type")

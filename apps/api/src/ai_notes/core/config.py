@@ -57,7 +57,8 @@ class Settings(BaseSettings):
     groq_free_requests_per_day: int = Field(default=1_000, ge=1)
     groq_ingestion_output_tokens_per_chunk: int = Field(default=120, ge=20, le=500)
     assistant_rule_context_characters: int = 10_000
-    docling_artifacts_path: str = ".local/models/docling"
+    llama_parse_api_key: SecretStr | None = None
+    llama_parse_language: str = "en"
     assistant_max_context_characters: int = 120_000
     content_embedding_model_path: str = ".local/models/huggingface/BAAI-bge-small-en-v1.5"
     content_embedding_model_name: str = "BAAI/bge-small-en-v1.5"
