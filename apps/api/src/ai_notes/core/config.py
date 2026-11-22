@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     # Vision updates use a separate model because GPT-OSS accepts text only.
     groq_vision_models: list[str] = Field(default_factory=lambda: ["qwen/qwen3.8-27b"])
     groq_timeout_seconds: float = 120.0
+    assistant_max_completion_tokens: int = Field(default=2_048, ge=128, le=16_384)
+    assistant_vision_max_completion_tokens: int = Field(default=2_048, ge=128, le=16_384)
     groq_ingestion_models: list[str] = Field(
         default_factory=lambda: ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
     )

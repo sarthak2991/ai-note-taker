@@ -175,6 +175,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         models: list[str],
         base_url: str = "https://api.groq.com/openai/v1",
         timeout_seconds: float = 120.0,
+        max_completion_tokens: int = 2_048,
         max_retries: int = 2,
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -188,6 +189,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             ),
             client=client,
         )
+        self.max_completion_tokens = max_completion_tokens
 
     async def generate(
         self,
@@ -268,8 +270,12 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             )
         payload = {
             "temperature": 0,
+            "max_completion_tokens": self.max_completion_tokens,
             "response_format": {"type": "json_object"},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_content}],
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_content},
+            ],
         }
         response_data, model = await self._dispatch(payload, active_key)
         raw_text = self._output_text(response_data)
