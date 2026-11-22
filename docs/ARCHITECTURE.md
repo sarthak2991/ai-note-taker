@@ -93,8 +93,8 @@ ai-note-taker/
   limited database role; it has no Drive/OAuth access and retains its activity
   records for seven days.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
-  command-line harness. It reuses production extraction, chunking, embedding, heading-aware
-  Groq chunk-card and proposal providers, bounded card payloads, revision-scoped cluster selection, bounded create-draft merging,
+  command-line harness. It reuses production extraction, chunking, embedding, the sequential
+  Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, bounded card payloads, revision-scoped cluster selection, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports; it can write approval-style
   Groq note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
   override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
@@ -105,10 +105,13 @@ ai-note-taker/
   local knowledge-base index containing its chunks, vectors, and experimental clusters.
   Successful PDF OCR results are persisted immediately as a content-addressed local
   cache, so later embedding or card-generation failures can retry without another OCR call.
-  Successful Groq cards are likewise cached individually by content and model input rather
+  Successful chunk cards are likewise cached individually by content and model input rather
   than location-specific chunk IDs, so a retry or moved unchanged source resumes from the
-  first uncached paid call. The local process waits with backoff and retries Groq card or
-  proposal failures until the operator stops it.
+  first uncached paid call. Before every uncached LLM request it writes request content (never
+  credentials) to `.local/llm_api_content.json` and waits for `y` approval. The local process
+  waits with backoff and retries card or proposal failures until the operator stops it; chunk
+  descriptions, importance, and coverage roles are included in `chunks.csv` rather than a
+  separate card-description CSV.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
@@ -302,9 +305,12 @@ flowchart TD
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
-    LL -->|content and model checksum; read/write card outputs| CC[Local Groq card cache]
+    LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
+    LL -->|write request; wait for y| LA[.local/llm_api_content.json]
+    LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
+    LGC -->|retry with backoff after failure| LGC
     LL -->|/create: production thresholds and bounded draft merge| LQ[Groq proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ
     LQ -->|explicit apply only| LM[Local Markdown]
@@ -412,8 +418,10 @@ stateDiagram-v2
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
-    LocalLab --> LocalGroqWait: Groq card or proposal error
-    LocalGroqWait --> LocalLab: retry delay elapses; resume uncached work
+    LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
+    LocalApproval --> LocalGroqWait: approved card or proposal request fails
+    LocalGroqWait --> LocalApproval: retry delay elapses; write next request and wait for y
+    LocalApproval --> LocalLab: cached card hit or approved request succeeds
     LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown
     LocalUpdate --> LocalProposal
     RuleCombine --> Approval: one cited approval per changed section

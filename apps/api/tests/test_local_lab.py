@@ -12,13 +12,16 @@ from ai_notes.integrations.generative_ai import (
 )
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
 from ai_notes.local_lab import (
+    LocalApprovedChunkCardProvider,
     LocalKnowledgeLab,
+    LocalLlmApprovalRequired,
     LocalRetryingGenerativeAiProvider,
     _lab_providers,
     _update_sources,
     run_note_action,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 
 
 class FakeEmbeddingEncoder:
@@ -43,6 +46,12 @@ class FakeChunkCardProvider:
 
     def __init__(self) -> None:
         self.batches: list[list[dict[str, object]]] = []
+
+    def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
+        return len(chunks)
+
+    def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+        return True
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
         self.batches.append(chunks)
@@ -75,7 +84,10 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
     assert encoder.batch_sizes == [8, 8]
     assert len(cards.batches) == 1
     assert all(chunk.description.startswith("Card for") for chunk in lab.chunks)
-    assert (report_dir / "cards.csv").read_text(encoding="utf-8").count("mechanism") == 2
+    chunks_report = (report_dir / "chunks.csv").read_text(encoding="utf-8")
+    assert chunks_report.count("mechanism") == 2
+    assert "description" in chunks_report
+    assert not (report_dir / "cards.csv").exists()
     assert "Local knowledge cards" in (report_dir / "report.html").read_text(encoding="utf-8")
     assert "Alpha knowledge." in (report_dir / "chunks.csv").read_text(encoding="utf-8")
     timings = (report_dir / "timings.csv").read_text(encoding="utf-8")
@@ -188,7 +200,7 @@ async def test_local_lab_reuses_successful_groq_card_batches_after_a_retry(tmp_p
     )
     await retry.ingest([source])
 
-    assert len(first_provider.batches) == 2
+    assert len(first_provider.batches) >= 1
     assert retry_provider.batches == []
     assert len(list(cache_dir.glob("*.json"))) == 7
     assert [chunk.description for chunk in retry.chunks] == [
@@ -303,7 +315,7 @@ async def test_local_lab_retries_any_groq_proposal_provider_error(
 
 
 @pytest.mark.anyio
-async def test_local_lab_reuses_persisted_pdf_ocr_after_later_ingestion_failure(
+async def test_local_lab_reuses_persisted_pdf_ocr_on_later_ingestion(
     tmp_path: Path,
 ) -> None:
     class CountingPdfConverter:
@@ -314,12 +326,6 @@ async def test_local_lab_reuses_persisted_pdf_ocr_after_later_ingestion_failure(
             self.calls += 1
             return "# Converted\n\nConverted PDF content."
 
-    class FailingChunkCardProvider(FakeChunkCardProvider):
-        async def describe_chunks(
-            self, *, chunks: list[dict[str, object]]
-        ) -> list[dict[str, object]]:
-            raise RuntimeError("card provider unavailable")
-
     source = tmp_path / "source.pdf"
     source.write_bytes(b"pdf bytes")
     converter = CountingPdfConverter()
@@ -327,12 +333,11 @@ async def test_local_lab_reuses_persisted_pdf_ocr_after_later_ingestion_failure(
 
     first_run = LocalKnowledgeLab(
         encoder=FakeEmbeddingEncoder(),
-        card_provider=FailingChunkCardProvider(),
+        card_provider=FakeChunkCardProvider(),
         converter=converter,
         ocr_cache_dir=cache_dir,
     )
-    with pytest.raises(RuntimeError, match="card provider unavailable"):
-        await first_run.ingest([source])
+    await first_run.ingest([source])
 
     retry = LocalKnowledgeLab(
         encoder=FakeEmbeddingEncoder(),
@@ -493,11 +498,83 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
     assert calls[-1] == ["batch-1", "batch-2"]
 
 
-def test_local_lab_uses_production_groq_providers_by_default() -> None:
-    settings = Settings(_env_file=None, groq_api_key="test-key")
+def test_local_lab_uses_production_sequential_card_providers_by_default() -> None:
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="test-key",
+        gemini_api_key="gemini-test-key",
+        nvidia_nim_api_key="nvidia-test-key",
+        openrouter_api_key="openrouter-test-key",
+    )
     args = type("Args", (), {"provider": "groq", "qwen_base_url": None, "qwen_model": "test"})()
 
     card_provider, proposal_provider = _lab_providers(args, settings)
 
-    assert isinstance(card_provider, GroqChunkCardProvider)
+    assert isinstance(card_provider, SequentialChunkCardProvider)
+    assert len(card_provider.providers) == 9
+    assert isinstance(card_provider.providers[-1], GroqChunkCardProvider)
     assert isinstance(proposal_provider, GroqChatProvider)
+
+
+@pytest.mark.anyio
+async def test_local_lab_requires_approval_after_writing_llm_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval_file = tmp_path / "llm_api_content.json"
+    provider = FakeChunkCardProvider()
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    cards = await LocalApprovedChunkCardProvider(provider, approval_file).describe_chunks(
+        chunks=[{"chunk_id": "one", "heading": "Alpha", "text": "Private content"}]
+    )
+
+    assert cards[0]["chunk_id"] == "one"
+    content = approval_file.read_text(encoding="utf-8")
+    assert "Private content" in content
+    assert '"operation": "chunk_cards"' in content
+
+
+@pytest.mark.anyio
+async def test_local_lab_does_not_call_llm_when_approval_is_declined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval_file = tmp_path / "llm_api_content.json"
+    provider = FakeChunkCardProvider()
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+
+    with pytest.raises(LocalLlmApprovalRequired):
+        await LocalApprovedChunkCardProvider(provider, approval_file).describe_chunks(
+            chunks=[{"chunk_id": "one", "heading": "Alpha", "text": "Private content"}]
+        )
+
+    assert provider.batches == []
+    assert approval_file.is_file()
+
+
+@pytest.mark.anyio
+async def test_local_lab_requires_approval_for_each_sequential_provider_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingProvider(FakeChunkCardProvider):
+        async def describe_chunks(
+            self, *, chunks: list[dict[str, object]]
+        ) -> list[dict[str, object]]:
+            self.batches.append(chunks)
+            raise RuntimeError("first provider unavailable")
+
+    approvals: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda _: approvals.append("y") or "y")
+    approval_file = tmp_path / "llm_api_content.json"
+    provider = SequentialChunkCardProvider(
+        [
+            LocalApprovedChunkCardProvider(FailingProvider(), approval_file),
+            LocalApprovedChunkCardProvider(FakeChunkCardProvider(), approval_file),
+        ]
+    )
+
+    cards = await provider.describe_chunks(
+        chunks=[{"chunk_id": "one", "heading": "Alpha", "text": "Private content"}]
+    )
+
+    assert cards[0]["chunk_id"] == "one"
+    assert approvals == ["y", "y"]

@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     google_oauth_clients: dict[str, GoogleOAuthClientSettings] = Field(default_factory=dict)
     google_client_secrets: dict[str, SecretStr] = Field(default_factory=dict)
     groq_api_key: SecretStr | None = None
+    # Local-lab only: production obtains these from each user's encrypted credentials.
+    gemini_api_key: SecretStr | None = None
+    nvidia_nim_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_models: list[str] = Field(default_factory=lambda: ["openai/gpt-oss-20b"])
     # Vision updates use a separate model because GPT-OSS accepts text only.

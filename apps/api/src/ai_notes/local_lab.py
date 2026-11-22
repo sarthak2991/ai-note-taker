@@ -14,7 +14,7 @@ import re
 import tempfile
 import time
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,7 @@ from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import ChunkCardProvider, describe_chunk_cards
 from ai_notes.services.retrieval import rank_local_hybrid_candidates
+from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 
 KNOWLEDGE_BASE_FORMAT_VERSION = 3
 OCR_CACHE_FORMAT_VERSION = 1
@@ -104,7 +105,7 @@ class LocalCachedChunkCardProvider:
 
     @property
     def provider_name(self) -> str:
-        return self.provider.provider_name
+        return getattr(self.provider, "provider_name", "unknown")
 
     @property
     def model(self) -> str:
@@ -214,6 +215,132 @@ class LocalRetryingGenerativeAiProvider:
                 )
                 await asyncio.sleep(delay)
                 attempt += 1
+
+
+class LocalLlmApprovalRequired(RuntimeError):
+    """Raised when an operator declines a local-lab LLM request."""
+
+
+@dataclass
+class LocalApprovedChunkCardProvider:
+    """Persist each outgoing card request and require an explicit operator approval."""
+
+    provider: ChunkCardProvider
+    approval_file: Path
+
+    @property
+    def provider_name(self) -> str:
+        return getattr(self.provider, "provider_name", "unknown")
+
+    @property
+    def model(self) -> str:
+        return self.provider.model
+
+    @property
+    def models(self) -> tuple[str, ...]:
+        return tuple(getattr(self.provider, "models", (self.provider.model,)))
+
+    def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
+        return self.provider.estimate_input_tokens(chunks=chunks)
+
+    def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+        return self.provider.can_accept(
+            estimated_input_tokens=estimated_input_tokens, chunk_count=chunk_count
+        )
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        await _approve_llm_request(
+            approval_file=self.approval_file,
+            provider_name=self.provider_name,
+            model=self.model,
+            operation="chunk_cards",
+            request={"chunks": chunks},
+        )
+        return await self.provider.describe_chunks(chunks=chunks)
+
+
+@dataclass
+class LocalApprovedGenerativeAiProvider:
+    """Persist each outgoing proposal request and require explicit approval."""
+
+    provider: GenerativeAiProvider
+    approval_file: Path
+
+    @property
+    def provider_name(self) -> str:
+        return self.provider.provider_name
+
+    @property
+    def model(self) -> str:
+        return self.provider.model
+
+    async def generate(self, **kwargs: Any) -> GeneratedResult:
+        await _approve_llm_request(
+            approval_file=self.approval_file,
+            provider_name=self.provider_name,
+            model=self.model,
+            operation="note_proposal",
+            request=kwargs,
+        )
+        return await self.provider.generate(**kwargs)
+
+
+async def _approve_llm_request(
+    *,
+    approval_file: Path,
+    provider_name: str,
+    model: str,
+    operation: str,
+    request: dict[str, Any],
+) -> None:
+    """Save the exact request content and block until the operator approves it."""
+    approval_file.parent.mkdir(parents=True, exist_ok=True)
+    approval_file.write_text(
+        json.dumps(
+            {
+                "provider": provider_name,
+                "model": model,
+                "operation": operation,
+                "request": _approval_json_value(request),
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    logger.info(
+        "Local LLM approval requested scope=system operation_id=local_lab file=%s operation=%s",
+        approval_file,
+        operation,
+    )
+    response = await asyncio.to_thread(
+        input, f"Review {approval_file}; send this LLM request? [y/N]: "
+    )
+    if response.strip().casefold() != "y":
+        logger.info(
+            "Local LLM request declined scope=system operation_id=local_lab operation=%s",
+            operation,
+        )
+        raise LocalLlmApprovalRequired("local_llm_request_not_approved")
+
+
+def _approval_json_value(value: Any) -> Any:
+    """Convert request data to JSON without persisting credentials."""
+    if is_dataclass(value):
+        return _approval_json_value(asdict(value))
+    if isinstance(value, dict):
+        return {
+            str(key): _approval_json_value(item)
+            for key, item in value.items()
+            if str(key) not in {"api_key", "authorization", "headers"}
+        }
+    if isinstance(value, (list, tuple)):
+        return [_approval_json_value(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "value"):
+        return _approval_json_value(value.value)
+    return value
 
 
 @dataclass
@@ -472,8 +599,6 @@ class LocalKnowledgeLab:
         return self.ocr_cache_dir / f"{checksum}.json"
 
     def _card_provider(self) -> ChunkCardProvider:
-        if self.card_provider.provider_name != "groq":
-            return self.card_provider
         return LocalCachedChunkCardProvider(self.card_provider, self.groq_card_cache_dir)
 
     async def _wait_for_card_quota(self, retry_after_seconds: int) -> None:
@@ -527,20 +652,6 @@ class LocalKnowledgeLab:
         """Write inspectable local card, chunk, and timing artifacts."""
         output_dir.mkdir(parents=True, exist_ok=True)
         _write_csv(
-            output_dir / "cards.csv",
-            [
-                {
-                    "chunk_id": chunk.id,
-                    "heading": " > ".join(chunk.section_path),
-                    "description": chunk.description,
-                    "importance": chunk.importance,
-                    "coverage_roles": ", ".join(chunk.coverage_roles),
-                }
-                for chunk in self.chunks
-            ],
-            ["chunk_id", "heading", "description", "importance", "coverage_roles"],
-        )
-        _write_csv(
             output_dir / "chunks.csv",
             [
                 {
@@ -551,6 +662,9 @@ class LocalKnowledgeLab:
                     "line_end": chunk.line_end or "",
                     "page_start": chunk.page_start or "",
                     "page_end": chunk.page_end or "",
+                    "description": chunk.description,
+                    "importance": chunk.importance,
+                    "coverage_roles": ", ".join(chunk.coverage_roles),
                     "text": chunk.text,
                 }
                 for chunk in self.chunks
@@ -563,6 +677,9 @@ class LocalKnowledgeLab:
                 "line_end",
                 "page_start",
                 "page_end",
+                "description",
+                "importance",
+                "coverage_roles",
                 "text",
             ],
         )
@@ -656,7 +773,7 @@ async def run_note_action(
     """Create an approval-style local proposal, optionally applying it to Markdown."""
     if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
         raise ValueError("unsupported_local_note_action")
-    if provider.provider_name == "groq":
+    if not isinstance(provider, LocalRetryingGenerativeAiProvider):
         provider = LocalRetryingGenerativeAiProvider(provider)
     evidence = lab.context(prompt) if route == AssistantRoute.CREATE_NOTE else []
     sources = [_grounding_source(chunk) for chunk in evidence]
@@ -1138,6 +1255,17 @@ async def _main_async(args: argparse.Namespace) -> int:
     settings = Settings(_env_file=args.env_file)
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
     card_provider, proposal_provider = _lab_providers(args, settings)
+    approval_file = Path(".local/llm_api_content.json")
+    if isinstance(card_provider, SequentialChunkCardProvider):
+        card_provider = SequentialChunkCardProvider(
+            [
+                LocalApprovedChunkCardProvider(provider, approval_file)
+                for provider in card_provider.providers
+            ]
+        )
+    else:
+        card_provider = LocalApprovedChunkCardProvider(card_provider, approval_file)
+    proposal_provider = LocalApprovedGenerativeAiProvider(proposal_provider, approval_file)
     if args.knowledge_base:
         if args.action == "inspect":
             raise ValueError("local_inspect_requires_sources")
@@ -1191,7 +1319,7 @@ async def _main_async(args: argparse.Namespace) -> int:
 def _lab_providers(
     args: argparse.Namespace, settings: Settings
 ) -> tuple[ChunkCardProvider, GenerativeAiProvider]:
-    """Create production Groq providers, with local Qwen as an explicit opt-in."""
+    """Create the production card-fallback chain, with local Qwen as an opt-in."""
     if args.provider == "local-qwen":
         if not args.qwen_base_url:
             raise ValueError("local_lab_requires_qwen_base_url_for_local_qwen")
@@ -1201,12 +1329,60 @@ def _lab_providers(
             timeout_seconds=settings.groq_timeout_seconds,
         )
         return provider, provider
-    api_key = settings.groq_api_key.get_secret_value() if settings.groq_api_key else None
-    if not api_key:
+    groq_key = settings.groq_api_key.get_secret_value() if settings.groq_api_key else None
+    if not groq_key:
         raise ValueError("local_lab_requires_groq_api_key")
-    return (
+    providers: list[object] = []
+    if settings.gemini_api_key:
+        from ai_notes.integrations.gemini_chunk_cards import GeminiChunkCardProvider
+
+        # Keep each model as a sequential provider so the local approval gate runs
+        # before every fallback model's actual HTTP request.
+        providers.extend(
+            GeminiChunkCardProvider(
+                api_key=settings.gemini_api_key.get_secret_value(),
+                models=[model],
+                tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,
+                requests_per_minute=settings.gemini_ingestion_requests_per_minute,
+                requests_per_day=settings.gemini_ingestion_requests_per_day,
+                target_input_tokens=settings.gemini_ingestion_target_input_tokens,
+                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+            )
+            for model in settings.gemini_ingestion_models
+        )
+    if settings.nvidia_nim_api_key:
+        providers.extend(
+            GroqChunkCardProvider(
+                api_key=settings.nvidia_nim_api_key.get_secret_value(),
+                models=[model],
+                base_url=settings.nvidia_ingestion_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                tokens_per_minute=settings.nvidia_ingestion_tokens_per_minute,
+                tokens_per_day=10**12,
+                requests_per_minute=settings.nvidia_ingestion_requests_per_minute,
+                requests_per_day=settings.nvidia_ingestion_requests_per_day,
+                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+            )
+            for model in settings.nvidia_ingestion_models
+        )
+    if settings.openrouter_api_key:
+        providers.extend(
+            GroqChunkCardProvider(
+                api_key=settings.openrouter_api_key.get_secret_value(),
+                models=[model],
+                base_url=settings.openrouter_ingestion_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                tokens_per_minute=settings.openrouter_ingestion_tokens_per_minute,
+                tokens_per_day=10**12,
+                requests_per_minute=settings.openrouter_ingestion_requests_per_minute,
+                requests_per_day=settings.openrouter_ingestion_requests_per_day,
+                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+            )
+            for model in settings.openrouter_ingestion_models
+        )
+    providers.append(
         GroqChunkCardProvider(
-            api_key=api_key,
+            api_key=groq_key,
             models=settings.groq_ingestion_models,
             base_url=settings.groq_base_url,
             timeout_seconds=settings.groq_timeout_seconds,
@@ -1215,9 +1391,12 @@ def _lab_providers(
             requests_per_minute=settings.groq_free_requests_per_minute,
             requests_per_day=settings.groq_free_requests_per_day,
             output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
-        ),
+        )
+    )
+    return (
+        SequentialChunkCardProvider(providers),
         GroqChatProvider(
-            api_key=api_key,
+            api_key=groq_key,
             models=settings.groq_models,
             base_url=settings.groq_base_url,
             timeout_seconds=settings.groq_timeout_seconds,

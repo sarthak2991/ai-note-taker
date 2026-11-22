@@ -10,6 +10,7 @@ class SequentialChunkCardProvider:
 
     def __init__(self, providers: list[object]) -> None:
         self.providers = providers
+        self.provider_name = "sequential"
         self.model = getattr(providers[0], "model", "unconfigured") if providers else "unconfigured"
         self.models = tuple(getattr(provider, "model", "unknown") for provider in providers)
 
