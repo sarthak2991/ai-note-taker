@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass, replace
@@ -141,7 +142,11 @@ class AssistantService:
         retrieval_limit: int = 8,
         rule_context_characters: int = 10_000,
         card_context_builder: CardContextBuilder | None = None,
-        create_evidence_batch_characters: int = 40_000,
+        create_target_total_tokens: int = 50_000,
+        create_reserved_completion_tokens: int = 2_048,
+        create_merge_reserved_completion_tokens: int = 4_096,
+        create_safety_margin_tokens: int = 512,
+        create_evidence_batch_characters: int | None = None,
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
@@ -152,6 +157,11 @@ class AssistantService:
         self.retrieval_limit = retrieval_limit
         self.rule_context_characters = rule_context_characters
         self.card_context_builder = card_context_builder
+        self.create_target_total_tokens = create_target_total_tokens
+        self.create_reserved_completion_tokens = create_reserved_completion_tokens
+        self.create_merge_reserved_completion_tokens = create_merge_reserved_completion_tokens
+        self.create_safety_margin_tokens = create_safety_margin_tokens
+        # Kept only for the local-lab compatibility path; API create uses tokens.
         self.create_evidence_batch_characters = create_evidence_batch_characters
 
     async def submit(
@@ -509,7 +519,9 @@ class AssistantService:
         conversation_context: list[str],
     ) -> GeneratedResult:
         """Draft bounded evidence batches, then merge them into one approvable proposal."""
-        batches = self._source_batches(sources)
+        batches = self._source_batches(
+            sources, prompt=prompt, instructions=instructions, conversation_context=conversation_context
+        )
         if len(batches) == 1:
             return await provider.generate(
                 prompt=prompt,
@@ -563,6 +575,7 @@ class AssistantService:
             safety_identifier=safety_identifier,
             api_key=api_key,
             conversation_context=conversation_context,
+            max_completion_tokens=self.create_merge_reserved_completion_tokens,
         )
         if merged.kind != "proposal" or merged.proposal is None:
             raise GenerativeAiError("Groq did not return a merged create-note proposal.")
@@ -595,22 +608,86 @@ class AssistantService:
             metadata={**merged.metadata, "create_evidence_batches": len(batches)},
         )
 
-    def _source_batches(self, sources: list[GroundingSource]) -> list[list[GroundingSource]]:
+    def _source_batches(
+        self,
+        sources: list[GroundingSource],
+        *,
+        prompt: str,
+        instructions: list[str],
+        conversation_context: list[str],
+    ) -> list[list[GroundingSource]]:
+        """Pack complete source records within a serialized-request token budget."""
         if not sources:
             return [[]]
         batches: list[list[GroundingSource]] = []
         batch: list[GroundingSource] = []
-        characters = 0
         for source in sources:
-            size = len(source.content)
-            if batch and characters + size > self.create_evidence_batch_characters:
+            candidate = [*batch, source]
+            exceeds_legacy_character_budget = (
+                self.create_evidence_batch_characters is not None
+                and sum(len(value.content) for value in candidate)
+                > self.create_evidence_batch_characters
+            )
+            if batch and (exceeds_legacy_character_budget or self._create_request_tokens(
+                candidate, prompt=prompt, instructions=instructions, conversation_context=conversation_context
+            ) > self._create_input_budget()):
                 batches.append(batch)
-                batch, characters = [], 0
+                batch = []
             batch.append(source)
-            characters += size
+            if self.create_evidence_batch_characters is None and self._create_request_tokens(
+                batch, prompt=prompt, instructions=instructions, conversation_context=conversation_context
+            ) > self._create_input_budget():
+                # A single source is kept intact for citation integrity; the provider
+                # receives a clear bounded error instead of silently truncating it.
+                raise AssistantError("A create evidence chunk exceeds the model input budget.")
         if batch:
             batches.append(batch)
         return batches
+
+    def _create_input_budget(self) -> int:
+        return (
+            self.create_target_total_tokens
+            - self.create_reserved_completion_tokens
+            - self.create_safety_margin_tokens
+        )
+
+    @staticmethod
+    def _create_request_tokens(
+        sources: list[GroundingSource],
+        *,
+        prompt: str,
+        instructions: list[str],
+        conversation_context: list[str],
+    ) -> int:
+        """Conservative estimate of the exact chat-message structure sent to a provider."""
+        payload = {
+            "messages": [
+                {"role": "system", "content": "AI Notes create JSON instruction"},
+                {
+                    "role": "user",
+                    "content": {
+                        "route": AssistantRoute.CREATE_NOTE.value,
+                        "rules": instructions,
+                        "sources": [
+                            {
+                                "ref": source.ref,
+                                "name": source.name,
+                                "note_id": source.note_id,
+                                "revision": source.revision_id,
+                                "section": source.section_path,
+                                "lines": [source.line_start, source.line_end],
+                                "content": source.content,
+                            }
+                            for source in sources
+                        ],
+                        "conversation": conversation_context,
+                        "request": prompt,
+                    },
+                },
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        return max(1, len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) // 4)
 
     @staticmethod
     def _is_default_create_request(raw_prompt: str, explicit_route: str | None) -> bool:

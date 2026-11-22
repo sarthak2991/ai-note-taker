@@ -111,7 +111,10 @@ def get_assistant_service() -> AssistantService:
         retrieval_service=get_retrieval_service(),
         retrieval_limit=settings.content_retrieval_limit,
         rule_context_characters=settings.assistant_rule_context_characters,
-        create_evidence_batch_characters=settings.create_evidence_batch_characters,
+        create_target_total_tokens=settings.create_target_total_tokens,
+        create_reserved_completion_tokens=settings.create_reserved_completion_tokens,
+        create_merge_reserved_completion_tokens=settings.create_merge_reserved_completion_tokens,
+        create_safety_margin_tokens=settings.create_safety_margin_tokens,
     )
 
 

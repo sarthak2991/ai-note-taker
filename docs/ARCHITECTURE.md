@@ -140,7 +140,9 @@ ai-note-taker/
   `/create` requires indexed PDF knowledge; it scores only those PDF revisions'
   semantic-cluster centroids against the request, then selects nearby
   `core`/`supporting` chunks. If no cluster qualifies, it safely covers every
-  `core`/`supporting` chunk. Evidence is packed into bounded Groq drafts and merged into
+  `core`/`supporting` chunk. Evidence is packed from the serialized create request into
+  token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
+  merging while multi-batch creates are merged into
   one cited proposal when a single call would exceed the configured batch budget; an unindexed
   selection queues or observes background ingestion and delays the proposal.
   It executes approved operations with revision checks. Stale,
@@ -336,7 +338,7 @@ flowchart TD
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
-    LQ -->|bounded cited evidence batches| AK
+    LQ -->|serialized token pack: input budget + completion reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
     AK --> X[Groq draft dispatcher and citation-preserving merge]
@@ -422,7 +424,7 @@ stateDiagram-v2
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create scores selected-PDF clusters against its instruction
     TopicSelect --> RuleCombine: matching clusters retain nearby core/supporting chunks; no match covers all core/supporting chunks
-    RuleCombine --> RuleCombine: Groq drafts bounded evidence batches and merges one cited create proposal
+    RuleCombine --> RuleCombine: one batch returns its draft; multiple token-bounded batches merge one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown

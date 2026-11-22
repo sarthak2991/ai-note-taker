@@ -1471,7 +1471,9 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
-        create_evidence_batch_characters=10,
+        create_target_total_tokens=110,
+        create_reserved_completion_tokens=1,
+        create_safety_margin_tokens=0,
     )
     sources = [
         GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x" * 8)
@@ -1584,7 +1586,7 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
                         }
                     }
                 ],
-                "usage": {"total_tokens": 12},
+                "usage": {"total_tokens": 12, "prompt_tokens_details": {"cached_tokens": 8}},
             },
         )
 
@@ -1607,7 +1609,7 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
     await client.aclose()
 
     assert result.answer == "Grounded answer"
-    assert result.metadata == {"total_tokens": 12, "model": "second-model"}
+    assert result.metadata == {"total_tokens": 12, "cached_tokens": 8, "model": "second-model"}
     assert calls == ["first-model", "second-model"]
 
 

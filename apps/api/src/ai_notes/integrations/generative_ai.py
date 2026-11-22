@@ -108,6 +108,7 @@ class GenerativeAiProvider(Protocol):
         conversation_context: list[str] | None = None,
         allow_general_knowledge: bool = False,
         images: list[ImageInput] | None = None,
+        max_completion_tokens: int | None = None,
     ) -> GeneratedResult: ...
 
 
@@ -216,6 +217,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         conversation_context: list[str] | None = None,
         allow_general_knowledge: bool = False,
         images: list[ImageInput] | None = None,
+        max_completion_tokens: int | None = None,
     ) -> GeneratedResult:
         active_key = api_key or self.api_key
         if not active_key:
@@ -283,7 +285,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             )
         payload = {
             "temperature": 0,
-            "max_completion_tokens": self.max_completion_tokens,
+            "max_completion_tokens": max_completion_tokens or self.max_completion_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system},
@@ -321,6 +323,9 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
             and isinstance(value, int | str)
         }
+        prompt_details = usage.get("prompt_tokens_details")
+        if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int | str):
+            metadata["cached_tokens"] = prompt_details["cached_tokens"]
         metadata["model"] = model
         return GeneratedResult(
             kind=output.kind,
