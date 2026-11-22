@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -37,14 +38,16 @@ class GeminiChunkCardProvider:
         target_input_tokens: int = 45_000,
         output_tokens_per_chunk: int = 120,
         client: httpx.AsyncClient | None = None,
+        before_request: Callable[[dict[str, object]], Awaitable[None]] | None = None,
     ) -> None:
         self.api_key, self.models, self.model = api_key, models, models[0]
         self.tokens_per_minute, self.requests_per_minute = tokens_per_minute, requests_per_minute
         self.requests_per_day, self.target_input_tokens = requests_per_day, target_input_tokens
         now = datetime.now(UTC)
-        self.output_tokens_per_chunk, self.client, self._usage = (
+        self.output_tokens_per_chunk, self.client, self.before_request, self._usage = (
             output_tokens_per_chunk,
             client,
+            before_request,
             _Usage(now, now),
         )
 
@@ -107,6 +110,8 @@ class GeminiChunkCardProvider:
                             "responseMimeType": "application/json",
                         },
                     }
+                    if self.before_request is not None:
+                        await self.before_request(body)
                     response = await client.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                         headers={"x-goog-api-key": self.api_key},

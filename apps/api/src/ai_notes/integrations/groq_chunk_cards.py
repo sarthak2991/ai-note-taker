@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -66,7 +67,9 @@ class GroqChunkCardProvider:
         requests_per_minute: int,
         requests_per_day: int,
         output_tokens_per_chunk: int,
+        target_input_tokens: int | None = None,
         client: httpx.AsyncClient | None = None,
+        before_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.api_key, self.models, self.base_url = (
             api_key,
@@ -75,9 +78,11 @@ class GroqChunkCardProvider:
         )
         self.model = self.models[0] if self.models else "unconfigured"
         self.timeout_seconds, self.client = timeout_seconds, client
+        self.before_request = before_request
         self.tokens_per_minute, self.tokens_per_day = tokens_per_minute, tokens_per_day
         self.requests_per_minute, self.requests_per_day = requests_per_minute, requests_per_day
         self.output_tokens_per_chunk = output_tokens_per_chunk
+        self.target_input_tokens = target_input_tokens
         now = datetime.now(UTC)
         self._usage = {model: _Usage(now, now) for model in self.models}
 
@@ -110,6 +115,8 @@ class GroqChunkCardProvider:
             usage.day_started, usage.day_tokens, usage.day_requests = now, 0, 0
         total = input_tokens + chunk_count * self.output_tokens_per_chunk
         return (
+            (self.target_input_tokens is None or input_tokens <= self.target_input_tokens)
+            and
             total + 700 <= GroqModelLimit(model).context_tokens
             and total <= self.tokens_per_minute - usage.minute_tokens
             and total <= self.tokens_per_day - usage.day_tokens
@@ -139,6 +146,8 @@ class GroqChunkCardProvider:
         owns_client = self.client is None
         client = self.client or httpx.AsyncClient(timeout=self.timeout_seconds)
         try:
+            if self.before_request is not None:
+                await self.before_request(payload)
             response = await client.post(
                 f"{self.base_url}/chat/completions",
                 headers={

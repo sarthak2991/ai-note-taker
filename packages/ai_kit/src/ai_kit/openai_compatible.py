@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,6 +47,7 @@ class OpenAICompatibleJsonClient:
         config: ChatProviderConfig,
         *,
         client: httpx.AsyncClient | None = None,
+        before_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         self.models = tuple(
@@ -57,6 +59,7 @@ class OpenAICompatibleJsonClient:
         self.timeout_seconds = config.timeout_seconds
         self.max_retries = config.max_retries
         self.client = client
+        self.before_request = before_request
         self._health = {model: _ModelHealth() for model in self.models}
 
     async def complete_json(
@@ -116,6 +119,8 @@ class OpenAICompatibleJsonClient:
         client = self.client or httpx.AsyncClient(timeout=self.timeout_seconds)
         try:
             try:
+                if self.before_request is not None:
+                    await self.before_request(payload)
                 response = await client.post(
                     f"{self.base_url}/chat/completions",
                     headers={

@@ -11,6 +11,7 @@ from ai_notes.integrations.groq_chunk_cards import (
 @pytest.mark.anyio
 async def test_groq_chunk_cards_sends_only_each_chunk_scoped_section_path() -> None:
     requests: list[dict[str, object]] = []
+    observed_requests: list[dict[str, object]] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
         requests.append(json.loads(request.content))
@@ -39,6 +40,9 @@ async def test_groq_chunk_cards_sends_only_each_chunk_scoped_section_path() -> N
             },
         )
 
+    async def observe(payload: dict[str, object]) -> None:
+        observed_requests.append(payload)
+
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     provider = GroqChunkCardProvider(
         api_key="key",
@@ -51,6 +55,7 @@ async def test_groq_chunk_cards_sends_only_each_chunk_scoped_section_path() -> N
         requests_per_day=1_000,
         output_tokens_per_chunk=100,
         client=client,
+        before_request=observe,
     )
     cards = await provider.describe_chunks(
         chunks=[
@@ -82,3 +87,22 @@ async def test_groq_chunk_cards_sends_only_each_chunk_scoped_section_path() -> N
     assert description == {"type": "string", "minLength": 1, "maxLength": 400}
     assert requests[0]["max_completion_tokens"] == 100
     assert cards[0]["chunk_id"] == "chunk-1"
+    assert observed_requests == requests
+
+
+def test_groq_chunk_card_provider_honors_configured_input_packing_target() -> None:
+    provider = GroqChunkCardProvider(
+        api_key="key",
+        models=["model"],
+        base_url="https://example.test/openai/v1",
+        timeout_seconds=10,
+        tokens_per_minute=100_000,
+        tokens_per_day=1_000_000,
+        requests_per_minute=100,
+        requests_per_day=1_000,
+        output_tokens_per_chunk=100,
+        target_input_tokens=45_000,
+    )
+
+    assert provider.can_accept(estimated_input_tokens=45_000, chunk_count=1)
+    assert not provider.can_accept(estimated_input_tokens=45_001, chunk_count=1)
