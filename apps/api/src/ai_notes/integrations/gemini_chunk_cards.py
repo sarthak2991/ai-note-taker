@@ -11,7 +11,12 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from pydantic import ValidationError
 
-from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, _Cards, _request_payload
+from ai_notes.integrations.groq_chunk_cards import (
+    ChunkCardQuotaError,
+    _Cards,
+    _request_payload,
+    _safe_validation_summary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,9 +142,12 @@ class GeminiChunkCardProvider:
                     logger.warning(
                         "Gemini card request failed scope=system "
                         "operation_id=chunk_card_generation "
-                        "provider=gemini model=%s error_type=%s",
+                        "provider=gemini model=%s error_type=%s validation=%s",
                         model,
                         type(error).__name__,
+                        _safe_validation_summary(error)
+                        if isinstance(error, ValidationError)
+                        else "not_applicable",
                     )
                     last_error = error
             else:

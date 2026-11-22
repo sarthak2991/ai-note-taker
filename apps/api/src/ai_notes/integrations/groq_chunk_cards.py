@@ -53,6 +53,15 @@ class _Cards(BaseModel):
     cards: list[_Card]
 
 
+def _safe_validation_summary(error: ValidationError) -> str:
+    """Describe schema failures without retaining a model's potentially private output."""
+    details = []
+    for item in error.errors(include_input=False)[:5]:
+        location = ".".join(str(part) for part in item["loc"])
+        details.append(f"{location}: {item['type']}")
+    return "; ".join(details) or "unknown_validation_error"
+
+
 class GroqChunkCardProvider:
     """Use the two approved GPT-OSS models without making ingestion best effort."""
 
@@ -174,10 +183,13 @@ class GroqChunkCardProvider:
         ) as error:
             logger.warning(
                 "Chunk-card request failed scope=system operation_id=chunk_card_generation "
-                "provider=%s model=%s error_type=%s",
+                "provider=%s model=%s error_type=%s validation=%s",
                 self.provider_name,
                 model,
                 type(error).__name__,
+                _safe_validation_summary(error)
+                if isinstance(error, ValidationError)
+                else "not_applicable",
             )
             raise RuntimeError("groq_chunk_card_request_failed") from error
         finally:
@@ -267,11 +279,14 @@ def _request_payload(
                 "content": (
                     'Return JSON only: {"cards":[{"chunk_id":"...",'
                     '"description":"...","importance":'
-                    '"core|supporting|boilerplate","coverage_roles":'
-                    '["definition|mechanism|example|limitation|conclusion"]}]}. '
+                    '"core","coverage_roles":'
+                    '["definition"]}]}. '
                     "Write one or two concise factual sentences; keep each description between "
                     "1 and 400 characters. "
                     "Choose at most four coverage roles per card. "
+                    "Set importance to exactly one of core, supporting, or boilerplate. "
+                    "Each coverage_roles item must be one of definition, mechanism, example, "
+                    "limitation, or conclusion. "
                     "Create one factual card per supplied chunk. Use its section path "
                     "as context; never copy source text or invent IDs."
                 ),

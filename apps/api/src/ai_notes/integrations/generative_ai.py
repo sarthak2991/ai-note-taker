@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -10,6 +11,8 @@ from ai_kit.openai_compatible import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ai_notes.services.assistant_routes import AssistantRoute
+
+logger = logging.getLogger(__name__)
 
 
 class GenerativeAiError(RuntimeError):
@@ -161,6 +164,15 @@ class _ChunkCardOutput(BaseModel):
 class _ChunkCardsOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     cards: list[_ChunkCardOutput] = Field(default_factory=list)
+
+
+def _safe_validation_summary(error: ValidationError) -> str:
+    """Describe schema failures without including model output or source text."""
+    details = []
+    for item in error.errors(include_input=False)[:5]:
+        location = ".".join(str(part) for part in item["loc"])
+        details.append(f"{location}: {item['type']}")
+    return "; ".join(details) or "unknown_validation_error"
 
 
 class GroqChatProvider(OpenAICompatibleJsonClient):
@@ -448,11 +460,14 @@ class LocalQwenChatProvider(GroqChatProvider):
                     "content": (
                         "Create one retrieval card per supplied chunk. Return JSON only: "
                         '{"cards":[{"chunk_id":"...","description":"...",'
-                        '"importance":"core|supporting|boilerplate",'
-                        '"coverage_roles":["definition|mechanism|example|limitation|conclusion"]'
+                        '"importance":"core",'
+                        '"coverage_roles":["definition"]'
                         "}]}. "
                         "Use heading context. Description must be a concise factual summary, "
                         "not a copy of the chunk. core means required to understand its heading. "
+                        "Set importance to exactly one of core, supporting, or boilerplate. "
+                        "Each coverage_roles item must be one of definition, mechanism, example, "
+                        "limitation, or conclusion. "
                         "Return only supplied chunk IDs."
                     ),
                 },
@@ -463,6 +478,12 @@ class LocalQwenChatProvider(GroqChatProvider):
         try:
             output = _ChunkCardsOutput.model_validate_json(self._output_text(response))
         except ValidationError as error:
+            logger.warning(
+                "Local chunk-card response invalid scope=system "
+                "operation_id=chunk_card_generation provider=local_qwen model=%s validation=%s",
+                self.model,
+                _safe_validation_summary(error),
+            )
             raise GenerativeAiError("Local Qwen returned invalid chunk cards.") from error
         allowed = {str(chunk["chunk_id"]) for chunk in chunks}
         return [
