@@ -73,9 +73,10 @@ ai-note-taker/
   artifacts and keep only canonical chunks and embeddings for direct retrieval. Imported
   supported documents (including synced Google Docs, Markdown, plain text, and attachments)
   enter the derived knowledge index through citation-aware chunks and local embeddings. For
-  imported documents, the background worker also creates Groq section cards using the source
-  owner's encrypted personal credential; if no key is configured, it indexes locally without
-  cards or clusters. No shared server Groq credential is used.
+  imported documents, the background worker also creates section cards sequentially using the
+  source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, then Groq credentials. It packs Gemini
+  batches to a 45K-token target and falls back after quota or provider failures; if no key is
+  configured, it indexes locally without cards or clusters. No shared server credential is used.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, validates the source revision
   from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
@@ -237,7 +238,8 @@ The current implementation indexes native text plus LlamaParse PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
 embeddings when the bundled local model is available, generates revision-scoped Groq GPT-OSS
 heading-aware cards from each chunk's scoped heading path and complete sections, dynamically packing
-Groq requests from their serialized prompt and configured quota, and uses hybrid retrieval
+Groq requests from their serialized prompt and configured quota with 400-character card descriptions
+and a per-card completion cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
@@ -316,7 +318,7 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC[Selected-PDF cluster query]
-    DL --> GC[Imported-document Groq card dispatcher: scoped heading paths; dynamic prompt/quota packing]
+    DL --> GC[Sequential card dispatcher: Gemini 45K packing; NIM/OpenRouter/Groq fallback]
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]

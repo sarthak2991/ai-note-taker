@@ -39,7 +39,7 @@ class _Usage:
 class _Card(BaseModel):
     model_config = ConfigDict(extra="forbid")
     chunk_id: str
-    description: str = Field(min_length=1, max_length=800)
+    description: str = Field(min_length=1, max_length=400)
     importance: str = Field(pattern="^(core|supporting|boilerplate)$")
     coverage_roles: list[str] = Field(default_factory=list, max_length=4)
 
@@ -88,8 +88,18 @@ class GroqChunkCardProvider:
 
     def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
         """Estimate the actual serialized prompt, excluding reserved completion tokens."""
-        payload = _request_payload(model=self.model, chunks=chunks)
+        payload = _request_payload(
+            model=self.model,
+            chunks=chunks,
+            max_completion_tokens=self._max_completion_tokens(self.model, chunks),
+        )
         return max(1, len(json.dumps(payload, ensure_ascii=False)) // 4)
+
+    def _max_completion_tokens(self, model: str, chunks: list[dict[str, object]]) -> int:
+        return min(
+            len(chunks) * self.output_tokens_per_chunk,
+            GroqModelLimit(model).max_completion_tokens,
+        )
 
     def _eligible(self, model: str, input_tokens: int, chunk_count: int) -> bool:
         usage = self._usage[model]
@@ -121,7 +131,11 @@ class GroqChunkCardProvider:
         )
         if model is None:
             raise ChunkCardQuotaError(60)
-        payload = _request_payload(model=model, chunks=chunks)
+        payload = _request_payload(
+            model=model,
+            chunks=chunks,
+            max_completion_tokens=self._max_completion_tokens(model, chunks),
+        )
         owns_client = self.client is None
         client = self.client or httpx.AsyncClient(timeout=self.timeout_seconds)
         try:
@@ -180,7 +194,9 @@ class GroqChunkCardProvider:
         ]
 
 
-def _request_payload(*, model: str, chunks: list[dict[str, object]]) -> dict[str, Any]:
+def _request_payload(
+    *, model: str, chunks: list[dict[str, object]], max_completion_tokens: int
+) -> dict[str, Any]:
     """Build the exact card request used both for token estimation and submission."""
     request_chunks = [
         {
@@ -203,7 +219,7 @@ def _request_payload(*, model: str, chunks: list[dict[str, object]]) -> dict[str
                     "required": ["chunk_id", "description", "importance", "coverage_roles"],
                     "properties": {
                         "chunk_id": {"type": "string"},
-                        "description": {"type": "string", "minLength": 1, "maxLength": 800},
+                        "description": {"type": "string", "minLength": 1, "maxLength": 400},
                         "importance": {
                             "type": "string",
                             "enum": ["core", "supporting", "boilerplate"],
@@ -221,6 +237,7 @@ def _request_payload(*, model: str, chunks: list[dict[str, object]]) -> dict[str
     return {
         "model": model,
         "temperature": 0,
+        "max_completion_tokens": max_completion_tokens,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "chunk_cards", "strict": True, "schema": card_schema},
@@ -233,7 +250,8 @@ def _request_payload(*, model: str, chunks: list[dict[str, object]]) -> dict[str
                     '"description":"...","importance":'
                     '"core|supporting|boilerplate","coverage_roles":'
                     '["definition|mechanism|example|limitation|conclusion"]}]}. '
-                    "Keep each description between 1 and 800 characters. "
+                    "Write one or two concise factual sentences; keep each description between "
+                    "1 and 400 characters. "
                     "Choose at most four coverage roles per card. "
                     "Create one factual card per supplied chunk. Use its section path "
                     "as context; never copy source text or invent IDs."

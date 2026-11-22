@@ -98,6 +98,10 @@ class GroqCredentialStatus(BaseModel):
     configured: bool
 
 
+class ProviderCredentialRequest(BaseModel):
+    api_key: str = Field(min_length=8, max_length=512)
+
+
 class LlamaParseCredentialRequest(BaseModel):
     api_key: str = Field(min_length=8, max_length=512)
 
@@ -298,6 +302,34 @@ async def delete_groq_credential(
     credentials: AiCredentials,
 ) -> None:
     await credentials.delete_groq_key(session, user=auth.user)
+
+
+@router.get("/credentials/{provider}", response_model=GroqCredentialStatus)
+async def provider_credential_status(
+    provider: str, auth: CurrentAuth, session: DatabaseSession, credentials: AiCredentials
+) -> GroqCredentialStatus:
+    if provider not in {"gemini", "nvidia_nim", "openrouter"}:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unsupported provider.")
+    return GroqCredentialStatus(
+        configured=await credentials.provider_key(session, user=auth.user, provider=provider)
+        is not None
+    )
+
+
+@router.put("/credentials/{provider}", status_code=status.HTTP_204_NO_CONTENT)
+async def save_provider_credential(
+    provider: str,
+    payload: ProviderCredentialRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    credentials: AiCredentials,
+) -> None:
+    try:
+        await credentials.save_provider_key(
+            session, user=auth.user, provider=provider, api_key=payload.api_key
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
 
 
 @router.get("/credentials/llamaparse", response_model=LlamaParseCredentialStatus)

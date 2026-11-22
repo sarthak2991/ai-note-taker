@@ -10,6 +10,9 @@ logger = logging.getLogger(__name__)
 
 GROQ_PROVIDER = "groq"
 LLAMA_PARSE_PROVIDER = "llamaparse"
+GEMINI_PROVIDER = "gemini"
+NVIDIA_NIM_PROVIDER = "nvidia_nim"
+OPENROUTER_PROVIDER = "openrouter"
 
 
 class AiCredentialService:
@@ -31,6 +34,19 @@ class AiCredentialService:
             api_key=api_key,
             provider_name="LlamaParse",
         )
+
+    async def save_provider_key(
+        self, session: AsyncSession, *, user: User, provider: str, api_key: str
+    ) -> None:
+        if provider not in {GEMINI_PROVIDER, NVIDIA_NIM_PROVIDER, OPENROUTER_PROVIDER}:
+            raise ValueError("Unsupported provider.")
+        await self._save_key(
+            session, user=user, provider=provider, api_key=api_key, provider_name=provider
+        )
+
+    async def provider_key(self, session: AsyncSession, *, user: User, provider: str) -> str | None:
+        credential = await self._credential(session, user.id, provider)
+        return self._cipher.decrypt(credential.encrypted_api_key) if credential else None
 
     async def _save_key(
         self, session: AsyncSession, *, user: User, provider: str, api_key: str, provider_name: str

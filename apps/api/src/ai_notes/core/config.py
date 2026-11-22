@@ -56,6 +56,21 @@ class Settings(BaseSettings):
     groq_free_requests_per_minute: int = Field(default=30, ge=1)
     groq_free_requests_per_day: int = Field(default=1_000, ge=1)
     groq_ingestion_output_tokens_per_chunk: int = Field(default=120, ge=20, le=500)
+    gemini_ingestion_models: list[str] = Field(default_factory=lambda: ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"])
+    gemini_ingestion_tokens_per_minute: int = Field(default=250_000, ge=1)
+    gemini_ingestion_requests_per_minute: int = Field(default=15, ge=1)
+    gemini_ingestion_requests_per_day: int = Field(default=500, ge=1)
+    gemini_ingestion_target_input_tokens: int = Field(default=45_000, ge=1, le=50_000)
+    nvidia_ingestion_models: list[str] = Field(default_factory=lambda: ["nvidia/nemotron-3.5-super-vl-120b-a12b"])
+    nvidia_ingestion_base_url: str = "https://integrate.api.nvidia.com/v1"
+    nvidia_ingestion_tokens_per_minute: int = Field(default=250_000, ge=1)
+    nvidia_ingestion_requests_per_minute: int = Field(default=40, ge=1)
+    nvidia_ingestion_requests_per_day: int = Field(default=1_000, ge=1)
+    openrouter_ingestion_models: list[str] = Field(default_factory=lambda: ["nvidia/nemotron-3.5-super-vl:free"])
+    openrouter_ingestion_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_ingestion_tokens_per_minute: int = Field(default=250_000, ge=1)
+    openrouter_ingestion_requests_per_minute: int = Field(default=20, ge=1)
+    openrouter_ingestion_requests_per_day: int = Field(default=50, ge=1)
     assistant_rule_context_characters: int = 10_000
     llama_parse_api_key: SecretStr | None = None
     llama_parse_language: str = "en"

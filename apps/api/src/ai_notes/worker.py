@@ -37,13 +37,20 @@ from ai_notes.db.models import (
     User,
 )
 from ai_notes.db.session import session_factory
+from ai_notes.integrations.gemini_chunk_cards import GeminiChunkCardProvider
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
-from ai_notes.services.ai_credentials import AiCredentialService
+from ai_notes.services.ai_credentials import (
+    GEMINI_PROVIDER,
+    NVIDIA_NIM_PROVIDER,
+    OPENROUTER_PROVIDER,
+    AiCredentialService,
+)
 from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.ingestion import IngestionService, SourceRevisionSupersededError
 from ai_notes.services.onboarding import OnboardingError, OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService
+from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 
 logger = logging.getLogger(__name__)
 
@@ -386,27 +393,80 @@ def build_worker(settings: Settings) -> ExtractionWorker:
     async def chunk_cards_for_user(
         session: AsyncSession, user: User, workspace_id: str
     ) -> ChunkCardService | None:
-        api_key = await credential_service.groq_key(session, user=user)
-        if not api_key:
+        groq_key = await credential_service.groq_key(session, user=user)
+        gemini_key = await credential_service.provider_key(
+            session, user=user, provider=GEMINI_PROVIDER
+        )
+        nvidia_key = await credential_service.provider_key(
+            session, user=user, provider=NVIDIA_NIM_PROVIDER
+        )
+        openrouter_key = await credential_service.provider_key(
+            session, user=user, provider=OPENROUTER_PROVIDER
+        )
+        providers: list[object] = []
+        if gemini_key:
+            providers.append(
+                GeminiChunkCardProvider(
+                    api_key=gemini_key,
+                    models=settings.gemini_ingestion_models,
+                    tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,
+                    requests_per_minute=settings.gemini_ingestion_requests_per_minute,
+                    requests_per_day=settings.gemini_ingestion_requests_per_day,
+                    target_input_tokens=settings.gemini_ingestion_target_input_tokens,
+                    output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                )
+            )
+        if nvidia_key:
+            providers.append(
+                GroqChunkCardProvider(
+                    api_key=nvidia_key,
+                    models=settings.nvidia_ingestion_models,
+                    base_url=settings.nvidia_ingestion_base_url,
+                    timeout_seconds=settings.groq_timeout_seconds,
+                    tokens_per_minute=settings.nvidia_ingestion_tokens_per_minute,
+                    tokens_per_day=10**12,
+                    requests_per_minute=settings.nvidia_ingestion_requests_per_minute,
+                    requests_per_day=settings.nvidia_ingestion_requests_per_day,
+                    output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                )
+            )
+        if openrouter_key:
+            providers.append(
+                GroqChunkCardProvider(
+                    api_key=openrouter_key,
+                    models=settings.openrouter_ingestion_models,
+                    base_url=settings.openrouter_ingestion_base_url,
+                    timeout_seconds=settings.groq_timeout_seconds,
+                    tokens_per_minute=settings.openrouter_ingestion_tokens_per_minute,
+                    tokens_per_day=10**12,
+                    requests_per_minute=settings.openrouter_ingestion_requests_per_minute,
+                    requests_per_day=settings.openrouter_ingestion_requests_per_day,
+                    output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                )
+            )
+        if groq_key:
+            providers.append(
+                GroqChunkCardProvider(
+                    api_key=groq_key,
+                    models=settings.groq_ingestion_models,
+                    base_url=settings.groq_base_url,
+                    timeout_seconds=settings.groq_timeout_seconds,
+                    tokens_per_minute=settings.groq_free_tokens_per_minute,
+                    tokens_per_day=settings.groq_free_tokens_per_day,
+                    requests_per_minute=settings.groq_free_requests_per_minute,
+                    requests_per_day=settings.groq_free_requests_per_day,
+                    output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                )
+            )
+        if not providers:
             logger.info(
-                "Ingestion cards skipped workspace_id=%s actor_email=%s reason=missing_groq_key",
+                "Ingestion cards skipped workspace_id=%s actor_email=%s "
+                "reason=missing_provider_key",
                 workspace_id,
                 user.email.strip().casefold(),
             )
             return None
-        return ChunkCardService(
-            provider=GroqChunkCardProvider(
-                api_key=api_key,
-                models=settings.groq_ingestion_models,
-                base_url=settings.groq_base_url,
-                timeout_seconds=settings.groq_timeout_seconds,
-                tokens_per_minute=settings.groq_free_tokens_per_minute,
-                tokens_per_day=settings.groq_free_tokens_per_day,
-                requests_per_minute=settings.groq_free_requests_per_minute,
-                requests_per_day=settings.groq_free_requests_per_day,
-                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
-            )
-        )
+        return ChunkCardService(provider=SequentialChunkCardProvider(providers))
 
     async def document_converter_for_user(
         session: AsyncSession, user: User, workspace_id: str
