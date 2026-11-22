@@ -22,10 +22,10 @@ class SequentialChunkCardProvider:
         return self.providers[0].estimate_input_tokens(chunks=chunks)
 
     def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
-        # The service supplies Gemini's estimate for packing; the active provider
-        # makes the final admission decision immediately before its sequential call.
-        return bool(self.providers) and estimated_input_tokens <= min(
-            getattr(provider, "target_input_tokens", estimated_input_tokens)
+        return any(
+            provider.can_accept(
+                estimated_input_tokens=estimated_input_tokens, chunk_count=chunk_count
+            )
             for provider in self.providers
         )
 

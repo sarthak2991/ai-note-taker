@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, is_dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,7 @@ from ai_notes.integrations.generative_ai import (
     GroundingSource,
     LocalQwenChatProvider,
 )
-from ai_notes.integrations.groq_chunk_cards import GroqChunkCardProvider
+from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import ChunkCardProvider, describe_chunk_cards
@@ -114,6 +115,10 @@ class LocalCachedChunkCardProvider:
     @property
     def models(self) -> tuple[str, ...]:
         return tuple(getattr(self.provider, "models", (self.provider.model,)))
+
+    @property
+    def target_input_tokens(self) -> int | None:
+        return getattr(self.provider, "target_input_tokens", None)
 
     def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
         accepts = getattr(self.provider, "can_accept", lambda **_: True)
@@ -187,6 +192,121 @@ class LocalCachedChunkCardProvider:
 
 
 @dataclass
+class LocalPersistedQuotaProvider:
+    """Persist conservative per-provider quota reservations across local-lab runs."""
+
+    provider: ChunkCardProvider
+    state_path: Path
+
+    @property
+    def before_request(self) -> Any:
+        return getattr(self.provider, "before_request", None)
+
+    @before_request.setter
+    def before_request(self, callback: Any) -> None:
+        self.provider.before_request = callback  # type: ignore[attr-defined]
+
+    @property
+    def provider_name(self) -> str:
+        return getattr(self.provider, "provider_name", "unknown")
+
+    @property
+    def model(self) -> str:
+        return self.provider.model
+
+    @property
+    def models(self) -> tuple[str, ...]:
+        return tuple(getattr(self.provider, "models", (self.provider.model,)))
+
+    @property
+    def target_input_tokens(self) -> int | None:
+        return getattr(self.provider, "target_input_tokens", None)
+
+    def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
+        return self.provider.estimate_input_tokens(chunks=chunks)
+
+    def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+        record = self._record()
+        now = datetime.now(UTC)
+        minute_started = datetime.fromisoformat(record["minute_started"])
+        if now - minute_started >= timedelta(minutes=1):
+            record["minute_started"], record["minute_tokens"], record["minute_requests"] = (
+                now.isoformat(),
+                0,
+                0,
+            )
+        if now.date().isoformat() != record["day"]:
+            record["day"], record["day_requests"] = now.date().isoformat(), 0
+        reserved = estimated_input_tokens + chunk_count * int(
+            getattr(self.provider, "output_tokens_per_chunk", 120)
+        )
+        target = int(getattr(self.provider, "target_input_tokens", 45_000) or 45_000)
+        available = int(getattr(self.provider, "tokens_per_minute", 0)) - int(
+            record["minute_tokens"]
+        )
+        allowed = (
+            now >= datetime.fromisoformat(record["unavailable_until"])
+            and reserved <= target
+            and reserved <= available
+            and int(record["minute_requests"])
+            < int(getattr(self.provider, "requests_per_minute", 0))
+            and int(record["day_requests"]) < int(getattr(self.provider, "requests_per_day", 0))
+        )
+        self._save(record)
+        return allowed
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        estimate = self.estimate_input_tokens(chunks=chunks)
+        if not self.can_accept(estimated_input_tokens=estimate, chunk_count=len(chunks)):
+            raise ChunkCardQuotaError(60)
+        try:
+            cards = await self.provider.describe_chunks(chunks=chunks)
+        except ChunkCardQuotaError as error:
+            self._block(error.retry_after_seconds)
+            raise
+        except RuntimeError:
+            self._block(60)
+            raise
+        record = self._record()
+        record["minute_tokens"] = int(record["minute_tokens"]) + estimate + len(chunks) * int(
+            getattr(self.provider, "output_tokens_per_chunk", 120)
+        )
+        record["minute_requests"] = int(record["minute_requests"]) + 1
+        record["day_requests"] = int(record["day_requests"]) + 1
+        self._save(record)
+        return cards
+
+    def _record(self) -> dict[str, object]:
+        now = datetime.now(UTC)
+        key = f"{self.provider_name}:{self.model}"
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            state = {"providers": {}}
+        providers = state.setdefault("providers", {})
+        record = providers.setdefault(
+            key,
+            {
+                "minute_started": now.isoformat(), "minute_tokens": 0, "minute_requests": 0,
+                "day": now.date().isoformat(), "day_requests": 0,
+                "unavailable_until": now.isoformat(),
+            },
+        )
+        self._state, self._key = state, key
+        return record
+
+    def _save(self, record: dict[str, object]) -> None:
+        self._state["providers"][self._key] = record
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+
+    def _block(self, seconds: int) -> None:
+        record = self._record()
+        record["unavailable_until"] = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+        self._save(record)
+
+
+@dataclass
 class LocalRetryingGenerativeAiProvider:
     """Retry local Groq proposal calls indefinitely until the operator stops the lab."""
 
@@ -228,6 +348,10 @@ class LocalApprovedChunkCardProvider:
     provider: ChunkCardProvider
     approval_file: Path
 
+    def __post_init__(self) -> None:
+        if hasattr(self.provider, "before_request"):
+            self.provider.before_request = self._approve_http_request  # type: ignore[attr-defined]
+
     @property
     def provider_name(self) -> str:
         return getattr(self.provider, "provider_name", "unknown")
@@ -249,6 +373,8 @@ class LocalApprovedChunkCardProvider:
         )
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        if hasattr(self.provider, "before_request"):
+            return await self.provider.describe_chunks(chunks=chunks)
         await _approve_llm_request(
             approval_file=self.approval_file,
             provider_name=self.provider_name,
@@ -258,6 +384,15 @@ class LocalApprovedChunkCardProvider:
         )
         return await self.provider.describe_chunks(chunks=chunks)
 
+    async def _approve_http_request(self, payload: dict[str, Any]) -> None:
+        await _approve_llm_request(
+            approval_file=self.approval_file,
+            provider_name=self.provider_name,
+            model=self.model,
+            operation="chunk_cards",
+            request=payload,
+        )
+
 
 @dataclass
 class LocalApprovedGenerativeAiProvider:
@@ -265,6 +400,10 @@ class LocalApprovedGenerativeAiProvider:
 
     provider: GenerativeAiProvider
     approval_file: Path
+
+    def __post_init__(self) -> None:
+        if hasattr(self.provider, "before_request"):
+            self.provider.before_request = self._approve_http_request  # type: ignore[attr-defined]
 
     @property
     def provider_name(self) -> str:
@@ -275,6 +414,8 @@ class LocalApprovedGenerativeAiProvider:
         return self.provider.model
 
     async def generate(self, **kwargs: Any) -> GeneratedResult:
+        if hasattr(self.provider, "before_request"):
+            return await self.provider.generate(**kwargs)
         await _approve_llm_request(
             approval_file=self.approval_file,
             provider_name=self.provider_name,
@@ -283,6 +424,15 @@ class LocalApprovedGenerativeAiProvider:
             request=kwargs,
         )
         return await self.provider.generate(**kwargs)
+
+    async def _approve_http_request(self, payload: dict[str, Any]) -> None:
+        await _approve_llm_request(
+            approval_file=self.approval_file,
+            provider_name=self.provider_name,
+            model=str(payload.get("model", self.model)),
+            operation="note_proposal",
+            request=payload,
+        )
 
 
 async def _approve_llm_request(
@@ -298,6 +448,10 @@ async def _approve_llm_request(
     approval_file.write_text(
         json.dumps(
             {
+                "request_id": hashlib.sha256(
+                    f"{time.time_ns()}:{operation}".encode()
+                ).hexdigest()[:16],
+                "created_at": datetime.now(UTC).isoformat(),
                 "provider": provider_name,
                 "model": model,
                 "operation": operation,
@@ -1317,7 +1471,9 @@ async def _main_async(args: argparse.Namespace) -> int:
 
 
 def _lab_providers(
-    args: argparse.Namespace, settings: Settings
+    args: argparse.Namespace,
+    settings: Settings,
+    quota_state_path: Path = Path(".local/llm_quota_state.json"),
 ) -> tuple[ChunkCardProvider, GenerativeAiProvider]:
     """Create the production card-fallback chain, with local Qwen as an opt-in."""
     if args.provider == "local-qwen":
@@ -1362,6 +1518,7 @@ def _lab_providers(
                 requests_per_minute=settings.nvidia_ingestion_requests_per_minute,
                 requests_per_day=settings.nvidia_ingestion_requests_per_day,
                 output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                target_input_tokens=settings.nvidia_ingestion_target_input_tokens,
             )
             for model in settings.nvidia_ingestion_models
         )
@@ -1377,6 +1534,7 @@ def _lab_providers(
                 requests_per_minute=settings.openrouter_ingestion_requests_per_minute,
                 requests_per_day=settings.openrouter_ingestion_requests_per_day,
                 output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                target_input_tokens=settings.openrouter_ingestion_target_input_tokens,
             )
             for model in settings.openrouter_ingestion_models
         )
@@ -1393,8 +1551,23 @@ def _lab_providers(
             output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
         )
     )
+    for provider in providers:
+        if provider.__class__.__name__ == "GeminiChunkCardProvider":
+            provider.provider_name = "gemini"
+        elif getattr(provider, "base_url", "") == settings.nvidia_ingestion_base_url.rstrip("/"):
+            provider.provider_name = "nvidia_nim"
+        elif (
+            getattr(provider, "base_url", "")
+            == settings.openrouter_ingestion_base_url.rstrip("/")
+        ):
+            provider.provider_name = "openrouter"
     return (
-        SequentialChunkCardProvider(providers),
+        SequentialChunkCardProvider(
+            [
+                LocalPersistedQuotaProvider(provider, quota_state_path)
+                for provider in providers
+            ]
+        ),
         GroqChatProvider(
             api_key=groq_key,
             models=settings.groq_models,

@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     nvidia_ingestion_tokens_per_minute: int = Field(default=250_000, ge=1)
     nvidia_ingestion_requests_per_minute: int = Field(default=40, ge=1)
     nvidia_ingestion_requests_per_day: int = Field(default=1_000, ge=1)
+    nvidia_ingestion_target_input_tokens: int = Field(default=45_000, ge=1, le=50_000)
     openrouter_ingestion_models: list[str] = Field(
         default_factory=lambda: [
             "nvidia/nemotron-3.5-super-vl:free",
@@ -91,6 +92,7 @@ class Settings(BaseSettings):
     openrouter_ingestion_tokens_per_minute: int = Field(default=250_000, ge=1)
     openrouter_ingestion_requests_per_minute: int = Field(default=20, ge=1)
     openrouter_ingestion_requests_per_day: int = Field(default=50, ge=1)
+    openrouter_ingestion_target_input_tokens: int = Field(default=45_000, ge=1, le=50_000)
     assistant_rule_context_characters: int = 10_000
     llama_parse_api_key: SecretStr | None = None
     llama_parse_language: str = "en"

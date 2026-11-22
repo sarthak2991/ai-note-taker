@@ -428,6 +428,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                     requests_per_minute=settings.nvidia_ingestion_requests_per_minute,
                     requests_per_day=settings.nvidia_ingestion_requests_per_day,
                     output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                    target_input_tokens=settings.nvidia_ingestion_target_input_tokens,
                 )
                 for model in settings.nvidia_ingestion_models
             )
@@ -443,6 +444,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                     requests_per_minute=settings.openrouter_ingestion_requests_per_minute,
                     requests_per_day=settings.openrouter_ingestion_requests_per_day,
                     output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+                    target_input_tokens=settings.openrouter_ingestion_target_input_tokens,
                 )
                 for model in settings.openrouter_ingestion_models
             )

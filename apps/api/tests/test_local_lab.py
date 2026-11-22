@@ -1,6 +1,8 @@
+import json
 import logging
 from pathlib import Path
 
+import httpx
 import pytest
 
 from ai_notes.core.config import Settings
@@ -498,7 +500,7 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
     assert calls[-1] == ["batch-1", "batch-2"]
 
 
-def test_local_lab_uses_production_sequential_card_providers_by_default() -> None:
+def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
         groq_api_key="test-key",
@@ -508,12 +510,34 @@ def test_local_lab_uses_production_sequential_card_providers_by_default() -> Non
     )
     args = type("Args", (), {"provider": "groq", "qwen_base_url": None, "qwen_model": "test"})()
 
-    card_provider, proposal_provider = _lab_providers(args, settings)
+    card_provider, proposal_provider = _lab_providers(args, settings, tmp_path / "quota.json")
 
     assert isinstance(card_provider, SequentialChunkCardProvider)
     assert len(card_provider.providers) == 9
-    assert isinstance(card_provider.providers[-1], GroqChunkCardProvider)
+    assert isinstance(card_provider.providers[-1].provider, GroqChunkCardProvider)
     assert isinstance(proposal_provider, GroqChatProvider)
+
+
+def test_local_lab_packs_nvidia_and_openrouter_without_gemini(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        groq_api_key="test-key",
+        nvidia_nim_api_key="nvidia-test-key",
+        openrouter_api_key="openrouter-test-key",
+    )
+    args = type("Args", (), {"provider": "groq", "qwen_base_url": None, "qwen_model": "test"})()
+
+    card_provider, _ = _lab_providers(args, settings, tmp_path / "quota.json")
+
+    assert isinstance(card_provider, SequentialChunkCardProvider)
+    assert card_provider.can_accept(estimated_input_tokens=44_880, chunk_count=1)
+    assert not card_provider.can_accept(estimated_input_tokens=44_881, chunk_count=1)
+    targets = [
+        provider.target_input_tokens
+        for provider in card_provider.providers
+        if getattr(provider, "target_input_tokens", None) is not None
+    ]
+    assert targets == [45_000] * 6
 
 
 @pytest.mark.anyio
@@ -532,6 +556,63 @@ async def test_local_lab_requires_approval_after_writing_llm_content(
     content = approval_file.read_text(encoding="utf-8")
     assert "Private content" in content
     assert '"operation": "chunk_cards"' in content
+
+
+@pytest.mark.anyio
+async def test_local_lab_records_the_exact_card_http_payload_before_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval_file = tmp_path / "llm_api_content.json"
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        recorded = json.loads(approval_file.read_text(encoding="utf-8"))
+        assert recorded["request"] == json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "cards": [
+                                        {
+                                            "chunk_id": "one",
+                                            "description": "Card",
+                                            "importance": "core",
+                                            "coverage_roles": [],
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"total_tokens": 1},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    provider = GroqChunkCardProvider(
+        api_key="test-key",
+        models=["test-model"],
+        base_url="https://example.test/v1",
+        timeout_seconds=10,
+        tokens_per_minute=100_000,
+        tokens_per_day=1_000_000,
+        requests_per_minute=100,
+        requests_per_day=1_000,
+        output_tokens_per_chunk=100,
+        client=client,
+    )
+
+    cards = await LocalApprovedChunkCardProvider(provider, approval_file).describe_chunks(
+        chunks=[{"chunk_id": "one", "heading": "Alpha", "text": "Private content"}]
+    )
+    await client.aclose()
+
+    assert cards[0]["chunk_id"] == "one"
 
 
 @pytest.mark.anyio

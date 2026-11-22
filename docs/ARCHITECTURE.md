@@ -74,8 +74,9 @@ ai-note-taker/
   supported documents (including synced Google Docs, Markdown, plain text, and attachments)
   enter the derived knowledge index through citation-aware chunks and local embeddings. For
   imported documents, the background worker also creates section cards sequentially using the
-  source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, then Groq credentials. It packs Gemini
-  batches to a 45K-token target and falls back after quota or provider failures; if no key is
+  source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, then Groq credentials. It packs Gemini,
+  NVIDIA NIM, and OpenRouter batches to a 45K-token input target and falls back after quota or
+  provider failures; if no key is
   configured, it indexes locally without cards or clusters. No shared server credential is used.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, validates the source revision
@@ -94,7 +95,8 @@ ai-note-taker/
   records for seven days.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
   command-line harness. It reuses production extraction, chunking, embedding, the sequential
-  Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, bounded card payloads, revision-scoped cluster selection, bounded create-draft merging,
+  Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
+  that survive restarts, dynamically packed input-plus-output card payloads, revision-scoped cluster selection, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports; it can write approval-style
   Groq note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
   override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
@@ -152,7 +154,8 @@ ai-note-taker/
   Markdown headings are mapped to Docs heading styles so the Docs outline is available,
   then reconstructed as Markdown for the existing editor and ingestion boundary.
   `generative_ai.py` provides the model-independent
-  contract and Groq Chat Completions adapter with structured output validation,
+  contract and Groq Chat Completions adapter with structured output validation and configured
+  completion-token caps for text and vision requests,
   per-model cooldown fallback, and bounded retries. `ai_credentials.py` encrypts
   the required per-user Groq and LlamaParse API keys; no shared server fallback is configured.
 - `packages/ai_kit/` is an independently installable Python package
@@ -306,6 +309,7 @@ flowchart TD
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]
+    LL -->|persist quota reservations and cooldowns| LQS[.local/llm_quota_state.json]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
     LR -->|knowledge-base.json| LL
     LL -->|write request; wait for y| LA[.local/llm_api_content.json]
@@ -324,7 +328,7 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC[Selected-PDF cluster query]
-    DL --> GC[Sequential card dispatcher: Gemini 45K packing; NIM/OpenRouter/Groq fallback]
+    DL --> GC[Sequential card dispatcher: Gemini/NIM/OpenRouter 45K input packing; Groq fallback]
     GC -->|quota unavailable| J
     GC --> SC[Hybrid revision-scoped semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
