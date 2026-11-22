@@ -143,6 +143,24 @@ async def test_local_lab_emits_live_privacy_safe_ingestion_progress(
 
 
 @pytest.mark.anyio
+async def test_local_lab_can_cluster_without_generating_cards(tmp_path: Path) -> None:
+    source = tmp_path / "alpha.md"
+    source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    cards = FakeChunkCardProvider()
+    lab = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(), card_provider=cards, skip_cards=True
+    )
+
+    await lab.ingest([source])
+
+    assert cards.batches == []
+    assert lab.clusters
+    assert lab.chunks[0].description == "Alpha"
+    assert lab.chunks[0].importance == "supporting"
+    assert lab.context("Alpha") == lab.chunks
+
+
+@pytest.mark.anyio
 async def test_local_lab_waits_and_retries_the_current_card_batch_after_quota_exhaustion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

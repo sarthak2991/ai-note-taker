@@ -97,7 +97,9 @@ ai-note-taker/
   command-line harness. It reuses production extraction, chunking, embedding, the sequential
   Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
   that survive restarts, dynamically packed input-plus-output card payloads, revision-scoped cluster selection, bounded create-draft merging,
-  and SQLite-style hybrid update retrieval for local HTML/CSV reports; it can write approval-style
+  and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its optional `--skip-cards`
+  mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
+  it can write approval-style
   Groq note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
   override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
@@ -427,6 +429,7 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: one batch returns its draft; multiple token-bounded batches merge one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
+    LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalApproval --> LocalResponse: write .local/llm_api_response.json with raw reply and validation judgment

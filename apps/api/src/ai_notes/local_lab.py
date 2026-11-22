@@ -616,6 +616,7 @@ class LocalKnowledgeLab:
     converter: MarkdownDocumentConverter | None = None
     ocr_cache_dir: Path | None = None
     groq_card_cache_dir: Path | None = None
+    skip_cards: bool = False
     chunks: list[LocalChunk] = field(default_factory=list)
     clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
@@ -731,6 +732,20 @@ class LocalKnowledgeLab:
                 time.perf_counter() - source_started,
             )
         describe_started = time.perf_counter()
+        if self.skip_cards:
+            for chunk in self.chunks:
+                chunk.description = " > ".join(chunk.section_path) or chunk.source_name
+                chunk.importance = "supporting"
+                chunk.coverage_roles = ()
+            self.clusters = _build_local_clusters(self.chunks)
+            logger.info(
+                "Local card generation skipped scope=system operation_id=local_lab "
+                "chunk_count=%s cluster_count=%s",
+                len(self.chunks),
+                len(self.clusters),
+            )
+            self.timings.append(LocalStageTiming("all", "cluster_without_cards", time.perf_counter() - describe_started))
+            return
         logger.info(
             "Local card generation started scope=system operation_id=local_lab chunk_count=%s",
             len(self.chunks),
@@ -1475,6 +1490,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Persist successful Groq card batches here; defaults to <output-dir>/groq-card-cache.",
     )
     parser.add_argument(
+        "--skip-cards",
+        action="store_true",
+        help="Cluster local embeddings without LLM cards; headings label clusters and chunks are supporting.",
+    )
+    parser.add_argument(
         "--embedding-model",
         type=Path,
         default=Path(".local/models/huggingface/BAAI-bge-small-en-v1.5"),
@@ -1561,6 +1581,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             ),
             ocr_cache_dir=args.ocr_cache_dir or args.output_dir / "ocr-cache",
             groq_card_cache_dir=(args.groq_card_cache_dir or args.output_dir / "groq-card-cache"),
+            skip_cards=args.skip_cards,
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)
