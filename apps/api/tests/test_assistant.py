@@ -57,8 +57,8 @@ async def test_local_qwen_logs_safe_chunk_card_validation_details(
     async def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         prompt = payload["messages"][0]["content"]
-        assert '"importance":"core"' in prompt
-        assert '"coverage_roles":["definition"]' in prompt
+        assert '"importance": "core"' in prompt
+        assert '"coverage_roles": ["definition"]' in prompt
         return httpx.Response(
             200,
             json={

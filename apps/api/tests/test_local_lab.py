@@ -559,6 +559,32 @@ async def test_local_lab_requires_approval_after_writing_llm_content(
 
 
 @pytest.mark.anyio
+async def test_local_lab_records_card_response_error_without_logging_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingProvider(FakeChunkCardProvider):
+        last_response = {"candidates": [{"content": "invalid card output"}]}
+
+        async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+            raise RuntimeError("missing_chunk_card")
+
+    approval_file = tmp_path / "llm_api_content.json"
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    with pytest.raises(RuntimeError, match="missing_chunk_card"):
+        await LocalApprovedChunkCardProvider(FailingProvider(), approval_file).describe_chunks(
+            chunks=[{"chunk_id": "one", "heading": "Alpha", "text": "Private content"}]
+        )
+
+    response = json.loads(approval_file.with_name("llm_api_response.json").read_text(encoding="utf-8"))
+    assert response["validation"] == {
+        "status": "error",
+        "error": {"type": "RuntimeError", "code": "missing_chunk_card"},
+    }
+    assert response["response"] == FailingProvider.last_response
+
+
+@pytest.mark.anyio
 async def test_local_lab_records_the_exact_card_http_payload_before_approval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,6 +639,9 @@ async def test_local_lab_records_the_exact_card_http_payload_before_approval(
     await client.aclose()
 
     assert cards[0]["chunk_id"] == "one"
+    response = json.loads(approval_file.with_name("llm_api_response.json").read_text(encoding="utf-8"))
+    assert response["validation"] == {"status": "success"}
+    assert response["response"]["choices"][0]["message"]["content"]
 
 
 @pytest.mark.anyio

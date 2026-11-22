@@ -58,6 +58,7 @@ class GeminiChunkCardProvider:
             before_request,
             _Usage(now, now),
         )
+        self.last_response: dict[str, object] | None = None
 
     def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
         return max(
@@ -94,6 +95,7 @@ class GeminiChunkCardProvider:
         )
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        self.last_response = None
         estimate = self.estimate_input_tokens(chunks=chunks)
         if not self.can_accept(estimated_input_tokens=estimate, chunk_count=len(chunks)):
             raise ChunkCardQuotaError(60)
@@ -126,9 +128,9 @@ class GeminiChunkCardProvider:
                         json=body,
                     )
                     response.raise_for_status()
-                    cards = _Cards.model_validate_json(
-                        response.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    ).cards
+                    data = response.json()
+                    self.last_response = data if isinstance(data, dict) else None
+                    cards = _Cards.model_validate_json(data["candidates"][0]["content"]["parts"][0]["text"]).cards
                     self.model = model
                     break
                 except (

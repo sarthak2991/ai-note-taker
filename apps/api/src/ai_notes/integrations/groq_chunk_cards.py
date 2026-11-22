@@ -14,6 +14,65 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
 
+CHUNK_CARD_SYSTEM_PROMPT = """You are a factual knowledge-card extraction system.
+
+Given a set of document chunks, generate exactly one knowledge card per supplied chunk.
+
+Return valid JSON only, following this schema:
+
+{
+  "cards": [
+    {
+      "chunk_id": "...",
+      "description": "...",
+      "importance": "core",
+      "coverage_roles": ["definition"]
+    }
+  ]
+}
+
+### Description rules
+
+- Write 1–2 concise, factual sentences (1–400 characters total).
+- Capture the chunk's central information, preserving important technical terms and distinctions.
+- Use the section path only to interpret the chunk's context.
+- Base every factual claim on the supplied chunk; do not introduce external knowledge or unsupported inferences.
+- Paraphrase rather than copy source sentences.
+- If the chunk is incomplete or ambiguous, describe only what can be established reliably.
+- Avoid generic descriptions such as "This section discusses..." when a specific factual statement is possible.
+
+### Importance classification
+
+Choose exactly one:
+
+- **core:** Essential concepts, principal findings, central mechanisms, or key conclusions.
+- **supporting:** Evidence, examples, explanations, implementation details, or secondary findings that support central concepts.
+- **boilerplate:** Administrative, repetitive, navigational, or non-substantive content.
+
+Assign importance based on the chunk's contribution to the document, not its length or technical complexity.
+
+### Coverage roles
+
+Choose 1–4 distinct roles from:
+
+- **definition:** Introduces or characterizes a concept, term, or entity.
+- **mechanism:** Explains how or why a process, method, or relationship works.
+- **example:** Provides a concrete instance, experiment, application, or illustration.
+- **limitation:** Describes restrictions, weaknesses, assumptions, or failure conditions.
+- **conclusion:** States a result, finding, implication, or takeaway.
+
+Assign only roles directly supported by the chunk. Do not force additional roles.
+
+### Output constraints
+
+- Produce exactly one card for each supplied chunk.
+- Preserve each chunk_id exactly as provided.
+- Preserve the input chunk order.
+- Do not invent chunk IDs.
+- Do not merge or omit chunks.
+- Use only the specified JSON keys.
+- Do not include Markdown, comments, explanations, or text outside the JSON object."""
+
 
 class ChunkCardQuotaError(RuntimeError):
     """No configured Free-tier model can accept the work before the reset."""
@@ -91,6 +150,7 @@ class GroqChunkCardProvider:
         self.model = self.models[0] if self.models else "unconfigured"
         self.timeout_seconds, self.client = timeout_seconds, client
         self.before_request = before_request
+        self.last_response: dict[str, Any] | None = None
         self.tokens_per_minute, self.tokens_per_day = tokens_per_minute, tokens_per_day
         self.requests_per_minute, self.requests_per_day = requests_per_minute, requests_per_day
         self.output_tokens_per_chunk = output_tokens_per_chunk
@@ -137,6 +197,7 @@ class GroqChunkCardProvider:
         )
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        self.last_response = None
         if not self.api_key or not self.models:
             raise ChunkCardQuotaError(300)
         input_tokens = self.estimate_input_tokens(chunks=chunks)
@@ -172,6 +233,7 @@ class GroqChunkCardProvider:
                 raise ChunkCardQuotaError(int(response.headers.get("retry-after", "60")))
             response.raise_for_status()
             data = response.json()
+            self.last_response = data if isinstance(data, dict) else None
             raw = data["choices"][0]["message"]["content"]
             output = _Cards.model_validate_json(raw)
         except (
@@ -276,20 +338,7 @@ def _request_payload(
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    'Return JSON only: {"cards":[{"chunk_id":"...",'
-                    '"description":"...","importance":'
-                    '"core","coverage_roles":'
-                    '["definition"]}]}. '
-                    "Write one or two concise factual sentences; keep each description between "
-                    "1 and 400 characters. "
-                    "Choose at most four coverage roles per card. "
-                    "Set importance to exactly one of core, supporting, or boilerplate. "
-                    "Each coverage_roles item must be one of definition, mechanism, example, "
-                    "limitation, or conclusion. "
-                    "Create one factual card per supplied chunk. Use its section path "
-                    "as context; never copy source text or invent IDs."
-                ),
+                "content": CHUNK_CARD_SYSTEM_PROMPT,
             },
             {
                 "role": "user",

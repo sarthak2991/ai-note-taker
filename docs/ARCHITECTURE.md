@@ -110,7 +110,9 @@ ai-note-taker/
   Successful chunk cards are likewise cached individually by content and model input rather
   than location-specific chunk IDs, so a retry or moved unchanged source resumes from the
   first uncached paid call. Before every uncached LLM request it writes request content (never
-  credentials) to `.local/llm_api_content.json` and waits for `y` approval. The local process
+  credentials) to `.local/llm_api_content.json` and waits for `y` approval; it writes the raw
+  provider response plus a validation success/error judgment to the local-only
+  `.local/llm_api_response.json`, never to logs. The local process
   waits with backoff and retries card or proposal failures until the operator stops it; chunk
   descriptions, importance, and coverage roles are included in `chunks.csv` rather than a
   separate card-description CSV.
@@ -314,6 +316,7 @@ flowchart TD
     LR -->|knowledge-base.json| LL
     LL -->|write request; wait for y| LA[.local/llm_api_content.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
+    LGC -->|write raw response and validation outcome| LAR[.local/llm_api_response.json]
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: production thresholds and bounded draft merge| LQ[Groq proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ
@@ -423,9 +426,10 @@ stateDiagram-v2
     LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
-    LocalApproval --> LocalGroqWait: approved card or proposal request fails
+    LocalApproval --> LocalResponse: write .local/llm_api_response.json with raw reply and validation judgment
+    LocalResponse --> LocalGroqWait: card or proposal response fails validation or another request error occurs
+    LocalResponse --> LocalLab: validated response succeeds
     LocalGroqWait --> LocalApproval: retry delay elapses; write next request and wait for y
-    LocalApproval --> LocalLab: cached card hit or approved request succeeds
     LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown
     LocalUpdate --> LocalProposal
     RuleCombine --> Approval: one cited approval per changed section

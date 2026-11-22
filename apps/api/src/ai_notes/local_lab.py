@@ -34,6 +34,7 @@ from ai_kit.documents import (
     retrieval_text,
 )
 from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
+from pydantic import ValidationError
 
 from ai_notes.core.config import Settings
 from ai_notes.core.logging import configure_logging
@@ -376,16 +377,36 @@ class LocalApprovedChunkCardProvider:
         )
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
-        if hasattr(self.provider, "before_request"):
-            return await self.provider.describe_chunks(chunks=chunks)
-        await _approve_llm_request(
-            approval_file=self.approval_file,
+        try:
+            if hasattr(self.provider, "before_request"):
+                cards = await self.provider.describe_chunks(chunks=chunks)
+            else:
+                await _approve_llm_request(
+                    approval_file=self.approval_file,
+                    provider_name=self.provider_name,
+                    model=self.model,
+                    operation="chunk_cards",
+                    request={"chunks": chunks},
+                )
+                cards = await self.provider.describe_chunks(chunks=chunks)
+        except Exception as error:
+            _write_llm_response(
+                response_file=_response_file_for(self.approval_file),
+                provider_name=self.provider_name,
+                model=self.model,
+                operation="chunk_cards",
+                response=_latest_provider_response(self.provider),
+                error=error,
+            )
+            raise
+        _write_llm_response(
+            response_file=_response_file_for(self.approval_file),
             provider_name=self.provider_name,
             model=self.model,
             operation="chunk_cards",
-            request={"chunks": chunks},
+            response=_latest_provider_response(self.provider),
         )
-        return await self.provider.describe_chunks(chunks=chunks)
+        return cards
 
     async def _approve_http_request(self, payload: dict[str, Any]) -> None:
         await _approve_llm_request(
@@ -417,16 +438,36 @@ class LocalApprovedGenerativeAiProvider:
         return self.provider.model
 
     async def generate(self, **kwargs: Any) -> GeneratedResult:
-        if hasattr(self.provider, "before_request"):
-            return await self.provider.generate(**kwargs)
-        await _approve_llm_request(
-            approval_file=self.approval_file,
+        try:
+            if hasattr(self.provider, "before_request"):
+                result = await self.provider.generate(**kwargs)
+            else:
+                await _approve_llm_request(
+                    approval_file=self.approval_file,
+                    provider_name=self.provider_name,
+                    model=self.model,
+                    operation="note_proposal",
+                    request=kwargs,
+                )
+                result = await self.provider.generate(**kwargs)
+        except Exception as error:
+            _write_llm_response(
+                response_file=_response_file_for(self.approval_file),
+                provider_name=self.provider_name,
+                model=self.model,
+                operation="note_proposal",
+                response=_latest_provider_response(self.provider),
+                error=error,
+            )
+            raise
+        _write_llm_response(
+            response_file=_response_file_for(self.approval_file),
             provider_name=self.provider_name,
             model=self.model,
             operation="note_proposal",
-            request=kwargs,
+            response=_latest_provider_response(self.provider),
         )
-        return await self.provider.generate(**kwargs)
+        return result
 
     async def _approve_http_request(self, payload: dict[str, Any]) -> None:
         await _approve_llm_request(
@@ -436,6 +477,71 @@ class LocalApprovedGenerativeAiProvider:
             operation="note_proposal",
             request=payload,
         )
+
+
+def _response_file_for(approval_file: Path) -> Path:
+    return approval_file.with_name("llm_api_response.json")
+
+
+def _latest_provider_response(provider: object) -> dict[str, Any] | None:
+    """Find the raw response on a provider wrapped by local quota adapters."""
+    current: object | None = provider
+    while current is not None:
+        response = getattr(current, "last_response", None)
+        if isinstance(response, dict):
+            return response
+        next_provider = getattr(current, "provider", None)
+        current = next_provider if next_provider is not current else None
+    return None
+
+
+def _validation_details(error: ValidationError) -> list[str]:
+    return [
+        ".".join(str(part) for part in item["loc"]) + f": {item['type']}"
+        for item in error.errors(include_input=False)[:5]
+    ]
+
+
+def _response_error(error: Exception) -> dict[str, object]:
+    """Persist error types and validation paths without writing model input to logs."""
+    current: BaseException | None = error
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, ValidationError):
+            return {"type": "validation_error", "details": _validation_details(current)}
+        current = current.__cause__
+    return {"type": type(error).__name__, "code": str(error)[:200]}
+
+
+def _write_llm_response(
+    *,
+    response_file: Path,
+    provider_name: str,
+    model: str,
+    operation: str,
+    response: dict[str, Any] | None,
+    error: Exception | None = None,
+) -> None:
+    """Write the local raw reply and validation outcome; never emit either to logs."""
+    response_file.parent.mkdir(parents=True, exist_ok=True)
+    response_file.write_text(
+        json.dumps(
+            {
+                "created_at": datetime.now(UTC).isoformat(),
+                "provider": provider_name,
+                "model": model,
+                "operation": operation,
+                "validation": {"status": "error", "error": _response_error(error)}
+                if error is not None
+                else {"status": "success"},
+                "response": _approval_json_value(response) if response is not None else None,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
 
 async def _approve_llm_request(

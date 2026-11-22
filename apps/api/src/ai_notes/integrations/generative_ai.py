@@ -10,6 +10,7 @@ from ai_kit.openai_compatible import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ai_notes.integrations.groq_chunk_cards import CHUNK_CARD_SYSTEM_PROMPT
 from ai_notes.services.assistant_routes import AssistantRoute
 
 logger = logging.getLogger(__name__)
@@ -156,7 +157,7 @@ class _TopicSelectionOutput(BaseModel):
 class _ChunkCardOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     chunk_id: str
-    description: str = Field(min_length=1, max_length=800)
+    description: str = Field(min_length=1, max_length=400)
     importance: str = Field(pattern="^(core|supporting|boilerplate)$")
     coverage_roles: list[str] = Field(default_factory=list, max_length=4)
 
@@ -457,19 +458,7 @@ class LocalQwenChatProvider(GroqChatProvider):
             "messages": [
                 {
                     "role": "system",
-                    "content": (
-                        "Create one retrieval card per supplied chunk. Return JSON only: "
-                        '{"cards":[{"chunk_id":"...","description":"...",'
-                        '"importance":"core",'
-                        '"coverage_roles":["definition"]'
-                        "}]}. "
-                        "Use heading context. Description must be a concise factual summary, "
-                        "not a copy of the chunk. core means required to understand its heading. "
-                        "Set importance to exactly one of core, supporting, or boilerplate. "
-                        "Each coverage_roles item must be one of definition, mechanism, example, "
-                        "limitation, or conclusion. "
-                        "Return only supplied chunk IDs."
-                    ),
+                    "content": CHUNK_CARD_SYSTEM_PROMPT,
                 },
                 {"role": "user", "content": f"CHUNKS: {chunks}"},
             ],

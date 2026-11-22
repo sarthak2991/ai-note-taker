@@ -77,8 +77,9 @@ async def test_groq_chunk_cards_sends_only_each_chunk_scoped_section_path() -> N
     assert '"section_path": "Current section"' in content
     system = requests[0]["messages"][0]["content"]
     assert isinstance(system, str)
-    assert "keep each description between 1 and 400 characters." in system
-    assert "Choose at most four coverage roles per card." in system
+    assert "### Description rules" in system
+    assert "Produce exactly one card for each supplied chunk." in system
+    assert "Do not merge or omit chunks." in system
     schema = requests[0]["response_format"]["json_schema"]["schema"]
     assert isinstance(schema, dict)
     roles = schema["properties"]["cards"]["items"]["properties"]["coverage_roles"]

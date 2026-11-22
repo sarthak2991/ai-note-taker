@@ -63,6 +63,7 @@ class OpenAICompatibleJsonClient:
         self.max_retries = config.max_retries
         self.client = client
         self.before_request = before_request
+        self.last_response: dict[str, Any] | None = None
         self._health = {model: _ModelHealth() for model in self.models}
 
     async def complete_json(
@@ -124,6 +125,7 @@ class OpenAICompatibleJsonClient:
         )
 
     async def _post(self, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
+        self.last_response = None
         owns_client = self.client is None
         client = self.client or httpx.AsyncClient(timeout=self.timeout_seconds)
         try:
@@ -152,6 +154,7 @@ class OpenAICompatibleJsonClient:
                 raise ModelRequestError("Provider returned invalid JSON.") from error
             if not isinstance(data, dict):
                 raise ModelRequestError("Provider returned an invalid response.")
+            self.last_response = data
             return data
         finally:
             if owns_client:
