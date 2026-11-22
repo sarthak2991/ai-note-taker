@@ -417,10 +417,10 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                 )
             )
         if nvidia_key:
-            providers.append(
+            providers.extend(
                 GroqChunkCardProvider(
                     api_key=nvidia_key,
-                    models=settings.nvidia_ingestion_models,
+                    models=[model],
                     base_url=settings.nvidia_ingestion_base_url,
                     timeout_seconds=settings.groq_timeout_seconds,
                     tokens_per_minute=settings.nvidia_ingestion_tokens_per_minute,
@@ -429,12 +429,13 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                     requests_per_day=settings.nvidia_ingestion_requests_per_day,
                     output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
                 )
+                for model in settings.nvidia_ingestion_models
             )
         if openrouter_key:
-            providers.append(
+            providers.extend(
                 GroqChunkCardProvider(
                     api_key=openrouter_key,
-                    models=settings.openrouter_ingestion_models,
+                    models=[model],
                     base_url=settings.openrouter_ingestion_base_url,
                     timeout_seconds=settings.groq_timeout_seconds,
                     tokens_per_minute=settings.openrouter_ingestion_tokens_per_minute,
@@ -443,6 +444,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                     requests_per_day=settings.openrouter_ingestion_requests_per_day,
                     output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
                 )
+                for model in settings.openrouter_ingestion_models
             )
         if groq_key:
             providers.append(

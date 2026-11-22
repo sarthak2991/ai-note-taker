@@ -86,41 +86,50 @@ class GeminiChunkCardProvider:
         estimate = self.estimate_input_tokens(chunks=chunks)
         if not self.can_accept(estimated_input_tokens=estimate, chunk_count=len(chunks)):
             raise ChunkCardQuotaError(60)
-        payload = _request_payload(
-            model=self.model,
-            chunks=chunks,
-            max_completion_tokens=len(chunks) * self.output_tokens_per_chunk,
-        )
-        messages = payload["messages"]
-        body = {
-            "systemInstruction": {"parts": [{"text": messages[0]["content"]}]},
-            "contents": [{"role": "user", "parts": [{"text": messages[1]["content"]}]}],
-            "generationConfig": {
-                "temperature": 0,
-                "maxOutputTokens": payload["max_completion_tokens"],
-                "responseMimeType": "application/json",
-            },
-        }
         owns = self.client is None
         client = self.client or httpx.AsyncClient(timeout=120)
         try:
-            response = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
-                params={"key": self.api_key},
-                json=body,
-            )
-            response.raise_for_status()
-            data = response.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            cards = _Cards.model_validate_json(text).cards
-        except (
-            httpx.HTTPError,
-            KeyError,
-            IndexError,
-            TypeError,
-            ValidationError,
-            ValueError,
-        ) as error:
+            last_error: Exception | None = None
+            for model in self.models:
+                try:
+                    payload = _request_payload(
+                        model=model,
+                        chunks=chunks,
+                        max_completion_tokens=len(chunks) * self.output_tokens_per_chunk,
+                    )
+                    messages = payload["messages"]
+                    body = {
+                        "systemInstruction": {"parts": [{"text": messages[0]["content"]}]},
+                        "contents": [{"role": "user", "parts": [{"text": messages[1]["content"]}]}],
+                        "generationConfig": {
+                            "temperature": 0,
+                            "maxOutputTokens": payload["max_completion_tokens"],
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                    response = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        params={"key": self.api_key},
+                        json=body,
+                    )
+                    response.raise_for_status()
+                    cards = _Cards.model_validate_json(
+                        response.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    ).cards
+                    self.model = model
+                    break
+                except (
+                    httpx.HTTPError,
+                    KeyError,
+                    IndexError,
+                    TypeError,
+                    ValidationError,
+                    ValueError,
+                ) as error:
+                    last_error = error
+            else:
+                raise RuntimeError("gemini_chunk_card_request_failed") from last_error
+        except RuntimeError as error:
             raise RuntimeError("gemini_chunk_card_request_failed") from error
         finally:
             if owns:
