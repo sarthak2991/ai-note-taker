@@ -972,23 +972,31 @@ class LocalKnowledgeLab:
         (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
 
     def _html_report(self) -> str:
-        cards = "".join(
+        chunks_by_id = {chunk.id: chunk for chunk in self.chunks}
+        clusters = "".join(
             "<section class='cluster'>"
             + "<h2>"
-            + html.escape(" > ".join(chunk.section_path) or "Untitled")
-            + "</h2><p><strong>"
-            + html.escape(chunk.importance)
-            + "</strong> · "
-            + html.escape(", ".join(chunk.coverage_roles) or "no coverage roles")
-            + "</p><article><strong>"
-            + html.escape(chunk.source_name)
-            + "</strong><small>"
-            + html.escape(chunk.description)
-            + "</small><pre>"
-            + html.escape(chunk.text)
-            + "</pre></article>"
+            + html.escape(cluster.label or "Untitled cluster")
+            + "</h2><p><code>"
+            + html.escape(cluster.id)
+            + "</code> · "
+            + str(len(cluster.chunk_ids))
+            + " chunk(s)</p>"
+            + "".join(
+                "<article><strong>"
+                + html.escape(chunk.source_name)
+                + "</strong><small>"
+                + html.escape(" > ".join(chunk.section_path) or "Untitled")
+                + " · "
+                + html.escape(chunk.description)
+                + "</small><pre>"
+                + html.escape(chunk.text)
+                + "</pre></article>"
+                for chunk_id in cluster.chunk_ids
+                if (chunk := chunks_by_id.get(chunk_id)) is not None
+            )
             + "</section>"
-            for chunk in self.chunks
+            for cluster in self.clusters
         )
         styles = """body{font:16px system-ui;margin:2rem;background:#f7f7f8;color:#1d1d21}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:1rem}
@@ -999,7 +1007,7 @@ pre{white-space:pre-wrap;font:13px ui-monospace;margin:0}
 table{border-collapse:collapse;background:white;margin:1rem 0}
 th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         summary = (
-            f"{len(self.chunks)} heading-aware chunk cards. "
+            f"{len(self.chunks)} heading-aware chunk cards across {len(self.clusters)} semantic clusters. "
             "CSV files in this folder open in Excel. Timings begin after embedding-model loading."
         )
         timing_rows = "".join(
@@ -1012,12 +1020,12 @@ th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         )
         return (
             '<!doctype html><html><head><meta charset="utf-8">'
-            "<title>Local knowledge cards</title><style>"
-            f"{styles}</style></head><body><h1>Local knowledge cards</h1><p>{summary}</p>"
+            "<title>Local knowledge clusters</title><style>"
+            f"{styles}</style></head><body><h1>Local knowledge clusters</h1><p>{summary}</p>"
             "<h2>Ingestion timing</h2><table><thead><tr><th>Source</th><th>Stage</th>"
             "<th>Seconds</th></tr></thead><tbody>"
             f"{timing_rows}</tbody></table>"
-            f'<main class="grid">{cards}</main></body></html>'
+            f'<main class="grid">{clusters}</main></body></html>'
         )
 
 

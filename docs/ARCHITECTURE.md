@@ -103,8 +103,9 @@ ai-note-taker/
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
   It reuses one LlamaParse client across its sequential PDF sources, and its
-  report includes per-source stage timings, total ingestion duration, and a reusable
-  local knowledge-base index containing its chunks, vectors, and experimental clusters.
+  report renders experimental semantic clusters with their member chunk cards and includes
+  per-source stage timings, total ingestion duration, and a reusable local knowledge-base
+  index containing its chunks, vectors, and clusters.
   Successful PDF OCR results are persisted immediately as a content-addressed local
   cache, so later embedding or card-generation failures can retry without another OCR call.
   Successful chunk cards are likewise cached individually by content and model input rather
@@ -312,7 +313,7 @@ flowchart TD
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]
     LL -->|persist quota reservations and cooldowns| LQS[.local/llm_quota_state.json]
-    LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report]
+    LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report: cluster cards and timings]
     LR -->|knowledge-base.json| LL
     LL -->|write request; wait for y| LA[.local/llm_api_content.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]

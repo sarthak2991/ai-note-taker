@@ -90,7 +90,11 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
     assert chunks_report.count("mechanism") == 2
     assert "description" in chunks_report
     assert not (report_dir / "cards.csv").exists()
-    assert "Local knowledge cards" in (report_dir / "report.html").read_text(encoding="utf-8")
+    html_report = (report_dir / "report.html").read_text(encoding="utf-8")
+    assert "Local knowledge clusters" in html_report
+    assert f"{len(lab.chunks)} heading-aware chunk cards across {len(lab.clusters)} semantic clusters" in html_report
+    assert all(cluster.id in html_report for cluster in lab.clusters)
+    assert "Alpha knowledge." in html_report
     assert "Alpha knowledge." in (report_dir / "chunks.csv").read_text(encoding="utf-8")
     timings = (report_dir / "timings.csv").read_text(encoding="utf-8")
     assert "total_ingestion" in timings
