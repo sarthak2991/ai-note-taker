@@ -109,7 +109,7 @@ class GeminiChunkCardProvider:
                     }
                     response = await client.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                        params={"key": self.api_key},
+                        headers={"x-goog-api-key": self.api_key},
                         json=body,
                     )
                     response.raise_for_status()
