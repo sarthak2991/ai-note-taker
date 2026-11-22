@@ -329,9 +329,12 @@ class LocalRetryingGenerativeAiProvider:
                 delay = _groq_retry_delay(error, attempt)
                 logger.warning(
                     "Local Groq proposal retry scope=system operation_id=local_lab "
-                    "retry_after_seconds=%s error_type=%s",
+                    "provider=%s model=%s retry_after_seconds=%s error_type=%s cause_type=%s",
+                    self.provider_name,
+                    self.model,
                     delay,
                     type(error).__name__,
+                    type(error.__cause__ or error).__name__,
                 )
                 await asyncio.sleep(delay)
                 attempt += 1

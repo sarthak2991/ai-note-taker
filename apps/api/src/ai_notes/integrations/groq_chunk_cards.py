@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,8 @@ from typing import Any
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+logger = logging.getLogger(__name__)
 
 
 class ChunkCardQuotaError(RuntimeError):
@@ -169,6 +172,13 @@ class GroqChunkCardProvider:
             json.JSONDecodeError,
             ValidationError,
         ) as error:
+            logger.warning(
+                "Chunk-card request failed scope=system operation_id=chunk_card_generation "
+                "provider=%s model=%s error_type=%s",
+                self.provider_name,
+                model,
+                type(error).__name__,
+            )
             raise RuntimeError("groq_chunk_card_request_failed") from error
         finally:
             if owns_client:

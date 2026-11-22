@@ -1,4 +1,5 @@
 import json
+import logging
 
 import httpx
 import pytest
@@ -67,3 +68,35 @@ async def test_gemini_cards_use_json_and_enforce_target_batch_budget() -> None:
     ]
     assert request_keys == ["test-key"]
     assert observed_requests == requests
+
+
+@pytest.mark.anyio
+async def test_gemini_logs_validation_failure_without_exposing_request_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": '{"cards": [{"chunk_id": "one"}]}'}]}}
+                ]
+            },
+        )
+
+    caplog.set_level(logging.WARNING, logger="ai_notes.integrations.gemini_chunk_cards")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    provider = GeminiChunkCardProvider(api_key="test-key", models=["gemini-test"], client=client)
+
+    with pytest.raises(RuntimeError, match="gemini_chunk_card_request_failed"):
+        await provider.describe_chunks(
+            chunks=[{"chunk_id": "one", "heading": "Secret", "text": "Private source text"}]
+        )
+    await client.aclose()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "provider=gemini model=gemini-test error_type=ValidationError" in message
+        for message in messages
+    )
+    assert all("Private source text" not in message for message in messages)

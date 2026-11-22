@@ -1,6 +1,7 @@
 """Reusable JSON client for OpenAI-compatible chat-completions APIs."""
 
 import json
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -10,6 +11,8 @@ from typing import Any
 import httpx
 
 from ai_kit.config import ChatProviderConfig
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -106,6 +109,12 @@ class OpenAICompatibleJsonClient:
                 result = await self._post({**payload, "model": model}, api_key)
             except ModelRequestError as error:
                 self._record_failure(model)
+                logger.warning(
+                    "Model request failed scope=system operation_id=model_dispatch "
+                    "model=%s error_type=%s",
+                    model,
+                    type(error.__cause__ or error).__name__,
+                )
                 errors.append(error)
                 continue
             self._record_success(model)
