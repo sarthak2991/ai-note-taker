@@ -73,9 +73,9 @@ ai-note-taker/
   artifacts and keep only canonical chunks and embeddings for direct retrieval. Imported
   supported documents (including synced Google Docs, Markdown, plain text, and attachments)
   enter the derived knowledge index through citation-aware chunks and local embeddings. For
-  imported documents, the background worker also creates section cards sequentially using the
-  source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, then Groq credentials. It packs Gemini,
-  NVIDIA NIM, and OpenRouter batches to a 45K-token input target and falls back after quota or
+  imported documents, the background worker also creates section cards using the smallest eligible
+  capacity among the source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, and Groq credentials.
+  It packs larger-provider batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
   configured, it indexes locally without cards or clusters. Cluster assignment combines chunk-content
   embeddings, persisted semantic card-description embeddings, and heading affinity. No shared server credential is used.
@@ -102,7 +102,7 @@ ai-note-taker/
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its optional `--skip-cards`
   mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
   it can write approval-style
-  Groq note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
+  best-fit multi-provider note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
   override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
@@ -146,14 +146,15 @@ ai-note-taker/
   the direct query or Add-to-Note context, then users select targets and evidence sections.
   Semantic retrieval maps matching target chunks back to their Markdown heading sections rather
   than sending whole selected notes to Groq. Image-bearing updates are bounded and routed to Qwen;
-  `/create` continues to accept indexed PDF knowledge only;
+  `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
+  keeping app-created notes out of create-source selection;
   destinations stored with their approval. Workspace settings can define an editable
   default instruction when `/create` has no user text. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
   It loads selected Drive notes, resolves global/folder/note rules deterministically, and uses
   Groq with the requesting user's personal key to produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
-  `/create` requires indexed PDF knowledge; it scores only those PDF revisions'
+  `/create` requires indexed supported attachment knowledge; it scores selected attachment revisions'
   semantic-cluster centroids against the request, then selects nearby
   `core`/`supporting` chunks. If no cluster qualifies, it safely covers every
   `core`/`supporting` chunk. Evidence is packed from the serialized create request into
@@ -164,21 +165,26 @@ ai-note-taker/
   It executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
   full-document or overlapping updates require a fresh proposal.
-  General-answer prompts omit note sources and policy rules, use concise,
-  topic-oriented response guidance, and include the four latest ask/general
-  exchanges. Create/update prompts include only the immediately prior compatible
-  create/update exchange.
+  General-answer prompts omit note sources and policy rules, use a dedicated
+  general-knowledge, answer-only system prompt, and include the four latest
+  ask/general exchanges. General responses may contain model-provided HTTPS
+  web citations; these are stored with the AI run, marked unverified, and
+  rendered as external links. Source-grounded answers, create proposals, update
+  proposals, and combined answers each use a least-privileged route-specific
+  system prompt; create/update prompts include only the immediately prior
+  compatible create/update exchange.
   Interrupted executions are recovered to an explicit safe-dismiss state rather
   than replayed automatically.
 - `apps/api/src/ai_notes/integrations/google_oauth.py` and `google_drive.py` are
   the Google provider adapters. New app-created notes are native Google Docs;
   Markdown headings are mapped to Docs heading styles so the Docs outline is available,
   then reconstructed as Markdown for the existing editor and ingestion boundary.
-  `generative_ai.py` provides the model-independent
-  contract and Groq Chat Completions adapter with structured output validation and configured
-  completion-token caps for text and vision requests,
-  per-model cooldown fallback, and bounded retries. `ai_credentials.py` encrypts
-  the required per-user Groq and LlamaParse API keys; no shared server fallback is configured.
+  `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
+  assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini. It
+  filters by encrypted per-user credentials and required capabilities, chooses the smallest
+  context/quota capacity that fits, and falls back after bounded provider/model failures while
+  recording the selected provider, model, estimate, and fallback count. `ai_credentials.py`
+  encrypts all personal provider keys; no shared server fallback is configured.
 - `packages/ai_kit/` is an independently installable Python package
   containing application-neutral document extraction/chunking, configuration,
   OpenAI-compatible JSON chat transport with bounded model fallback, and local
@@ -270,6 +276,10 @@ and a per-card completion cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
+Create-note evidence batches use the smaller of the configured request target and the active
+chat adapter's context-window/per-minute-token capacity, preserving a 4,096-token draft
+reservation and a 512-token safety margin; a multi-batch result receives a 6,144-token
+merge reservation.
 
 ```mermaid
 flowchart TD
@@ -340,7 +350,7 @@ flowchart TD
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
     LGC -->|write raw response and validation outcome| LAR[.local/llm_api_response.json]
     LGC -->|retry with backoff after failure| LGC
-    LL -->|/create: production thresholds and bounded draft merge| LQ[Groq proposal]
+    LL -->|/create: production thresholds and bounded draft merge| LQ[Best-fit provider proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ
     LQ -->|explicit apply only| LM[Local Markdown]
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
@@ -352,17 +362,17 @@ flowchart TD
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
-    Q -->|/create note| TC[Selected-PDF cluster query]
-    DL --> GC[Sequential card dispatcher: Gemini/NIM/OpenRouter 45K input packing; Groq fallback]
+    Q -->|/create note| TC[Selected-attachment cluster query]
+    DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
     GC -->|quota unavailable| J
     GC --> SC[Revision-scoped content + card-description semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
-    LQ -->|serialized token pack: input budget + completion reservation| AK
+    LQ -->|serialized token pack: configured/provider context and quota capacity; 4,096-token draft reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
-    AK --> X[Groq draft dispatcher and citation-preserving merge]
+    AK --> X[Best-fit assistant dispatcher: smallest eligible context/quota, then provider fallback]
     Q -->|/update note| C
-    Q -->|Notes: direct note chunks plus PDF knowledge retrieval| X
+    Q -->|Notes: direct note chunks plus attachment knowledge retrieval| X
     Q -->|General: bounded conversation context| X
     Q -->|Combined: grounded and general drafts, then cited synthesis| X
     X -->|structured proposal or answer| S
@@ -428,7 +438,7 @@ stateDiagram-v2
     Library --> AskAI: choose Notes, General, or Combined
     AskAI --> AssistantPending: press Enter; sent-to-API confirmation and processing state
     AssistantPending --> Answer: selected sources
-    AssistantPending --> GeneralAnswer: bounded conversation-aware general response
+    AssistantPending --> GeneralAnswer: explicit selected-draft context plus general response
     AssistantPending --> CombinedAnswer: synthesize cited notes with clearly labeled general context
     AssistantPending --> AssistantError: API failure shown beside the request
     AssistantError --> AskAI: user corrects configuration or retries
@@ -441,9 +451,13 @@ stateDiagram-v2
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
-    ActionSelection --> TopicSelect: /create scores selected-PDF clusters against its instruction
+    ActionSelection --> TopicSelect: /create scores selected attachment clusters against its instruction
     TopicSelect --> RuleCombine: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70, then sorts them by descending chunk cosine; no cluster match covers all core/supporting chunks
-    RuleCombine --> RuleCombine: one batch returns its draft; multiple token-bounded batches merge one cited create proposal
+    RuleCombine --> RuleCombine: best-fit provider returns each draft; multiple capacity-bounded batches merge one cited create proposal with 6,144-token reservation
+    AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
+    DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
+    AskAI --> ProviderKeys: confirm before encrypted personal key storage
+    ProviderKeys --> AskAI: display masked configured status only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
