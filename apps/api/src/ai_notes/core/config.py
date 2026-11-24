@@ -103,8 +103,9 @@ class Settings(BaseSettings):
     content_embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     content_embedding_model_revision: str = "local-v1"
     content_retrieval_limit: int = 8
-    create_cluster_similarity_threshold: float = Field(default=0.42, ge=-1, le=1)
-    create_chunk_similarity_threshold: float = Field(default=0.35, ge=-1, le=1)
+    qa_post_rrf_cosine_threshold: float = Field(default=0.70, ge=-1, le=1)
+    create_cluster_similarity_threshold: float = Field(default=0.65, ge=-1, le=1)
+    create_chunk_similarity_threshold: float = Field(default=0.70, ge=-1, le=1)
     # Create batches are packed from the serialized chat request, not raw source
     # characters.  Keep a completion reservation so a full request fits its model.
     create_target_total_tokens: int = Field(default=50_000, ge=1_024, le=1_000_000)

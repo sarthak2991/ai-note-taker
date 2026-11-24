@@ -140,6 +140,7 @@ class AssistantService:
         max_context_characters: int = 120_000,
         retrieval_service: RetrievalService | None = None,
         retrieval_limit: int = 8,
+        qa_post_rrf_cosine_threshold: float = 0.70,
         rule_context_characters: int = 10_000,
         card_context_builder: CardContextBuilder | None = None,
         create_target_total_tokens: int = 50_000,
@@ -155,6 +156,7 @@ class AssistantService:
         self.max_context_characters = max_context_characters
         self.retrieval_service = retrieval_service
         self.retrieval_limit = retrieval_limit
+        self.qa_post_rrf_cosine_threshold = qa_post_rrf_cosine_threshold
         self.rule_context_characters = rule_context_characters
         self.card_context_builder = card_context_builder
         self.create_target_total_tokens = create_target_total_tokens
@@ -1290,7 +1292,11 @@ class AssistantService:
     ) -> list[GroundingSource]:
         if grounding_scope == "workspace":
             return await self._workspace_sources(
-                session, user=user, workspace=workspace, prompt=prompt
+                session,
+                user=user,
+                workspace=workspace,
+                prompt=prompt,
+                post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(route),
             )
         sources: list[GroundingSource] = []
         selected_notes: list[tuple[int, NoteView]] = []
@@ -1449,6 +1455,7 @@ class AssistantService:
                     if attachment.revision_id is not None
                 },
                 limit=self.retrieval_limit,
+                post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(route),
             )
             for chunk in retrieved:
                 sources.append(
@@ -1471,6 +1478,16 @@ class AssistantService:
                     )
                 )
         return sources
+
+    def _qa_post_rrf_cosine_threshold(self, route: AssistantRoute) -> float | None:
+        """Apply the validated post-RRF gate only to note-grounded Q&A routes."""
+        if route in {
+            AssistantRoute.SEARCH_NOTES,
+            AssistantRoute.ANSWER_FROM_NOTES,
+            AssistantRoute.COMBINED_ANSWER,
+        }:
+            return self.qa_post_rrf_cosine_threshold
+        return None
 
     @staticmethod
     def _markdown_section_for_path(content: str, path: tuple[str, ...]) -> str | None:
@@ -1513,6 +1530,7 @@ class AssistantService:
         user: User,
         workspace: Workspace,
         prompt: str,
+        post_rrf_cosine_threshold: float | None = None,
     ) -> list[GroundingSource]:
         if self.retrieval_service is None:
             raise AssistantUnavailableError("Workspace grounding is unavailable on this server.")
@@ -1522,6 +1540,7 @@ class AssistantService:
             prompt=prompt,
             limit=self.retrieval_limit,
             viewer_user_id=user.id,
+            post_rrf_cosine_threshold=post_rrf_cosine_threshold,
         )
         sources: list[GroundingSource] = []
         note_cache: dict[str, NoteView] = {}

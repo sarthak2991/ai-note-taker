@@ -388,7 +388,7 @@ async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chu
                 model_revision="test",
                 input_checksum="checksum-2",
                 status="indexed",
-                vector_data=[0.1, 0.9],
+                vector_data=[0.8, 0.6],
             ),
         ),
     ]
@@ -407,16 +407,16 @@ async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chu
     async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, str, None, str, str]]:
         return [
             (
-                close,
-                ChunkCard(description="Close", importance="core", coverage_roles=[]),
+                distant,
+                ChunkCard(description="Distant", importance="supporting", coverage_roles=[]),
                 "note",
                 None,
                 "note",
                 "r1",
             ),
             (
-                distant,
-                ChunkCard(description="Distant", importance="supporting", coverage_roles=[]),
+                close,
+                ChunkCard(description="Close", importance="core", coverage_roles=[]),
                 "note",
                 None,
                 "note",
@@ -435,7 +435,7 @@ async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chu
     )
 
     assert context is not None
-    assert [item[0].id for item in context.chunks] == ["close"]
+    assert [item[0].id for item in context.chunks] == ["close", "distant"]
     assert context.labels == ("Delivery plan",)
 
 

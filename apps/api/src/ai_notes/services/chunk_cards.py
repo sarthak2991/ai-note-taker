@@ -223,8 +223,8 @@ class CardContextBuilder:
         *,
         provider_name: str,
         model: str | tuple[str, ...],
-        cluster_similarity_threshold: float = 0.42,
-        chunk_similarity_threshold: float = 0.35,
+        cluster_similarity_threshold: float = 0.65,
+        chunk_similarity_threshold: float = 0.70,
     ) -> None:
         self.provider_name = provider_name
         self.models = (model,) if isinstance(model, str) else model
@@ -319,9 +319,17 @@ class CardContextBuilder:
             and chunk_scores.get(candidate.value[0].id, -1.0) >= self.chunk_similarity_threshold
         ]
         # A relevant cluster with no individually close core/supporting chunks is not evidence.
+        labels = tuple(sorted(cluster_labels[value] for value in selected_cluster_ids))
         return (
-            sorted(selected, key=lambda value: (value.source_order, value.ordinal)),
-            tuple(cluster_labels[value] for value in selected_cluster_ids),
+            sorted(
+                selected,
+                key=lambda value: (
+                    -chunk_scores[value.value[0].id],
+                    value.source_order,
+                    value.ordinal,
+                ),
+            ),
+            labels,
         )
 
     @staticmethod

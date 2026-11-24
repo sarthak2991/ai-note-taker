@@ -21,6 +21,7 @@ from ai_notes.db.session import get_session
 from ai_notes.integrations.generative_ai import GroqChatProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
+from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.docker_operations import DockerOperationsService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.onboarding import OnboardingService
@@ -110,7 +111,14 @@ def get_assistant_service() -> AssistantService:
         max_context_characters=settings.assistant_max_context_characters,
         retrieval_service=get_retrieval_service(),
         retrieval_limit=settings.content_retrieval_limit,
+        qa_post_rrf_cosine_threshold=settings.qa_post_rrf_cosine_threshold,
         rule_context_characters=settings.assistant_rule_context_characters,
+        card_context_builder=CardContextBuilder(
+            provider_name="groq",
+            model=settings.groq_models,
+            cluster_similarity_threshold=settings.create_cluster_similarity_threshold,
+            chunk_similarity_threshold=settings.create_chunk_similarity_threshold,
+        ),
         create_target_total_tokens=settings.create_target_total_tokens,
         create_reserved_completion_tokens=settings.create_reserved_completion_tokens,
         create_merge_reserved_completion_tokens=settings.create_merge_reserved_completion_tokens,

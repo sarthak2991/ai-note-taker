@@ -157,6 +157,7 @@ class RetrievalService:
         revisions_by_note_id: dict[str, str],
         revisions_by_attachment_id: dict[str, str] | None = None,
         limit: int = 8,
+        post_rrf_cosine_threshold: float | None = None,
     ) -> list[RetrievedChunk]:
         revisions_by_attachment_id = revisions_by_attachment_id or {}
         if not revisions_by_note_id and not revisions_by_attachment_id:
@@ -207,7 +208,13 @@ class RetrievalService:
         rows = [("note", *row) for row in note_rows] + [
             ("attachment", *row) for row in attachment_rows
         ]
-        return await self._rank(session, rows, prompt=prompt, limit=limit)
+        return await self._rank(
+            session,
+            rows,
+            prompt=prompt,
+            limit=limit,
+            post_rrf_cosine_threshold=post_rrf_cosine_threshold,
+        )
 
     async def retrieve_workspace(
         self,
@@ -220,6 +227,7 @@ class RetrievalService:
         candidate_scope: str | None = None,
         scope_folder_id: str | None = None,
         note_only: bool = False,
+        post_rrf_cosine_threshold: float | None = None,
     ) -> list[RetrievedChunk]:
         """Return locally current, non-trashed indexed sources across one workspace.
 
@@ -351,11 +359,18 @@ class RetrievalService:
             + [("attachment", *row) for row in attachment_rows],
             prompt=prompt,
             limit=limit,
+            post_rrf_cosine_threshold=post_rrf_cosine_threshold,
         )
         return results
 
     async def _rank(
-        self, session: AsyncSession, rows: list[tuple[object, ...]], *, prompt: str, limit: int
+        self,
+        session: AsyncSession,
+        rows: list[tuple[object, ...]],
+        *,
+        prompt: str,
+        limit: int,
+        post_rrf_cosine_threshold: float | None = None,
     ) -> list[RetrievedChunk]:
         lexical_ids = await self._postgres_lexical_ids(session, rows=rows, prompt=prompt)
         if lexical_ids is None:
@@ -387,6 +402,28 @@ class RetrievalService:
                 ranks[row[1].id] = ranks.get(row[1].id, 0) + 1 / (RRF_K + rank)
         by_id = {row[1].id: row for row in rows}
         selected = sorted(ranks, key=ranks.__getitem__, reverse=True)[:limit]
+        if post_rrf_cosine_threshold is not None:
+            if query_vector:
+                selected = [
+                    chunk_id
+                    for chunk_id in selected
+                    if self._cosine(
+                        query_vector,
+                        tuple(by_id[chunk_id][2].vector_data or ()) if by_id[chunk_id][2] else (),
+                    )
+                    >= post_rrf_cosine_threshold
+                ]
+                logger.info(
+                    "Post-RRF chunks filtered scope=system operation_id=retrieval_rerank "
+                    "threshold=%s retained_count=%s",
+                    post_rrf_cosine_threshold,
+                    len(selected),
+                )
+            else:
+                logger.info(
+                    "Post-RRF filtering skipped scope=system operation_id=retrieval_rerank "
+                    "reason=query_vector_unavailable"
+                )
         result: list[RetrievedChunk] = []
         for chunk_id in selected:
             source_type, chunk, _, source, revision = by_id[chunk_id]
