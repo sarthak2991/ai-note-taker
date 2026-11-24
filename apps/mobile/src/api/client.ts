@@ -115,10 +115,12 @@ export type AssistantCitation = {
   source_ref: string;
   note_id: string | null;
   attachment_id: string | null;
-  source_type: 'note' | 'attachment';
-  drive_file_id: string;
+  source_type: 'note' | 'attachment' | 'web';
+  drive_file_id: string | null;
   name: string;
   revision_id: string | null;
+  url: string | null;
+  verification: 'verified' | 'unverified';
 };
 
 export type AssistantResult = {
@@ -942,6 +944,7 @@ export function submitAssistantRequest(
     route?: string;
     response_mode?: 'notes' | 'general' | 'combined';
     conversation_id?: string;
+    draft_approval_id?: string;
   },
   fetcher: Fetcher = fetch,
 ): Promise<AssistantResult> {
@@ -1075,6 +1078,31 @@ export function deleteGroqCredential(
   return requestEmpty(
     '/api/v1/assistant/credentials/groq',
     authorizedJson('DELETE', sessionToken),
+    fetcher,
+  );
+}
+
+export function getProviderCredentialStatus(
+  sessionToken: string,
+  provider: 'gemini' | 'nvidia_nim' | 'openrouter',
+  fetcher: Fetcher = fetch,
+): Promise<GroqCredentialStatus> {
+  return requestJson<GroqCredentialStatus>(
+    `/api/v1/assistant/credentials/${provider}`,
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function saveProviderCredential(
+  sessionToken: string,
+  provider: 'gemini' | 'nvidia_nim' | 'openrouter',
+  apiKey: string,
+  fetcher: Fetcher = fetch,
+): Promise<void> {
+  return requestEmpty(
+    `/api/v1/assistant/credentials/${provider}`,
+    authorizedJson('PUT', sessionToken, { api_key: apiKey }),
     fetcher,
   );
 }

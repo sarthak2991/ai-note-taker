@@ -1,6 +1,6 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Linking, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
   createRule,
@@ -36,6 +36,8 @@ import {
   submitSelectedNoteUpdates,
   synchronizeNotes,
   saveGroqCredential,
+  getProviderCredentialStatus,
+  saveProviderCredential,
   saveLlamaParseCredential,
   updateNote,
   updateRule,
@@ -106,9 +108,12 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [actionDestination, setActionDestination] = useState<{ parentId?: string; knowledgeScope?: 'personal' | 'global' }>({ knowledgeScope: 'personal' });
   const [newFolderName, setNewFolderName] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
   const [approvalProgress, setApprovalProgress] = useState<{ complete: number; total: number } | null>(null);
   const [groqApiKey, setGroqApiKey] = useState('');
   const [hasGroqCredential, setHasGroqCredential] = useState(false);
+  const [providerKeys, setProviderKeys] = useState<Record<'gemini' | 'nvidia_nim' | 'openrouter', string>>({ gemini: '', nvidia_nim: '', openrouter: '' });
+  const [configuredProviders, setConfiguredProviders] = useState<Record<'gemini' | 'nvidia_nim' | 'openrouter', boolean>>({ gemini: false, nvidia_nim: false, openrouter: false });
   const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
   const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
@@ -195,6 +200,11 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       active = false;
     };
   }, [sessionToken, showTrash]);
+
+  useEffect(() => {
+    void Promise.all((['gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const))
+      .then((values) => setConfiguredProviders(Object.fromEntries(values.map(([provider, status]) => [provider, status.configured])) as Record<'gemini' | 'nvidia_nim' | 'openrouter', boolean>));
+  }, [sessionToken]);
 
   const openNote = async (note: Note) => {
     setBusy(true);
@@ -478,6 +488,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         grounding_scope: 'selected',
         ...(route ? { route } : {}),
         ...(responseMode ? { response_mode: responseMode } : {}),
+        ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
       });
       setAssistantResult(result);
       setMessage(
@@ -511,7 +522,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     setActionSourceAttachmentIds(
       route === '/create'
         ? selectedAttachmentIds.filter(
-          (id) => attachments.find((attachment) => attachment.id === id)?.mime_type === 'application/pdf',
+          (id) => attachments.find((attachment) => attachment.id === id)?.extraction_status !== 'unsupported',
         )
         : selectedAttachmentIds.filter((id) => attachments.find((attachment) => attachment.id === id)?.mime_type.startsWith('image/')),
     );
@@ -767,17 +778,39 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
 
   const savePersonalGroqKey = async () => {
     if (!groqApiKey.trim()) return;
-    setBusy(true);
-    try {
-      await saveGroqCredential(sessionToken, groqApiKey);
-      setGroqApiKey('');
-      setHasGroqCredential(true);
-      setMessage('Personal Groq key saved securely.');
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Groq key could not be saved.');
-    } finally {
-      setBusy(false);
-    }
+    Alert.alert('Encrypt and save key?', 'Your Groq key will be encrypted before storage and cannot be displayed again.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Save encrypted key', onPress: () => void (async () => {
+        setBusy(true);
+        try {
+          await saveGroqCredential(sessionToken, groqApiKey);
+          setGroqApiKey('');
+          setHasGroqCredential(true);
+          setMessage('Groq key saved as encrypted credential.');
+        } catch (error) {
+          setMessage(error instanceof Error ? error.message : 'Groq key could not be saved.');
+        } finally { setBusy(false); }
+      })() },
+    ]);
+  };
+
+  const saveProviderKey = (provider: 'gemini' | 'nvidia_nim' | 'openrouter') => {
+    const apiKey = providerKeys[provider].trim();
+    if (!apiKey) return;
+    Alert.alert('Encrypt and save key?', `Your ${provider} key will be encrypted before storage and cannot be displayed again.`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Save encrypted key', onPress: () => void (async () => {
+        setBusy(true);
+        try {
+          await saveProviderCredential(sessionToken, provider, apiKey);
+          setProviderKeys((current) => ({ ...current, [provider]: '' }));
+          setConfiguredProviders((current) => ({ ...current, [provider]: true }));
+          setMessage(`${provider} key saved as encrypted credential.`);
+        } catch (error) {
+          setMessage(error instanceof Error ? error.message : `${provider} key could not be saved.`);
+        } finally { setBusy(false); }
+      })() },
+    ]);
   };
 
   const removePersonalGroqKey = async () => {
@@ -1078,7 +1111,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             <Text style={styles.helper}>
               {pendingNoteAction.route === '/update'
                 ? 'Choose supporting indexed notes. Update targets are included automatically.'
-                : 'Choose indexed PDF knowledge for the new-note proposal. Existing notes are not create sources.'}
+                : 'Choose indexed supported attachments for the new-note proposal. Existing notes are not create sources.'}
             </Text>
             {pendingNoteAction.route === '/update' && notes.filter((note) => !note.trashed).map((note) => {
               const selectedAsSource = actionSourceNoteIds.includes(note.id);
@@ -1115,7 +1148,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                 );
               })}
             {pendingNoteAction.route === '/create' && attachments
-              .filter((attachment) => !attachment.trashed && attachment.mime_type === 'application/pdf')
+              .filter((attachment) => !attachment.trashed && attachment.extraction_status !== 'unsupported')
               .map((attachment) => {
               const selectedAsSource = actionSourceAttachmentIds.includes(attachment.id);
               return (
@@ -1135,8 +1168,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             {pendingNoteAction.route === '/update' && !notes.some((note) => !note.trashed) ? (
               <Text style={styles.empty}>No indexed notes are available as sources.</Text>
             ) : null}
-            {pendingNoteAction.route === '/create' && !attachments.some((attachment) => !attachment.trashed && attachment.mime_type === 'application/pdf') ? (
-              <Text style={styles.empty}>No indexed PDFs are available as sources.</Text>
+            {pendingNoteAction.route === '/create' && !attachments.some((attachment) => !attachment.trashed && attachment.extraction_status !== 'unsupported') ? (
+              <Text style={styles.empty}>No supported attachments are available as sources.</Text>
             ) : null}
             {pendingNoteAction.route === '/create' ? (
               <>
@@ -1182,7 +1215,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         ) : null}
         <Text style={styles.helper}>
           {hasGroqCredential
-            ? 'A personal Groq key is active for your assistant requests.'
+            ? 'Groq: •••••••• (encrypted credential configured)'
             : 'Add your personal Groq key to use assistant requests.'}
         </Text>
         <TextInput
@@ -1201,6 +1234,35 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             <SmallButton label="Remove key" onPress={() => void removePersonalGroqKey()} secondary />
           ) : null}
         </View>
+        {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').length ? (
+          <View>
+            <Text style={styles.helper}>Optional draft context</Text>
+            {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').map((approval) => (
+              <SmallButton
+                key={approval.id}
+                label={selectedDraftApprovalId === approval.id ? 'Draft selected ✓' : String(approval.proposal.name ?? approval.proposal.preview ?? 'Use pending draft')}
+                onPress={() => setSelectedDraftApprovalId((current) => current === approval.id ? null : approval.id)}
+                secondary
+              />
+            ))}
+          </View>
+        ) : null}
+        {(['gemini', 'nvidia_nim', 'openrouter'] as const).map((provider) => (
+          <View key={provider}>
+            <Text style={styles.helper}>{provider}: {configuredProviders[provider] ? 'encrypted credential configured' : 'no credential configured'}</Text>
+            <TextInput
+              accessibilityLabel={`${provider} API key`}
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={(value) => setProviderKeys((current) => ({ ...current, [provider]: value }))}
+              placeholder={`${provider} API key`}
+              secureTextEntry
+              style={styles.input}
+              value={providerKeys[provider]}
+            />
+            <SmallButton label={`Save ${provider} key`} onPress={() => saveProviderKey(provider)} secondary />
+          </View>
+        ))}
         {assistantResult?.answer ? (
           <View style={styles.assistantResult}>
             <Text style={styles.helper}>
@@ -1209,9 +1271,26 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             <Text style={styles.resultText}>{assistantResult.answer}</Text>
             <SmallButton label="Add to note" onPress={addAnswerToNote} secondary />
             {assistantResult.citations.length ? (
-              <Text style={styles.helper}>
-                Sources: {assistantResult.citations.map((value) => value.name).join(', ')}
-              </Text>
+              <View>
+                <Text style={styles.helper}>Sources:</Text>
+                {assistantResult.citations.map((value) => value.url ? (
+                  <Pressable
+                    accessibilityLabel={`Open unverified source ${value.name}`}
+                    key={value.source_ref}
+                    onPress={() => {
+                      void Linking.openURL(value.url!).catch(() => {
+                        setMessage('The external source could not be opened.');
+                      });
+                    }}
+                  >
+                    <Text style={styles.helper}>
+                      {value.name} (unverified external source)
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <Text key={value.source_ref} style={styles.helper}>{value.name}</Text>
+                ))}
+              </View>
             ) : null}
           </View>
         ) : null}
