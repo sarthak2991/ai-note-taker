@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from ai_kit.documents import checksum
+from ai_kit.embeddings import EmbeddingEncoder
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,22 +25,23 @@ def _cosine(left: list[float], right: list[float]) -> float:
     )
 
 
-def _terms(value: str) -> set[str]:
-    return {part.casefold() for part in value.split() if len(part) > 2}
-
-
-def _description_similarity(left: str, right: str) -> float:
-    left_terms, right_terms = _terms(left), _terms(right)
-    return (
-        len(left_terms & right_terms) / len(left_terms | right_terms)
-        if left_terms | right_terms
-        else 0.0
-    )
-
-
 class ChunkClusterService:
     threshold = 0.72
     importance = {"core": 3, "supporting": 2, "boilerplate": 1}
+    content_weight = 0.65
+    description_weight = 0.30
+    heading_weight = 0.05
+
+    def __init__(
+        self,
+        *,
+        description_encoder: EmbeddingEncoder,
+        description_embedding_model_name: str,
+        description_embedding_model_revision: str,
+    ) -> None:
+        self.description_encoder = description_encoder
+        self.description_embedding_model_name = description_embedding_model_name
+        self.description_embedding_model_revision = description_embedding_model_revision
 
     async def rebuild(
         self, session: AsyncSession, *, extraction_id: str, workspace_id: str
@@ -63,32 +66,37 @@ class ChunkClusterService:
             if chunk.id not in seen and embedding.vector_data:
                 records.append((chunk, embedding, card))
                 seen.add(chunk.id)
-        groups: list[list[tuple[ContentChunk, ContentEmbedding, ChunkCard, float]]] = []
+        groups: list[
+            list[tuple[ContentChunk, ContentEmbedding, ChunkCard, list[float], float]]
+        ] = []
         centroids: list[list[float]] = []
         for chunk, embedding, card in records:
             vector = list(embedding.vector_data or ())
+            description_vector = self._description_vector(card)
             best_index, best_score = -1, -1.0
             for index, centroid in enumerate(centroids):
-                representative = groups[index][0][2]
+                representative = groups[index][0]
                 heading_score = (
-                    1.0 if chunk.section_path == groups[index][0][0].section_path else 0.0
+                    1.0 if chunk.section_path == representative[0].section_path else 0.0
                 )
                 score = (
-                    0.75 * _cosine(vector, centroid)
-                    + 0.20 * _description_similarity(card.description, representative.description)
-                    + 0.05 * heading_score
+                    self.content_weight * _cosine(vector, centroid)
+                    + self.description_weight * _cosine(description_vector, representative[3])
+                    + self.heading_weight * heading_score
                 )
                 if score > best_score:
                     best_index, best_score = index, score
             if best_score >= self.threshold:
-                groups[best_index].append((chunk, embedding, card, best_score))
+                groups[best_index].append(
+                    (chunk, embedding, card, description_vector, best_score)
+                )
                 count = len(groups[best_index])
                 centroids[best_index] = [
                     ((value * (count - 1)) + incoming) / count
                     for value, incoming in zip(centroids[best_index], vector, strict=True)
                 ]
             else:
-                groups.append([(chunk, embedding, card, 1.0)])
+                groups.append([(chunk, embedding, card, description_vector, 1.0)])
                 centroids.append(vector)
         for group, centroid in zip(groups, centroids, strict=True):
             representative = max(
@@ -113,5 +121,24 @@ class ChunkClusterService:
                 ChunkClusterMember(
                     chunk_cluster_id=cluster.id, content_chunk_id=chunk.id, similarity=similarity
                 )
-                for chunk, _, _, similarity in group
+                for chunk, _, _, _, similarity in group
             )
+
+    def _description_vector(self, card: ChunkCard) -> list[float]:
+        input_checksum = checksum(card.description)
+        if (
+            card.description_vector_data
+            and card.description_embedding_model_name == self.description_embedding_model_name
+            and card.description_embedding_model_revision
+            == self.description_embedding_model_revision
+            and card.description_embedding_input_checksum == input_checksum
+        ):
+            return list(card.description_vector_data)
+        vector = list(self.description_encoder.encode(card.description))
+        if not vector:
+            raise ValueError("empty_description_embedding")
+        card.description_vector_data = vector
+        card.description_embedding_model_name = self.description_embedding_model_name
+        card.description_embedding_model_revision = self.description_embedding_model_revision
+        card.description_embedding_input_checksum = input_checksum
+        return vector

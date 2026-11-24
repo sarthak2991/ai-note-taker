@@ -53,7 +53,7 @@ from ai_notes.services.chunk_cards import ChunkCardProvider, describe_chunk_card
 from ai_notes.services.retrieval import rank_local_hybrid_candidates
 from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 
-KNOWLEDGE_BASE_FORMAT_VERSION = 3
+KNOWLEDGE_BASE_FORMAT_VERSION = 4
 OCR_CACHE_FORMAT_VERSION = 1
 GROQ_CARD_CACHE_FORMAT_VERSION = 3
 logger = logging.getLogger(__name__)
@@ -737,7 +737,7 @@ class LocalKnowledgeLab:
                 chunk.description = " > ".join(chunk.section_path) or chunk.source_name
                 chunk.importance = "supporting"
                 chunk.coverage_roles = ()
-            self.clusters = _build_local_clusters(self.chunks)
+            self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
             logger.info(
                 "Local card generation skipped scope=system operation_id=local_lab "
                 "chunk_count=%s cluster_count=%s",
@@ -767,7 +767,7 @@ class LocalKnowledgeLab:
             chunk.description = card.description
             chunk.importance = card.importance
             chunk.coverage_roles = card.coverage_roles
-        self.clusters = _build_local_clusters(self.chunks)
+        self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
         logger.info(
             "Local card generation complete scope=system operation_id=local_lab "
             "chunk_count=%s cluster_count=%s elapsed_seconds=%.3f",
@@ -804,7 +804,7 @@ class LocalKnowledgeLab:
         """Load an inspect-generated index without reprocessing its source files."""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload["format_version"] not in {2, KNOWLEDGE_BASE_FORMAT_VERSION}:
+            if payload["format_version"] not in {2, 3, KNOWLEDGE_BASE_FORMAT_VERSION}:
                 raise ValueError("unsupported_local_knowledge_base_format")
             chunks = [
                 LocalChunk(
@@ -830,10 +830,29 @@ class LocalKnowledgeLab:
                     )
                     for cluster in payload.get("clusters", [])
                 ]
-                or _build_local_clusters(chunks),
+                or _build_local_clusters(chunks, encoder=encoder),
             )
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise ValueError("invalid_local_knowledge_base") from error
+
+    def rebuild_clusters(self) -> None:
+        """Rebuild stored clusters with the current local clustering policy."""
+        self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
+
+    def write_knowledge_base(self, path: Path) -> None:
+        """Persist reusable chunks and clusters without rewriting source material."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
+                    "chunks": [asdict(chunk) for chunk in self.chunks],
+                    "clusters": [asdict(cluster) for cluster in self.clusters],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     def _record_timing(self, path: Path, stage: str, started: float) -> None:
         self.timings.append(
@@ -888,7 +907,13 @@ class LocalKnowledgeLab:
         await asyncio.sleep(retry_after_seconds)
 
     def context(
-        self, prompt: str, *, topic_limit: int = 5, chunks_per_topic: int = 4
+        self,
+        prompt: str,
+        *,
+        topic_limit: int = 5,
+        chunks_per_topic: int = 4,
+        cluster_similarity_threshold: float = 0.65,
+        chunk_similarity_threshold: float = 0.70,
     ) -> list[LocalChunk]:
         """Mirror production create-note cluster evidence selection."""
         del topic_limit, chunks_per_topic
@@ -907,7 +932,7 @@ class LocalKnowledgeLab:
         selected_cluster_ids = {
             cluster.id
             for cluster in self.clusters
-            if _cosine(query_vector, cluster.centroid) >= 0.42
+            if _cosine(query_vector, cluster.centroid) >= cluster_similarity_threshold
         }
         if not selected_cluster_ids:
             return _sort_chunks(candidates)
@@ -916,7 +941,7 @@ class LocalKnowledgeLab:
             for chunk in candidates
             if (cluster := chunk_clusters.get(chunk.id)) is not None
             and cluster.id in selected_cluster_ids
-            and _cosine(query_vector, tuple(chunk.vector)) >= 0.35
+            and _cosine(query_vector, tuple(chunk.vector)) >= chunk_similarity_threshold
         ]
         logger.info(
             "Local create evidence selected scope=system operation_id=local_lab "
@@ -973,17 +998,7 @@ class LocalKnowledgeLab:
             ],
             ["source_path", "stage", "seconds"],
         )
-        (output_dir / "knowledge-base.json").write_text(
-            json.dumps(
-                {
-                    "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
-                    "chunks": [asdict(chunk) for chunk in self.chunks],
-                    "clusters": [asdict(cluster) for cluster in self.clusters],
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        self.write_knowledge_base(output_dir / "knowledge-base.json")
         (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
 
     def _html_report(self) -> str:
@@ -1212,7 +1227,9 @@ def _grounding_source(chunk: LocalChunk) -> GroundingSource:
     )
 
 
-def _build_local_clusters(chunks: list[LocalChunk]) -> list[LocalCluster]:
+def _build_local_clusters(
+    chunks: list[LocalChunk], *, encoder: EmbeddingEncoder
+) -> list[LocalCluster]:
     """Reproduce the production revision-scoped clustering policy in memory."""
     grouped: dict[str, list[LocalChunk]] = {}
     for chunk in chunks:
@@ -1222,15 +1239,23 @@ def _build_local_clusters(chunks: list[LocalChunk]) -> list[LocalCluster]:
     for source_revision, source_chunks in grouped.items():
         groups: list[list[LocalChunk]] = []
         centroids: list[list[float]] = []
+        description_vectors = {
+            chunk.id: tuple(encoder.encode(chunk.description)) for chunk in source_chunks
+        }
+        if any(not vector for vector in description_vectors.values()):
+            raise ValueError("empty_description_embedding")
         for chunk in source_chunks:
             vector = list(chunk.vector)
+            description_vector = description_vectors[chunk.id]
             best_index, best_score = -1, -1.0
             for index, centroid in enumerate(centroids):
                 representative = groups[index][0]
                 heading_score = 1.0 if chunk.section_path == representative.section_path else 0.0
                 score = (
-                    0.75 * _cosine(tuple(vector), tuple(centroid))
-                    + 0.20 * _description_similarity(chunk.description, representative.description)
+                    0.65 * _cosine(tuple(vector), tuple(centroid))
+                    + 0.30 * _cosine(
+                        description_vector, description_vectors[representative.id]
+                    )
                     + 0.05 * heading_score
                 )
                 if score > best_score:
@@ -1278,16 +1303,6 @@ def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
     )
     return (
         sum(a * b for a, b in zip(left, right, strict=True)) / denominator if denominator else -1.0
-    )
-
-
-def _description_similarity(left: str, right: str) -> float:
-    left_terms = {part.casefold() for part in left.split() if len(part) > 2}
-    right_terms = {part.casefold() for part in right.split() if len(part) > 2}
-    return (
-        len(left_terms & right_terms) / len(left_terms | right_terms)
-        if left_terms | right_terms
-        else 0.0
     )
 
 

@@ -14,6 +14,7 @@ from ai_notes.db.models import (
     Base,
     ChunkCard,
     ChunkCluster,
+    ChunkClusterMember,
     ContentChunk,
     ContentEmbedding,
     ContentExtraction,
@@ -512,10 +513,100 @@ async def test_synced_note_builds_cards_and_clusters(db_session: AsyncSession) -
         select(ContentChunk).where(ContentChunk.content_extraction_id == extraction.id)
     )
     assert chunk is not None
-    assert await db_session.scalar(select(ChunkCard).where(ChunkCard.content_chunk_id == chunk.id))
+    card = await db_session.scalar(select(ChunkCard).where(ChunkCard.content_chunk_id == chunk.id))
+    assert card is not None
+    assert card.description_vector_data == [1.0, float(len(card.description))]
+    assert card.description_embedding_model_name == "test-model"
+    assert card.description_embedding_model_revision == "test-v1"
     assert await db_session.scalar(
         select(ChunkCluster).where(ChunkCluster.content_extraction_id == extraction.id)
     )
+
+
+class SemanticDescriptionEncoder:
+    def encode(self, text: str) -> tuple[float, ...]:
+        if "Automobiles" in text or "Vehicles" in text:
+            return (0.0, 1.0)
+        if "First" in text:
+            return (1.0, 0.0)
+        return (0.7, 0.714142842854285)
+
+
+class SemanticDescriptionProvider:
+    provider_name = "local_qwen"
+    model = "semantic-test"
+
+    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+        return [
+            {
+                "chunk_id": chunk["chunk_id"],
+                "description": (
+                    "Automobiles need motors."
+                    if chunk["heading"] == "First"
+                    else "Vehicles use engines."
+                ),
+                "importance": "core",
+                "coverage_roles": ["mechanism"],
+            }
+            for chunk in chunks
+        ]
+
+
+@pytest.mark.anyio
+async def test_cluster_service_uses_semantic_card_descriptions(db_session: AsyncSession) -> None:
+    user = User(google_subject="semantic-card-user", email="semantic-card@example.com")
+    workspace = Workspace(name="Semantic cards")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(
+        workspace_id=workspace.id,
+        drive_file_id="semantic-card-note",
+        created_by_user_id=user.id,
+        is_app_created=False,
+    )
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="semantic-card-v1")
+    db_session.add(version)
+    await db_session.flush()
+    encoder = SemanticDescriptionEncoder()
+    service = IngestionService(
+        embeddings=ChunkEmbeddingService(
+            encoder=encoder, model_name="semantic-model", model_revision="semantic-v1"
+        ),
+        chunk_cards=ChunkCardService(provider=SemanticDescriptionProvider()),
+    )
+    job = await service.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id=version.drive_revision_id,
+        mime_type="application/vnd.google-apps.document",
+    )
+
+    extraction = await service.index_native_job(
+        db_session,
+        job=job,
+        raw=b"# First\n\nFirst evidence.\n\n# Second\n\nSecond evidence.",
+    )
+
+    clusters = list(
+        await db_session.scalars(
+            select(ChunkCluster).where(ChunkCluster.content_extraction_id == extraction.id)
+        )
+    )
+    assert len(clusters) == 1
+    assert clusters[0].member_count == 2
+    assert len(
+        list(
+            await db_session.scalars(
+                select(ChunkClusterMember).where(
+                    ChunkClusterMember.chunk_cluster_id == clusters[0].id
+                )
+            )
+        )
+    ) == 2
 
 
 @pytest.mark.anyio
@@ -768,6 +859,73 @@ async def test_hybrid_retrieval_returns_only_the_requested_current_note_revision
     assert results[0].note_id == note.id
     assert results[0].section_path == ("Deployment",)
     assert results[0].text == "Rotate the production API token."
+
+
+@pytest.mark.anyio
+async def test_hybrid_retrieval_applies_post_rrf_cosine_gate_after_ranking(
+    db_session: AsyncSession,
+) -> None:
+    class ThresholdEncoder:
+        def encode(self, text: str) -> tuple[float, float]:
+            normalized = text.casefold()
+            if normalized == "find alpha":
+                return (1.0, 0.0)
+            return (1.0, 0.0) if "relevant" in normalized else (0.0, 1.0)
+
+    user = User(google_subject="post-rrf-user", email="post-rrf@example.com")
+    workspace = Workspace(name="Post-RRF")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(
+        workspace_id=workspace.id,
+        drive_file_id="post-rrf-note",
+        created_by_user_id=user.id,
+    )
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="post-rrf-v1")
+    db_session.add(version)
+    await db_session.flush()
+    encoder = ThresholdEncoder()
+    ingestion = IngestionService(
+        embeddings=ChunkEmbeddingService(
+            encoder=encoder, model_name="test-model", model_revision="test-v1"
+        )
+    )
+    job = await ingestion.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id=version.drive_revision_id,
+        mime_type="text/markdown",
+    )
+    await ingestion.index_native_job(
+        db_session,
+        job=job,
+        raw=b"# Relevant\n\nAlpha evidence.\n\n# Noise\n\nUnrelated evidence.",
+    )
+    await db_session.commit()
+
+    retrieval = RetrievalService(encoder=encoder, model_name="test-model", model_revision="test-v1")
+    baseline = await retrieval.retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Find alpha",
+        revisions_by_note_id={note.id: version.drive_revision_id},
+        limit=8,
+    )
+    filtered = await retrieval.retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Find alpha",
+        revisions_by_note_id={note.id: version.drive_revision_id},
+        limit=8,
+        post_rrf_cosine_threshold=0.70,
+    )
+
+    assert len(baseline) == 2
+    assert [chunk.section_path for chunk in filtered] == [("Relevant",)]
 
 
 @pytest.mark.anyio

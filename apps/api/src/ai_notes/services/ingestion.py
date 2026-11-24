@@ -241,7 +241,11 @@ class IngestionService:
         if derived_knowledge and active_chunk_cards:
             await active_chunk_cards.describe(session, chunks=chunks)
         if derived_knowledge and self.embeddings and active_chunk_cards:
-            await ChunkClusterService().rebuild(
+            await ChunkClusterService(
+                description_encoder=self.embeddings.encoder,
+                description_embedding_model_name=self.embeddings.model_name,
+                description_embedding_model_revision=self.embeddings.model_revision,
+            ).rebuild(
                 session, extraction_id=extraction.id, workspace_id=job.workspace_id
             )
         now = datetime.now(UTC)

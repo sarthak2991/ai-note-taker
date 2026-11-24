@@ -462,7 +462,7 @@ class ContentEmbedding(Base):
 
 
 class ChunkCard(Base):
-    """Revision-scoped local-LLM description used to plan grounded note evidence."""
+    """Revision-scoped card plus its model-versioned semantic description vector."""
 
     __tablename__ = "chunk_cards"
     __table_args__ = (
@@ -487,6 +487,10 @@ class ChunkCard(Base):
     model_revision: Mapped[str] = mapped_column(String(120))
     input_checksum: Mapped[str] = mapped_column(String(128))
     description: Mapped[str] = mapped_column(Text)
+    description_embedding_model_name: Mapped[str | None] = mapped_column(String(120))
+    description_embedding_model_revision: Mapped[str | None] = mapped_column(String(120))
+    description_embedding_input_checksum: Mapped[str | None] = mapped_column(String(128))
+    description_vector_data: Mapped[list[float] | None] = mapped_column(JSON)
     importance: Mapped[str] = mapped_column(String(20))
     coverage_roles: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
