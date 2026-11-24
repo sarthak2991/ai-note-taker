@@ -36,6 +36,7 @@ class AssistantRequest(BaseModel):
     response_mode: str | None = Field(default=None, pattern="^(notes|general|combined)$")
     route: str | None = Field(default=None, max_length=40)
     conversation_id: str | None = None
+    draft_approval_id: str | None = Field(default=None, max_length=36)
 
 
 class CitationResponse(BaseModel):
@@ -43,12 +44,14 @@ class CitationResponse(BaseModel):
     note_id: str | None
     attachment_id: str | None
     source_type: str
-    drive_file_id: str
+    drive_file_id: str | None
     name: str
     revision_id: str | None
     section_path: list[str] = Field(default_factory=list)
     line_start: int | None = None
     line_end: int | None = None
+    url: str | None = None
+    verification: str = "verified"
 
 
 class AssistantResponse(BaseModel):
@@ -136,6 +139,8 @@ def _citation(value: Citation) -> CitationResponse:
         section_path=list(value.section_path),
         line_start=value.line_start,
         line_end=value.line_end,
+        url=value.url,
+        verification=value.verification,
     )
 
 
@@ -191,6 +196,7 @@ async def submit_assistant_request(
             explicit_route=payload.route,
             response_mode=payload.response_mode,
             conversation_id=payload.conversation_id,
+            draft_approval_id=payload.draft_approval_id,
         )
         return AssistantResponse(
             conversation_id=result.conversation_id,

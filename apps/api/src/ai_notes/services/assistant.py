@@ -4,6 +4,7 @@ import logging
 import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +19,7 @@ from ai_notes.db.models import (
     Workspace,
 )
 from ai_notes.integrations.generative_ai import (
+    GeneratedCitation,
     GeneratedProposal,
     GeneratedResult,
     GenerativeAiError,
@@ -103,12 +105,14 @@ class Citation:
     note_id: str | None
     attachment_id: str | None
     source_type: str
-    drive_file_id: str
+    drive_file_id: str | None
     name: str
     revision_id: str | None
     section_path: tuple[str, ...] = ()
     line_start: int | None = None
     line_end: int | None = None
+    url: str | None = None
+    verification: str = "verified"
 
 
 @dataclass(frozen=True)
@@ -188,6 +192,7 @@ class AssistantService:
         grounding_scope: str = "selected",
         explicit_route: str | None = None,
         conversation_id: str | None = None,
+        draft_approval_id: str | None = None,
         response_mode: str | None = None,
         provider: GenerativeAiProvider | None = None,
         allow_no_change: bool = False,
@@ -243,15 +248,17 @@ class AssistantService:
             active_provider = self.vision_provider
         if route == AssistantRoute.CREATE_NOTE and unique_source_note_ids:
             raise AssistantError(
-                "Notes cannot be used as create sources. Select indexed PDFs instead."
+                "Notes cannot be used as create sources. Select indexed attachments instead."
             )
         if route == AssistantRoute.CREATE_NOTE:
             for attachment_id in unique_attachment_ids:
                 attachment = await self.workspace_service.get_attachment(
                     session, user=user, workspace=workspace, attachment_id=attachment_id
                 )
-                if attachment.mime_type != "application/pdf":
-                    raise AssistantError("Only indexed PDFs can be used as create sources.")
+                if not supports_ingestion_mime_type(attachment.mime_type):
+                    raise AssistantError(
+                        "Only indexed supported attachments can be used as create sources."
+                    )
         if len(unique_source_note_ids) + len(unique_attachment_ids) > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
         if route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}:
@@ -279,8 +286,8 @@ class AssistantService:
             conversation_id=conversation_id,
             prompt=prompt,
         )
-        conversation_context = await self._conversation_context(
-            session, conversation.id, route=route
+        conversation_context = await self._selected_draft_context(
+            session, user=user, workspace=workspace, approval_id=draft_approval_id
         )
         sources = await self._sources(
             session,
@@ -679,12 +686,33 @@ class AssistantService:
             batches.append(batch)
         return batches
 
-    def _create_input_budget(self) -> int:
-        return (
+    def _create_input_budget(self, provider: GenerativeAiProvider) -> int:
+        """Respect the configured cap plus an adapter's live request capacity.
+
+        Providers may expose ``create_input_token_capacity`` after accounting for
+        their model context window and currently configured token quota.  Keeping
+        this optional preserves the generic provider contract for local/test
+        adapters while letting hosted adapters constrain evidence batches.
+        """
+        configured_budget = (
             self.create_target_total_tokens
             - self.create_reserved_completion_tokens
             - self.create_safety_margin_tokens
         )
+        provider_capacity = getattr(provider, "create_input_token_capacity", None)
+        if callable(provider_capacity):
+            configured_budget = min(
+                configured_budget,
+                int(
+                    provider_capacity(
+                        completion_tokens=self.create_reserved_completion_tokens,
+                        safety_margin_tokens=self.create_safety_margin_tokens,
+                    )
+                ),
+            )
+        if configured_budget < 1:
+            raise AssistantError("The active provider cannot fit the requested create-note output.")
+        return configured_budget
 
     @staticmethod
     def _create_request_tokens(

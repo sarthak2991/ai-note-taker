@@ -28,6 +28,12 @@ from ai_notes.db.models import (
     Workspace,
 )
 from ai_notes.integrations.generative_ai import (
+    COMBINED_ANSWER_SYSTEM_PROMPT,
+    CREATE_NOTE_SYSTEM_PROMPT,
+    GENERAL_ANSWER_SYSTEM_PROMPT,
+    GROUNDED_ANSWER_SYSTEM_PROMPT,
+    UPDATE_NOTE_SYSTEM_PROMPT,
+    BestFitGenerativeAiProvider,
     GeneratedCitation,
     GeneratedProposal,
     GeneratedResult,
@@ -36,6 +42,7 @@ from ai_notes.integrations.generative_ai import (
     GroundingSource,
     LocalQwenChatProvider,
     SectionPatch,
+    assistant_system_prompt,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import (
@@ -43,6 +50,7 @@ from ai_notes.services.assistant import (
     AssistantError,
     AssistantService,
     AssistantUnavailableError,
+    Citation,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
@@ -106,6 +114,7 @@ class FakeWorkspaceService:
         self.revision = "revision-1"
         self.content = "# Plan\nShip the assistant."
         self.note_extraction_status = "indexed"
+        self.attachment_mime_type = "application/pdf"
         self.executed: list[tuple[str, object]] = []
         self.rules: list[object] = []
 
@@ -127,8 +136,8 @@ class FakeWorkspaceService:
         return AttachmentView(
             id=attachment_id,
             drive_file_id=f"drive-{attachment_id}",
-            name="Meeting notes.pdf",
-            mime_type="application/pdf",
+            name="Meeting notes",
+            mime_type=self.attachment_mime_type,
             trashed=False,
             modified_at=datetime.now(UTC),
             revision_id="attachment-revision-1",
@@ -888,6 +897,64 @@ async def test_general_mode_uses_no_note_sources_and_records_mode(
 
 
 @pytest.mark.anyio
+async def test_general_mode_accepts_and_persists_unverified_web_citations(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer",
+            answer="OAuth delegates authorization.",
+            citations=(
+                GeneratedCitation(
+                    "web-1",
+                    name="OAuth 2.0",
+                    url="https://oauth.net/2/",
+                ),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Explain OAuth",
+        note_ids=[],
+        response_mode="general",
+    )
+
+    assert result.citations == (
+        Citation(
+            source_ref="web-1",
+            note_id=None,
+            attachment_id=None,
+            source_type="web",
+            drive_file_id=None,
+            name="OAuth 2.0",
+            revision_id=None,
+            url="https://oauth.net/2/",
+            verification="unverified",
+        ),
+    )
+    run = await db_session.get(AiRun, result.run_id)
+    assert run is not None
+    assert run.result_metadata is not None
+    assert run.result_metadata["unverified_web_citations"] == [
+        {
+            "source_ref": "web-1",
+            "name": "OAuth 2.0",
+            "url": "https://oauth.net/2/",
+            "verification": "unverified",
+        }
+    ]
+
+
+@pytest.mark.anyio
 async def test_conversation_context_is_limited_by_route_and_prior_operation(
     db_session: AsyncSession,
 ) -> None:
@@ -1496,6 +1563,71 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
     assert result.metadata["create_evidence_batches"] == 2
 
 
+def test_create_batch_budget_honors_provider_context_and_quota_capacity() -> None:
+    provider = FakeProvider(GeneratedResult(kind="proposal"))
+    provider.create_input_token_capacity = lambda **_: 3_000  # type: ignore[attr-defined]
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        create_target_total_tokens=50_000,
+        create_reserved_completion_tokens=4_096,
+        create_safety_margin_tokens=512,
+    )
+
+    assert service._create_input_budget(provider) == 3_000
+
+
+def test_groq_create_capacity_honors_context_and_token_quota() -> None:
+    provider = GroqChatProvider(
+        api_key="secret",
+        models=["test-model"],
+        context_window_tokens=20_000,
+        tokens_per_minute=8_000,
+    )
+
+    assert provider.create_input_token_capacity(
+        completion_tokens=4_096, safety_margin_tokens=512
+    ) == 3_392
+
+
+@pytest.mark.anyio
+async def test_best_fit_dispatcher_uses_smallest_eligible_provider_and_falls_back() -> None:
+    calls: list[str] = []
+
+    class Candidate:
+        api_key = None
+        supports_vision = False
+        model = "model"
+
+        def __init__(self, name: str, capacity: int, fail: bool = False) -> None:
+            self.provider_name, self.capacity, self.fail = name, capacity, fail
+
+        def create_input_token_capacity(self, **_: object) -> int:
+            return self.capacity
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            calls.append(self.provider_name)
+            if self.fail:
+                raise GenerativeAiError("failed")
+            return GeneratedResult(kind="answer", answer="ok", metadata={"model": self.model})
+
+    dispatcher = BestFitGenerativeAiProvider(
+        [Candidate("large", 50_000), Candidate("small", 8_000, fail=True)]  # type: ignore[list-item]
+    )
+    result = await dispatcher.generate(
+        prompt="short",
+        route=AssistantRoute.GENERAL_ANSWER,
+        sources=[],
+        instructions=[],
+        safety_identifier="test",
+        api_keys={"small": "key", "large": "key"},
+    )
+
+    assert calls == ["small", "large"]
+    assert result.metadata["selected_provider"] == "large"
+    assert result.metadata["fallback_count"] == 1
+
+
 @pytest.mark.anyio
 async def test_create_note_rejects_note_sources(
     db_session: AsyncSession,
@@ -1520,6 +1652,46 @@ async def test_create_note_rejects_note_sources(
         )
 
     assert provider.calls == []
+
+
+@pytest.mark.anyio
+async def test_create_note_accepts_indexed_markdown_attachment(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.attachment_mime_type = "text/markdown"
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="create_note",
+                target_id=None,
+                name="Generated.md",
+                content="# Generated",
+                tag_ids=(),
+                preview="Create Generated.md.",
+                reason="Requested by the user.",
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Create a note",
+        note_ids=[],
+        attachment_ids=["attachment-1"],
+        explicit_route="create_note",
+    )
+
+    assert result.kind == "proposal"
+    assert provider.calls
 
 
 @pytest.mark.anyio
@@ -1613,11 +1785,59 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
     assert calls == ["first-model", "second-model"]
 
 
+@pytest.mark.parametrize(
+    ("route", "expected_prompt", "required_text"),
+    [
+        (
+            AssistantRoute.GENERAL_ANSWER,
+            GENERAL_ANSWER_SYSTEM_PROMPT,
+            "using general knowledge",
+        ),
+        (
+            AssistantRoute.ANSWER_FROM_NOTES,
+            GROUNDED_ANSWER_SYSTEM_PROMPT,
+            "Use only the supplied sources",
+        ),
+        (
+            AssistantRoute.CREATE_NOTE,
+            CREATE_NOTE_SYSTEM_PROMPT,
+            "exactly one create_note operation",
+        ),
+        (
+            AssistantRoute.UPDATE_NOTE,
+            UPDATE_NOTE_SYSTEM_PROMPT,
+            "exactly one update_note operation",
+        ),
+        (
+            AssistantRoute.COMBINED_ANSWER,
+            COMBINED_ANSWER_SYSTEM_PROMPT,
+            "general-information draft",
+        ),
+    ],
+)
+def test_assistant_system_prompt_is_route_specific(
+    route: AssistantRoute, expected_prompt: str, required_text: str
+) -> None:
+    prompt = assistant_system_prompt(route=route)
+
+    assert prompt == expected_prompt
+    assert required_text in prompt
+    assert "Return exactly one valid JSON object" in prompt
+
+
 @pytest.mark.anyio
 async def test_groq_create_prompt_requires_markdown_note_content() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.read().decode())
-        assert "Create-note content must be valid Markdown" in payload["messages"][0]["content"]
+        assert "exactly one create_note operation" in payload["messages"][0]["content"]
+        assert (
+            "Use only the supplied sources for factual claims."
+            in payload["messages"][0]["content"]
+        )
+        assert (
+            "with one clear # title, meaningful ## headings"
+            in payload["messages"][0]["content"]
+        )
         return httpx.Response(
             200,
             json={
