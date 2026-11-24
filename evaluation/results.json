@@ -1,0 +1,42 @@
+{
+  "q_a_flow": {
+    "post_rrf_cosine_threshold": 0.7,
+    "experiment_results": [
+      {
+        "approach": "Baseline",
+        "q_a_recall": 1.0,
+        "q_a_precision": 0.2,
+        "retrieved_chunks": 80,
+        "extra_chunks": 64
+      },
+      {
+        "approach": "Pre-ranking gate, 0.70",
+        "q_a_recall": 1.0,
+        "q_a_precision": 0.222,
+        "retrieved_chunks": 72,
+        "extra_chunks": 56
+      },
+      {
+        "approach": "Post-RRF gate, 0.70",
+        "q_a_recall": 1.0,
+        "q_a_precision": 0.235,
+        "retrieved_chunks": 68,
+        "extra_chunks": 52
+      },
+      {
+        "approach": "Pre-ranking gate, 0.80",
+        "q_a_recall": 0.5,
+        "q_a_precision": 0.19,
+        "retrieved_chunks": 42,
+        "extra_chunks": 34
+      },
+      {
+        "approach": "Post-RRF gate, 0.80",
+        "q_a_recall": 0.5,
+        "q_a_precision": 0.242,
+        "retrieved_chunks": 33,
+        "extra_chunks": 25
+      }
+    ]
+  }
+}

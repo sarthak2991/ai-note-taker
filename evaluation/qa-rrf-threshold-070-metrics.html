@@ -1,0 +1,15 @@
+<section id="qa-rrf-threshold-070-metrics" aria-labelledby="qa-rrf-title">
+  <div class="viz-row"><div><h2 id="qa-rrf-title">Q&amp;A post-RRF cosine gate ≥ 0.70</h2><p class="text-small">Macro averages over 10 frozen Q&amp;A cases. Cutoff k ranges from 1 to 8.</p></div></div>
+  <svg viewBox="0 0 760 300" role="img" aria-label="Line chart of precision at k, MAP at k, and MRR at k from one through eight for Q and A retrieval with a post-RRF cosine gate of zero point seven.">
+    <g fill="none" stroke="var(--border)" stroke-width="1"><path d="M58 24H682M58 80H682M58 136H682M58 192H682M58 248H682"/><path d="M58 24V248H682"/></g>
+    <g fill="var(--muted-foreground)" font-size="12"><text x="18" y="252">0.00</text><text x="18" y="196">0.20</text><text x="18" y="140">0.40</text><text x="18" y="84">0.60</text><text x="18" y="28">0.80</text><text x="54" y="270">1</text><text x="142" y="270">2</text><text x="230" y="270">3</text><text x="318" y="270">4</text><text x="406" y="270">5</text><text x="494" y="270">6</text><text x="582" y="270">7</text><text x="670" y="270">8</text><text x="342" y="294">k</text></g>
+    <path d="M58 80L147 136L236 164L325 178L414 192L503 182.7L592 188L682 192" fill="none" stroke="var(--purple)" stroke-width="3"/>
+    <path d="M58 80L147 115L236 115L325 108L414 108L503 91.7L592 87.7L682 84.2" fill="none" stroke="var(--orange)" stroke-width="3" stroke-dasharray="8 5"/>
+    <path d="M58 80L147 66L236 66L325 59L414 59L503 54.3L592 54.3L682 54.3" fill="none" stroke="var(--green)" stroke-width="3" stroke-dasharray="2 5"/>
+    <g fill="var(--purple)"><circle cx="58" cy="80" r="6"/><circle cx="147" cy="136" r="6"/><circle cx="236" cy="164" r="6"/><circle cx="325" cy="178" r="6"/><circle cx="414" cy="192" r="6"/><circle cx="503" cy="182.7" r="6"/><circle cx="592" cy="188" r="6"/><circle cx="682" cy="192" r="6"/></g>
+    <g fill="var(--orange)"><rect x="52" y="74" width="12" height="12"/><rect x="141" y="109" width="12" height="12"/><rect x="230" y="109" width="12" height="12"/><rect x="319" y="102" width="12" height="12"/><rect x="408" y="102" width="12" height="12"/><rect x="497" y="85.7" width="12" height="12"/><rect x="586" y="81.7" width="12" height="12"/><rect x="676" y="78.2" width="12" height="12"/></g>
+    <g fill="var(--green)"><path d="M58 73L65 80L58 87L51 80Z"/><path d="M147 59L154 66L147 73L140 66Z"/><path d="M236 59L243 66L236 73L229 66Z"/><path d="M325 52L332 59L325 66L318 59Z"/><path d="M414 52L421 59L414 66L407 59Z"/><path d="M503 47.3L510 54.3L503 61.3L496 54.3Z"/><path d="M592 47.3L599 54.3L592 61.3L585 54.3Z"/><path d="M682 47.3L689 54.3L682 61.3L675 54.3Z"/></g>
+    <g fill="var(--foreground)" font-size="12"><text x="692" y="196">Precision</text><text x="692" y="88">MAP</text><text x="692" y="58">MRR</text></g>
+  </svg>
+  <div class="viz-row text-small" aria-label="Chart legend"><span style="color:var(--purple)">● Precision@k — solid circles</span><span style="color:var(--orange)">■ MAP@k — dashed squares</span><span style="color:var(--green)">◆ MRR@k — dotted diamonds</span></div>
+</section>

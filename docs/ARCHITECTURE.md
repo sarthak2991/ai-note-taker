@@ -77,7 +77,8 @@ ai-note-taker/
   source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, then Groq credentials. It packs Gemini,
   NVIDIA NIM, and OpenRouter batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
-  configured, it indexes locally without cards or clusters. No shared server credential is used.
+  configured, it indexes locally without cards or clusters. Cluster assignment combines chunk-content
+  embeddings, persisted semantic card-description embeddings, and heading affinity. No shared server credential is used.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, validates the source revision
   from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
@@ -87,7 +88,8 @@ ai-note-taker/
   card generation, and PDF conversion.
   `services/retrieval.py`
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
-  with a SQLite-safe lexical fallback for lightweight development and tests.
+  with a post-RRF cosine gate for note-grounded Q&A/search and a SQLite-safe lexical fallback
+  for lightweight development and tests.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
@@ -104,6 +106,18 @@ ai-note-taker/
   override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
+  `evaluation/retrieval_evaluation.py` evaluates a frozen CSV against a previously
+  generated local `knowledge-base.json` without source re-ingestion or LLM/provider calls. It routes
+  create-note evaluation cases through either a topic-aware experiment (prompt-only semantic cluster and chunk gates,
+  then weighted semantic/topic-description lexical ranking), a production-style semantic selector with configurable gates,
+  or a weighted prompt lexical-overlap/cosine rerank (using normalized or raw cosine) of that selector's eligible create-note evidence,
+  optionally augmenting the rerank query with labels of the selected semantic clusters;
+  an additional experiment can filter those eligible chunks by semantic similarity to the selected-topic query;
+  Q&A/search cases use the production-equivalent bounded hybrid ranker, with
+  optional experiment-only cosine gates before or after rank fusion,
+  then records retrieved, missing,
+  and extra chunk IDs in CSV output. Its optional static HTML debugger embeds centroid and chunk
+  cosine scores for every evaluation prompt, with green expected-chunk and brown extra-chunk boundaries.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders experimental semantic clusters with their member chunk cards and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
@@ -319,6 +333,9 @@ flowchart TD
     LL -->|persist quota reservations and cooldowns| LQS[.local/llm_quota_state.json]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report: cluster cards and timings]
     LR -->|knowledge-base.json| LL
+    LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval evaluator]
+    LE -->|create experiment: semantic, existing lexical/cosine, or 20/80 raw-cosine/normalized-BM25 and raw-cosine/Jaccard reranks with 0.55 hybrid filtering; Q&A: bounded hybrid RRF, optional pre/post-fusion cosine gate| ER[CSV: retrieved, missing, and extra chunk IDs]
+    LE -->|optional --debug-output with precomputed scores| ED[Local interactive cluster debugger HTML]
     LL -->|write request; wait for y| LA[.local/llm_api_content.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
     LGC -->|write raw response and validation outcome| LAR[.local/llm_api_response.json]
@@ -330,7 +347,7 @@ flowchart TD
     MV -->|read-only| W
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Permission and scope-filtered FTS/cosine hybrid retrieval]
+    PG --> H[Permission/scope-filtered FTS/cosine hybrid retrieval; Q&A post-RRF cosine ≥ 0.70]
     H -->|chunk evidence and candidate notes| C
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
@@ -338,7 +355,7 @@ flowchart TD
     Q -->|/create note| TC[Selected-PDF cluster query]
     DL --> GC[Sequential card dispatcher: Gemini/NIM/OpenRouter 45K input packing; Groq fallback]
     GC -->|quota unavailable| J
-    GC --> SC[Hybrid revision-scoped semantic clusters]
+    GC --> SC[Revision-scoped content + card-description semantic clusters]
     TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
     LQ -->|serialized token pack: input budget + completion reservation| AK
     M --> WS[Workspace default create instruction]
@@ -425,12 +442,14 @@ stateDiagram-v2
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create scores selected-PDF clusters against its instruction
-    TopicSelect --> RuleCombine: matching clusters retain nearby core/supporting chunks; no match covers all core/supporting chunks
+    TopicSelect --> RuleCombine: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70, then sorts them by descending chunk cosine; no cluster match covers all core/supporting chunks
     RuleCombine --> RuleCombine: one batch returns its draft; multiple token-bounded batches merge one cited create proposal
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
+    LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
+    LocalEval --> LocalEvalOutput: CSV contains retrieved, missing, and extra chunk IDs
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalApproval --> LocalResponse: write .local/llm_api_response.json with raw reply and validation judgment
     LocalResponse --> LocalGroqWait: card or proposal response fails validation or another request error occurs

@@ -1,0 +1,73 @@
+{
+  "flow": "create_note",
+  "dataset": "evaluation/retrieval_golden_dataset_20.csv",
+  "knowledge_base": "evaluation/knowledge-base-semantic-description-v4.json",
+  "metric_definition": {
+    "aggregation": "macro average over create_note cases",
+    "ranking_cutoff": "full retrieved list",
+    "map": "average precision normalized by the number of expected chunks",
+    "mrr": "reciprocal rank of the first expected chunk"
+  },
+  "algorithms": [
+    {
+      "algo_name": "production_semantic_065_065_raw_cosine_descending",
+      "cluster_cosine_threshold": 0.65,
+      "chunk_cosine_threshold": 0.65,
+      "rerank": "descending raw query-chunk cosine",
+      "recall": 0.995025,
+      "precision": 0.289436,
+      "map": 0.78228,
+      "mrr": 0.868687
+    },
+    {
+      "algo_name": "production_semantic_065_070_raw_cosine_descending",
+      "cluster_cosine_threshold": 0.65,
+      "chunk_cosine_threshold": 0.7,
+      "rerank": "descending raw query-chunk cosine",
+      "recall": 0.9801,
+      "precision": 0.429194,
+      "map": 0.765281,
+      "mrr": 0.868687
+    },
+    {
+      "algo_name": "production_semantic_065_075_raw_cosine_descending",
+      "cluster_cosine_threshold": 0.65,
+      "chunk_cosine_threshold": 0.75,
+      "rerank": "descending raw query-chunk cosine",
+      "recall": 0.955224,
+      "precision": 0.657534,
+      "map": 0.685648,
+      "mrr": 0.861111
+    },
+    {
+      "algo_name": "normalized_cosine_040_lexical_060",
+      "cluster_cosine_threshold": 0.65,
+      "chunk_cosine_threshold": 0.7,
+      "rerank": "40% threshold-normalized cosine plus 60% prompt lexical overlap",
+      "recall": 0.9801,
+      "precision": 0.429194,
+      "map": 0.804167,
+      "mrr": 0.920833
+    },
+    {
+      "algo_name": "raw_cosine_060_lexical_040",
+      "cluster_cosine_threshold": 0.65,
+      "chunk_cosine_threshold": 0.7,
+      "rerank": "60% raw cosine plus 40% prompt lexical overlap",
+      "recall": 0.9801,
+      "precision": 0.429194,
+      "map": 0.788032,
+      "mrr": 0.920833
+    },
+    {
+      "algo_name": "raw_cosine_080_lexical_020",
+      "cluster_cosine_threshold": 0.65,
+      "chunk_cosine_threshold": 0.7,
+      "rerank": "80% raw cosine plus 20% prompt lexical overlap",
+      "recall": 0.9801,
+      "precision": 0.429194,
+      "map": 0.792398,
+      "mrr": 0.921569
+    }
+  ]
+}

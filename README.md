@@ -122,6 +122,43 @@ but skips reading sources, LlamaParse conversion, chunking, and source embedding
   --notes-dir .local/lab-notes --apply
 ```
 
+To evaluate a frozen retrieval golden set with that same local index, run the local-only
+evaluator. `create_note` rows use the production-equivalent v3 canonical-chunk-vector cluster and
+chunk thresholds; `q/a` rows use the normal bounded hybrid ranker. Pass
+`--hybrid-cosine-threshold 0.70` to experiment with filtering chunks below that
+cosine similarity before hybrid ranking, or
+`--hybrid-post-rerank-cosine-threshold 0.70` to filter the normal top results
+after ranking. It does not make an LLM or provider call. Omit `--output` only when you
+intentionally want to add the result columns to the input CSV in place.
+
+For a create-note ordering experiment, use `--create-mode production_cluster_semantic_lexical_rerank`.
+It preserves the semantic gates and reranks eligible chunks with 60% meaningful prompt-term overlap
+and 40% cosine normalized over the chunk gate.
+Use `--create-mode production_cluster_semantic_raw_cosine_lexical_rerank` to instead rank
+the same eligible chunks with 60% raw cosine and 40% prompt lexical overlap.
+Use `--create-mode production_cluster_semantic_raw_cosine_80_lexical_20_rerank` to test
+80% raw cosine and 20% prompt lexical overlap without filtering the eligible evidence set.
+Use `--create-mode production_cluster_semantic_raw_cosine_rerank` for the semantic-ranking baseline:
+it sorts the eligible evidence only by descending raw cosine.
+Use `--create-mode production_cluster_semantic_topic_lexical_rerank` to augment that lexical query
+with labels from the selected semantic clusters rather than using evaluation-only golden topics.
+Use `--create-mode production_cluster_semantic_topic_semantic_rerank` to retain only selected chunks
+whose cosine similarity to the selected-topic query meets `--topic-semantic-rerank-threshold`
+(for example, `0.70`), independently of the initial chunk eligibility threshold.
+
+```bash
+.venv/bin/python evaluation/retrieval_evaluation.py \
+  --dataset evaluation/retrieval_golden_dataset_20.csv \
+  --knowledge-base .local/lab-output/knowledge-base.json \
+  --output .local/retrieval_golden_dataset_20_results.csv \
+  --hybrid-cosine-threshold 0.70 \
+  --debug-output .local/retrieval_cluster_debugger.html
+```
+
+Open the generated debugger HTML locally to choose an evaluation prompt, compare every cluster's
+centroid similarity, and inspect each cluster's chunk similarity. Expected chunks have green
+borders; retrieved chunks not expected by the golden set have brown borders.
+
 Without `--apply`, create/update writes only `.local/lab-output/note_proposal.json`
 for review. Local Qwen remains available only for isolated offline experiments:
 pass `--provider local-qwen --qwen-base-url http://127.0.0.1:8080/v1`.
@@ -188,8 +225,9 @@ Configure the server-side Groq integration in `apps/api/.env`:
 AI_NOTES_GROQ_API_KEY=your-groq-api-key
 AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
 AI_NOTES_LOCAL_QWEN_BASE_URL=http://127.0.0.1:8080/v1
-AI_NOTES_CREATE_CLUSTER_SIMILARITY_THRESHOLD=0.42
-AI_NOTES_CREATE_CHUNK_SIMILARITY_THRESHOLD=0.35
+AI_NOTES_CREATE_CLUSTER_SIMILARITY_THRESHOLD=0.65
+AI_NOTES_CREATE_CHUNK_SIMILARITY_THRESHOLD=0.70
+AI_NOTES_QA_POST_RRF_COSINE_THRESHOLD=0.70
 AI_NOTES_CREATE_EVIDENCE_BATCH_CHARACTERS=40000
 ```
 
