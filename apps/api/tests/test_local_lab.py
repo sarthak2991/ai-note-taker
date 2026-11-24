@@ -10,11 +10,13 @@ from ai_notes.integrations.generative_ai import (
     BestFitGenerativeAiProvider,
     GeneratedProposal,
     GeneratedResult,
+    GroqChatProvider,
     SectionPatch,
 )
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
 from ai_notes.local_lab import (
     LocalApprovedChunkCardProvider,
+    LocalApprovedGenerativeAiProvider,
     LocalKnowledgeLab,
     LocalLlmApprovalRequired,
     LocalRetryingGenerativeAiProvider,
@@ -670,6 +672,76 @@ async def test_local_lab_records_the_exact_card_http_payload_before_approval(
     response = json.loads(approval_file.with_name("llm_api_response.json").read_text(encoding="utf-8"))
     assert response["validation"] == {"status": "success"}
     assert response["response"]["choices"][0]["message"]["content"]
+
+
+@pytest.mark.anyio
+async def test_local_lab_retains_raw_note_response_when_fallback_approval_is_declined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval_file = tmp_path / "llm_api_content.json"
+    approvals = iter(("y", "n"))
+    monkeypatch.setattr("builtins.input", lambda _: next(approvals))
+    nvidia_response = {
+        "choices": [{"message": {"content": "not valid proposal JSON"}}],
+        "usage": {"total_tokens": 1},
+    }
+
+    async def nvidia_reply(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=nvidia_response)
+
+    nvidia_client = httpx.AsyncClient(transport=httpx.MockTransport(nvidia_reply))
+    fallback_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: pytest.fail("fallback HTTP call must not run"))
+    )
+    nvidia = GroqChatProvider(
+        api_key="nvidia-key",
+        models=["nvidia-model"],
+        base_url="https://nvidia.example/v1",
+        provider_name="nvidia_nim",
+        client=nvidia_client,
+    )
+    fallback = GroqChatProvider(
+        api_key="fallback-key",
+        models=["fallback-model"],
+        base_url="https://fallback.example/v1",
+        provider_name="fallback",
+        client=fallback_client,
+    )
+    provider = LocalApprovedGenerativeAiProvider(
+        BestFitGenerativeAiProvider([nvidia, fallback]), approval_file
+    )
+
+    with pytest.raises(LocalLlmApprovalRequired):
+        await provider.generate(
+            prompt="Create a note",
+            route=AssistantRoute.CREATE_NOTE,
+            sources=[],
+            instructions=[],
+            safety_identifier="local-test",
+        )
+    await nvidia_client.aclose()
+    await fallback_client.aclose()
+
+    audit = json.loads(approval_file.with_name("llm_api_response.json").read_text(encoding="utf-8"))
+    assert audit["response"] == nvidia_response
+    assert audit["validation"]["error"]["type"] == "LocalLlmApprovalRequired"
+    assert audit["attempts"] == [
+        {
+            "provider": "nvidia_nim",
+            "model": "nvidia-model",
+            "response": nvidia_response,
+            "validation": {"status": "error", "error": {"type": "GenerativeAiError"}},
+        },
+        {
+            "provider": "fallback",
+            "model": "fallback-model",
+            "response": None,
+            "validation": {
+                "status": "error",
+                "error": {"type": "LocalLlmApprovalRequired"},
+            },
+        },
+    ]
 
 
 @pytest.mark.anyio

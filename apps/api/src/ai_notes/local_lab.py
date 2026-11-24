@@ -397,6 +397,7 @@ class LocalApprovedChunkCardProvider:
                 model=self.model,
                 operation="chunk_cards",
                 response=_latest_provider_response(self.provider),
+                attempts=_provider_response_attempts(self.provider),
                 error=error,
             )
             raise
@@ -406,6 +407,7 @@ class LocalApprovedChunkCardProvider:
             model=self.model,
             operation="chunk_cards",
             response=_latest_provider_response(self.provider),
+            attempts=_provider_response_attempts(self.provider),
         )
         return cards
 
@@ -458,6 +460,7 @@ class LocalApprovedGenerativeAiProvider:
                 model=self.model,
                 operation="note_proposal",
                 response=_latest_provider_response(self.provider),
+                attempts=_provider_response_attempts(self.provider),
                 error=error,
             )
             raise
@@ -467,6 +470,7 @@ class LocalApprovedGenerativeAiProvider:
             model=self.model,
             operation="note_proposal",
             response=_latest_provider_response(self.provider),
+            attempts=_provider_response_attempts(self.provider),
         )
         return result
 
@@ -496,6 +500,14 @@ def _latest_provider_response(provider: object) -> dict[str, Any] | None:
     return None
 
 
+def _provider_response_attempts(provider: object) -> list[dict[str, Any]]:
+    """Return provider attempt records for the local-only audit artifact."""
+    attempts = getattr(provider, "last_attempts", None)
+    if not isinstance(attempts, list):
+        return []
+    return [attempt for attempt in attempts if isinstance(attempt, dict)]
+
+
 def _validation_details(error: ValidationError) -> list[str]:
     return [
         ".".join(str(part) for part in item["loc"]) + f": {item['type']}"
@@ -522,6 +534,7 @@ def _write_llm_response(
     model: str,
     operation: str,
     response: dict[str, Any] | None,
+    attempts: list[dict[str, Any]] | None = None,
     error: Exception | None = None,
 ) -> None:
     """Write the local raw reply and validation outcome; never emit either to logs."""
@@ -537,6 +550,7 @@ def _write_llm_response(
                 if error is not None
                 else {"status": "success"},
                 "response": _approval_json_value(response) if response is not None else None,
+                "attempts": _approval_json_value(attempts or []),
             },
             indent=2,
             ensure_ascii=False,

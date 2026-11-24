@@ -467,6 +467,8 @@ class BestFitGenerativeAiProvider:
         self.providers = providers
         self.model = "best-fit"
         self.last_provider: GroqChatProvider | None = None
+        self.last_response: dict[str, Any] | None = None
+        self.last_attempts: list[dict[str, Any]] = []
         self._before_request = None
 
     @property
@@ -478,10 +480,6 @@ class BestFitGenerativeAiProvider:
         self._before_request = callback
         for provider in self.providers:
             provider.before_request = callback
-
-    @property
-    def last_response(self) -> dict[str, Any] | None:
-        return self.last_provider.last_response if self.last_provider else None
 
     def create_input_token_capacity(
         self, *, completion_tokens: int, safety_margin_tokens: int
@@ -496,6 +494,8 @@ class BestFitGenerativeAiProvider:
         return max(capacities, default=0)
 
     async def generate(self, **kwargs: Any) -> GeneratedResult:
+        self.last_response = None
+        self.last_attempts = []
         api_keys = kwargs.get("api_keys") or {}
         completion = int(
             kwargs.get("max_completion_tokens")
@@ -524,6 +524,7 @@ class BestFitGenerativeAiProvider:
             try:
                 self.last_provider = provider
                 result = await provider.generate(**kwargs)
+                self._record_attempt(provider)
                 self.model = str(result.metadata.get("model", provider.model))
                 return GeneratedResult(
                     kind=result.kind,
@@ -538,9 +539,38 @@ class BestFitGenerativeAiProvider:
                         "fallback_providers": ",".join(failures),
                     },
                 )
-            except GenerativeAiError:
+            except GenerativeAiError as error:
+                self._record_attempt(provider, error)
                 failures.append(provider.provider_name)
+                logger.info(
+                    "Best-fit fallback recorded scope=system operation_id=best_fit_generation "
+                    "provider=%s",
+                    provider.provider_name,
+                )
+            except Exception as error:
+                self._record_attempt(provider, error)
+                raise
         raise GenerativeAiError("All eligible assistant providers failed.")
+
+    def _record_attempt(
+        self, provider: GroqChatProvider, error: Exception | None = None
+    ) -> None:
+        """Preserve each provider result before a fallback changes the active provider."""
+        response = provider.last_response if isinstance(provider.last_response, dict) else None
+        if response is not None:
+            self.last_response = response
+        self.last_attempts.append(
+            {
+                "provider": provider.provider_name,
+                "model": provider.model,
+                "response": response,
+                "validation": (
+                    {"status": "error", "error": {"type": type(error).__name__}}
+                    if error is not None
+                    else {"status": "success"}
+                ),
+            }
+        )
 
     @staticmethod
     def _estimate(values: dict[str, Any]) -> int:
