@@ -39,6 +39,7 @@ from pydantic import ValidationError
 from ai_notes.core.config import Settings
 from ai_notes.core.logging import configure_logging
 from ai_notes.integrations.generative_ai import (
+    BestFitGenerativeAiProvider,
     GeneratedProposal,
     GeneratedResult,
     GenerativeAiProvider,
@@ -1639,8 +1640,15 @@ def _lab_providers(
         )
         return provider, provider
     groq_key = settings.groq_api_key.get_secret_value() if settings.groq_api_key else None
-    if not groq_key:
-        raise ValueError("local_lab_requires_groq_api_key")
+    if not any(
+        (
+            groq_key,
+            settings.gemini_api_key,
+            settings.nvidia_nim_api_key,
+            settings.openrouter_api_key,
+        )
+    ):
+        raise ValueError("local_lab_requires_provider_api_key")
     providers: list[object] = []
     if settings.gemini_api_key:
         from ai_notes.integrations.gemini_chunk_cards import GeminiChunkCardProvider
@@ -1691,19 +1699,20 @@ def _lab_providers(
             )
             for model in settings.openrouter_ingestion_models
         )
-    providers.append(
-        GroqChunkCardProvider(
-            api_key=groq_key,
-            models=settings.groq_ingestion_models,
-            base_url=settings.groq_base_url,
-            timeout_seconds=settings.groq_timeout_seconds,
-            tokens_per_minute=settings.groq_free_tokens_per_minute,
-            tokens_per_day=settings.groq_free_tokens_per_day,
-            requests_per_minute=settings.groq_free_requests_per_minute,
-            requests_per_day=settings.groq_free_requests_per_day,
-            output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+    if groq_key:
+        providers.append(
+            GroqChunkCardProvider(
+                api_key=groq_key,
+                models=settings.groq_ingestion_models,
+                base_url=settings.groq_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                tokens_per_minute=settings.groq_free_tokens_per_minute,
+                tokens_per_day=settings.groq_free_tokens_per_day,
+                requests_per_minute=settings.groq_free_requests_per_minute,
+                requests_per_day=settings.groq_free_requests_per_day,
+                output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
+            )
         )
-    )
     for provider in providers:
         if provider.__class__.__name__ == "GeminiChunkCardProvider":
             provider.provider_name = "gemini"
@@ -1714,6 +1723,47 @@ def _lab_providers(
             == settings.openrouter_ingestion_base_url.rstrip("/")
         ):
             provider.provider_name = "openrouter"
+    proposal_providers: list[GroqChatProvider] = []
+    for provider_name, key, models, base_url, context_tokens, tokens_per_minute in (
+        (
+            "groq", groq_key, settings.groq_models, settings.groq_base_url,
+            131_072, settings.groq_free_tokens_per_minute,
+        ),
+        (
+            "nvidia_nim",
+            settings.nvidia_nim_api_key.get_secret_value()
+            if settings.nvidia_nim_api_key else None,
+            settings.nvidia_ingestion_models, settings.nvidia_ingestion_base_url,
+            131_072, settings.nvidia_ingestion_tokens_per_minute,
+        ),
+        (
+            "openrouter",
+            settings.openrouter_api_key.get_secret_value()
+            if settings.openrouter_api_key else None,
+            settings.openrouter_ingestion_models, settings.openrouter_ingestion_base_url,
+            131_072, settings.openrouter_ingestion_tokens_per_minute,
+        ),
+        (
+            "gemini",
+            settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else None,
+            settings.gemini_ingestion_models,
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            1_000_000, settings.gemini_ingestion_tokens_per_minute,
+        ),
+    ):
+        if key:
+            proposal_providers.append(
+                GroqChatProvider(
+                    api_key=key,
+                    models=models,
+                    base_url=base_url,
+                    timeout_seconds=settings.groq_timeout_seconds,
+                    max_completion_tokens=settings.assistant_max_completion_tokens,
+                    context_window_tokens=context_tokens,
+                    tokens_per_minute=tokens_per_minute,
+                    provider_name=provider_name,
+                )
+            )
     return (
         SequentialChunkCardProvider(
             [
@@ -1721,12 +1771,7 @@ def _lab_providers(
                 for provider in providers
             ]
         ),
-        GroqChatProvider(
-            api_key=groq_key,
-            models=settings.groq_models,
-            base_url=settings.groq_base_url,
-            timeout_seconds=settings.groq_timeout_seconds,
-        ),
+        BestFitGenerativeAiProvider(proposal_providers),
     )
 
 

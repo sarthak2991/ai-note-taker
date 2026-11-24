@@ -7,9 +7,9 @@ import pytest
 
 from ai_notes.core.config import Settings
 from ai_notes.integrations.generative_ai import (
+    BestFitGenerativeAiProvider,
     GeneratedProposal,
     GeneratedResult,
-    GroqChatProvider,
     SectionPatch,
 )
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
@@ -537,7 +537,13 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
     assert isinstance(card_provider, SequentialChunkCardProvider)
     assert len(card_provider.providers) == 9
     assert isinstance(card_provider.providers[-1].provider, GroqChunkCardProvider)
-    assert isinstance(proposal_provider, GroqChatProvider)
+    assert isinstance(proposal_provider, BestFitGenerativeAiProvider)
+    assert [provider.provider_name for provider in proposal_provider.providers] == [
+        "groq",
+        "nvidia_nim",
+        "openrouter",
+        "gemini",
+    ]
 
 
 def test_local_lab_packs_nvidia_and_openrouter_without_gemini(tmp_path: Path) -> None:

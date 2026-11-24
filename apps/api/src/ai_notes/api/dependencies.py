@@ -18,7 +18,7 @@ from ai_notes.core.security import (
 )
 from ai_notes.db.models import User, Workspace, WorkspaceMember
 from ai_notes.db.session import get_session
-from ai_notes.integrations.generative_ai import GroqChatProvider
+from ai_notes.integrations.generative_ai import BestFitGenerativeAiProvider, GroqChatProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.chunk_cards import CardContextBuilder
@@ -91,22 +91,64 @@ def get_ai_credential_service() -> AiCredentialService:
 @lru_cache
 def get_assistant_service() -> AssistantService:
     settings = get_settings()
+    dispatcher = BestFitGenerativeAiProvider(
+        [
+            GroqChatProvider(
+                api_key=None,
+                models=settings.groq_models,
+                base_url=settings.groq_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                max_completion_tokens=settings.assistant_max_completion_tokens,
+                tokens_per_minute=settings.groq_free_tokens_per_minute,
+                provider_name="groq",
+            ),
+            GroqChatProvider(
+                api_key=None,
+                models=settings.groq_vision_models,
+                base_url=settings.groq_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                max_completion_tokens=settings.assistant_vision_max_completion_tokens,
+                tokens_per_minute=settings.groq_free_tokens_per_minute,
+                provider_name="groq",
+                supports_vision=True,
+            ),
+            GroqChatProvider(
+                api_key=None,
+                models=settings.nvidia_ingestion_models,
+                base_url=settings.nvidia_ingestion_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                max_completion_tokens=settings.assistant_max_completion_tokens,
+                tokens_per_minute=settings.nvidia_ingestion_tokens_per_minute,
+                provider_name="nvidia_nim",
+                supports_vision=True,
+            ),
+            GroqChatProvider(
+                api_key=None,
+                models=settings.openrouter_ingestion_models,
+                base_url=settings.openrouter_ingestion_base_url,
+                timeout_seconds=settings.groq_timeout_seconds,
+                max_completion_tokens=settings.assistant_max_completion_tokens,
+                tokens_per_minute=settings.openrouter_ingestion_tokens_per_minute,
+                provider_name="openrouter",
+                supports_vision=True,
+            ),
+            GroqChatProvider(
+                api_key=None,
+                models=settings.gemini_ingestion_models,
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                timeout_seconds=settings.groq_timeout_seconds,
+                max_completion_tokens=settings.assistant_max_completion_tokens,
+                context_window_tokens=1_000_000,
+                tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,
+                provider_name="gemini",
+                supports_vision=True,
+            ),
+        ]
+    )
     return AssistantService(
         workspace_service=get_workspace_service(),
-        provider=GroqChatProvider(
-            api_key=None,
-            models=settings.groq_models,
-            base_url=settings.groq_base_url,
-            timeout_seconds=settings.groq_timeout_seconds,
-            max_completion_tokens=settings.assistant_max_completion_tokens,
-        ),
-        vision_provider=GroqChatProvider(
-            api_key=None,
-            models=settings.groq_vision_models,
-            base_url=settings.groq_base_url,
-            timeout_seconds=settings.groq_timeout_seconds,
-            max_completion_tokens=settings.assistant_vision_max_completion_tokens,
-        ),
+        provider=dispatcher,
+        vision_provider=dispatcher,
         credential_service=get_ai_credential_service(),
         max_context_characters=settings.assistant_max_context_characters,
         retrieval_service=get_retrieval_service(),

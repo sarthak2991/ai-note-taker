@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     # Vision updates use a separate model because GPT-OSS accepts text only.
     groq_vision_models: list[str] = Field(default_factory=lambda: ["qwen/qwen3.8-27b"])
     groq_timeout_seconds: float = 120.0
-    assistant_max_completion_tokens: int = Field(default=2_048, ge=128, le=16_384)
+    assistant_max_completion_tokens: int = Field(default=4_096, ge=128, le=16_384)
     assistant_vision_max_completion_tokens: int = Field(default=2_048, ge=128, le=16_384)
     groq_ingestion_models: list[str] = Field(
         default_factory=lambda: ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
@@ -109,8 +109,8 @@ class Settings(BaseSettings):
     # Create batches are packed from the serialized chat request, not raw source
     # characters.  Keep a completion reservation so a full request fits its model.
     create_target_total_tokens: int = Field(default=50_000, ge=1_024, le=1_000_000)
-    create_reserved_completion_tokens: int = Field(default=2_048, ge=128, le=16_384)
-    create_merge_reserved_completion_tokens: int = Field(default=4_096, ge=128, le=16_384)
+    create_reserved_completion_tokens: int = Field(default=4_096, ge=128, le=16_384)
+    create_merge_reserved_completion_tokens: int = Field(default=6_144, ge=128, le=16_384)
     create_safety_margin_tokens: int = Field(default=512, ge=0, le=8_192)
     ingestion_worker_poll_seconds: float = 2.0
     ingestion_worker_lease_seconds: int = 900

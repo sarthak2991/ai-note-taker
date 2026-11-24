@@ -26,9 +26,15 @@ from ai_notes.integrations.generative_ai import (
     ImageInput,
     SectionPatch,
 )
-from ai_notes.services.ai_credentials import AiCredentialService
+from ai_notes.services.ai_credentials import (
+    GEMINI_PROVIDER,
+    NVIDIA_NIM_PROVIDER,
+    OPENROUTER_PROVIDER,
+    AiCredentialService,
+)
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
+from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.retrieval import RetrievalService, RetrievedChunk
 from ai_notes.services.workspace import (
     AttachmentView,
@@ -144,8 +150,8 @@ class AssistantService:
         rule_context_characters: int = 10_000,
         card_context_builder: CardContextBuilder | None = None,
         create_target_total_tokens: int = 50_000,
-        create_reserved_completion_tokens: int = 2_048,
-        create_merge_reserved_completion_tokens: int = 4_096,
+        create_reserved_completion_tokens: int = 4_096,
+        create_merge_reserved_completion_tokens: int = 6_144,
         create_safety_margin_tokens: int = 512,
         create_evidence_batch_characters: int | None = None,
     ) -> None:
@@ -400,16 +406,29 @@ class AssistantService:
                 ]
                 await session.commit()
             provider_api_key: str | None = None
+            provider_api_keys: dict[str, str] = {}
+            if self.credential_service:
+                groq_key = await self.credential_service.groq_key(session, user=user)
+                if groq_key:
+                    provider_api_keys["groq"] = groq_key
+                provider_key = getattr(self.credential_service, "provider_key", None)
+                if provider_key:
+                    for provider_name in (
+                        GEMINI_PROVIDER,
+                        NVIDIA_NIM_PROVIDER,
+                        OPENROUTER_PROVIDER,
+                    ):
+                        value = await provider_key(session, user=user, provider=provider_name)
+                        if value:
+                            provider_api_keys[provider_name] = value
             if active_provider.provider_name == "groq":
-                provider_api_key = (
-                    await self.credential_service.groq_key(session, user=user)
-                    if self.credential_service
-                    else None
-                )
+                provider_api_key = provider_api_keys.get("groq")
                 if not provider_api_key:
                     raise AssistantUnavailableError(
                         "Add your personal Groq API key before using the assistant."
                     )
+            elif active_provider.provider_name == "best_fit" and not provider_api_keys:
+                raise AssistantUnavailableError("Add at least one personal AI provider key.")
             safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
             if route == AssistantRoute.COMBINED_ANSWER:
                 note_answer = await active_provider.generate(
@@ -419,6 +438,7 @@ class AssistantService:
                     instructions=instructions,
                     safety_identifier=safety_identifier,
                     api_key=provider_api_key,
+                    api_keys=provider_api_keys,
                     conversation_context=conversation_context,
                     images=images,
                 )
@@ -429,6 +449,7 @@ class AssistantService:
                     instructions=instructions,
                     safety_identifier=safety_identifier,
                     api_key=provider_api_key,
+                    api_keys=provider_api_keys,
                     conversation_context=conversation_context,
                     allow_general_knowledge=True,
                 )
@@ -446,6 +467,7 @@ class AssistantService:
                     instructions=instructions,
                     safety_identifier=safety_identifier,
                     api_key=provider_api_key,
+                    api_keys=provider_api_keys,
                     conversation_context=conversation_context,
                     allow_general_knowledge=True,
                 )
@@ -457,6 +479,7 @@ class AssistantService:
                     instructions=instructions,
                     safety_identifier=safety_identifier,
                     api_key=provider_api_key,
+                    api_keys=provider_api_keys,
                     conversation_context=conversation_context,
                 )
             else:
@@ -467,6 +490,7 @@ class AssistantService:
                     instructions=instructions,
                     safety_identifier=safety_identifier,
                     api_key=provider_api_key,
+                    api_keys=provider_api_keys,
                     conversation_context=conversation_context,
                     allow_general_knowledge=route == AssistantRoute.GENERAL_ANSWER,
                     images=images,
@@ -519,10 +543,15 @@ class AssistantService:
         safety_identifier: str,
         api_key: str | None,
         conversation_context: list[str],
+        api_keys: dict[str, str] | None = None,
     ) -> GeneratedResult:
         """Draft bounded evidence batches, then merge them into one approvable proposal."""
         batches = self._source_batches(
-            sources, prompt=prompt, instructions=instructions, conversation_context=conversation_context
+            provider,
+            sources,
+            prompt=prompt,
+            instructions=instructions,
+            conversation_context=conversation_context,
         )
         if len(batches) == 1:
             return await provider.generate(
@@ -532,6 +561,7 @@ class AssistantService:
                 instructions=instructions,
                 safety_identifier=safety_identifier,
                 api_key=api_key,
+                api_keys=api_keys or {},
                 conversation_context=conversation_context,
             )
         drafts: list[GeneratedProposal] = []
@@ -544,6 +574,7 @@ class AssistantService:
                 instructions=instructions,
                 safety_identifier=safety_identifier,
                 api_key=api_key,
+                api_keys=api_keys or {},
                 conversation_context=[],
             )
             if result.kind != "proposal" or result.proposal is None:
@@ -576,6 +607,7 @@ class AssistantService:
             instructions=instructions,
             safety_identifier=safety_identifier,
             api_key=api_key,
+            api_keys=api_keys or {},
             conversation_context=conversation_context,
             max_completion_tokens=self.create_merge_reserved_completion_tokens,
         )
@@ -612,6 +644,7 @@ class AssistantService:
 
     def _source_batches(
         self,
+        provider: GenerativeAiProvider,
         sources: list[GroundingSource],
         *,
         prompt: str,
@@ -632,13 +665,13 @@ class AssistantService:
             )
             if batch and (exceeds_legacy_character_budget or self._create_request_tokens(
                 candidate, prompt=prompt, instructions=instructions, conversation_context=conversation_context
-            ) > self._create_input_budget()):
+            ) > self._create_input_budget(provider)):
                 batches.append(batch)
                 batch = []
             batch.append(source)
             if self.create_evidence_batch_characters is None and self._create_request_tokens(
                 batch, prompt=prompt, instructions=instructions, conversation_context=conversation_context
-            ) > self._create_input_budget():
+            ) > self._create_input_budget(provider):
                 # A single source is kept intact for citation integrity; the provider
                 # receives a clear bounded error instead of silently truncating it.
                 raise AssistantError("A create evidence chunk exceeds the model input budget.")
@@ -1039,6 +1072,32 @@ class AssistantService:
         self._log("Batch approval execution completed", workspace, user, approvals[0].target_id)
         return approvals
 
+    @staticmethod
+    def _unverified_general_web_citation(value: GeneratedCitation) -> Citation:
+        """Accept a bounded external citation without treating it as verified evidence."""
+        url = value.url.strip() if value.url else ""
+        parsed = urlsplit(url)
+        if (
+            not value.source_ref.startswith("web-")
+            or parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+        ):
+            raise GenerativeAiError("General answers may cite only valid HTTPS web citations.")
+        name = value.name.strip() if value.name else parsed.netloc
+        return Citation(
+            source_ref=value.source_ref,
+            note_id=None,
+            attachment_id=None,
+            source_type="web",
+            drive_file_id=None,
+            name=name,
+            revision_id=None,
+            url=url,
+            verification="unverified",
+        )
+
     async def _persist_result(
         self,
         session: AsyncSession,
@@ -1061,6 +1120,9 @@ class AssistantService:
         selected_model = generated.metadata.get("model")
         if isinstance(selected_model, str):
             run.model = selected_model
+        selected_provider = generated.metadata.get("selected_provider")
+        if isinstance(selected_provider, str):
+            run.provider = selected_provider
         source_by_ref = {source.ref: source for source in sources}
 
         if route in READ_ROUTES:
@@ -1071,7 +1133,14 @@ class AssistantService:
             for value in generated.citations:
                 source = source_by_ref.get(value.source_ref)
                 if source is None:
-                    raise GenerativeAiError("Groq cited an unknown source.")
+                    if route != AssistantRoute.GENERAL_ANSWER:
+                        raise GenerativeAiError("Groq cited an unknown source.")
+                    citation = self._unverified_general_web_citation(value)
+                    if citation.source_ref in seen:
+                        continue
+                    seen.add(citation.source_ref)
+                    citations.append(citation)
+                    continue
                 if source.ref in seen:
                     continue
                 seen.add(source.ref)
@@ -1092,6 +1161,16 @@ class AssistantService:
             run.result_metadata = {
                 **(run.result_metadata or {}),
                 "citation_count": len(citations),
+                "unverified_web_citations": [
+                    {
+                        "source_ref": citation.source_ref,
+                        "name": citation.name,
+                        "url": citation.url,
+                        "verification": citation.verification,
+                    }
+                    for citation in citations
+                    if citation.verification == "unverified"
+                ],
                 "answer_characters": len(generated.answer),
                 "response_mode": response_mode,
             }
@@ -1274,6 +1353,35 @@ class AssistantService:
             result.append(text)
             used += len(text)
         return result
+
+    async def _selected_draft_context(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        approval_id: str | None,
+    ) -> list[str]:
+        """Return only an explicitly selected, still-pending persisted draft."""
+        if approval_id is None:
+            return []
+        approval = await session.scalar(
+            select(ApprovalRequest).where(
+                ApprovalRequest.id == approval_id,
+                ApprovalRequest.workspace_id == workspace.id,
+                ApprovalRequest.requested_by_user_id == user.id,
+                ApprovalRequest.status == "pending",
+            )
+        )
+        if approval is None:
+            raise AssistantNotFoundError("Selected draft is unavailable.")
+        proposal = approval.proposal
+        content = proposal.get("content") if isinstance(proposal, dict) else None
+        preview = proposal.get("preview") if isinstance(proposal, dict) else None
+        if not isinstance(content, str) and not isinstance(preview, str):
+            raise AssistantError("Selected draft has no reusable content.")
+        draft = content if isinstance(content, str) else preview
+        return [f"SELECTED DRAFT ({approval.id}):\n{draft}"]
 
     async def _sources(
         self,
