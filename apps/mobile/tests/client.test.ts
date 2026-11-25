@@ -27,6 +27,9 @@ import {
   updateWorkspaceAiSettings,
   saveLlamaParseCredential,
   deleteLlamaParseCredential,
+  deleteProviderCredential,
+  getProviderCredentialStatus,
+  saveProviderCredential,
   type Fetcher,
 } from '../src/api/client';
 
@@ -85,6 +88,29 @@ describe('API client', () => {
     );
     expect(fetcher).toHaveBeenLastCalledWith(
       'http://localhost:8000/api/v1/assistant/credentials/llamaparse',
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+  });
+
+  it('manages Groq through the shared AI-provider credential interface', async () => {
+    const fetcher = vi.fn<Fetcher>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ configured: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await expect(getProviderCredentialStatus('app-session', 'groq', fetcher)).resolves.toEqual({
+      configured: true,
+    });
+    await saveProviderCredential('app-session', 'groq', 'personal-groq-key', fetcher);
+    await deleteProviderCredential('app-session', 'groq', fetcher);
+
+    expect(fetcher).toHaveBeenNthCalledWith(
+      2,
+      'http://localhost:8000/api/v1/assistant/credentials/groq',
+      expect.objectContaining({ method: 'PUT' }),
+    );
+    expect(fetcher).toHaveBeenLastCalledWith(
+      'http://localhost:8000/api/v1/assistant/credentials/groq',
       expect.objectContaining({ method: 'DELETE' }),
     );
   });

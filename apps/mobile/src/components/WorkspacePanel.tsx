@@ -11,9 +11,8 @@ import {
   decideNoteApprovals,
   deleteRule,
   dismissInterruptedApproval,
-  deleteGroqCredential,
+  deleteProviderCredential,
   deleteLlamaParseCredential,
-  getGroqCredentialStatus,
   getLlamaParseCredentialStatus,
   getOperationMetrics,
   getWorkspaceAiSettings,
@@ -35,7 +34,6 @@ import {
   submitAssistantRequest,
   submitSelectedNoteUpdates,
   synchronizeNotes,
-  saveGroqCredential,
   getProviderCredentialStatus,
   saveProviderCredential,
   saveLlamaParseCredential,
@@ -110,10 +108,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
   const [approvalProgress, setApprovalProgress] = useState<{ complete: number; total: number } | null>(null);
-  const [groqApiKey, setGroqApiKey] = useState('');
-  const [hasGroqCredential, setHasGroqCredential] = useState(false);
-  const [providerKeys, setProviderKeys] = useState<Record<'gemini' | 'nvidia_nim' | 'openrouter', string>>({ gemini: '', nvidia_nim: '', openrouter: '' });
-  const [configuredProviders, setConfiguredProviders] = useState<Record<'gemini' | 'nvidia_nim' | 'openrouter', boolean>>({ gemini: false, nvidia_nim: false, openrouter: false });
+  const [providerKeys, setProviderKeys] = useState<Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', string>>({ groq: '', gemini: '', nvidia_nim: '', openrouter: '' });
+  const [configuredProviders, setConfiguredProviders] = useState<Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>>({ groq: false, gemini: false, nvidia_nim: false, openrouter: false });
   const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
   const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
@@ -126,7 +122,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, llamaParseCredential, metrics, aiSettings] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings] = await Promise.all([
         listNotes(sessionToken, showTrash),
         listAttachments(sessionToken, showTrash),
         listFolders(sessionToken),
@@ -134,7 +130,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         listTags(sessionToken),
         listRules(sessionToken),
         listApprovals(sessionToken),
-        getGroqCredentialStatus(sessionToken),
+        Promise.all((['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const)),
         getLlamaParseCredentialStatus(sessionToken),
         getOperationMetrics(sessionToken),
         getWorkspaceAiSettings(sessionToken),
@@ -146,7 +142,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       setTags(nextTags);
       setRules(nextRules);
       setApprovals(nextApprovals);
-      setHasGroqCredential(credential.configured);
+      setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
       setHasLlamaParseCredential(llamaParseCredential.configured);
       setOperationMetrics(metrics);
       setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
@@ -168,12 +164,12 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       listTags(sessionToken),
       listRules(sessionToken),
       listApprovals(sessionToken),
-      getGroqCredentialStatus(sessionToken),
+      Promise.all((['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const)),
       getLlamaParseCredentialStatus(sessionToken),
       getOperationMetrics(sessionToken),
       getWorkspaceAiSettings(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, credential, llamaParseCredential, metrics, aiSettings]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
@@ -182,7 +178,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         setTags(nextTags);
         setRules(nextRules);
         setApprovals(nextApprovals);
-        setHasGroqCredential(credential.configured);
+        setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
         setHasLlamaParseCredential(llamaParseCredential.configured);
         setOperationMetrics(metrics);
         setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
@@ -200,11 +196,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       active = false;
     };
   }, [sessionToken, showTrash]);
-
-  useEffect(() => {
-    void Promise.all((['gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const))
-      .then((values) => setConfiguredProviders(Object.fromEntries(values.map(([provider, status]) => [provider, status.configured])) as Record<'gemini' | 'nvidia_nim' | 'openrouter', boolean>));
-  }, [sessionToken]);
 
   const openNote = async (note: Note) => {
     setBusy(true);
@@ -776,25 +767,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     }
   };
 
-  const savePersonalGroqKey = async () => {
-    if (!groqApiKey.trim()) return;
-    Alert.alert('Encrypt and save key?', 'Your Groq key will be encrypted before storage and cannot be displayed again.', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Save encrypted key', onPress: () => void (async () => {
-        setBusy(true);
-        try {
-          await saveGroqCredential(sessionToken, groqApiKey);
-          setGroqApiKey('');
-          setHasGroqCredential(true);
-          setMessage('Groq key saved as encrypted credential.');
-        } catch (error) {
-          setMessage(error instanceof Error ? error.message : 'Groq key could not be saved.');
-        } finally { setBusy(false); }
-      })() },
-    ]);
-  };
-
-  const saveProviderKey = (provider: 'gemini' | 'nvidia_nim' | 'openrouter') => {
+  const saveProviderKey = (provider: 'groq' | 'gemini' | 'nvidia_nim' | 'openrouter') => {
     const apiKey = providerKeys[provider].trim();
     if (!apiKey) return;
     Alert.alert('Encrypt and save key?', `Your ${provider} key will be encrypted before storage and cannot be displayed again.`, [
@@ -813,14 +786,14 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     ]);
   };
 
-  const removePersonalGroqKey = async () => {
+  const removeProviderKey = async (provider: 'groq' | 'gemini' | 'nvidia_nim' | 'openrouter') => {
     setBusy(true);
     try {
-      await deleteGroqCredential(sessionToken);
-      setHasGroqCredential(false);
-      setMessage('Personal Groq key removed.');
+      await deleteProviderCredential(sessionToken, provider);
+      setConfiguredProviders((current) => ({ ...current, [provider]: false }));
+      setMessage(`${provider} key removed.`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Groq key could not be removed.');
+      setMessage(error instanceof Error ? error.message : `${provider} key could not be removed.`);
     } finally {
       setBusy(false);
     }
@@ -1213,27 +1186,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             </View>
           </View>
         ) : null}
-        <Text style={styles.helper}>
-          {hasGroqCredential
-            ? 'Groq: •••••••• (encrypted credential configured)'
-            : 'Add your personal Groq key to use assistant requests.'}
-        </Text>
-        <TextInput
-          accessibilityLabel="Personal Groq API key"
-          autoCapitalize="none"
-          autoCorrect={false}
-          onChangeText={setGroqApiKey}
-          placeholder="Personal Groq API key"
-          secureTextEntry
-          style={styles.input}
-          value={groqApiKey}
-        />
-        <View style={styles.toolbar}>
-          <SmallButton label="Save Groq key" onPress={() => void savePersonalGroqKey()} secondary />
-          {hasGroqCredential ? (
-            <SmallButton label="Remove key" onPress={() => void removePersonalGroqKey()} secondary />
-          ) : null}
-        </View>
+        <Text style={styles.helper}>Add one or more encrypted AI provider keys. The assistant selects the best available provider and falls back when needed.</Text>
         {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').length ? (
           <View>
             <Text style={styles.helper}>Optional draft context</Text>
@@ -1247,7 +1200,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             ))}
           </View>
         ) : null}
-        {(['gemini', 'nvidia_nim', 'openrouter'] as const).map((provider) => (
+        {(['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map((provider) => (
           <View key={provider}>
             <Text style={styles.helper}>{provider}: {configuredProviders[provider] ? 'encrypted credential configured' : 'no credential configured'}</Text>
             <TextInput
@@ -1260,7 +1213,10 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
               style={styles.input}
               value={providerKeys[provider]}
             />
-            <SmallButton label={`Save ${provider} key`} onPress={() => saveProviderKey(provider)} secondary />
+            <View style={styles.toolbar}>
+              <SmallButton label={`Save ${provider} key`} onPress={() => saveProviderKey(provider)} secondary />
+              {configuredProviders[provider] ? <SmallButton label="Remove key" onPress={() => void removeProviderKey(provider)} secondary /> : null}
+            </View>
           </View>
         ))}
         {assistantResult?.answer ? (

@@ -162,7 +162,7 @@ export type Approval = {
   error_message: string | null;
 };
 
-export type GroqCredentialStatus = { configured: boolean };
+export type ProviderCredentialStatus = { configured: boolean };
 export type LlamaParseCredentialStatus = { configured: boolean };
 export type OperationMetrics = {
   total_jobs: number;
@@ -1048,46 +1048,12 @@ export function dismissInterruptedApproval(
   );
 }
 
-export function getGroqCredentialStatus(
-  sessionToken: string,
-  fetcher: Fetcher = fetch,
-): Promise<GroqCredentialStatus> {
-  return requestJson<GroqCredentialStatus>(
-    '/api/v1/assistant/credentials/groq',
-    authorizedJson('GET', sessionToken),
-    fetcher,
-  );
-}
-
-export function saveGroqCredential(
-  sessionToken: string,
-  apiKey: string,
-  fetcher: Fetcher = fetch,
-): Promise<void> {
-  return requestEmpty(
-    '/api/v1/assistant/credentials/groq',
-    authorizedJson('PUT', sessionToken, { api_key: apiKey }),
-    fetcher,
-  );
-}
-
-export function deleteGroqCredential(
-  sessionToken: string,
-  fetcher: Fetcher = fetch,
-): Promise<void> {
-  return requestEmpty(
-    '/api/v1/assistant/credentials/groq',
-    authorizedJson('DELETE', sessionToken),
-    fetcher,
-  );
-}
-
 export function getProviderCredentialStatus(
   sessionToken: string,
-  provider: 'gemini' | 'nvidia_nim' | 'openrouter',
+  provider: 'groq' | 'gemini' | 'nvidia_nim' | 'openrouter',
   fetcher: Fetcher = fetch,
-): Promise<GroqCredentialStatus> {
-  return requestJson<GroqCredentialStatus>(
+): Promise<ProviderCredentialStatus> {
+  return requestJson<ProviderCredentialStatus>(
     `/api/v1/assistant/credentials/${provider}`,
     authorizedJson('GET', sessionToken),
     fetcher,
@@ -1096,13 +1062,25 @@ export function getProviderCredentialStatus(
 
 export function saveProviderCredential(
   sessionToken: string,
-  provider: 'gemini' | 'nvidia_nim' | 'openrouter',
+  provider: 'groq' | 'gemini' | 'nvidia_nim' | 'openrouter',
   apiKey: string,
   fetcher: Fetcher = fetch,
 ): Promise<void> {
   return requestEmpty(
     `/api/v1/assistant/credentials/${provider}`,
     authorizedJson('PUT', sessionToken, { api_key: apiKey }),
+    fetcher,
+  );
+}
+
+export function deleteProviderCredential(
+  sessionToken: string,
+  provider: 'groq' | 'gemini' | 'nvidia_nim' | 'openrouter',
+  fetcher: Fetcher = fetch,
+): Promise<void> {
+  return requestEmpty(
+    `/api/v1/assistant/credentials/${provider}`,
+    authorizedJson('DELETE', sessionToken),
     fetcher,
   );
 }

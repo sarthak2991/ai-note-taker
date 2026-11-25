@@ -13,6 +13,9 @@ LLAMA_PARSE_PROVIDER = "llamaparse"
 GEMINI_PROVIDER = "gemini"
 NVIDIA_NIM_PROVIDER = "nvidia_nim"
 OPENROUTER_PROVIDER = "openrouter"
+ASSISTANT_PROVIDERS = frozenset(
+    {GROQ_PROVIDER, GEMINI_PROVIDER, NVIDIA_NIM_PROVIDER, OPENROUTER_PROVIDER}
+)
 
 
 class AiCredentialService:
@@ -38,13 +41,15 @@ class AiCredentialService:
     async def save_provider_key(
         self, session: AsyncSession, *, user: User, provider: str, api_key: str
     ) -> None:
-        if provider not in {GEMINI_PROVIDER, NVIDIA_NIM_PROVIDER, OPENROUTER_PROVIDER}:
+        if provider not in ASSISTANT_PROVIDERS:
             raise ValueError("Unsupported provider.")
         await self._save_key(
             session, user=user, provider=provider, api_key=api_key, provider_name=provider
         )
 
     async def provider_key(self, session: AsyncSession, *, user: User, provider: str) -> str | None:
+        if provider not in ASSISTANT_PROVIDERS:
+            raise ValueError("Unsupported provider.")
         credential = await self._credential(session, user.id, provider)
         return self._cipher.decrypt(credential.encrypted_api_key) if credential else None
 
@@ -69,16 +74,12 @@ class AiCredentialService:
             "Personal provider credential saved actor_email=%s", user.email.strip().casefold()
         )
 
-    async def delete_groq_key(self, session: AsyncSession, *, user: User) -> bool:
-        credential = await self._credential(session, user.id, GROQ_PROVIDER)
-        if credential is None:
-            return False
-        await session.delete(credential)
-        await session.commit()
-        logger.info(
-            "Personal Groq credential removed actor_email=%s", user.email.strip().casefold()
-        )
-        return True
+    async def delete_provider_key(
+        self, session: AsyncSession, *, user: User, provider: str
+    ) -> bool:
+        if provider not in ASSISTANT_PROVIDERS:
+            raise ValueError("Unsupported provider.")
+        return await self._delete_key(session, user=user, provider=provider)
 
     async def has_groq_key(self, session: AsyncSession, *, user: User) -> bool:
         return await self._credential(session, user.id, GROQ_PROVIDER) is not None

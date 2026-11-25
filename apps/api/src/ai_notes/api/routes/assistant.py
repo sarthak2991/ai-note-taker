@@ -93,11 +93,7 @@ class BatchApprovalDecisionRequest(BaseModel):
     approve: bool
 
 
-class GroqCredentialRequest(BaseModel):
-    api_key: str = Field(min_length=8, max_length=512)
-
-
-class GroqCredentialStatus(BaseModel):
+class ProviderCredentialStatus(BaseModel):
     configured: bool
 
 
@@ -279,65 +275,6 @@ async def retrieve_update_candidates(
         _raise_api_error(error)
 
 
-@router.get("/credentials/groq", response_model=GroqCredentialStatus)
-async def groq_credential_status(
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    credentials: AiCredentials,
-) -> GroqCredentialStatus:
-    return GroqCredentialStatus(configured=await credentials.has_groq_key(session, user=auth.user))
-
-
-@router.put("/credentials/groq", status_code=status.HTTP_204_NO_CONTENT)
-async def save_groq_credential(
-    payload: GroqCredentialRequest,
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    credentials: AiCredentials,
-) -> None:
-    try:
-        await credentials.save_groq_key(session, user=auth.user, api_key=payload.api_key)
-    except ValueError as error:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
-
-
-@router.delete("/credentials/groq", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_groq_credential(
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    credentials: AiCredentials,
-) -> None:
-    await credentials.delete_groq_key(session, user=auth.user)
-
-
-@router.get("/credentials/{provider}", response_model=GroqCredentialStatus)
-async def provider_credential_status(
-    provider: str, auth: CurrentAuth, session: DatabaseSession, credentials: AiCredentials
-) -> GroqCredentialStatus:
-    if provider not in {"gemini", "nvidia_nim", "openrouter"}:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unsupported provider.")
-    return GroqCredentialStatus(
-        configured=await credentials.provider_key(session, user=auth.user, provider=provider)
-        is not None
-    )
-
-
-@router.put("/credentials/{provider}", status_code=status.HTTP_204_NO_CONTENT)
-async def save_provider_credential(
-    provider: str,
-    payload: ProviderCredentialRequest,
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    credentials: AiCredentials,
-) -> None:
-    try:
-        await credentials.save_provider_key(
-            session, user=auth.user, provider=provider, api_key=payload.api_key
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
-
-
 @router.get("/credentials/llamaparse", response_model=LlamaParseCredentialStatus)
 async def llama_parse_credential_status(
     auth: CurrentAuth,
@@ -369,6 +306,43 @@ async def delete_llama_parse_credential(
     credentials: AiCredentials,
 ) -> None:
     await credentials.delete_llama_parse_key(session, user=auth.user)
+
+
+@router.get("/credentials/{provider}", response_model=ProviderCredentialStatus)
+async def provider_credential_status(
+    provider: str, auth: CurrentAuth, session: DatabaseSession, credentials: AiCredentials
+) -> ProviderCredentialStatus:
+    try:
+        configured = await credentials.provider_key(session, user=auth.user, provider=provider)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
+    return ProviderCredentialStatus(configured=configured is not None)
+
+
+@router.put("/credentials/{provider}", status_code=status.HTTP_204_NO_CONTENT)
+async def save_provider_credential(
+    provider: str,
+    payload: ProviderCredentialRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    credentials: AiCredentials,
+) -> None:
+    try:
+        await credentials.save_provider_key(
+            session, user=auth.user, provider=provider, api_key=payload.api_key
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
+
+
+@router.delete("/credentials/{provider}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_provider_credential(
+    provider: str, auth: CurrentAuth, session: DatabaseSession, credentials: AiCredentials
+) -> None:
+    try:
+        await credentials.delete_provider_key(session, user=auth.user, provider=provider)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
 
 
 @router.get("/approvals", response_model=list[ApprovalResponse])
