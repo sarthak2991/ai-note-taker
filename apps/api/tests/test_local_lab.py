@@ -598,6 +598,32 @@ def test_local_lab_parser_accepts_multiple_create_source_paths() -> None:
 
 
 @pytest.mark.anyio
+async def test_local_lab_create_context_reranks_then_applies_production_fraction(
+    tmp_path: Path,
+) -> None:
+    alpha = tmp_path / "alpha.md"
+    beta = tmp_path / "beta.md"
+    alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    beta.write_text("# Alpha\n\nAlpha supporting knowledge.", encoding="utf-8")
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
+    await lab.ingest([alpha, beta])
+
+    class FakeReranker:
+        def score(self, prompt: str, chunks: list[str]) -> list[float]:
+            assert prompt == "Create an alpha brief"
+            assert len(chunks) == 2
+            return [0.1, 0.9]
+
+    evidence = lab.context(
+        "Create an alpha brief",
+        reranker=FakeReranker(),
+        rerank_retention_fraction=0.5,
+    )
+
+    assert [chunk.source_name for chunk in evidence] == ["beta.md"]
+
+
+@pytest.mark.anyio
 async def test_local_lab_create_uses_production_evidence_batch_and_merge(
     tmp_path: Path,
 ) -> None:

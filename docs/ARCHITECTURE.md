@@ -477,7 +477,7 @@ stateDiagram-v2
     AskAI --> ProviderKeys: confirm before encrypted personal key storage
     ProviderKeys --> AskAI: display masked configured status only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
-    LocalLab[Local lab] --> LocalCreate: /create evaluates revision-scoped clusters and bounded draft merge
+    LocalLab[Local lab] --> LocalCreate: /create mirrors production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls

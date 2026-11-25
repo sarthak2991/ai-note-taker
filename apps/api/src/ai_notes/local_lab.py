@@ -9,6 +9,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import mimetypes
 import re
 import tempfile
@@ -50,7 +51,12 @@ from ai_notes.integrations.generative_ai import (
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.chunk_cards import ChunkCardProvider, describe_chunk_cards
+from ai_notes.services.chunk_cards import (
+    ChunkCardProvider,
+    ChunkReranker,
+    CrossEncoderChunkReranker,
+    describe_chunk_cards,
+)
 from ai_notes.services.retrieval import rank_local_hybrid_candidates
 from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 
@@ -1214,9 +1220,13 @@ class LocalKnowledgeLab:
         chunks_per_topic: int = 4,
         cluster_similarity_threshold: float = 0.65,
         chunk_similarity_threshold: float = 0.70,
+        reranker: ChunkReranker | None = None,
+        rerank_retention_fraction: float = 1.0,
     ) -> list[LocalChunk]:
         """Mirror production create-note cluster evidence selection."""
         del topic_limit, chunks_per_topic
+        if not 0 < rerank_retention_fraction <= 1:
+            raise ValueError("local_rerank_retention_fraction_must_be_between_zero_and_one")
         candidates = [chunk for chunk in self.chunks if chunk.importance in {"core", "supporting"}]
         selected_paths = tuple(path.resolve() for path in source_paths) if source_paths else ()
         if selected_paths:
@@ -1244,7 +1254,9 @@ class LocalKnowledgeLab:
         except Exception:
             query_vector = ()
         if not query_vector:
-            return _sort_chunks(candidates)
+            return self._rerank_and_limit(
+                candidates, prompt, reranker, rerank_retention_fraction
+            )
         # Re-cluster only the selected sources so unrelated source clusters cannot
         # suppress the fallback evidence for an explicit source selection.
         clusters = (
@@ -1261,7 +1273,9 @@ class LocalKnowledgeLab:
             if _cosine(query_vector, cluster.centroid) >= cluster_similarity_threshold
         }
         if not selected_cluster_ids:
-            return _sort_chunks(candidates)
+            return self._rerank_and_limit(
+                candidates, prompt, reranker, rerank_retention_fraction
+            )
         selected = [
             chunk
             for chunk in candidates
@@ -1275,7 +1289,35 @@ class LocalKnowledgeLab:
             len(selected_cluster_ids),
             len(selected),
         )
-        return _sort_chunks(selected)
+        return self._rerank_and_limit(selected, prompt, reranker, rerank_retention_fraction)
+
+    @staticmethod
+    def _rerank_and_limit(
+        chunks: list[LocalChunk],
+        prompt: str,
+        reranker: ChunkReranker | None,
+        retention_fraction: float,
+    ) -> list[LocalChunk]:
+        ordered = _sort_chunks(chunks)
+        if reranker is not None:
+            scores = reranker.score(prompt, [chunk.text for chunk in ordered])
+            if len(scores) != len(ordered):
+                raise RuntimeError("local_cross_encoder_score_count_mismatch")
+            ordered = [
+                chunk
+                for _, (_, chunk) in sorted(
+                    enumerate(zip(scores, ordered, strict=True)),
+                    key=lambda value: (value[1][0], -value[0]),
+                    reverse=True,
+                )
+            ]
+            logger.info(
+                "Local create evidence reranked scope=system operation_id=local_lab "
+                "chunk_count=%s retention_fraction=%s",
+                len(ordered),
+                retention_fraction,
+            )
+        return ordered[: math.ceil(len(ordered) * retention_fraction)]
 
     def write_report(self, output_dir: Path) -> None:
         """Write inspectable local card, chunk, and timing artifacts."""
@@ -1397,6 +1439,8 @@ async def run_note_action(
     source_paths: Iterable[Path] | None = None,
     apply: bool = False,
     create_evidence_batch_characters: int = 40_000,
+    create_reranker: ChunkReranker | None = None,
+    create_rerank_retention_fraction: float = 1.0,
 ) -> Path:
     """Create an approval-style local proposal, optionally applying it to Markdown."""
     if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
@@ -1404,7 +1448,12 @@ async def run_note_action(
     if not isinstance(provider, LocalRetryingGenerativeAiProvider):
         provider = LocalRetryingGenerativeAiProvider(provider)
     evidence = (
-        lab.context(prompt, source_paths=source_paths)
+        lab.context(
+            prompt,
+            source_paths=source_paths,
+            reranker=create_reranker,
+            rerank_retention_fraction=create_rerank_retention_fraction,
+        )
         if route == AssistantRoute.CREATE_NOTE
         else []
     )
@@ -1997,6 +2046,12 @@ async def _main_async(args: argparse.Namespace) -> int:
         source_paths=args.source_path or None,
         apply=args.apply,
         create_evidence_batch_characters=args.create_evidence_batch_characters,
+        create_reranker=(
+            CrossEncoderChunkReranker(settings.create_cross_encoder_model_path)
+            if route == AssistantRoute.CREATE_NOTE
+            else None
+        ),
+        create_rerank_retention_fraction=settings.create_rerank_retention_fraction,
     )
     print(f"Wrote local note artifact: {result}")
     return 0
