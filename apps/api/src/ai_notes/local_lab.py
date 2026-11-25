@@ -430,6 +430,15 @@ class LocalApprovedChunkCardProvider:
             if hasattr(self.provider, "before_request"):
                 cards = await self.provider.describe_chunks(chunks=chunks)
             else:
+                _append_llm_request_packing_event(
+                    approval_file=self.approval_file,
+                    provider=self.provider,
+                    provider_name=self.provider_name,
+                    model=self.model,
+                    operation="chunk_cards",
+                    request={"chunks": chunks},
+                    chunk_count=len(chunks),
+                )
                 await _approve_llm_request(
                     approval_file=self.approval_file,
                     provider_name=self.provider_name,
@@ -460,6 +469,15 @@ class LocalApprovedChunkCardProvider:
         return cards
 
     async def _approve_http_request(self, payload: dict[str, Any]) -> None:
+        _append_llm_request_packing_event(
+            approval_file=self.approval_file,
+            provider=self.provider,
+            provider_name=self.provider_name,
+            model=str(payload.get("model", self.model)),
+            operation="chunk_cards",
+            request=payload,
+            chunk_count=None,
+        )
         await _approve_llm_request(
             approval_file=self.approval_file,
             provider_name=self.provider_name,
@@ -476,6 +494,7 @@ class LocalApprovedGenerativeAiProvider:
     provider: GenerativeAiProvider
     approval_file: Path
     _pending_chunk_count: int | None = field(default=None, init=False, repr=False)
+    _pending_operation: str = field(default="assistant", init=False, repr=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.provider, BestFitGenerativeAiProvider):
@@ -494,15 +513,26 @@ class LocalApprovedGenerativeAiProvider:
     async def generate(self, **kwargs: Any) -> GeneratedResult:
         chunk_count = _chunk_count(kwargs.get("sources"))
         self._pending_chunk_count = chunk_count or None
+        route = kwargs.get("route")
+        self._pending_operation = str(getattr(route, "value", route or "assistant"))
         try:
             if hasattr(self.provider, "before_request"):
                 result = await self.provider.generate(**kwargs)
             else:
+                _append_llm_request_packing_event(
+                    approval_file=self.approval_file,
+                    provider=self.provider,
+                    provider_name=self.provider_name,
+                    model=self.model,
+                    operation=self._pending_operation,
+                    request=kwargs,
+                    chunk_count=self._pending_chunk_count,
+                )
                 await _approve_llm_request(
                     approval_file=self.approval_file,
                     provider_name=self.provider_name,
                     model=self.model,
-                    operation="note_proposal",
+                    operation=self._pending_operation,
                     request=kwargs,
                     chunk_count=chunk_count or None,
                 )
@@ -512,30 +542,42 @@ class LocalApprovedGenerativeAiProvider:
                 response_file=_response_file_for(self.approval_file),
                 provider_name=self.provider_name,
                 model=self.model,
-                operation="note_proposal",
+                operation=self._pending_operation,
                 response=_latest_provider_response(self.provider),
                 attempts=_provider_response_attempts(self.provider),
                 error=error,
             )
-            raise
-        finally:
             self._pending_chunk_count = None
+            self._pending_operation = "assistant"
+            raise
         _write_llm_response(
             response_file=_response_file_for(self.approval_file),
             provider_name=self.provider_name,
             model=self.model,
-            operation="note_proposal",
+            operation=self._pending_operation,
             response=_latest_provider_response(self.provider),
             attempts=_provider_response_attempts(self.provider),
         )
+        self._pending_chunk_count = None
+        self._pending_operation = "assistant"
         return result
 
     async def _approve_http_request(self, payload: dict[str, Any]) -> None:
+        provider = getattr(self.provider, "last_provider", None) or self.provider
+        _append_llm_request_packing_event(
+            approval_file=self.approval_file,
+            provider=provider,
+            provider_name=str(getattr(provider, "provider_name", self.provider_name)),
+            model=str(payload.get("model", getattr(provider, "model", self.model))),
+            operation=self._pending_operation,
+            request=payload,
+            chunk_count=self._pending_chunk_count,
+        )
         await _approve_llm_request(
             approval_file=self.approval_file,
             provider_name=self.provider_name,
             model=str(payload.get("model", self.model)),
-            operation="note_proposal",
+            operation=self._pending_operation,
             request=payload,
             chunk_count=self._pending_chunk_count,
         )
@@ -547,7 +589,7 @@ class LocalApprovedGenerativeAiProvider:
             response_file=_response_file_for(self.approval_file),
             provider_name=str(attempt.get("provider", self.provider_name)),
             model=str(attempt.get("model", self.model)),
-            operation="note_proposal",
+            operation=self._pending_operation,
             response=attempt.get("response") if isinstance(attempt.get("response"), dict) else None,
             attempts=_provider_response_attempts(self.provider),
             validation=validation if isinstance(validation, dict) else None,
@@ -590,6 +632,63 @@ def _append_chunk_card_packing_event(
             chunk_count=chunk_count,
             accepted=accepted,
         ),
+    }
+    packing_file = approval_file.with_name("chunk_card_packing.json")
+    try:
+        existing = json.loads(packing_file.read_text(encoding="utf-8"))
+        events = existing.get("events", []) if isinstance(existing, dict) else []
+    except FileNotFoundError:
+        events = []
+    if not isinstance(events, list):
+        events = []
+    events.append(event)
+    packing_file.parent.mkdir(parents=True, exist_ok=True)
+    packing_file.write_text(
+        json.dumps({"operation": "chunk_card_packing", "events": events}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _append_llm_request_packing_event(
+    *,
+    approval_file: Path,
+    provider: object,
+    provider_name: str,
+    model: str,
+    operation: str,
+    request: dict[str, Any],
+    chunk_count: int | None,
+) -> None:
+    """Record content-free sizing data immediately before every local LLM request."""
+    estimated_input_tokens = max(
+        1,
+        len(
+            json.dumps(
+                _approval_json_value(request), ensure_ascii=False, separators=(",", ":")
+            )
+        )
+        // 4,
+    )
+    reserved_output_tokens = int(
+        request.get("max_completion_tokens")
+        or getattr(provider, "max_completion_tokens", 0)
+        or 0
+    )
+    event = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "event_type": "request",
+        "operation": operation,
+        "provider": provider_name,
+        "model": model,
+        "chunk_count": chunk_count,
+        "estimated_input_tokens": estimated_input_tokens,
+        "reserved_output_tokens": reserved_output_tokens,
+        "total_reserved_tokens": estimated_input_tokens + reserved_output_tokens,
+        "target_input_tokens": getattr(provider, "target_input_tokens", None),
+        "tokens_per_minute": getattr(provider, "tokens_per_minute", None),
+        "quota_state": _chunk_card_packing_quota_state(provider),
+        "accepted": True,
+        "rejection_reasons": [],
     }
     packing_file = approval_file.with_name("chunk_card_packing.json")
     try:

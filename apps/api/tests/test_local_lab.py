@@ -838,7 +838,7 @@ async def test_local_lab_records_the_exact_card_http_payload_before_approval(
 
 
 @pytest.mark.anyio
-async def test_local_lab_logs_only_evidence_chunk_counts_for_note_requests(
+async def test_local_lab_records_packing_for_qa_create_and_update_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     approval_file = tmp_path / "llm_api_content.json"
@@ -901,10 +901,29 @@ async def test_local_lab_logs_only_evidence_chunk_counts_for_note_requests(
         **common,
         sources=[GroundingSource("batch-1", None, "generated", "Draft", "draft", "Draft")],
     )
+    await provider.generate(
+        **{**common, "route": AssistantRoute.ANSWER_FROM_NOTES},
+        sources=[GroundingSource("chunk-qa", "note", "drive", "Note", "r1", "Evidence")],
+    )
+    await provider.generate(
+        **{**common, "route": AssistantRoute.UPDATE_NOTE},
+        sources=[GroundingSource("chunk-update", "note", "drive", "Note", "r1", "Evidence")],
+    )
     await client.aclose()
 
     assert approvals[0]["chunk_count"] == 1
     assert "chunk_count" not in approvals[1]
+    packing = json.loads(
+        approval_file.with_name("chunk_card_packing.json").read_text(encoding="utf-8")
+    )
+    requests = [event for event in packing["events"] if event["event_type"] == "request"]
+    assert [(event["operation"], event["chunk_count"]) for event in requests] == [
+        ("create_note", 1),
+        ("create_note", None),
+        ("answer_from_notes", 1),
+        ("update_note", 1),
+    ]
+    assert all(event["estimated_input_tokens"] > 0 for event in requests)
 
 
 @pytest.mark.anyio
