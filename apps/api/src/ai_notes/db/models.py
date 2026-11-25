@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -154,6 +154,37 @@ class AiProviderCredential(Base):
     provider: Mapped[str] = mapped_column(String(30))
     encrypted_api_key: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class ProviderQuotaLedger(Base):
+    """Durable, per-credential provider quota and cooldown state; never stores API keys."""
+
+    __tablename__ = "provider_quota_ledgers"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider", "credential_fingerprint", name="uq_provider_quota_ledger_key"
+        ),
+        Index("ix_provider_quota_ledgers_cooldown", "cooldown_until"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    provider: Mapped[str] = mapped_column(String(50))
+    credential_fingerprint: Mapped[str] = mapped_column(String(64))
+    minute_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+    minute_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    minute_requests: Mapped[int] = mapped_column(Integer, default=0)
+    quota_day: Mapped[date] = mapped_column(default=lambda: datetime.now(UTC).date())
+    day_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    day_requests: Mapped[int] = mapped_column(Integer, default=0)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    cooldown_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )

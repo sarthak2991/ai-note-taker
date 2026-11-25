@@ -49,6 +49,19 @@ async def test_openai_compatible_client_uses_configured_model_fallback() -> None
     assert calls == ["unavailable-model", "working-model"]
 
 
+def test_failed_model_uses_a_twenty_second_initial_cooldown() -> None:
+    client = OpenAICompatibleJsonClient(
+        ChatProviderConfig(
+            base_url="https://models.example/v1", models=("unavailable-model",), api_key="secret"
+        )
+    )
+
+    client._record_failure("unavailable-model")
+
+    health = client._health["unavailable-model"]
+    assert health.unhealthy_until - health.last_used_at == 20
+
+
 @pytest.mark.anyio
 async def test_openai_compatible_client_requires_configuration() -> None:
     client = OpenAICompatibleJsonClient(

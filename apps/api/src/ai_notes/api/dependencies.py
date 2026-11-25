@@ -26,6 +26,7 @@ from ai_notes.services.docker_operations import DockerOperationsService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.llm_audit import LlmAuditService
 from ai_notes.services.onboarding import OnboardingService
+from ai_notes.services.provider_quota import ProviderQuotaService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
 from ai_notes.services.workspace import WorkspaceService
 
@@ -104,6 +105,22 @@ def get_llm_audit_service() -> LlmAuditService:
 
 
 @lru_cache
+def get_provider_quota_service() -> ProviderQuotaService:
+    settings = get_settings()
+    key = (
+        settings.token_encryption_key.get_secret_value()
+        if settings.token_encryption_key
+        else None
+    )
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Token encryption key is required for provider quota tracking.",
+        )
+    return ProviderQuotaService(fingerprint_secret=key)
+
+
+@lru_cache
 def get_assistant_service() -> AssistantService:
     settings = get_settings()
     dispatcher = BestFitGenerativeAiProvider(
@@ -115,6 +132,9 @@ def get_assistant_service() -> AssistantService:
                 timeout_seconds=settings.groq_timeout_seconds,
                 max_completion_tokens=settings.assistant_max_completion_tokens,
                 tokens_per_minute=settings.groq_free_tokens_per_minute,
+                requests_per_minute=settings.groq_free_requests_per_minute,
+                tokens_per_day=settings.groq_free_tokens_per_day,
+                requests_per_day=settings.groq_free_requests_per_day,
                 provider_name="groq",
             ),
             GroqChatProvider(
@@ -124,6 +144,9 @@ def get_assistant_service() -> AssistantService:
                 timeout_seconds=settings.groq_timeout_seconds,
                 max_completion_tokens=settings.assistant_vision_max_completion_tokens,
                 tokens_per_minute=settings.groq_free_tokens_per_minute,
+                requests_per_minute=settings.groq_free_requests_per_minute,
+                tokens_per_day=settings.groq_free_tokens_per_day,
+                requests_per_day=settings.groq_free_requests_per_day,
                 provider_name="groq",
                 supports_vision=True,
             ),
@@ -134,6 +157,8 @@ def get_assistant_service() -> AssistantService:
                 timeout_seconds=settings.groq_timeout_seconds,
                 max_completion_tokens=settings.assistant_max_completion_tokens,
                 tokens_per_minute=settings.nvidia_ingestion_tokens_per_minute,
+                requests_per_minute=settings.nvidia_ingestion_requests_per_minute,
+                requests_per_day=settings.nvidia_ingestion_requests_per_day,
                 provider_name="nvidia_nim",
                 supports_vision=True,
             ),
@@ -144,6 +169,8 @@ def get_assistant_service() -> AssistantService:
                 timeout_seconds=settings.groq_timeout_seconds,
                 max_completion_tokens=settings.assistant_max_completion_tokens,
                 tokens_per_minute=settings.openrouter_ingestion_tokens_per_minute,
+                requests_per_minute=settings.openrouter_ingestion_requests_per_minute,
+                requests_per_day=settings.openrouter_ingestion_requests_per_day,
                 provider_name="openrouter",
                 supports_vision=True,
             ),
@@ -155,10 +182,13 @@ def get_assistant_service() -> AssistantService:
                 max_completion_tokens=settings.assistant_max_completion_tokens,
                 context_window_tokens=1_000_000,
                 tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,
+                requests_per_minute=settings.gemini_ingestion_requests_per_minute,
+                requests_per_day=settings.gemini_ingestion_requests_per_day,
                 provider_name="gemini",
                 supports_vision=True,
             ),
-        ]
+        ],
+        quota_service=get_provider_quota_service(),
     )
     return AssistantService(
         workspace_service=get_workspace_service(),

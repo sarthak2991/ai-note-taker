@@ -23,6 +23,10 @@ class ModelRequestError(RuntimeError):
     pass
 
 
+MODEL_FAILURE_COOLDOWN_SECONDS = 20
+MODEL_FAILURE_MAX_COOLDOWN_SECONDS = 60
+
+
 @dataclass(frozen=True)
 class ModelResponse:
     content: str
@@ -182,7 +186,10 @@ class OpenAICompatibleJsonClient:
         health = self._health[model]
         health.failures += 1
         health.last_used_at = time.monotonic()
-        health.unhealthy_until = health.last_used_at + min(60, 5 * health.failures)
+        health.unhealthy_until = health.last_used_at + min(
+            MODEL_FAILURE_MAX_COOLDOWN_SECONDS,
+            MODEL_FAILURE_COOLDOWN_SECONDS * health.failures,
+        )
 
     @staticmethod
     def output_text(payload: dict[str, Any]) -> str:

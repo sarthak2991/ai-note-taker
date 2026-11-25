@@ -12,9 +12,11 @@ from ai_kit.openai_compatible import (
     OpenAICompatibleJsonClient,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.integrations.groq_chunk_cards import CHUNK_CARD_SYSTEM_PROMPT
 from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.provider_quota import ProviderQuotaService, ProviderQuotaUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +333,9 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         max_completion_tokens: int = 2_048,
         context_window_tokens: int = 131_072,
         tokens_per_minute: int | None = None,
+        requests_per_minute: int | None = None,
+        tokens_per_day: int | None = None,
+        requests_per_day: int | None = None,
         max_retries: int = 2,
         client: httpx.AsyncClient | None = None,
         provider_name: str = "groq",
@@ -351,6 +356,9 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         self.supports_vision = supports_vision
         self.context_window_tokens = context_window_tokens
         self.tokens_per_minute = tokens_per_minute
+        self.requests_per_minute = requests_per_minute
+        self.tokens_per_day = tokens_per_day
+        self.requests_per_day = requests_per_day
         self._quota_window_started = time.monotonic()
         self._quota_tokens_used = 0
 
@@ -514,7 +522,12 @@ class BestFitGenerativeAiProvider:
 
     provider_name = "best_fit"
 
-    def __init__(self, providers: list[GroqChatProvider]) -> None:
+    def __init__(
+        self,
+        providers: list[GroqChatProvider],
+        *,
+        quota_service: ProviderQuotaService | None = None,
+    ) -> None:
         self.providers = providers
         self.model = "best-fit"
         self.last_provider: GroqChatProvider | None = None
@@ -522,6 +535,7 @@ class BestFitGenerativeAiProvider:
         self.last_attempts: list[dict[str, Any]] = []
         self._before_request = None
         self._attempt_observer: Callable[[dict[str, Any]], None] | None = None
+        self.quota_service = quota_service
 
     def set_attempt_observer(
         self, observer: Callable[[dict[str, Any]], None] | None
@@ -554,6 +568,7 @@ class BestFitGenerativeAiProvider:
     async def generate(self, **kwargs: Any) -> GeneratedResult:
         self.last_response = None
         self.last_attempts = []
+        quota_session = kwargs.pop("quota_session", None)
         api_keys = kwargs.get("api_keys") or {}
         completion = int(
             kwargs.get("max_completion_tokens")
@@ -579,10 +594,35 @@ class BestFitGenerativeAiProvider:
             raise GenerativeAiConfigurationError("No configured provider can fit this request.")
         failures: list[str] = []
         for _, _, provider in sorted(candidates, key=lambda value: (value[0], value[1])):
+            reservation = None
+            if self.quota_service is not None and isinstance(quota_session, AsyncSession):
+                active_key = api_keys.get(provider.provider_name) or provider.api_key
+                if active_key:
+                    try:
+                        reservation = await self.quota_service.reserve(
+                            quota_session,
+                            provider=provider.provider_name,
+                            api_key=active_key,
+                            estimated_tokens=estimated_input + completion,
+                            tokens_per_minute=provider.tokens_per_minute,
+                            requests_per_minute=provider.requests_per_minute,
+                            tokens_per_day=provider.tokens_per_day,
+                            requests_per_day=provider.requests_per_day,
+                        )
+                    except ProviderQuotaUnavailableError:
+                        failures.append(provider.provider_name)
+                        continue
             try:
                 self.last_provider = provider
                 result = await provider.generate(**kwargs)
                 self._record_attempt(provider)
+                if reservation is not None:
+                    total_tokens = result.metadata.get("total_tokens")
+                    await self.quota_service.complete(
+                        quota_session,
+                        reservation=reservation,
+                        actual_tokens=total_tokens if isinstance(total_tokens, int) else None,
+                    )
                 self.model = str(result.metadata.get("model", provider.model))
                 return GeneratedResult(
                     kind=result.kind,
@@ -599,6 +639,8 @@ class BestFitGenerativeAiProvider:
                 )
             except GenerativeAiError as error:
                 self._record_attempt(provider, error)
+                if reservation is not None:
+                    await self.quota_service.fail(quota_session, reservation=reservation)
                 failures.append(provider.provider_name)
                 logger.info(
                     "Best-fit fallback recorded scope=system operation_id=best_fit_generation "

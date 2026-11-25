@@ -150,6 +150,7 @@ class _AuditedProvider:
 
     async def generate(self, **kwargs: object) -> GeneratedResult:
         try:
+            kwargs["quota_session"] = self.session
             return await self.provider.generate(**kwargs)  # type: ignore[arg-type]
         finally:
             attempts = getattr(self.provider, "last_attempts", ())

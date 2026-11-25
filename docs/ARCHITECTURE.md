@@ -162,7 +162,7 @@ ai-note-taker/
   default instruction when `/create` has no user text. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
   It loads selected Drive notes, resolves global/folder/note rules deterministically, and uses
-  Groq with the requesting user's personal key to produce section patches, persists AI audit records, validates
+  the best-fit configured provider with the requesting user's personal key to produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
   `/create` requires indexed supported attachment knowledge; it scores selected attachment revisions'
   semantic-cluster centroids against the request, then selects nearby
@@ -197,8 +197,12 @@ ai-note-taker/
   assistant request includes literal answer and proposal JSON templates, while rule, topic, and
   chunk-card calls each include their own exact output structure. It
   filters by encrypted per-user credentials and required capabilities, chooses the smallest
-  context/quota capacity that fits, and falls back after bounded provider/model failures while
-  recording the selected provider, model, estimate, and fallback count. `ai_credentials.py`
+  context/quota capacity that fits, and falls back after bounded provider/model failures. Failed models
+  receive an in-memory 20-second-per-failure cooldown, capped at 60 seconds. Before each synchronous
+  personal-key request, the API uses a PostgreSQL ledger keyed by provider and a server-HMAC
+  credential fingerprint to reserve minute/day token and request quota, reconcile actual token usage, and preserve provider-level
+  cooldowns across API restarts and replicas; plaintext keys are never persisted in that ledger. It records
+  the selected provider, model, estimate, and fallback count. `ai_credentials.py`
   encrypts all personal provider keys; no shared server fallback is configured.
 - Production LLM debugging is opt-in (`AI_NOTES_LLM_AUDIT_ENABLED`): assistant provider attempts
   store credential-sanitized request and raw response bodies only in encrypted, workspace-scoped,
@@ -405,6 +409,9 @@ flowchart TD
     M --> WS[Workspace default create instruction]
     WS --> Q
     AK --> X[Best-fit assistant dispatcher: smallest eligible context/quota, then provider fallback]
+    X --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
+    QL --> X
+    X -->|model failure: 20s × failures, max 60s cooldown| X
     Q -->|/update note| UC
     UC -->|unique candidate notes: one Drive access check each| UT[Verified update targets]
     UT -->|selected notes: latest indexed content, no Drive draft read| X
@@ -495,8 +502,8 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
-    AskAI --> ProviderKeys: confirm before encrypted personal key storage
-    ProviderKeys --> AskAI: display masked configured status only; plaintext is never returned
+    AskAI --> ProviderKeys: configure one or more encrypted personal provider keys
+    ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalCreate: /create mirrors production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings

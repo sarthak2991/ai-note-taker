@@ -55,6 +55,7 @@ from ai_notes.services.assistant import (
 )
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
+from ai_notes.services.provider_quota import ProviderQuotaService, ProviderQuotaUnavailableError
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
 
@@ -700,6 +701,99 @@ async def test_personal_groq_key_is_encrypted_and_retrieved_for_its_owner(
     assert stored is not None
     assert stored.encrypted_api_key != "personal-groq-key"
     assert await service.groq_key(db_session, user=user) == "personal-groq-key"
+
+
+@pytest.mark.anyio
+async def test_provider_credentials_manage_groq_with_the_other_assistant_providers(
+    db_session: AsyncSession,
+) -> None:
+    user, _ = await context(db_session)
+    service = AiCredentialService(cipher=TokenCipher(Fernet.generate_key().decode()))
+
+    await service.save_provider_key(
+        db_session, user=user, provider="groq", api_key="personal-groq-key"
+    )
+
+    assert await service.provider_key(db_session, user=user, provider="groq") == "personal-groq-key"
+    assert await service.delete_provider_key(db_session, user=user, provider="groq")
+    assert await service.provider_key(db_session, user=user, provider="groq") is None
+
+
+@pytest.mark.anyio
+async def test_provider_quota_ledger_is_key_isolated_and_persists_failure_cooldown(
+    db_session: AsyncSession,
+) -> None:
+    quota = ProviderQuotaService(fingerprint_secret="test-fingerprint-secret")
+    reservation = await quota.reserve(
+        db_session,
+        provider="groq",
+        api_key="first-personal-key",
+        estimated_tokens=100,
+        tokens_per_minute=100,
+        requests_per_minute=30,
+        tokens_per_day=100,
+        requests_per_day=30,
+    )
+    await quota.fail(db_session, reservation=reservation)
+
+    with pytest.raises(ProviderQuotaUnavailableError, match="cooldown"):
+        await quota.reserve(
+            db_session,
+            provider="groq",
+            api_key="first-personal-key",
+            estimated_tokens=1,
+            tokens_per_minute=100,
+            requests_per_minute=30,
+            tokens_per_day=100,
+            requests_per_day=30,
+        )
+
+    other = await quota.reserve(
+        db_session,
+        provider="groq",
+        api_key="second-personal-key",
+        estimated_tokens=100,
+        tokens_per_minute=100,
+        requests_per_minute=30,
+        tokens_per_day=100,
+        requests_per_day=1,
+    )
+    await quota.complete(db_session, reservation=other, actual_tokens=80)
+
+    with pytest.raises(ProviderQuotaUnavailableError, match="daily"):
+        await quota.reserve(
+            db_session,
+            provider="groq",
+            api_key="second-personal-key",
+            estimated_tokens=1,
+            tokens_per_minute=100,
+            requests_per_minute=30,
+            tokens_per_day=100,
+            requests_per_day=1,
+        )
+
+    daily = await quota.reserve(
+        db_session,
+        provider="groq",
+        api_key="third-personal-key",
+        estimated_tokens=100,
+        tokens_per_minute=1_000,
+        requests_per_minute=30,
+        tokens_per_day=100,
+        requests_per_day=30,
+    )
+    await quota.complete(db_session, reservation=daily, actual_tokens=80)
+    with pytest.raises(ProviderQuotaUnavailableError, match="daily_token"):
+        await quota.reserve(
+            db_session,
+            provider="groq",
+            api_key="third-personal-key",
+            estimated_tokens=21,
+            tokens_per_minute=1_000,
+            requests_per_minute=30,
+            tokens_per_day=100,
+            requests_per_day=30,
+        )
 
 
 @pytest.mark.anyio
