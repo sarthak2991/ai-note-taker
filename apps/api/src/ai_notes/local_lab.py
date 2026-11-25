@@ -925,6 +925,7 @@ class LocalKnowledgeLab:
         self,
         prompt: str,
         *,
+        source_paths: Iterable[Path] | None = None,
         topic_limit: int = 5,
         chunks_per_topic: int = 4,
         cluster_similarity_threshold: float = 0.65,
@@ -933,6 +934,25 @@ class LocalKnowledgeLab:
         """Mirror production create-note cluster evidence selection."""
         del topic_limit, chunks_per_topic
         candidates = [chunk for chunk in self.chunks if chunk.importance in {"core", "supporting"}]
+        selected_paths = tuple(path.resolve() for path in source_paths) if source_paths else ()
+        if selected_paths:
+            candidates = [
+                chunk
+                for chunk in candidates
+                if any(
+                    (chunk_path := Path(chunk.source_path).resolve()) == selected_path
+                    or selected_path in chunk_path.parents
+                    for selected_path in selected_paths
+                )
+            ]
+            if not candidates:
+                raise ValueError("local_selected_source_paths_not_found")
+            logger.info(
+                "Local create sources filtered scope=system operation_id=local_lab "
+                "source_path_count=%s chunk_count=%s",
+                len(selected_paths),
+                len(candidates),
+            )
         if not candidates:
             return []
         try:
@@ -941,12 +961,19 @@ class LocalKnowledgeLab:
             query_vector = ()
         if not query_vector:
             return _sort_chunks(candidates)
+        # Re-cluster only the selected sources so unrelated source clusters cannot
+        # suppress the fallback evidence for an explicit source selection.
+        clusters = (
+            _build_local_clusters(candidates, encoder=self.encoder)
+            if selected_paths
+            else self.clusters
+        )
         chunk_clusters = {
-            chunk_id: cluster for cluster in self.clusters for chunk_id in cluster.chunk_ids
+            chunk_id: cluster for cluster in clusters for chunk_id in cluster.chunk_ids
         }
         selected_cluster_ids = {
             cluster.id
-            for cluster in self.clusters
+            for cluster in clusters
             if _cosine(query_vector, cluster.centroid) >= cluster_similarity_threshold
         }
         if not selected_cluster_ids:
@@ -1083,6 +1110,7 @@ async def run_note_action(
     output_dir: Path,
     notes_dir: Path,
     target_note: Path | None = None,
+    source_paths: Iterable[Path] | None = None,
     apply: bool = False,
     create_evidence_batch_characters: int = 40_000,
 ) -> Path:
@@ -1091,7 +1119,11 @@ async def run_note_action(
         raise ValueError("unsupported_local_note_action")
     if not isinstance(provider, LocalRetryingGenerativeAiProvider):
         provider = LocalRetryingGenerativeAiProvider(provider)
-    evidence = lab.context(prompt) if route == AssistantRoute.CREATE_NOTE else []
+    evidence = (
+        lab.context(prompt, source_paths=source_paths)
+        if route == AssistantRoute.CREATE_NOTE
+        else []
+    )
     sources = [_grounding_source(chunk) for chunk in evidence]
     target_id: str | None = None
     if route == AssistantRoute.UPDATE_NOTE:
@@ -1553,6 +1585,16 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--notes-dir", type=Path, default=Path(".local/lab-notes"))
     parser.add_argument("--target-note", type=Path)
     parser.add_argument(
+        "--source-path",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "Limit create evidence to this indexed file or directory; "
+            "repeat to select more sources."
+        ),
+    )
+    parser.add_argument(
         "--create-evidence-batch-characters",
         type=int,
         default=40_000,
@@ -1620,6 +1662,8 @@ async def _main_async(args: argparse.Namespace) -> int:
         return 0
     if not args.prompt:
         raise ValueError("local_note_actions_require_prompt")
+    if args.source_path and args.action != "create":
+        raise ValueError("local_source_path_selection_requires_create")
     if args.action == "update" and args.target_note is None:
         raise ValueError("local_update_requires_target_note")
     route = AssistantRoute.CREATE_NOTE if args.action == "create" else AssistantRoute.UPDATE_NOTE
@@ -1631,6 +1675,7 @@ async def _main_async(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         notes_dir=args.notes_dir,
         target_note=getattr(args, "target_note", None),
+        source_paths=args.source_path or None,
         apply=args.apply,
         create_evidence_batch_characters=args.create_evidence_batch_characters,
     )

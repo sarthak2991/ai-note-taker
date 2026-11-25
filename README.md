@@ -106,6 +106,17 @@ Use `--create-evidence-batch-characters` to deliberately force small evidence
 batches while evaluating draft/merge behavior; its default is the production
 40,000-character budget.
 
+To constrain a create action to particular indexed source files or directories,
+pass `--source-path` once for each selection. The path is matched against the
+sources in the current ingestion or reusable knowledge base:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab create ./samples \
+  --source-path ./samples/research \
+  --prompt "Create a launch brief from the research" \
+  --notes-dir .local/lab-notes --apply
+```
+
 To create from an already inspected knowledge base, omit the source path and pass
 the generated index. This still loads the local embedding model to rank the prompt,
 but skips reading sources, LlamaParse conversion, chunking, and source embedding:

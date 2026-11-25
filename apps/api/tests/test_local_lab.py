@@ -21,6 +21,7 @@ from ai_notes.local_lab import (
     LocalLlmApprovalRequired,
     LocalRetryingGenerativeAiProvider,
     _lab_providers,
+    _parser,
     _update_sources,
     run_note_action,
 )
@@ -466,6 +467,77 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
     assert updated == created
     assert "# Risks\nLocal risk." in created.read_text(encoding="utf-8")
     assert (output_dir / "note_proposal.json").is_file()
+
+
+@pytest.mark.anyio
+async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_path: Path) -> None:
+    alpha = tmp_path / "alpha.md"
+    beta = tmp_path / "nested" / "beta.md"
+    beta.parent.mkdir()
+    alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    beta.write_text("# Beta\n\nBeta knowledge.", encoding="utf-8")
+
+    class FakeProvider(FakeChunkCardProvider):
+        async def generate(self, **kwargs: object) -> GeneratedResult:
+            sources = kwargs["sources"]
+            assert isinstance(sources, list)
+            assert [source.name for source in sources] == ["beta.md"]
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note",
+                    target_id=None,
+                    name="Brief.md",
+                    content="# Brief\n\nBeta only.",
+                    tag_ids=(),
+                    preview="brief",
+                    reason="test",
+                    source_refs=(sources[0].ref,),
+                ),
+            )
+
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeProvider())
+    await lab.ingest([alpha, beta])
+
+    proposal = await run_note_action(
+        lab=lab,
+        route=AssistantRoute.CREATE_NOTE,
+        prompt="Create an alpha brief",
+        provider=FakeProvider(),
+        output_dir=tmp_path / "output",
+        notes_dir=tmp_path / "notes",
+        source_paths=[beta.parent],
+    )
+
+    assert proposal.name == "note_proposal.json"
+
+
+def test_local_lab_rejects_unindexed_selected_source_paths(tmp_path: Path) -> None:
+    source = tmp_path / "source.md"
+    source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
+    lab.chunks = []
+
+    with pytest.raises(ValueError, match="local_selected_source_paths_not_found"):
+        lab.context("Create a brief", source_paths=[source])
+
+
+def test_local_lab_parser_accepts_multiple_create_source_paths() -> None:
+    args = _parser().parse_args(
+        [
+            "create",
+            "--knowledge-base",
+            "index.json",
+            "--source-path",
+            "research.md",
+            "--source-path",
+            "references",
+            "--prompt",
+            "Create a brief",
+        ]
+    )
+
+    assert args.source_path == [Path("research.md"), Path("references")]
 
 
 @pytest.mark.anyio

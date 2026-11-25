@@ -98,7 +98,7 @@ ai-note-taker/
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
   command-line harness. It reuses production extraction, chunking, embedding, the sequential
   Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
-  that survive restarts, dynamically packed input-plus-output card payloads, revision-scoped cluster selection, bounded create-draft merging,
+  that survive restarts, dynamically packed input-plus-output card payloads, revision-scoped cluster selection, optional create-source-path filtering, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its optional `--skip-cards`
   mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
   it can write approval-style
@@ -352,7 +352,7 @@ flowchart TD
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
     LGC -->|record every provider reply and validation outcome| LAR[.local/llm_api_response.json]
     LGC -->|retry with backoff after failure| LGC
-    LL -->|/create: production thresholds and bounded draft merge| LQ[Best-fit provider proposal]
+    LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ
     LQ -->|explicit apply only| LM[Local Markdown]
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
