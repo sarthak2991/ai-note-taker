@@ -407,11 +407,19 @@ async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chu
         async def execute(self, *_: object) -> list[tuple[object, object, object]]:
             return memberships
 
+    class FakeReranker:
+        def score(self, instruction: str, chunks: list[str]) -> list[float]:
+            assert instruction == "delivery plan"
+            assert chunks == ["Evidence 1", "Evidence 2"]
+            return [0.1, 0.9]
+
     builder = CardContextBuilder(
         provider_name="groq",
         model="test",
         cluster_similarity_threshold=0.8,
         chunk_similarity_threshold=0.5,
+        reranker=FakeReranker(),
+        rerank_retention_fraction=0.5,
     )
 
     async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, str, None, str, str]]:
@@ -445,7 +453,7 @@ async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chu
     )
 
     assert context is not None
-    assert [item[0].id for item in context.chunks] == ["close", "distant"]
+    assert [item[0].id for item in context.chunks] == ["distant"]
     assert context.labels == ("Delivery plan",)
 
 

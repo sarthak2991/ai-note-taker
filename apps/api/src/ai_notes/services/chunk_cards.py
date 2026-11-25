@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +34,34 @@ class ChunkCardProvider(Protocol):
     def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool: ...
 
     def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int: ...
+
+
+class ChunkReranker(Protocol):
+    """Score an instruction/chunk pair for final create-note ordering."""
+
+    def score(self, instruction: str, chunks: list[str]) -> list[float]: ...
+
+
+class CrossEncoderChunkReranker:
+    """Lazy local cross-encoder wrapper so API startup does not load model weights."""
+
+    def __init__(self, model_path: str | Path) -> None:
+        self.model_path = str(model_path)
+        self._model: Any | None = None
+
+    def score(self, instruction: str, chunks: list[str]) -> list[float]:
+        if not chunks:
+            return []
+        if self._model is None:
+            from sentence_transformers import CrossEncoder
+
+            self._model = CrossEncoder(self.model_path)
+        return [
+            float(score)
+            for score in self._model.predict(
+                [(instruction, chunk) for chunk in chunks], show_progress_bar=False
+            )
+        ]
 
 
 @dataclass(frozen=True)
@@ -225,11 +255,17 @@ class CardContextBuilder:
         model: str | tuple[str, ...],
         cluster_similarity_threshold: float = 0.65,
         chunk_similarity_threshold: float = 0.70,
+        reranker: ChunkReranker | None = None,
+        rerank_retention_fraction: float = 1.0,
     ) -> None:
+        if not 0 < rerank_retention_fraction <= 1:
+            raise ValueError("rerank_retention_fraction_must_be_between_zero_and_one")
         self.provider_name = provider_name
         self.models = (model,) if isinstance(model, str) else model
         self.cluster_similarity_threshold = cluster_similarity_threshold
         self.chunk_similarity_threshold = chunk_similarity_threshold
+        self.reranker = reranker
+        self.rerank_retention_fraction = rerank_retention_fraction
 
     async def build(
         self,
@@ -245,7 +281,7 @@ class CardContextBuilder:
         if not rows:
             return None
         selected, cluster_labels = await self._select_cluster_evidence(
-            session, rows=rows, query_vector=query_vector
+            session, rows=rows, query_vector=query_vector, instruction=instruction
         )
         selected_rows = [candidate.value for candidate in selected]
         labels = cluster_labels or tuple(
@@ -259,7 +295,9 @@ class CardContextBuilder:
             ),
         )
 
-    async def _select_cluster_evidence(self, session: AsyncSession, *, rows, query_vector):
+    async def _select_cluster_evidence(
+        self, session: AsyncSession, *, rows, query_vector, instruction: str
+    ):
         """Use relevant clusters; retain complete core/supporting coverage if none match."""
         candidates = [
             CardSelectionCandidate(
@@ -277,7 +315,7 @@ class CardContextBuilder:
             return [], ()
         # A missing local embedding must not make a selected document disappear.
         if not query_vector:
-            return sorted(candidates, key=lambda value: (value.source_order, value.ordinal)), ()
+            return await self._rerank_and_limit(candidates, instruction), ()
         chunk_ids = [candidate.value[0].id for candidate in candidates]
         memberships = list(
             await session.execute(
@@ -311,7 +349,7 @@ class CardContextBuilder:
             if score >= self.cluster_similarity_threshold
         }
         if not selected_cluster_ids:
-            return sorted(candidates, key=lambda value: (value.source_order, value.ordinal)), ()
+            return await self._rerank_and_limit(candidates, instruction), ()
         selected = [
             candidate
             for candidate in candidates
@@ -321,8 +359,9 @@ class CardContextBuilder:
         # A relevant cluster with no individually close core/supporting chunks is not evidence.
         labels = tuple(sorted(cluster_labels[value] for value in selected_cluster_ids))
         return (
-            sorted(
+            await self._rerank_and_limit(
                 selected,
+                instruction,
                 key=lambda value: (
                     -chunk_scores[value.value[0].id],
                     value.source_order,
@@ -331,6 +370,35 @@ class CardContextBuilder:
             ),
             labels,
         )
+
+    async def _rerank_and_limit(
+        self,
+        candidates: list[CardSelectionCandidate],
+        instruction: str,
+        *,
+        key: Callable[[CardSelectionCandidate], object] | None = None,
+    ) -> list[CardSelectionCandidate]:
+        ordered = sorted(
+            candidates,
+            key=key or (lambda value: (value.source_order, value.ordinal)),
+        )
+        if self.reranker is not None:
+            scores = await asyncio.to_thread(
+                self.reranker.score,
+                instruction,
+                [candidate.value[0].text for candidate in ordered],
+            )
+            if len(scores) != len(ordered):
+                raise RuntimeError("create_cross_encoder_score_count_mismatch")
+            scored = list(enumerate(zip(scores, ordered, strict=True)))
+            ordered = [
+                candidate
+                for _, (_, candidate) in sorted(
+                    scored, key=lambda value: (value[1][0], -value[0]), reverse=True
+                )
+            ]
+        limit = math.ceil(len(ordered) * self.rerank_retention_fraction)
+        return ordered[:limit]
 
     @staticmethod
     def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:

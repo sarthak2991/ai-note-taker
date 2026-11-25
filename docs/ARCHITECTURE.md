@@ -469,7 +469,8 @@ stateDiagram-v2
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create scores selected attachment clusters against its instruction
-    TopicSelect --> RuleCombine: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70, then sorts them by descending chunk cosine; no cluster match covers all core/supporting chunks
+    TopicSelect --> CrossEncoder: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70; no cluster match covers all core/supporting chunks
+    CrossEncoder --> RuleCombine: local MS MARCO cross-encoder reranks evidence, then retains the ceiling-rounded top 15 percent
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
