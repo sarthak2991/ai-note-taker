@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -305,6 +306,85 @@ class CardContextBuilder:
             ),
         )
 
+    async def build_strict_selected_context(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        attachment_revisions: dict[str, str],
+        instruction: str,
+        query_vector: tuple[float, ...],
+        document_title: str | None,
+        section_topic: str | None,
+        has_equation: bool,
+        has_table: bool,
+    ) -> CardContext | None:
+        """Return selected-document evidence with exact generated-metadata matches."""
+        rows = await self._rows(session, workspace_id, {}, attachment_revisions)
+        if not rows:
+            return None
+        title, topic = _normalize_metadata(document_title), _normalize_metadata(section_topic)
+        filtered_rows = [
+            row for row in rows
+            if (not title or _normalize_metadata(row[1].document_title) == title)
+            and (not topic or _normalize_metadata(row[1].section_topic) == topic)
+            and row[1].has_equation is has_equation
+            and row[1].has_table is has_table
+        ]
+        candidates = [
+            CardSelectionCandidate(
+                section_path=tuple(row[0].section_path or ()),
+                description=row[1].description,
+                importance=row[1].importance,
+                ordinal=row[0].ordinal,
+                source_order=row[5],
+                value=row,
+            )
+            for row in filtered_rows
+        ]
+        selected = await self._select_strict_hybrid_evidence(
+            candidates, instruction=instruction, query_vector=query_vector
+        )
+        return CardContext(
+            tuple(dict.fromkeys(row.value[1].section_topic or "Untitled" for row in selected)),
+            tuple(
+                (chunk, note_id, attachment_id, source_type, revision_id, card.description)
+                for chunk, card, note_id, attachment_id, source_type, revision_id in (
+                    row.value for row in selected
+                )
+            ),
+        )
+
+    async def _select_strict_hybrid_evidence(
+        self,
+        candidates: list[CardSelectionCandidate],
+        *,
+        instruction: str,
+        query_vector: tuple[float, ...],
+    ) -> list[CardSelectionCandidate]:
+        """Use 30% normalized BM25 and 70% semantic similarity before reranking."""
+        if not candidates:
+            return []
+        lexical_scores = _bm25_scores(instruction, [candidate.value[0].text for candidate in candidates])
+        semantic_scores = [
+            max(0.0, self._cosine(query_vector, tuple(candidate.value[1].description_vector_data or ())))
+            for candidate in candidates
+        ]
+        maximum_lexical = max(lexical_scores, default=0.0)
+        hybrid = [
+            0.3 * (lexical / maximum_lexical if maximum_lexical else 0.0) + 0.7 * semantic
+            for lexical, semantic in zip(lexical_scores, semantic_scores, strict=True)
+        ]
+        threshold_filtered = [
+            candidate
+            for candidate, score in zip(candidates, hybrid, strict=True)
+            if score >= 0.8
+        ]
+        return await self._rerank_and_limit(
+            threshold_filtered or candidates,
+            instruction,
+        )
+
     async def _select_cluster_evidence(
         self, session: AsyncSession, *, rows, query_vector, instruction: str
     ):
@@ -372,11 +452,6 @@ class CardContextBuilder:
             await self._rerank_and_limit(
                 selected,
                 instruction,
-                key=lambda value: (
-                    -chunk_scores[value.value[0].id],
-                    value.source_order,
-                    value.ordinal,
-                ),
             ),
             labels,
         )
@@ -463,3 +538,26 @@ class CardContextBuilder:
                 for chunk, card, attachment, extraction in rows
             )
         return result
+
+
+def _normalize_metadata(value: str | None) -> str:
+    return " ".join((value or "").casefold().split())
+
+
+def _bm25_scores(query: str, texts: list[str]) -> list[float]:
+    terms = re.findall(r"[\w]+", query.casefold())
+    documents = [re.findall(r"[\w]+", text.casefold()) for text in texts]
+    if not terms or not documents:
+        return [0.0] * len(texts)
+    average_length = sum(len(document) for document in documents) / len(documents)
+    scores = []
+    for document in documents:
+        score = 0.0
+        for term in set(terms):
+            document_frequency = sum(term in candidate for candidate in documents)
+            inverse_frequency = math.log(1 + (len(documents) - document_frequency + 0.5) / (document_frequency + 0.5))
+            frequency = document.count(term)
+            denominator = frequency + 1.2 * (1 - 0.75 + 0.75 * len(document) / average_length)
+            score += inverse_frequency * frequency * 2.2 / denominator if denominator else 0.0
+        scores.append(score)
+    return scores

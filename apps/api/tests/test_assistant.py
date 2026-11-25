@@ -341,6 +341,68 @@ async def test_card_context_returns_no_evidence_when_query_embedding_is_unavaila
 
 
 @pytest.mark.anyio
+async def test_card_context_strict_selection_matches_all_generated_metadata() -> None:
+    chunk = ContentChunk(
+        id="equation", workspace_id="workspace", content_extraction_id="extraction", ordinal=1,
+        text="E = mc^2", section_path=["Relativity"], page_start=None, page_end=None,
+        line_start=None, line_end=None, character_start=0, character_end=8,
+        content_checksum="checksum", search_text="Relativity equation",
+    )
+    builder = CardContextBuilder(provider_name="groq", model="test")
+
+    async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, None, str, str, str]]:
+        return [(
+            chunk,
+            ChunkCard(
+                description="Mass energy equivalence.", document_title="Physics Primer",
+                section_topic="Relativity", has_equation=True, has_table=False,
+                description_vector_data=[1.0, 0.0], importance="core", coverage_roles=[],
+            ),
+            None, "attachment", "attachment", "revision",
+        )]
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build_strict_selected_context(
+        None, workspace_id="workspace", attachment_revisions={"attachment": "revision"},
+        document_title="physics   primer", section_topic="relativity",
+        has_equation=True, has_table=False, instruction="relativity equation",
+        query_vector=(1.0, 0.0),
+    )
+
+    assert context is not None
+    assert [item[0].id for item in context.chunks] == ["equation"]
+
+
+@pytest.mark.anyio
+async def test_create_retrieval_router_accepts_only_its_strict_filter_shape() -> None:
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer",
+            answer=(
+                '{"document_title":"Physics Primer","section_topic":"Relativity",'
+                '"has_equation":true,"has_table":false,"retrieval_path":"strict_metadata"}'
+            ),
+        )
+    )
+
+    filters = await service._create_retrieval_filters(
+        provider=provider, prompt="Use the relativity equation.", safety_identifier="safe",
+        api_key=None, api_keys={},
+    )
+
+    assert filters == {
+        "document_title": "Physics Primer", "section_topic": "Relativity",
+        "has_equation": True, "has_table": False,
+        "retrieval_path": "strict_metadata",
+    }
+    assert provider.calls[0]["max_completion_tokens"] == 160
+
+
+@pytest.mark.anyio
 async def test_card_context_returns_no_evidence_when_no_cluster_qualifies() -> None:
     chunk = ContentChunk(
         id="distant",

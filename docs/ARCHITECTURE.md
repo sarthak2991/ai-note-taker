@@ -76,7 +76,9 @@ ai-note-taker/
   enter the derived knowledge index through citation-aware chunks and local embeddings. For
   imported documents, the background worker also creates section cards using the smallest eligible
   capacity among the source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, and Groq credentials.
-  It packs larger-provider batches to a 45K-token input target and falls back after quota or
+  Card metadata takes document title and section topic directly from the chunk heading path;
+  description embeddings prefix that heading metadata before the generated description. It packs
+  larger-provider batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
   configured, it indexes locally without cards or clusters. Cluster assignment combines chunk-content
   embeddings, persisted semantic card-description embeddings, and heading affinity. No shared server credential is used.
@@ -164,7 +166,10 @@ ai-note-taker/
   citations/proposals, and creates separately approvable proposals per changed section.
   `/create` requires indexed supported attachment knowledge; it scores selected attachment revisions'
   semantic-cluster centroids against the request, then selects nearby
-  `core`/`supporting` chunks. If no cluster qualifies, it suppresses the create proposal
+  `core`/`supporting` chunks. When attachments are selected, it deterministically uses strict
+  card metadata filtering (document title, section topic, equation flag, and table flag), then a
+  30/70 BM25/semantic hybrid rank with a 0.8 threshold and cross-encoder reranking; if the gate
+  retains none, it reranks every strict-filtered chunk. If no evidence qualifies, it suppresses the create proposal
   rather than sending unrelated evidence. Evidence is packed from the serialized create request into
   token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
   merging while multi-batch creates are merged into
@@ -381,12 +386,21 @@ flowchart TD
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
-    Q -->|/create note| TC[Selected-attachment cluster query]
+    Q -->|/create note| TC{Selected attachments?}
+    TC -->|yes| CR[LLM recommends strict metadata or semantic cluster; selected attachment overrides to strict]
+    CR --> SF[Deterministic metadata filter]
+    SF --> HR[30/70 BM25/semantic hybrid; threshold 0.8]
+    HR -->|no threshold matches| RA[Rerank all filtered chunks]
+    HR -->|threshold matches| RR[Rerank threshold-filtered chunks]
+    TC -->|no| SQ[Semantic cluster query]
     DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
     GC -->|quota unavailable| J
     GC --> SC[Revision-scoped content + card-description semantic clusters]
-    TC --> LQ[Matching clusters: nearby core/supporting chunks]
-    TC --> NM[No matching cluster: suppress grounded create proposal]
+    SQ --> LQ[Matching clusters: nearby core/supporting chunks]
+    SQ --> NM[No matching cluster: suppress grounded create proposal]
+    RA --> LQ
+    RR --> LQ
+    SF --> NM[No strict metadata match: suppress grounded create proposal]
     LQ -->|serialized token pack: configured/provider context and quota capacity; 4,096-token draft reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
@@ -472,7 +486,8 @@ stateDiagram-v2
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create scores selected attachment clusters against its instruction
-    TopicSelect --> CrossEncoder: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70
+    TopicSelect --> CrossEncoder: no selected attachment uses semantic cluster and chunk cosine gates
+    TopicSelect --> CrossEncoder: selected attachment applies strict metadata filtering, 30/70 BM25/semantic ranking, 0.8 gating, then reranking
     TopicSelect --> Library: no matching cluster; suppress grounded create proposal
     CrossEncoder --> RuleCombine: local MS MARCO cross-encoder reranks evidence, then retains the ceiling-rounded top 15 percent
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks

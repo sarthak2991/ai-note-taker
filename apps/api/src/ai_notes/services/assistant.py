@@ -63,6 +63,29 @@ PROPOSAL_OPERATIONS = {
     AssistantRoute.ORGANIZE_NOTES: "assign_tags",
     AssistantRoute.MANAGE_TOPICS: "create_topic",
 }
+
+CREATE_RETRIEVAL_ROUTER_PROMPT = """You route a create-note retrieval request and extract
+strict retrieval constraints.
+
+Return JSON only, with exactly this shape:
+{"document_title": string|null, "section_topic": string|null,
+"has_equation": boolean, "has_table": boolean,
+"retrieval_path": "strict_metadata"|"semantic_cluster"}
+
+Choose `strict_metadata` for a document-oriented request that identifies a document, heading,
+section, equation, table, or another clear, bounded topic. It is optimized for exact metadata
+filtering followed by hybrid chunk ranking. Choose `semantic_cluster` for a broad, exploratory,
+cross-topic request where the user does not identify a bounded document section.
+
+Use a document title only when the request explicitly names one. Use a section topic only when the
+request explicitly names or unambiguously describes one. Set has_equation or has_table true only
+when
+the request asks for that content; otherwise set them false. Do not infer constraints from general
+knowledge, do not add keys, and do not explain your decision. The JSON is a retrieval filter, not an
+answer to the user.
+
+REQUEST:
+"""
 ACTION_COMMAND_ROUTES = {
     "/create": AssistantRoute.CREATE_NOTE,
     "/update": AssistantRoute.UPDATE_NOTE,
@@ -344,7 +367,11 @@ class AssistantService:
             require_indexed=route == AssistantRoute.CREATE_NOTE,
         )
         topic_labels: tuple[str, ...] = ()
-        if route == AssistantRoute.CREATE_NOTE and self.card_context_builder:
+        if (
+            route == AssistantRoute.CREATE_NOTE
+            and self.card_context_builder
+            and not unique_attachment_ids
+        ):
             topic_context = await self.card_context_builder.build(
                 session,
                 workspace_id=workspace.id,
@@ -534,6 +561,70 @@ class AssistantService:
                     allow_general_knowledge=True,
                 )
             elif route == AssistantRoute.CREATE_NOTE:
+                if self.card_context_builder and unique_attachment_ids:
+                    filters = await self._create_retrieval_filters(
+                        provider=active_provider,
+                        prompt=prompt,
+                        safety_identifier=safety_identifier,
+                        api_key=provider_api_key,
+                        api_keys=provider_api_keys,
+                    )
+                    suggested_path = filters.pop("retrieval_path")
+                    strict_context = await self.card_context_builder.build_strict_selected_context(
+                        session,
+                        workspace_id=workspace.id,
+                        attachment_revisions={
+                            source.attachment_id: source.revision_id
+                            for source in sources
+                            if source.attachment_id and source.revision_id
+                        },
+                        instruction=prompt,
+                        query_vector=(
+                            self.retrieval_service.encode_query(prompt)
+                            if self.retrieval_service
+                            else ()
+                        ),
+                        **filters,
+                    )
+                    if strict_context is None or not strict_context.chunks:
+                        raise AssistantError(
+                            "No indexed evidence matched the selected-document retrieval filters. "
+                            "Refine the request or select different sources."
+                        )
+                    source_metadata = {
+                        source.attachment_id: source for source in sources if source.attachment_id
+                    }
+                    sources = [
+                        GroundingSource(
+                            ref=f"chunk-{chunk.id}", attachment_id=attachment_id,
+                            source_type=source_type,
+                            drive_file_id=source_metadata[attachment_id].drive_file_id,
+                            name=source_metadata[attachment_id].name,
+                            revision_id=revision_id,
+                            content=f"Relevance card: {description}\n\nEvidence:\n{chunk.text}",
+                            section_path=tuple(chunk.section_path or ()),
+                            line_start=chunk.line_start,
+                            line_end=chunk.line_end,
+                        )
+                        for (
+                            chunk,
+                            _,
+                            attachment_id,
+                            source_type,
+                            revision_id,
+                            description,
+                        ) in strict_context.chunks
+                        if attachment_id
+                    ]
+                    self._log("Selected strict create retrieval", workspace, user, run.id)
+                    logger.info(
+                        "Create retrieval route resolved workspace_id=%s actor_email=%s "
+                        "item_id=%s selected_path=strict_metadata suggested_path=%s",
+                        workspace.id,
+                        user.email.strip().casefold(),
+                        run.id,
+                        suggested_path,
+                    )
                 generated = await self._generate_create_proposal(
                     provider=active_provider,
                     prompt=prompt,
@@ -594,6 +685,55 @@ class AssistantService:
             raise
         self._log("Assistant request processing completed", workspace, user, run.id)
         return reply
+
+    async def _create_retrieval_filters(
+        self,
+        *,
+        provider: GenerativeAiProvider,
+        prompt: str,
+        safety_identifier: str,
+        api_key: str | None,
+        api_keys: dict[str, str],
+    ) -> dict[str, str | bool | None]:
+        """Route retrieval and extract only the strict-metadata constraints."""
+        result = await provider.generate(
+            prompt=CREATE_RETRIEVAL_ROUTER_PROMPT + prompt,
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier=safety_identifier,
+            api_key=api_key,
+            api_keys=api_keys,
+            allow_general_knowledge=False,
+            max_completion_tokens=160,
+        )
+        try:
+            value = json.loads(result.answer or "")
+        except json.JSONDecodeError as error:
+            raise AssistantError("Create retrieval router returned invalid filters.") from error
+        if not isinstance(value, dict) or set(value) != {
+            "document_title", "section_topic", "has_equation", "has_table", "retrieval_path"
+        }:
+            raise AssistantError("Create retrieval router returned invalid filters.")
+        title, topic = value["document_title"], value["section_topic"]
+        equation, table, retrieval_path = (
+            value["has_equation"],
+            value["has_table"],
+            value["retrieval_path"],
+        )
+        if not isinstance(title, str | type(None)) or not isinstance(topic, str | type(None)):
+            raise AssistantError("Create retrieval router returned invalid filters.")
+        if not isinstance(equation, bool) or not isinstance(table, bool):
+            raise AssistantError("Create retrieval router returned invalid filters.")
+        if retrieval_path not in {"strict_metadata", "semantic_cluster"}:
+            raise AssistantError("Create retrieval router returned invalid filters.")
+        return {
+            "document_title": title.strip() if isinstance(title, str) else None,
+            "section_topic": topic.strip() if isinstance(topic, str) else None,
+            "has_equation": equation,
+            "has_table": table,
+            "retrieval_path": retrieval_path,
+        }
 
     async def _generate_create_proposal(
         self,
