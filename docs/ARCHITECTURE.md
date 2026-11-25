@@ -288,8 +288,8 @@ are re-checked through Drive-backed access before becoming model context. Attach
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
 Create-note evidence batches use the smaller of the configured request target and the active
 chat adapter's context-window/per-minute-token capacity, preserving a 4,096-token draft
-reservation and a 512-token safety margin; a multi-batch result receives a 6,144-token
-merge reservation.
+reservation and a 512-token safety margin; multiple draft batches are merged into one cited
+proposal through an internal `merge_note` prompt that sees only batch drafts.
 
 ```mermaid
 flowchart TD
@@ -464,7 +464,7 @@ stateDiagram-v2
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create scores selected attachment clusters against its instruction
     TopicSelect --> RuleCombine: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70, then sorts them by descending chunk cosine; no cluster match covers all core/supporting chunks
-    RuleCombine --> RuleCombine: best-fit provider returns each draft; multiple capacity-bounded batches merge one cited create proposal with 6,144-token reservation
+    RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines draft batches into one cited create proposal
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
     AskAI --> ProviderKeys: confirm before encrypted personal key storage

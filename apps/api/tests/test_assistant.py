@@ -32,6 +32,7 @@ from ai_notes.integrations.generative_ai import (
     CREATE_NOTE_SYSTEM_PROMPT,
     GENERAL_ANSWER_SYSTEM_PROMPT,
     GROUNDED_ANSWER_SYSTEM_PROMPT,
+    MERGE_NOTE_SYSTEM_PROMPT,
     UPDATE_NOTE_SYSTEM_PROMPT,
     BestFitGenerativeAiProvider,
     GeneratedCitation,
@@ -1561,6 +1562,11 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
     assert result.proposal is not None
     assert result.proposal.source_refs == ("chunk-1", "chunk-2")
     assert result.metadata["create_evidence_batches"] == 2
+    merge_call = provider.calls[-1]
+    assert "max_completion_tokens" not in merge_call
+    assert merge_call["route"] == AssistantRoute.MERGE_NOTE
+    assert [source.ref for source in merge_call["sources"]] == ["batch-1", "batch-2"]
+    assert all("chunk-" not in source.content for source in merge_call["sources"])
 
 
 def test_create_batch_budget_honors_provider_context_and_quota_capacity() -> None:
@@ -1805,6 +1811,11 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
             AssistantRoute.CREATE_NOTE,
             CREATE_NOTE_SYSTEM_PROMPT,
             "exactly one create_note operation",
+        ),
+        (
+            AssistantRoute.MERGE_NOTE,
+            MERGE_NOTE_SYSTEM_PROMPT,
+            "draft-merging assistant",
         ),
         (
             AssistantRoute.UPDATE_NOTE,

@@ -427,6 +427,7 @@ class LocalApprovedGenerativeAiProvider:
 
     provider: GenerativeAiProvider
     approval_file: Path
+    _pending_chunk_count: int | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.provider, BestFitGenerativeAiProvider):
@@ -443,6 +444,8 @@ class LocalApprovedGenerativeAiProvider:
         return self.provider.model
 
     async def generate(self, **kwargs: Any) -> GeneratedResult:
+        chunk_count = _chunk_count(kwargs.get("sources"))
+        self._pending_chunk_count = chunk_count or None
         try:
             if hasattr(self.provider, "before_request"):
                 result = await self.provider.generate(**kwargs)
@@ -453,6 +456,7 @@ class LocalApprovedGenerativeAiProvider:
                     model=self.model,
                     operation="note_proposal",
                     request=kwargs,
+                    chunk_count=chunk_count or None,
                 )
                 result = await self.provider.generate(**kwargs)
         except Exception as error:
@@ -466,6 +470,8 @@ class LocalApprovedGenerativeAiProvider:
                 error=error,
             )
             raise
+        finally:
+            self._pending_chunk_count = None
         _write_llm_response(
             response_file=_response_file_for(self.approval_file),
             provider_name=self.provider_name,
@@ -483,6 +489,7 @@ class LocalApprovedGenerativeAiProvider:
             model=str(payload.get("model", self.model)),
             operation="note_proposal",
             request=payload,
+            chunk_count=self._pending_chunk_count,
         )
 
     def _record_provider_attempt(self, attempt: dict[str, Any]) -> None:
@@ -516,11 +523,15 @@ def _latest_provider_response(provider: object) -> dict[str, Any] | None:
 
 
 def _provider_response_attempts(provider: object) -> list[dict[str, Any]]:
-    """Return provider attempt records for the local-only audit artifact."""
+    """Return response-only attempt records for the local-only audit artifact."""
     attempts = getattr(provider, "last_attempts", None)
     if not isinstance(attempts, list):
         return []
-    return [attempt for attempt in attempts if isinstance(attempt, dict)]
+    return [
+        {key: value for key, value in attempt.items() if key != "request"}
+        for attempt in attempts
+        if isinstance(attempt, dict)
+    ]
 
 
 def _validation_details(error: ValidationError) -> list[str]:
@@ -585,6 +596,7 @@ async def _approve_llm_request(
     model: str,
     operation: str,
     request: dict[str, Any],
+    chunk_count: int | None = None,
 ) -> None:
     """Save the exact request content and block until the operator approves it."""
     approval_file.parent.mkdir(parents=True, exist_ok=True)
@@ -599,16 +611,19 @@ async def _approve_llm_request(
                 "model": model,
                 "operation": operation,
                 "request": _approval_json_value(request),
+                **({"chunk_count": chunk_count} if chunk_count is not None else {}),
             },
             indent=2,
             ensure_ascii=False,
         ),
         encoding="utf-8",
     )
+    fields = f" chunk_count={chunk_count}" if chunk_count is not None else ""
     logger.info(
-        "Local LLM approval requested scope=system operation_id=local_lab file=%s operation=%s",
+        "Local LLM approval requested scope=system operation_id=local_lab file=%s operation=%s%s",
         approval_file,
         operation,
+        fields,
     )
     response = await asyncio.to_thread(
         input, f"Review {approval_file}; send this LLM request? [y/N]: "
@@ -638,6 +653,17 @@ def _approval_json_value(value: Any) -> Any:
     if hasattr(value, "value"):
         return _approval_json_value(value.value)
     return value
+
+
+def _chunk_count(sources: object) -> int:
+    """Count evidence chunks, excluding generated merge drafts."""
+    if not isinstance(sources, list):
+        return 0
+    return sum(
+        1
+        for source in sources
+        if isinstance(source, GroundingSource) and source.ref.startswith("chunk-")
+    )
 
 
 @dataclass

@@ -196,7 +196,6 @@ class AssistantService:
         card_context_builder: CardContextBuilder | None = None,
         create_target_total_tokens: int = 50_000,
         create_reserved_completion_tokens: int = 4_096,
-        create_merge_reserved_completion_tokens: int = 6_144,
         create_safety_margin_tokens: int = 512,
         create_evidence_batch_characters: int | None = None,
         llm_audit: LlmAuditService | None = None,
@@ -213,7 +212,6 @@ class AssistantService:
         self.card_context_builder = card_context_builder
         self.create_target_total_tokens = create_target_total_tokens
         self.create_reserved_completion_tokens = create_reserved_completion_tokens
-        self.create_merge_reserved_completion_tokens = create_merge_reserved_completion_tokens
         self.create_safety_margin_tokens = create_safety_margin_tokens
         # Kept only for the local-lab compatibility path; API create uses tokens.
         self.create_evidence_batch_characters = create_evidence_batch_characters
@@ -647,10 +645,7 @@ class AssistantService:
                 drive_file_id="generated-batch",
                 name=f"Grounded draft {index}",
                 revision_id="draft",
-                content=(
-                    f"DRAFT:\n{draft.content or draft.preview or ''}\n\n"
-                    f"ORIGINAL SOURCE REFS: {', '.join(batch_refs[f'batch-{index}'])}"
-                ),
+                content=f"DRAFT:\n{draft.content or draft.preview or ''}",
                 source_type="draft",
             )
             for index, draft in enumerate(drafts, start=1)
@@ -661,14 +656,13 @@ class AssistantService:
                 "Merge the grounded drafts without adding unsupported facts. Cite only batch refs "
                 "that support the merged content."
             ),
-            route=AssistantRoute.CREATE_NOTE,
+            route=AssistantRoute.MERGE_NOTE,
             sources=merge_sources,
             instructions=instructions,
             safety_identifier=safety_identifier,
             api_key=api_key,
             api_keys=api_keys or {},
             conversation_context=conversation_context,
-            max_completion_tokens=self.create_merge_reserved_completion_tokens,
         )
         if merged.kind != "proposal" or merged.proposal is None:
             raise GenerativeAiError("Groq did not return a merged create-note proposal.")

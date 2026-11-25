@@ -11,6 +11,7 @@ class AssistantRoute(StrEnum):
     SUMMARIZE = "summarize"
     EXTRACT_TASKS = "extract_tasks"
     CREATE_NOTE = "create_note"
+    MERGE_NOTE = "merge_note"
     UPDATE_NOTE = "update_note"
     TRASH_NOTE = "trash_note"
     ORGANIZE_NOTES = "organize_notes"

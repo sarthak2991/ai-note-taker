@@ -11,6 +11,7 @@ from ai_notes.integrations.generative_ai import (
     GeneratedProposal,
     GeneratedResult,
     GroqChatProvider,
+    GroundingSource,
     SectionPatch,
 )
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
@@ -744,6 +745,76 @@ async def test_local_lab_records_the_exact_card_http_payload_before_approval(
     response = json.loads(approval_file.with_name("llm_api_response.json").read_text(encoding="utf-8"))
     assert response["validation"] == {"status": "success"}
     assert response["response"]["choices"][0]["message"]["content"]
+
+
+@pytest.mark.anyio
+async def test_local_lab_logs_only_evidence_chunk_counts_for_note_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval_file = tmp_path / "llm_api_content.json"
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    approvals: list[dict[str, object]] = []
+
+    async def respond(_: httpx.Request) -> httpx.Response:
+        approvals.append(json.loads(approval_file.read_text(encoding="utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "kind": "proposal",
+                                    "answer": None,
+                                    "citations": [],
+                                    "proposal": {
+                                        "operation": "create_note",
+                                        "target_id": None,
+                                        "name": "Generated.md",
+                                        "content": "# Generated",
+                                        "tag_ids": [],
+                                        "preview": "Generated note.",
+                                        "reason": "Requested.",
+                                        "source_refs": [],
+                                        "patches": [],
+                                    },
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    provider = LocalApprovedGenerativeAiProvider(
+        GroqChatProvider(
+            api_key="test-key",
+            models=["test-model"],
+            base_url="https://example.test/v1",
+            client=client,
+        ),
+        approval_file,
+    )
+    common = {
+        "prompt": "Create a note",
+        "route": AssistantRoute.CREATE_NOTE,
+        "instructions": [],
+        "safety_identifier": "local-test",
+    }
+    await provider.generate(
+        **common,
+        sources=[GroundingSource("chunk-1", "note", "drive", "Note", "r1", "Evidence")],
+    )
+    await provider.generate(
+        **common,
+        sources=[GroundingSource("batch-1", None, "generated", "Draft", "draft", "Draft")],
+    )
+    await client.aclose()
+
+    assert approvals[0]["chunk_count"] == 1
+    assert "chunk_count" not in approvals[1]
 
 
 @pytest.mark.anyio
