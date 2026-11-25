@@ -129,7 +129,8 @@ ai-note-taker/
   first uncached paid call. Before every uncached LLM request it writes request content (never
   credentials) to `.local/llm_api_content.json` and waits for `y` approval; it writes the raw
   provider response plus a validation success/error judgment to the local-only
-  `.local/llm_api_response.json`, never to logs. Best-fit fallback attempts retain their
+  `.local/llm_api_response.json` immediately after each provider reply and validation outcome,
+  never to logs. Best-fit fallback attempts retain their
   provider, model, raw reply, and validation outcome, so a declined later approval cannot
   hide an earlier response. The local process
   waits with backoff and retries card or proposal failures until the operator stops it; chunk
@@ -350,7 +351,7 @@ flowchart TD
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive cluster debugger HTML]
     LL -->|write request; wait for y| LA[.local/llm_api_content.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
-    LGC -->|record every provider reply and validation outcome| LAR[.local/llm_api_response.json]
+    LGC -->|immediately record every provider reply and validation outcome| LAR[.local/llm_api_response.json]
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ

@@ -752,7 +752,6 @@ async def test_local_lab_retains_raw_note_response_when_fallback_approval_is_dec
 ) -> None:
     approval_file = tmp_path / "llm_api_content.json"
     approvals = iter(("y", "n"))
-    monkeypatch.setattr("builtins.input", lambda _: next(approvals))
     nvidia_response = {
         "choices": [{"message": {"content": "not valid proposal JSON"}}],
         "usage": {"total_tokens": 1},
@@ -782,6 +781,29 @@ async def test_local_lab_retains_raw_note_response_when_fallback_approval_is_dec
     provider = LocalApprovedGenerativeAiProvider(
         BestFitGenerativeAiProvider([nvidia, fallback]), approval_file
     )
+
+    def approve(_: str) -> str:
+        decision = next(approvals)
+        if decision == "n":
+            audit = json.loads(
+                approval_file.with_name("llm_api_response.json").read_text(encoding="utf-8")
+            )
+            assert audit["response"] == nvidia_response
+            assert audit["validation"] == {
+                "status": "error",
+                "error": {"type": "GenerativeAiError"},
+            }
+            assert audit["attempts"] == [
+                {
+                    "provider": "nvidia_nim",
+                    "model": "nvidia-model",
+                    "response": nvidia_response,
+                    "validation": {"status": "error", "error": {"type": "GenerativeAiError"}},
+                }
+            ]
+        return decision
+
+    monkeypatch.setattr("builtins.input", approve)
 
     with pytest.raises(LocalLlmApprovalRequired):
         await provider.generate(

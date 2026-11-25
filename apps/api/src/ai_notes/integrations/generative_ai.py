@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -470,6 +471,13 @@ class BestFitGenerativeAiProvider:
         self.last_response: dict[str, Any] | None = None
         self.last_attempts: list[dict[str, Any]] = []
         self._before_request = None
+        self._attempt_observer: Callable[[dict[str, Any]], None] | None = None
+
+    def set_attempt_observer(
+        self, observer: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        """Set an optional observer notified after each provider attempt is recorded."""
+        self._attempt_observer = observer
 
     @property
     def before_request(self):
@@ -559,18 +567,19 @@ class BestFitGenerativeAiProvider:
         response = provider.last_response if isinstance(provider.last_response, dict) else None
         if response is not None:
             self.last_response = response
-        self.last_attempts.append(
-            {
-                "provider": provider.provider_name,
-                "model": provider.model,
-                "response": response,
-                "validation": (
-                    {"status": "error", "error": {"type": type(error).__name__}}
-                    if error is not None
-                    else {"status": "success"}
-                ),
-            }
-        )
+        attempt = {
+            "provider": provider.provider_name,
+            "model": provider.model,
+            "response": response,
+            "validation": (
+                {"status": "error", "error": {"type": type(error).__name__}}
+                if error is not None
+                else {"status": "success"}
+            ),
+        }
+        self.last_attempts.append(attempt)
+        if self._attempt_observer is not None:
+            self._attempt_observer(attempt)
 
     @staticmethod
     def _estimate(values: dict[str, Any]) -> int:

@@ -429,6 +429,8 @@ class LocalApprovedGenerativeAiProvider:
     approval_file: Path
 
     def __post_init__(self) -> None:
+        if isinstance(self.provider, BestFitGenerativeAiProvider):
+            self.provider.set_attempt_observer(self._record_provider_attempt)
         if hasattr(self.provider, "before_request"):
             self.provider.before_request = self._approve_http_request  # type: ignore[attr-defined]
 
@@ -481,6 +483,19 @@ class LocalApprovedGenerativeAiProvider:
             model=str(payload.get("model", self.model)),
             operation="note_proposal",
             request=payload,
+        )
+
+    def _record_provider_attempt(self, attempt: dict[str, Any]) -> None:
+        """Persist a raw reply before best-fit can ask to approve its fallback."""
+        validation = attempt.get("validation")
+        _write_llm_response(
+            response_file=_response_file_for(self.approval_file),
+            provider_name=str(attempt.get("provider", self.provider_name)),
+            model=str(attempt.get("model", self.model)),
+            operation="note_proposal",
+            response=attempt.get("response") if isinstance(attempt.get("response"), dict) else None,
+            attempts=_provider_response_attempts(self.provider),
+            validation=validation if isinstance(validation, dict) else None,
         )
 
 
@@ -536,6 +551,7 @@ def _write_llm_response(
     response: dict[str, Any] | None,
     attempts: list[dict[str, Any]] | None = None,
     error: Exception | None = None,
+    validation: dict[str, Any] | None = None,
 ) -> None:
     """Write the local raw reply and validation outcome; never emit either to logs."""
     response_file.parent.mkdir(parents=True, exist_ok=True)
@@ -546,9 +562,12 @@ def _write_llm_response(
                 "provider": provider_name,
                 "model": model,
                 "operation": operation,
-                "validation": {"status": "error", "error": _response_error(error)}
-                if error is not None
-                else {"status": "success"},
+                "validation": validation
+                or (
+                    {"status": "error", "error": _response_error(error)}
+                    if error is not None
+                    else {"status": "success"}
+                ),
                 "response": _approval_json_value(response) if response is not None else None,
                 "attempts": _approval_json_value(attempts or []),
             },
