@@ -203,7 +203,7 @@ class BatchedCreateProvider(FakeProvider):
                 operation="create_note",
                 target_id=None,
                 name="Generated.md",
-                content=f"# Draft {call_number}",
+                content=f"# Draft {call_number}\n\nSOURCE {refs[0]}",
                 tag_ids=(),
                 preview="Create a note.",
                 reason="Requested.",
@@ -1566,7 +1566,61 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
     assert "max_completion_tokens" not in merge_call
     assert merge_call["route"] == AssistantRoute.MERGE_NOTE
     assert [source.ref for source in merge_call["sources"]] == ["batch-1", "batch-2"]
-    assert all("chunk-" not in source.content for source in merge_call["sources"])
+    assert all("SOURCE REFS (" not in source.content for source in merge_call["sources"])
+    assert [source.content for source in merge_call["sources"]] == [
+        "DRAFT:\n# Draft 1\n\nSOURCE chunk-1",
+        "DRAFT:\n# Draft 2\n\nSOURCE chunk-2",
+    ]
+
+
+@pytest.mark.anyio
+async def test_create_note_batches_accepts_original_chunk_citations_from_merge() -> None:
+    class OriginalChunkCitationProvider(BatchedCreateProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            result = await super().generate(**values)
+            if len(self.calls) == 3:
+                assert result.proposal is not None
+                return GeneratedResult(
+                    kind="proposal",
+                    proposal=GeneratedProposal(
+                        operation=result.proposal.operation,
+                        target_id=result.proposal.target_id,
+                        name=result.proposal.name,
+                        content=result.proposal.content,
+                        tag_ids=result.proposal.tag_ids,
+                        preview=result.proposal.preview,
+                        reason=result.proposal.reason,
+                        source_refs=("chunk-2",),
+                        patches=result.proposal.patches,
+                    ),
+                )
+            return result
+
+    provider = OriginalChunkCitationProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        create_target_total_tokens=110,
+        create_reserved_completion_tokens=1,
+        create_safety_margin_tokens=0,
+    )
+    sources = [
+        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x" * 8)
+        for value in range(1, 3)
+    ]
+
+    result = await service._generate_create_proposal(
+        provider=provider,
+        prompt="Create a note",
+        sources=sources,
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        conversation_context=[],
+    )
+
+    assert result.proposal is not None
+    assert result.proposal.source_refs == ("chunk-2",)
 
 
 def test_create_batch_budget_honors_provider_context_and_quota_capacity() -> None:

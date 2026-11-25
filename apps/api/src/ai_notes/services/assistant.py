@@ -653,8 +653,8 @@ class AssistantService:
         merged = await provider.generate(
             prompt=(
                 f"Create one coherent note for this request: {prompt}\n"
-                "Merge the grounded drafts without adding unsupported facts. Cite only batch refs "
-                "that support the merged content."
+                "Merge the grounded drafts without adding unsupported facts. Cite the original "
+                "source refs embedded in draft content; Avoid citing batch refs."
             ),
             route=AssistantRoute.MERGE_NOTE,
             sources=merge_sources,
@@ -666,15 +666,28 @@ class AssistantService:
         )
         if merged.kind != "proposal" or merged.proposal is None:
             raise GenerativeAiError("Groq did not return a merged create-note proposal.")
-        unknown_refs = set(merged.proposal.source_refs) - set(batch_refs)
+        original_source_refs = {
+            reference for references in batch_refs.values() for reference in references
+        }
+        unknown_refs = set(merged.proposal.source_refs) - set(batch_refs) - original_source_refs
         if unknown_refs:
             raise GenerativeAiError("Groq cited an unknown create-note draft.")
         original_refs = tuple(
             dict.fromkeys(
-                reference
-                for batch_ref in merged.proposal.source_refs
-                for reference in batch_refs[batch_ref]
+                resolved_ref
+                for reference in merged.proposal.source_refs
+                for resolved_ref in (
+                    batch_refs[reference]
+                    if reference in batch_refs
+                    else (reference,)
+                )
             )
+        )
+        logger.info(
+            "Resolved merged create citations scope=system operation_id=create_note "
+            "batch_count=%s source_ref_count=%s",
+            len(batch_refs),
+            len(original_refs),
         )
         proposal = GeneratedProposal(
             operation=merged.proposal.operation,

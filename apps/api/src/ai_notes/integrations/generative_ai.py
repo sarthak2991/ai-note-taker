@@ -75,8 +75,9 @@ duplication; and do not add facts unsupported by the drafts. If drafts disagree 
 state that plainly.
 
 Return kind="proposal" with exactly one create_note operation. The operation is pending approval;
-never claim it was executed. Cite only the supplied batch-* source_refs that support the merged
-content. Write valid Markdown with one clear # title and useful ## headings. Do not use HTML.
+never claim it was executed. Cite only original source refs embedded in the draft content that
+support the merged content; never cite a batch-* ref. Write valid Markdown with one clear # title
+and useful ## headings. Do not use HTML.
 
 {JSON_RESPONSE_CONTRACT}"""
 
