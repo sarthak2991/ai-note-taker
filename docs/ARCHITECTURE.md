@@ -135,7 +135,7 @@ ai-note-taker/
   Best-fit fallback attempts retain their
   provider, model, raw reply, and validation outcome, so a declined later approval cannot
   hide an earlier response. The local process
-  waits with backoff and retries card or proposal failures until the operator stops it; chunk
+  waits with backoff and retries card, proposal, or proposal-validation failures until the operator stops it; chunk
   descriptions, importance, and coverage roles are included in `chunks.csv` rather than a
   separate card-description CSV.
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
@@ -482,7 +482,7 @@ stateDiagram-v2
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalLab --> LocalPacking: record provider/model and content-free packing limits in .local/chunk_card_packing.json
     LocalApproval --> LocalResponse: retain every provider attempt with raw reply and validation judgment
-    LocalResponse --> LocalGroqWait: card or proposal response fails validation or another request error occurs
+    LocalResponse --> LocalGroqWait: card, proposal, or proposal validation fails or another request error occurs
     LocalResponse --> LocalLab: validated response succeeds
     LocalGroqWait --> LocalApproval: retry delay elapses; write next request and wait for y
     LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown

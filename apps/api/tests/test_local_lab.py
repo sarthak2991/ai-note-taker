@@ -343,6 +343,62 @@ async def test_local_lab_retries_any_groq_proposal_provider_error(
 
 
 @pytest.mark.anyio
+async def test_local_lab_retries_invalid_proposal_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class InvalidThenValidProvider:
+        provider_name = "groq"
+        model = "test-groq"
+
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        async def generate(self, **values: object) -> GeneratedResult:
+            self.attempts += 1
+            sources = values["sources"]
+            assert isinstance(sources, list) and sources
+            source_ref = "unknown-chunk" if self.attempts == 1 else sources[0].ref
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note",
+                    target_id=None,
+                    name="Retry.md",
+                    content="# Retry",
+                    tag_ids=(),
+                    preview="retry",
+                    reason="test",
+                    source_refs=(source_ref,),
+                ),
+            )
+
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("ai_notes.local_lab.asyncio.sleep", sleep)
+    source = tmp_path / "retry.md"
+    source.write_text("# Retry\n\nEvidence.", encoding="utf-8")
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
+    await lab.ingest([source])
+    provider = InvalidThenValidProvider()
+
+    proposal_path = await run_note_action(
+        lab=lab,
+        route=AssistantRoute.CREATE_NOTE,
+        prompt="Create a retry note",
+        provider=provider,  # type: ignore[arg-type]
+        output_dir=tmp_path / "output",
+        notes_dir=tmp_path / "notes",
+    )
+
+    assert proposal_path.is_file()
+    assert provider.attempts == 2
+    assert waits == [5]
+
+
+@pytest.mark.anyio
 async def test_local_lab_reuses_persisted_pdf_ocr_on_later_ingestion(
     tmp_path: Path,
 ) -> None:

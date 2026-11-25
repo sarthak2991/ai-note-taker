@@ -660,14 +660,18 @@ def _latest_provider_response(provider: object) -> dict[str, Any] | None:
 
 def _provider_response_attempts(provider: object) -> list[dict[str, Any]]:
     """Return response-only attempt records for the local-only audit artifact."""
-    attempts = getattr(provider, "last_attempts", None)
-    if not isinstance(attempts, list):
-        return []
-    return [
-        {key: value for key, value in attempt.items() if key != "request"}
-        for attempt in attempts
-        if isinstance(attempt, dict)
-    ]
+    current: object | None = provider
+    while current is not None:
+        attempts = getattr(current, "last_attempts", None)
+        if isinstance(attempts, list):
+            return [
+                {key: value for key, value in attempt.items() if key != "request"}
+                for attempt in attempts
+                if isinstance(attempt, dict)
+            ]
+        next_provider = getattr(current, "provider", None)
+        current = next_provider if next_provider is not current else None
+    return []
 
 
 def _validation_details(error: ValidationError) -> list[str]:
@@ -1318,41 +1322,56 @@ async def run_note_action(
             encoder=lab.encoder,
         )
         prompt = f"{prompt}\n\nFor update_note, set target_id exactly to: {target_id}"
-    if route == AssistantRoute.CREATE_NOTE:
-        # Reuse production batching and draft-merging behavior for local evaluation.
-        workflow = AssistantService(
-            workspace_service=None,  # type: ignore[arg-type]
-            provider=provider,
-            create_evidence_batch_characters=create_evidence_batch_characters,
-        )
-        result = await workflow._generate_create_proposal(
-            provider=provider,
-            prompt=prompt,
-            sources=sources,
-            instructions=[],
-            safety_identifier="local-lab",
-            api_key=None,
-            conversation_context=[],
-        )
-    else:
-        result = await provider.generate(
-            prompt=prompt,
-            route=route,
-            sources=sources,
-            instructions=[],
-            safety_identifier="local-lab",
-        )
-    if result.kind != "proposal" or result.proposal is None:
-        raise ValueError("local_model_did_not_return_proposal")
-    proposal = result.proposal
     expected = "create_note" if route == AssistantRoute.CREATE_NOTE else "update_note"
-    if proposal.operation != expected:
-        raise ValueError(f"unexpected_local_proposal_operation:{proposal.operation}")
-    AssistantService._validate_proposal(
-        proposal,
-        {target_id} if target_id else set(),
-        {source.ref: source for source in sources},
-    )
+    validation_attempt = 0
+    while True:
+        try:
+            if route == AssistantRoute.CREATE_NOTE:
+                # Reuse production batching and draft-merging behavior for local evaluation.
+                workflow = AssistantService(
+                    workspace_service=None,  # type: ignore[arg-type]
+                    provider=provider,
+                    create_evidence_batch_characters=create_evidence_batch_characters,
+                )
+                result = await workflow._generate_create_proposal(
+                    provider=provider,
+                    prompt=prompt,
+                    sources=sources,
+                    instructions=[],
+                    safety_identifier="local-lab",
+                    api_key=None,
+                    conversation_context=[],
+                )
+            else:
+                result = await provider.generate(
+                    prompt=prompt,
+                    route=route,
+                    sources=sources,
+                    instructions=[],
+                    safety_identifier="local-lab",
+                )
+            if result.kind != "proposal" or result.proposal is None:
+                raise ValueError("local_model_did_not_return_proposal")
+            proposal = result.proposal
+            if proposal.operation != expected:
+                raise ValueError(f"unexpected_local_proposal_operation:{proposal.operation}")
+            AssistantService._validate_proposal(
+                proposal,
+                {target_id} if target_id else set(),
+                {source.ref: source for source in sources},
+            )
+            break
+        except Exception as error:
+            _record_local_proposal_failure(provider, error)
+            delay = _groq_retry_delay(error, validation_attempt)
+            logger.warning(
+                "Local proposal validation retry scope=system operation_id=local_lab "
+                "retry_after_seconds=%s error_type=%s",
+                delay,
+                type(error).__name__,
+            )
+            await asyncio.sleep(delay)
+            validation_attempt += 1
     output_dir.mkdir(parents=True, exist_ok=True)
     proposal_path = output_dir / "note_proposal.json"
     proposal_path.write_text(json.dumps(_proposal_payload(proposal), indent=2), encoding="utf-8")
@@ -1368,6 +1387,26 @@ async def run_note_action(
     content = proposal.content or AssistantService._apply_section_patches(current, proposal.patches)
     target_note.write_text(content.rstrip() + "\n", encoding="utf-8")
     return target_note
+
+
+def _record_local_proposal_failure(provider: object, error: Exception) -> None:
+    """Persist a failed local proposal validation when an approval wrapper is present."""
+    current: object | None = provider
+    while current is not None:
+        approval_file = getattr(current, "approval_file", None)
+        if isinstance(approval_file, Path):
+            _write_llm_response(
+                response_file=_response_file_for(approval_file),
+                provider_name=str(getattr(provider, "provider_name", "unknown")),
+                model=str(getattr(provider, "model", "unknown")),
+                operation="note_proposal",
+                response=_latest_provider_response(provider),
+                attempts=_provider_response_attempts(provider),
+                error=error,
+            )
+            return
+        next_provider = getattr(current, "provider", None)
+        current = next_provider if next_provider is not current else None
 
 
 def _update_sources(
