@@ -37,6 +37,7 @@ from ai_notes.services.ai_credentials import (
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.ingestion import supports_ingestion_mime_type
+from ai_notes.services.llm_audit import LlmAuditService
 from ai_notes.services.retrieval import RetrievalService, RetrievedChunk
 from ai_notes.services.workspace import (
     AttachmentView,
@@ -99,6 +100,46 @@ class AssistantNotFoundError(AssistantError):
     pass
 
 
+@dataclass
+class _AuditedProvider:
+    provider: GenerativeAiProvider
+    audit: LlmAuditService | None
+    session: AsyncSession
+    workspace: Workspace
+    user: User
+    run: AiRun
+
+    @property
+    def provider_name(self) -> str:
+        return self.provider.provider_name
+
+    @property
+    def model(self) -> str:
+        return self.provider.model
+
+    def create_input_token_capacity(
+        self, *, completion_tokens: int, safety_margin_tokens: int
+    ) -> int:
+        return self.provider.create_input_token_capacity(  # type: ignore[attr-defined]
+            completion_tokens=completion_tokens,
+            safety_margin_tokens=safety_margin_tokens,
+        )
+
+    async def generate(self, **kwargs: object) -> GeneratedResult:
+        try:
+            return await self.provider.generate(**kwargs)  # type: ignore[arg-type]
+        finally:
+            attempts = getattr(self.provider, "last_attempts", ())
+            if self.audit is not None and isinstance(attempts, list):
+                await self.audit.record_attempts(
+                    self.session,
+                    workspace=self.workspace,
+                    user=self.user,
+                    run=self.run,
+                    attempts=attempts,
+                )
+
+
 @dataclass(frozen=True)
 class Citation:
     source_ref: str
@@ -158,6 +199,7 @@ class AssistantService:
         create_merge_reserved_completion_tokens: int = 6_144,
         create_safety_margin_tokens: int = 512,
         create_evidence_batch_characters: int | None = None,
+        llm_audit: LlmAuditService | None = None,
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
@@ -175,6 +217,7 @@ class AssistantService:
         self.create_safety_margin_tokens = create_safety_margin_tokens
         # Kept only for the local-lab compatibility path; API create uses tokens.
         self.create_evidence_batch_characters = create_evidence_batch_characters
+        self.llm_audit = llm_audit
 
     async def submit(
         self,
@@ -391,6 +434,15 @@ class AssistantService:
             ]
         )
         await session.commit()
+
+        active_provider = _AuditedProvider(
+            provider=active_provider,
+            audit=self.llm_audit,
+            session=session,
+            workspace=workspace,
+            user=user,
+            run=run,
+        )
 
         try:
             instructions = await self._combined_instructions(route=route, rules=rules)

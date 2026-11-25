@@ -13,6 +13,7 @@ from ai_notes.db.models import (
     ApprovalRequest,
     ContentExtraction,
     ExtractionJob,
+    LlmAuditRecord,
     NoteVersion,
     OperationalEvent,
 )
@@ -27,6 +28,7 @@ class RetentionResult:
     candidate_count: int
     deleted_extraction_count: int
     pruned_event_count: int
+    pruned_llm_audit_count: int
 
 
 class RetentionService:
@@ -39,6 +41,7 @@ class RetentionService:
         grace_hours: int,
         batch_size: int,
         log_days: int,
+        llm_audit_days: int = 7,
         now: datetime | None = None,
     ) -> RetentionResult:
         now = now or datetime.now(UTC)
@@ -59,10 +62,16 @@ class RetentionService:
                 OperationalEvent.created_at < now - timedelta(days=log_days),
             )
         )
+        pruned_audits = await session.execute(
+            delete(LlmAuditRecord).where(
+                LlmAuditRecord.created_at < now - timedelta(days=llm_audit_days)
+            )
+        )
         return RetentionResult(
             candidate_count=len(candidate_ids),
             deleted_extraction_count=len(candidate_ids),
             pruned_event_count=pruned.rowcount or 0,
+            pruned_llm_audit_count=pruned_audits.rowcount or 0,
         )
 
     @staticmethod

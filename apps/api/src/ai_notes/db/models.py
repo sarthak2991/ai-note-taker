@@ -679,6 +679,28 @@ class AiRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class LlmAuditRecord(Base):
+    """Encrypted, short-lived request/response evidence for internal LLM debugging."""
+
+    __tablename__ = "llm_audit_records"
+    __table_args__ = (
+        Index("ix_llm_audit_records_workspace_created", "workspace_id", "created_at"),
+        Index("ix_llm_audit_records_run_attempt", "ai_run_id", "attempt_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    ai_run_id: Mapped[str] = mapped_column(ForeignKey("ai_runs.id", ondelete="CASCADE"))
+    requested_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    provider: Mapped[str] = mapped_column(String(50))
+    model: Mapped[str] = mapped_column(String(100))
+    attempt_number: Mapped[int] = mapped_column(Integer)
+    validation: Mapped[dict[str, object]] = mapped_column(JSON)
+    encrypted_request: Mapped[str | None] = mapped_column(Text)
+    encrypted_response: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
     __table_args__ = (

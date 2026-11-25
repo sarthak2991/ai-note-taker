@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import Select, and_, distinct, func, select
 
-from ai_notes.api.dependencies import DatabaseSession, InternalLogViewer
+from ai_notes.api.dependencies import DatabaseSession, InternalLogViewer, get_llm_audit_service
 from ai_notes.db.models import (
     Attachment,
     ChunkCard,
@@ -12,6 +12,7 @@ from ai_notes.db.models import (
     ContentEmbedding,
     ContentExtraction,
     ExtractionJob,
+    LlmAuditRecord,
     OperationalEvent,
 )
 
@@ -36,6 +37,18 @@ class LogFilterOptionsResponse(BaseModel):
     services: list[str]
     api_paths: list[str]
     actors: list[str]
+
+
+class LlmAuditRecordResponse(BaseModel):
+    id: str
+    created_at: datetime
+    ai_run_id: str
+    provider: str
+    model: str
+    attempt_number: int
+    validation: dict[str, object]
+    request: object | None
+    response: object | None
 
 
 class IngestionDocumentResponse(BaseModel):
@@ -222,6 +235,55 @@ async def log_filter_options(
         api_paths=await values(OperationalEvent.api_path),
         actors=await values(OperationalEvent.actor_email),
     )
+
+
+@router.get("/llm-audits", response_model=list[LlmAuditRecordResponse])
+async def list_llm_audits(
+    auth: InternalLogViewer,
+    session: DatabaseSession,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=10_000),
+) -> list[LlmAuditRecordResponse]:
+    audit = get_llm_audit_service()
+    if not audit.enabled:
+        return []
+    records = list(
+        await session.scalars(
+            select(LlmAuditRecord)
+            .where(LlmAuditRecord.workspace_id == auth.workspace.id)
+            .order_by(LlmAuditRecord.created_at.desc(), LlmAuditRecord.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+    )
+    session.add(
+        OperationalEvent(
+            service="llm_audit",
+            level="INFO",
+            message="LLM audit records viewed",
+            api_path="/api/v1/internal/llm-audits",
+            method="GET",
+            status_code=200,
+            duration_ms=0,
+            request_id="llm_audit_view",
+            actor_email=auth.user.email.strip().casefold(),
+        )
+    )
+    await session.commit()
+    return [
+        LlmAuditRecordResponse(
+            id=record.id,
+            created_at=record.created_at,
+            ai_run_id=record.ai_run_id,
+            provider=record.provider,
+            model=record.model,
+            attempt_number=record.attempt_number,
+            validation=record.validation,
+            request=audit.decrypt(record.encrypted_request),
+            response=audit.decrypt(record.encrypted_response),
+        )
+        for record in records
+    ]
 
 
 @router.get("/ingestion/documents", response_model=list[IngestionDocumentResponse])

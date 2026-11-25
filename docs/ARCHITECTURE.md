@@ -190,6 +190,11 @@ ai-note-taker/
   context/quota capacity that fits, and falls back after bounded provider/model failures while
   recording the selected provider, model, estimate, and fallback count. `ai_credentials.py`
   encrypts all personal provider keys; no shared server fallback is configured.
+- Production LLM debugging is opt-in (`AI_NOTES_LLM_AUDIT_ENABLED`): assistant provider attempts
+  store credential-sanitized request and raw response bodies only in encrypted, workspace-scoped,
+  seven-day audit records. They are never emitted to application logs; allowlisted internal users
+  can retrieve only their current workspace's records, and each retrieval emits a privacy-safe
+  access event.
 - `packages/ai_kit/` is an independently installable Python package
   containing application-neutral document extraction/chunking, configuration,
   OpenAI-compatible JSON chat transport with bounded model fallback, and local
@@ -292,6 +297,7 @@ flowchart TD
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
+    API --> LAUD[Encrypted, seven-day LLM audit records]
     API --> EH[Safe error boundary]
     EH -->|code, safe message, request ID| M
     EH -->|safe error code/message or bounded provider cause| OE[(Privacy-safe operational events)]

@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     environment: str = "development"
     log_level: str = "INFO"
     internal_log_viewer_emails: list[str] = Field(default_factory=list)
+    llm_audit_enabled: bool = False
+    llm_audit_retention_days: int = Field(default=7, ge=1, le=30)
     # Docker control is deliberately opt-in. The API never accepts a command,
     # image, Compose file, or service name from a browser without checking this
     # server-side configuration first.

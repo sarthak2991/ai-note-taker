@@ -53,6 +53,7 @@ class RetentionWorker:
                     grace_hours=self.grace_hours,
                     batch_size=self.batch_size,
                     log_days=self.log_days,
+                llm_audit_days=get_settings().llm_audit_retention_days,
                 )
                 session.add(
                     self._event(

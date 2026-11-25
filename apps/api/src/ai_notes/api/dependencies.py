@@ -24,6 +24,7 @@ from ai_notes.services.assistant import AssistantService
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.docker_operations import DockerOperationsService
 from ai_notes.services.ingestion import IngestionService
+from ai_notes.services.llm_audit import LlmAuditService
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
 from ai_notes.services.workspace import WorkspaceService
@@ -86,6 +87,20 @@ def get_ai_credential_service() -> AiCredentialService:
         settings.token_encryption_key.get_secret_value() if settings.token_encryption_key else None
     )
     return AiCredentialService(cipher=TokenCipher(key))
+
+
+@lru_cache
+def get_llm_audit_service() -> LlmAuditService:
+    settings = get_settings()
+    key = (
+        settings.token_encryption_key.get_secret_value()
+        if settings.token_encryption_key
+        else None
+    )
+    return LlmAuditService(
+        enabled=settings.llm_audit_enabled,
+        cipher=TokenCipher(key) if settings.llm_audit_enabled else None,
+    )
 
 
 @lru_cache
@@ -165,6 +180,7 @@ def get_assistant_service() -> AssistantService:
         create_reserved_completion_tokens=settings.create_reserved_completion_tokens,
         create_merge_reserved_completion_tokens=settings.create_merge_reserved_completion_tokens,
         create_safety_margin_tokens=settings.create_safety_margin_tokens,
+        llm_audit=get_llm_audit_service(),
     )
 
 

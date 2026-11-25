@@ -367,6 +367,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         images: list[ImageInput] | None = None,
         max_completion_tokens: int | None = None,
     ) -> GeneratedResult:
+        self.last_request = None
         active_key = api_key or (api_keys or {}).get(self.provider_name) or self.api_key
         if not active_key:
             raise GenerativeAiConfigurationError(f"{self.provider_name} API key is not configured.")
@@ -418,6 +419,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
                 {"role": "user", "content": user_content},
             ],
         }
+        self.last_request = payload
         response_data, model = await self._dispatch(payload, active_key)
         raw_text = self._output_text(response_data)
         try:
@@ -595,12 +597,15 @@ class BestFitGenerativeAiProvider:
         """Preserve each provider result before a fallback changes the active provider."""
         raw_response = getattr(provider, "last_response", None)
         response = raw_response if isinstance(raw_response, dict) else None
+        raw_request = getattr(provider, "last_request", None)
+        request = raw_request if isinstance(raw_request, dict) else None
         if response is not None:
             self.last_response = response
         attempt = {
             "provider": provider.provider_name,
             "model": provider.model,
             "response": response,
+            "request": request,
             "validation": (
                 {"status": "error", "error": {"type": type(error).__name__}}
                 if error is not None
