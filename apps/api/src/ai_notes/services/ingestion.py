@@ -226,8 +226,8 @@ class IngestionService:
                 line_end=part.line_end,
                 character_start=part.character_start,
                 character_end=part.character_end,
-                content_checksum=checksum(retrieval_text(part.path, part.text)),
-                search_text=retrieval_text(part.path, part.text),
+                content_checksum=checksum(part.text),
+                search_text=part.text,
             )
             chunks.append(chunk)
             session.add(chunk)
@@ -239,7 +239,7 @@ class IngestionService:
         # documents and attachments enter the cards-and-clusters knowledge index.
         active_chunk_cards = chunk_cards or self.chunk_cards
         if derived_knowledge and active_chunk_cards:
-            await active_chunk_cards.describe(session, chunks=chunks)
+            await active_chunk_cards.describe(session, chunks=chunks, document_title=filename)
         if derived_knowledge and self.embeddings and active_chunk_cards:
             await ChunkClusterService(
                 description_encoder=self.embeddings.encoder,

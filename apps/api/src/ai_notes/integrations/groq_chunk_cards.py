@@ -25,6 +25,8 @@ Return valid JSON only, following this schema:
     {
       "chunk_id": "...",
       "description": "...",
+      "has_equation": false,
+      "has_table": false,
       "importance": "core",
       "coverage_roles": ["definition"]
     }
@@ -40,6 +42,11 @@ Return valid JSON only, following this schema:
 - Paraphrase rather than copy source sentences.
 - If the chunk is incomplete or ambiguous, describe only what can be established reliably.
 - Avoid generic descriptions such as "This section discusses..." when a specific factual statement is possible.
+
+### Retrieval metadata
+
+- `has_equation`: true only when the chunk contains a mathematical equation, formula, or symbol.
+- `has_table`: true only when the chunk contains tabular data or a table.
 
 ### Importance classification
 
@@ -103,6 +110,8 @@ class _Card(BaseModel):
     model_config = ConfigDict(extra="forbid")
     chunk_id: str
     description: str = Field(min_length=1, max_length=400)
+    has_equation: bool = False
+    has_table: bool = False
     importance: str = Field(pattern="^(core|supporting|boilerplate)$")
     coverage_roles: list[str] = Field(default_factory=list, max_length=4)
 
@@ -309,10 +318,15 @@ def _request_payload(
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["chunk_id", "description", "importance", "coverage_roles"],
+                    "required": [
+                        "chunk_id", "description", "has_equation", "has_table", "importance",
+                        "coverage_roles",
+                    ],
                     "properties": {
                         "chunk_id": {"type": "string"},
                         "description": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "has_equation": {"type": "boolean"},
+                        "has_table": {"type": "boolean"},
                         "importance": {
                             "type": "string",
                             "enum": ["core", "supporting", "boilerplate"],

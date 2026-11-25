@@ -455,8 +455,8 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     assert chunks[0].line_start == 3
     assert extraction.extracted_text == "# Roadmap Ship ingestion safely."
     assert chunks[0].text == "Ship ingestion safely."
-    assert chunks[0].search_text == "Roadmap Ship ingestion safely."
-    assert encoder.inputs == ["Roadmap Ship ingestion safely."]
+    assert chunks[0].search_text == "Ship ingestion safely."
+    assert encoder.inputs == ["Ship ingestion safely."]
     embedding = await db_session.scalar(
         select(ContentEmbedding).where(ContentEmbedding.content_chunk_id == chunks[0].id)
     )
@@ -515,7 +515,10 @@ async def test_synced_note_builds_cards_and_clusters(db_session: AsyncSession) -
     assert chunk is not None
     card = await db_session.scalar(select(ChunkCard).where(ChunkCard.content_chunk_id == chunk.id))
     assert card is not None
-    assert card.description_vector_data == [1.0, float(len(card.description))]
+    assert card.description_vector_data == [
+        1.0,
+        float(len(f"This chunk belongs to: Imported plan\n\n{card.description}")),
+    ]
     assert card.description_embedding_model_name == "test-model"
     assert card.description_embedding_model_revision == "test-v1"
     assert await db_session.scalar(
@@ -870,7 +873,7 @@ async def test_hybrid_retrieval_applies_post_rrf_cosine_gate_after_ranking(
             normalized = text.casefold()
             if normalized == "find alpha":
                 return (1.0, 0.0)
-            return (1.0, 0.0) if "relevant" in normalized else (0.0, 1.0)
+            return (1.0, 0.0) if "alpha evidence" in normalized else (0.0, 1.0)
 
     user = User(google_subject="post-rrf-user", email="post-rrf@example.com")
     workspace = Workspace(name="Post-RRF")

@@ -71,6 +71,8 @@ class ChunkCardData:
     description: str
     importance: str
     coverage_roles: tuple[str, ...]
+    has_equation: bool = False
+    has_table: bool = False
     model_revision: str | None = None
 
 
@@ -159,6 +161,8 @@ async def _describe_batch(
             str(card["description"]),
             str(card["importance"]),
             tuple(str(role) for role in card["coverage_roles"]),
+            bool(card.get("has_equation", False)),
+            bool(card.get("has_table", False)),
             str(card.get("_model")) if card.get("_model") else None,
         )
 
@@ -203,7 +207,9 @@ class ChunkCardService:
         self.provider = provider
         self.batch_size = batch_size
 
-    async def describe(self, session: AsyncSession, *, chunks: list[ContentChunk]) -> None:
+    async def describe(
+        self, session: AsyncSession, *, chunks: list[ContentChunk], document_title: str
+    ) -> None:
         pending = []
         model_revisions = tuple(getattr(self.provider, "models", (self.provider.model,)))
         for chunk in chunks:
@@ -239,6 +245,10 @@ class ChunkCardService:
                     model_revision=card.model_revision or self.provider.model,
                     input_checksum=chunk.content_checksum,
                     description=card.description,
+                    document_title=(chunk.section_path or [document_title])[0],
+                    section_topic=" > ".join(chunk.section_path or [document_title]),
+                    has_equation=card.has_equation,
+                    has_table=card.has_table,
                     importance=card.importance,
                     coverage_roles=list(card.coverage_roles),
                 )

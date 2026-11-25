@@ -125,7 +125,11 @@ class ChunkClusterService:
             )
 
     def _description_vector(self, card: ChunkCard) -> list[float]:
-        input_checksum = checksum(card.description)
+        description_input = (
+            f"This chunk belongs to: {card.section_topic or card.document_title}\n\n"
+            f"{card.description}"
+        )
+        input_checksum = checksum(description_input)
         if (
             card.description_vector_data
             and card.description_embedding_model_name == self.description_embedding_model_name
@@ -134,7 +138,7 @@ class ChunkClusterService:
             and card.description_embedding_input_checksum == input_checksum
         ):
             return list(card.description_vector_data)
-        vector = list(self.description_encoder.encode(card.description))
+        vector = list(self.description_encoder.encode(description_input))
         if not vector:
             raise ValueError("empty_description_embedding")
         card.description_vector_data = vector

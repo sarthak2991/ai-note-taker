@@ -296,6 +296,8 @@ class _ChunkCardOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     chunk_id: str
     description: str = Field(min_length=1, max_length=400)
+    has_equation: bool = False
+    has_table: bool = False
     importance: str = Field(pattern="^(core|supporting|boilerplate)$")
     coverage_roles: list[str] = Field(default_factory=list, max_length=4)
 
@@ -785,6 +787,8 @@ class LocalQwenChatProvider(GroqChatProvider):
             {
                 "chunk_id": card.chunk_id,
                 "description": card.description.strip(),
+                "has_equation": card.has_equation,
+                "has_table": card.has_table,
                 "importance": card.importance,
                 "coverage_roles": [
                     role.strip().lower() for role in card.coverage_roles if role.strip()
