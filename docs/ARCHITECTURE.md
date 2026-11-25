@@ -382,7 +382,7 @@ flowchart TD
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
     PG --> H[Permission/scope-filtered FTS/cosine hybrid retrieval; Q&A post-RRF cosine ≥ 0.70]
-    H -->|chunk evidence and candidate notes| C
+    H -->|chunk evidence and candidate notes| UC[Update candidate retrieval]
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
@@ -405,7 +405,9 @@ flowchart TD
     M --> WS[Workspace default create instruction]
     WS --> Q
     AK --> X[Best-fit assistant dispatcher: smallest eligible context/quota, then provider fallback]
-    Q -->|/update note| C
+    Q -->|/update note| UC
+    UC -->|unique candidate notes: one Drive access check each| UT[Verified update targets]
+    UT -->|selected notes: latest indexed content, no Drive draft read| X
     Q -->|Notes: direct note chunks plus attachment knowledge retrieval| X
     Q -->|General: bounded conversation context| X
     Q -->|Combined: grounded and general drafts, then cited synthesis| X

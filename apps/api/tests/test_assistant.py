@@ -118,8 +118,26 @@ class FakeWorkspaceService:
         self.attachment_mime_type = "application/pdf"
         self.executed: list[tuple[str, object]] = []
         self.rules: list[object] = []
+        self.get_note_calls: list[str] = []
+        self.update_grounding_calls: list[str] = []
 
     async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
+        self.get_note_calls.append(note_id)
+        return NoteView(
+            id=note_id,
+            drive_file_id=f"drive-{note_id}",
+            name="Plan.md",
+            mime_type="text/markdown",
+            parent_ids=("root",),
+            trashed=False,
+            modified_at=datetime.now(UTC),
+            revision_id=self.revision,
+            content=self.content,
+            extraction_status=self.note_extraction_status,
+        )
+
+    async def get_note_update_grounding(self, *_: object, note_id: str, **__: object) -> NoteView:
+        self.update_grounding_calls.append(note_id)
         return NoteView(
             id=note_id,
             drive_file_id=f"drive-{note_id}",
@@ -960,8 +978,9 @@ async def test_notes_mode_implicitly_searches_workspace_without_selection(
 @pytest.mark.anyio
 async def test_update_candidates_are_note_sections(db_session: AsyncSession) -> None:
     user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
     service = AssistantService(
-        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=FakeProvider(GeneratedResult(kind="answer")),
         retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
@@ -971,6 +990,46 @@ async def test_update_candidates_are_note_sections(db_session: AsyncSession) -> 
     )
 
     assert [(value.note_id, value.section_path) for value in candidates] == [("note-1", ("Plan",))]
+    assert workspace_service.get_note_calls == ["note-1"]
+
+
+@pytest.mark.anyio
+async def test_update_drafting_uses_indexed_content_without_a_drive_read(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="update_note",
+                    target_id="note-1",
+                    name=None,
+                    content="# Updated plan",
+                    tag_ids=(),
+                    preview="Update the plan.",
+                    reason="Requested update.",
+                    source_refs=("source-1",),
+                ),
+            )
+        ),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the plan",
+        note_ids=["note-1"],
+        explicit_route="update_note",
+    )
+
+    assert workspace_service.update_grounding_calls == ["note-1", "note-1"]
+    assert workspace_service.get_note_calls == []
 
 
 @pytest.mark.anyio

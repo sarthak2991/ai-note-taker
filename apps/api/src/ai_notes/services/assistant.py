@@ -1019,13 +1019,17 @@ class AssistantService:
             note_only=True,
         )
         candidates: list[UpdateCandidate] = []
+        verified_notes: dict[str, NoteView] = {}
         for chunk in retrieved:
             if not chunk.note_id:
                 continue
             # Drive-backed access is re-checked before exposing the candidate.
-            note = await self.workspace_service.get_note(
-                session, user=user, workspace=workspace, note_id=chunk.note_id
-            )
+            note = verified_notes.get(chunk.note_id)
+            if note is None:
+                note = await self.workspace_service.get_note(
+                    session, user=user, workspace=workspace, note_id=chunk.note_id
+                )
+                verified_notes[chunk.note_id] = note
             candidates.append(
                 UpdateCandidate(
                     chunk_id=chunk.chunk_id,
@@ -1457,10 +1461,10 @@ class AssistantService:
                 raise GenerativeAiError("Groq targeted a note outside the selected context.")
         before_content = source.content if source else None
         if route == AssistantRoute.UPDATE_NOTE and proposal.target_id:
-            target = await self.workspace_service.get_note(
+            indexed_target = await self.workspace_service.get_note_update_grounding(
                 session, user=user, workspace=workspace, note_id=proposal.target_id
             )
-            before_content = target.content
+            before_content = indexed_target.content
         proposals = self._independently_approvable_proposals(proposal)
         run.result_metadata = {
             **(run.result_metadata or {}),
@@ -1642,8 +1646,14 @@ class AssistantService:
         selected_notes: list[tuple[int, NoteView]] = []
         total = 0
         for index, note_id in enumerate(note_ids, start=1):
-            note = await self.workspace_service.get_note(
-                session, user=user, workspace=workspace, note_id=note_id
+            note = (
+                await self.workspace_service.get_note_update_grounding(
+                    session, user=user, workspace=workspace, note_id=note_id
+                )
+                if route == AssistantRoute.UPDATE_NOTE
+                else await self.workspace_service.get_note(
+                    session, user=user, workspace=workspace, note_id=note_id
+                )
             )
             if require_indexed and note.extraction_status != "indexed":
                 logger.info(

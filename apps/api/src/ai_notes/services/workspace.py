@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
     Attachment,
+    ContentExtraction,
     DriveChangeSubscription,
     DriveRoot,
     ExtractionJob,
@@ -426,6 +427,48 @@ class WorkspaceService:
             except UnicodeDecodeError as error:
                 raise WorkspaceContentError("This file is not editable text.") from error
         return await self._note_with_extraction_status(session, note, item, content)
+
+    async def get_note_update_grounding(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        note_id: str,
+    ) -> NoteView:
+        """Return the latest indexed note text without a Drive read for update drafting."""
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
+        version = await session.scalar(
+            select(NoteVersion)
+            .where(NoteVersion.note_id == note.id)
+            .order_by(NoteVersion.created_at.desc())
+            .limit(1)
+        )
+        if version is None:
+            raise WorkspaceContentError("This note has not been indexed yet.")
+        extraction = await session.scalar(
+            select(ContentExtraction).where(
+                ContentExtraction.note_version_id == version.id,
+                ContentExtraction.source_revision_id == version.drive_revision_id,
+                ContentExtraction.status == "indexed",
+            )
+        )
+        if extraction is None or extraction.extracted_text is None:
+            raise WorkspaceContentError("This note has not been indexed yet.")
+        return NoteView(
+            id=note.id,
+            drive_file_id=note.drive_file_id,
+            name=note.drive_file_id,
+            mime_type="text/markdown",
+            parent_ids=(),
+            trashed=False,
+            modified_at=note.updated_at,
+            revision_id=version.drive_revision_id,
+            knowledge_scope=note.knowledge_scope,
+            scope_folder_id=note.scope_folder_id,
+            content=extraction.extracted_text,
+            extraction_status="indexed",
+        )
 
     async def list_note_revisions(
         self,
