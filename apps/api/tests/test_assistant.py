@@ -275,7 +275,7 @@ class FakeWorkspaceRetrievalService:
 
 
 @pytest.mark.anyio
-async def test_card_context_orders_selected_core_evidence_by_source_order() -> None:
+async def test_card_context_returns_no_evidence_when_query_embedding_is_unavailable() -> None:
     def chunk(ordinal: int, heading: str) -> ContentChunk:
         return ContentChunk(
             id=f"chunk-{ordinal}",
@@ -336,8 +336,60 @@ async def test_card_context_orders_selected_core_evidence_by_source_order() -> N
     )
 
     assert context is not None
-    assert [item[0].ordinal for item in context.chunks] == [1, 2]
-    assert context.chunks[0][-1] == "Useful first detail"
+    assert context.chunks == ()
+    assert context.labels == ()
+
+
+@pytest.mark.anyio
+async def test_card_context_returns_no_evidence_when_no_cluster_qualifies() -> None:
+    chunk = ContentChunk(
+        id="distant",
+        workspace_id="workspace",
+        content_extraction_id="extraction",
+        ordinal=1,
+        text="Unrelated evidence",
+        section_path=["Other"],
+        page_start=None,
+        page_end=None,
+        line_start=None,
+        line_end=None,
+        character_start=0,
+        character_end=18,
+        content_checksum="checksum",
+        search_text="Other unrelated evidence",
+    )
+    builder = CardContextBuilder(
+        provider_name="groq", model="test", cluster_similarity_threshold=0.65
+    )
+
+    async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, str, None, str, str]]:
+        return [
+            (
+                chunk,
+                ChunkCard(description="Unrelated", importance="core", coverage_roles=[]),
+                "note",
+                None,
+                "note",
+                "revision",
+            )
+        ]
+
+    class EmptyMembershipSession:
+        async def execute(self, *_: object) -> list[tuple[object, object, object]]:
+            return []
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build(
+        EmptyMembershipSession(),  # type: ignore[arg-type]
+        workspace_id="workspace",
+        instruction="Find equations",
+        note_revisions={},
+        attachment_revisions={},
+        query_vector=(1.0, 0.0),
+    )
+
+    assert context is not None
+    assert context.chunks == ()
 
 
 @pytest.mark.anyio

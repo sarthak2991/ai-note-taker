@@ -313,9 +313,9 @@ class CardContextBuilder:
         ]
         if not candidates:
             return [], ()
-        # A missing local embedding must not make a selected document disappear.
+        # Do not create an ungrounded proposal when semantic retrieval is unavailable.
         if not query_vector:
-            return await self._rerank_and_limit(candidates, instruction), ()
+            return [], ()
         chunk_ids = [candidate.value[0].id for candidate in candidates]
         memberships = list(
             await session.execute(
@@ -349,7 +349,7 @@ class CardContextBuilder:
             if score >= self.cluster_similarity_threshold
         }
         if not selected_cluster_ids:
-            return await self._rerank_and_limit(candidates, instruction), ()
+            return [], ()
         selected = [
             candidate
             for candidate in candidates

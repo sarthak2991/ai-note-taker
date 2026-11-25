@@ -363,6 +363,11 @@ class AssistantService:
                     self.retrieval_service.encode_query(prompt) if self.retrieval_service else ()
                 ),
             )
+            if topic_context is not None and not topic_context.chunks:
+                raise AssistantError(
+                    "No indexed evidence matched the create-note request. "
+                    "Refine the request or select different sources."
+                )
             if topic_context:
                 source_metadata = {
                     (source.note_id or source.attachment_id): source

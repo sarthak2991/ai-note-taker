@@ -164,8 +164,8 @@ ai-note-taker/
   citations/proposals, and creates separately approvable proposals per changed section.
   `/create` requires indexed supported attachment knowledge; it scores selected attachment revisions'
   semantic-cluster centroids against the request, then selects nearby
-  `core`/`supporting` chunks. If no cluster qualifies, it safely covers every
-  `core`/`supporting` chunk. Evidence is packed from the serialized create request into
+  `core`/`supporting` chunks. If no cluster qualifies, it suppresses the create proposal
+  rather than sending unrelated evidence. Evidence is packed from the serialized create request into
   token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
   merging while multi-batch creates are merged into
   one cited proposal when a single call would exceed the configured batch budget; an unindexed
@@ -385,7 +385,8 @@ flowchart TD
     DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
     GC -->|quota unavailable| J
     GC --> SC[Revision-scoped content + card-description semantic clusters]
-    TC --> LQ[Matching clusters: nearby core/supporting chunks; no match: complete core/supporting fallback]
+    TC --> LQ[Matching clusters: nearby core/supporting chunks]
+    TC --> NM[No matching cluster: suppress grounded create proposal]
     LQ -->|serialized token pack: configured/provider context and quota capacity; 4,096-token draft reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
@@ -471,7 +472,8 @@ stateDiagram-v2
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create scores selected attachment clusters against its instruction
-    TopicSelect --> CrossEncoder: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70; no cluster match covers all core/supporting chunks
+    TopicSelect --> CrossEncoder: /create retains core/supporting chunks at centroid cosine >= 0.65 and chunk cosine >= 0.70
+    TopicSelect --> Library: no matching cluster; suppress grounded create proposal
     CrossEncoder --> RuleCombine: local MS MARCO cross-encoder reranks evidence, then retains the ceiling-rounded top 15 percent
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh

@@ -1254,11 +1254,9 @@ class LocalKnowledgeLab:
         except Exception:
             query_vector = ()
         if not query_vector:
-            return self._rerank_and_limit(
-                candidates, prompt, reranker, rerank_retention_fraction
-            )
-        # Re-cluster only the selected sources so unrelated source clusters cannot
-        # suppress the fallback evidence for an explicit source selection.
+            return []
+        # Re-cluster explicit source selections so unrelated source clusters cannot
+        # affect their relevance scores.
         clusters = (
             _build_local_clusters(candidates, encoder=self.encoder)
             if selected_paths
@@ -1273,9 +1271,7 @@ class LocalKnowledgeLab:
             if _cosine(query_vector, cluster.centroid) >= cluster_similarity_threshold
         }
         if not selected_cluster_ids:
-            return self._rerank_and_limit(
-                candidates, prompt, reranker, rerank_retention_fraction
-            )
+            return []
         selected = [
             chunk
             for chunk in candidates
