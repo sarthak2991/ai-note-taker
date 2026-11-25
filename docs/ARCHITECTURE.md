@@ -130,7 +130,9 @@ ai-note-taker/
   credentials) to `.local/llm_api_content.json` and waits for `y` approval; it writes the raw
   provider response plus a validation success/error judgment to the local-only
   `.local/llm_api_response.json` immediately after each provider reply and validation outcome,
-  never to logs. Best-fit fallback attempts retain their
+  never to logs. It also writes content-free candidate packing decisions (provider, model, token
+  estimates, reservations, limits, and rejection reasons) to `.local/chunk_card_packing.json`.
+  Best-fit fallback attempts retain their
   provider, model, raw reply, and validation outcome, so a declined later approval cannot
   hide an earlier response. The local process
   waits with backoff and retries card or proposal failures until the operator stops it; chunk
@@ -358,6 +360,7 @@ flowchart TD
     LE -->|create experiment: semantic, existing lexical/cosine, or 20/80 raw-cosine/normalized-BM25 and raw-cosine/Jaccard reranks with 0.55 hybrid filtering; Q&A: bounded hybrid RRF, optional pre/post-fusion cosine gate| ER[CSV: retrieved, missing, and extra chunk IDs]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive cluster debugger HTML]
     LL -->|write request; wait for y| LA[.local/llm_api_content.json]
+    LL -->|record content-free packing decisions| LCP[.local/chunk_card_packing.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
     LGC -->|immediately record every provider reply and validation outcome| LAR[.local/llm_api_response.json]
     LGC -->|retry with backoff after failure| LGC
@@ -476,6 +479,7 @@ stateDiagram-v2
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
     LocalEval --> LocalEvalOutput: CSV contains retrieved, missing, and extra chunk IDs
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
+    LocalLab --> LocalPacking: record provider/model and content-free packing limits in .local/chunk_card_packing.json
     LocalApproval --> LocalResponse: retain every provider attempt with raw reply and validation judgment
     LocalResponse --> LocalGroqWait: card or proposal response fails validation or another request error occurs
     LocalResponse --> LocalLab: validated response succeeds

@@ -122,6 +122,25 @@ class LocalCachedChunkCardProvider:
     def target_input_tokens(self) -> int | None:
         return getattr(self.provider, "target_input_tokens", None)
 
+    @property
+    def output_tokens_per_chunk(self) -> int:
+        return int(getattr(self.provider, "output_tokens_per_chunk", 120))
+
+    @property
+    def tokens_per_minute(self) -> int | None:
+        value = getattr(self.provider, "tokens_per_minute", None)
+        return value if isinstance(value, int) else None
+
+    @property
+    def requests_per_minute(self) -> int | None:
+        value = getattr(self.provider, "requests_per_minute", None)
+        return value if isinstance(value, int) else None
+
+    @property
+    def requests_per_day(self) -> int | None:
+        value = getattr(self.provider, "requests_per_day", None)
+        return value if isinstance(value, int) else None
+
     def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
         accepts = getattr(self.provider, "can_accept", lambda **_: True)
         return accepts(estimated_input_tokens=estimated_input_tokens, chunk_count=chunk_count)
@@ -223,6 +242,25 @@ class LocalPersistedQuotaProvider:
     @property
     def target_input_tokens(self) -> int | None:
         return getattr(self.provider, "target_input_tokens", None)
+
+    @property
+    def output_tokens_per_chunk(self) -> int:
+        return int(getattr(self.provider, "output_tokens_per_chunk", 120))
+
+    @property
+    def tokens_per_minute(self) -> int | None:
+        value = getattr(self.provider, "tokens_per_minute", None)
+        return value if isinstance(value, int) else None
+
+    @property
+    def requests_per_minute(self) -> int | None:
+        value = getattr(self.provider, "requests_per_minute", None)
+        return value if isinstance(value, int) else None
+
+    @property
+    def requests_per_day(self) -> int | None:
+        value = getattr(self.provider, "requests_per_day", None)
+        return value if isinstance(value, int) else None
 
     def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
         return self.provider.estimate_input_tokens(chunks=chunks)
@@ -373,9 +411,19 @@ class LocalApprovedChunkCardProvider:
         return self.provider.estimate_input_tokens(chunks=chunks)
 
     def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
-        return self.provider.can_accept(
+        accepted = self.provider.can_accept(
             estimated_input_tokens=estimated_input_tokens, chunk_count=chunk_count
         )
+        _append_chunk_card_packing_event(
+            approval_file=self.approval_file,
+            provider=self.provider,
+            provider_name=self.provider_name,
+            model=self.model,
+            estimated_input_tokens=estimated_input_tokens,
+            chunk_count=chunk_count,
+            accepted=accepted,
+        )
+        return accepted
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
         try:
@@ -508,6 +556,94 @@ class LocalApprovedGenerativeAiProvider:
 
 def _response_file_for(approval_file: Path) -> Path:
     return approval_file.with_name("llm_api_response.json")
+
+
+def _append_chunk_card_packing_event(
+    *,
+    approval_file: Path,
+    provider: object,
+    provider_name: str,
+    model: str,
+    estimated_input_tokens: int,
+    chunk_count: int,
+    accepted: bool,
+) -> None:
+    """Record local packing decisions without retaining source content or credentials."""
+    output_tokens_per_chunk = int(getattr(provider, "output_tokens_per_chunk", 120))
+    target_input_tokens = getattr(provider, "target_input_tokens", None)
+    tokens_per_minute = getattr(provider, "tokens_per_minute", None)
+    event = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "provider": provider_name,
+        "model": model,
+        "chunk_count": chunk_count,
+        "estimated_input_tokens": estimated_input_tokens,
+        "reserved_output_tokens": chunk_count * output_tokens_per_chunk,
+        "total_reserved_tokens": estimated_input_tokens + chunk_count * output_tokens_per_chunk,
+        "target_input_tokens": target_input_tokens,
+        "tokens_per_minute": tokens_per_minute,
+        "quota_state": _chunk_card_packing_quota_state(provider),
+        "accepted": accepted,
+        "rejection_reasons": _chunk_card_packing_rejection_reasons(
+            provider=provider,
+            estimated_input_tokens=estimated_input_tokens,
+            chunk_count=chunk_count,
+            accepted=accepted,
+        ),
+    }
+    packing_file = approval_file.with_name("chunk_card_packing.json")
+    try:
+        existing = json.loads(packing_file.read_text(encoding="utf-8"))
+        events = existing.get("events", []) if isinstance(existing, dict) else []
+    except FileNotFoundError:
+        events = []
+    if not isinstance(events, list):
+        events = []
+    events.append(event)
+    packing_file.parent.mkdir(parents=True, exist_ok=True)
+    packing_file.write_text(
+        json.dumps({"operation": "chunk_card_packing", "events": events}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _chunk_card_packing_rejection_reasons(
+    *, provider: object, estimated_input_tokens: int, chunk_count: int, accepted: bool
+) -> list[str]:
+    """Explain known local packing limits; preserve an explicit fallback for adapters."""
+    if accepted:
+        return []
+    output_tokens_per_chunk = int(getattr(provider, "output_tokens_per_chunk", 120))
+    reserved = estimated_input_tokens + chunk_count * output_tokens_per_chunk
+    target = getattr(provider, "target_input_tokens", None)
+    reasons: list[str] = []
+    if isinstance(target, int) and reserved > target:
+        reasons.append("target_input_tokens_exceeded")
+    tokens_per_minute = getattr(provider, "tokens_per_minute", None)
+    if isinstance(tokens_per_minute, int) and reserved > tokens_per_minute:
+        reasons.append("tokens_per_minute_exceeded")
+    if isinstance(provider, LocalPersistedQuotaProvider):
+        record = provider._record()
+        if reserved > tokens_per_minute - int(record["minute_tokens"]):
+            reasons.append("remaining_minute_tokens_exceeded")
+        if datetime.now(UTC) < datetime.fromisoformat(str(record["unavailable_until"])):
+            reasons.append("provider_cooldown_active")
+        if int(record["minute_requests"]) >= int(provider.requests_per_minute or 0):
+            reasons.append("requests_per_minute_exceeded")
+        if int(record["day_requests"]) >= int(provider.requests_per_day or 0):
+            reasons.append("requests_per_day_exceeded")
+    return reasons or ["provider_capacity_rejected"]
+
+
+def _chunk_card_packing_quota_state(provider: object) -> dict[str, int] | None:
+    if not isinstance(provider, LocalPersistedQuotaProvider):
+        return None
+    record = provider._record()
+    return {
+        "minute_tokens_used": int(record["minute_tokens"]),
+        "minute_requests_used": int(record["minute_requests"]),
+        "day_requests_used": int(record["day_requests"]),
+    }
 
 
 def _latest_provider_response(provider: object) -> dict[str, Any] | None:

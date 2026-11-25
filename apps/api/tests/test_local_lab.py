@@ -661,6 +661,40 @@ async def test_local_lab_requires_approval_after_writing_llm_content(
     assert '"operation": "chunk_cards"' in content
 
 
+def test_local_lab_records_chunk_card_packing_decisions(tmp_path: Path) -> None:
+    class LimitedProvider(FakeChunkCardProvider):
+        target_input_tokens = 10
+        output_tokens_per_chunk = 2
+
+        def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+            return estimated_input_tokens + chunk_count * self.output_tokens_per_chunk <= 10
+
+    provider = LocalApprovedChunkCardProvider(LimitedProvider(), tmp_path / "llm_api_content.json")
+
+    assert provider.can_accept(estimated_input_tokens=4, chunk_count=2)
+    assert not provider.can_accept(estimated_input_tokens=9, chunk_count=1)
+
+    packing = json.loads((tmp_path / "chunk_card_packing.json").read_text(encoding="utf-8"))
+    assert packing["operation"] == "chunk_card_packing"
+    accepted, rejected = packing["events"]
+    assert accepted["timestamp"]
+    assert rejected["timestamp"]
+    assert {key: value for key, value in accepted.items() if key != "timestamp"} == {
+        "provider": "local_qwen", "model": "test-qwen", "chunk_count": 2,
+        "estimated_input_tokens": 4, "reserved_output_tokens": 4,
+        "total_reserved_tokens": 8, "target_input_tokens": 10,
+        "tokens_per_minute": None, "quota_state": None, "accepted": True,
+        "rejection_reasons": [],
+    }
+    assert {key: value for key, value in rejected.items() if key != "timestamp"} == {
+        "provider": "local_qwen", "model": "test-qwen", "chunk_count": 1,
+        "estimated_input_tokens": 9, "reserved_output_tokens": 2,
+        "total_reserved_tokens": 11, "target_input_tokens": 10,
+        "tokens_per_minute": None, "quota_state": None, "accepted": False,
+        "rejection_reasons": ["target_input_tokens_exceeded"],
+    }
+
+
 @pytest.mark.anyio
 async def test_local_lab_records_card_response_error_without_logging_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
