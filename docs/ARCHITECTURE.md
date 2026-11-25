@@ -24,7 +24,8 @@ ai-note-taker/
 - `apps/api/pyproject.toml` declares the API package, runtime dependencies, and
   test/lint tooling. The package uses a `src` layout so imports behave the same
   in development and an installed deployment. `apps/api/Dockerfile` has a slim
-  `api` target plus ML/document-enabled `worker` and minimal `model-init` targets.
+  `api` target with local cross-encoder reranking, ML/document-enabled `worker`, and
+  minimal `model-init` targets.
   Dependency layers are keyed to the package manifests, so source-only HTTP
   changes do not reinstall API or ML dependencies.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
@@ -370,8 +371,9 @@ flowchart TD
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ
     LQ -->|literal route JSON contract; explicit apply only| LM[Local Markdown]
-    MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
+    MI[One-time model-init image] -->|download BGE and MS MARCO cross-encoder once| MV[(Model volume)]
     MV -->|read-only| W
+    MV -->|read-only cross-encoder reranking| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
     PG --> H[Permission/scope-filtered FTS/cosine hybrid retrieval; Q&A post-RRF cosine ≥ 0.70]

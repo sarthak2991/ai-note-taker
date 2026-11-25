@@ -18,3 +18,5 @@ def test_production_compose_separates_slim_api_from_ml_worker_images() -> None:
     assert "target: worker" in compose
     assert "target: model-init" in compose
     assert "image: ai-notes-worker:production" in compose
+    assert "cross-encoder/ms-marco-MiniLM-L-6-v2" in compose
+    assert "AI_NOTES_CREATE_CROSS_ENCODER_MODEL_PATH" in compose

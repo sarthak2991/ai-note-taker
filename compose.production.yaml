@@ -20,6 +20,7 @@ x-runtime-environment: &runtime-environment
   environment:
     AI_NOTES_AUTO_CREATE_SCHEMA: "false"
     AI_NOTES_CONTENT_EMBEDDING_MODEL_PATH: /models/BAAI-bge-small-en-v1.5
+    AI_NOTES_CREATE_CROSS_ENCODER_MODEL_PATH: /models/cross-encoder-ms-marco-MiniLM-L-6-v2
 
 services:
   postgres:
@@ -54,7 +55,8 @@ services:
     command:
       - >-
         from huggingface_hub import snapshot_download;
-        snapshot_download(repo_id='BAAI/bge-small-en-v1.5', local_dir='/models/BAAI-bge-small-en-v1.5')
+        snapshot_download(repo_id='BAAI/bge-small-en-v1.5', local_dir='/models/BAAI-bge-small-en-v1.5');
+        snapshot_download(repo_id='cross-encoder/ms-marco-MiniLM-L-6-v2', local_dir='/models/cross-encoder-ms-marco-MiniLM-L-6-v2')
     volumes:
       - embedding-model:/models
     networks:

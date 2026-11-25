@@ -179,19 +179,21 @@ sudo journalctl -u google-startup-scripts.service --no-pager
 The production assets are now included and must be reviewed before the first
 live deployment:
 
-- `apps/api/Dockerfile` builds three Python 3.12 targets: a slim `api` image
-  with no OCR or ML libraries, a `worker` image with extraction/ML dependencies,
-  and a minimal `model-init` image that only downloads the embedding model;
+- `apps/api/Dockerfile` builds three Python 3.12 targets: an `api` image with
+  the local cross-encoder runtime but no OCR dependencies, a `worker` image with
+  extraction/ML dependencies, and a minimal `model-init` image that downloads models;
 - `compose.production.yaml` starts `api`, `worker`, `retention-worker`, `postgres`, `caddy`, and a
   one-time `model-init` service; it publishes only Caddy ports 80/443;
 - `Caddyfile` obtains HTTPS certificates for `AI_NOTES_API_HOSTNAME` and
   proxies requests to the API container; and
 - `.env.production.example` lists every deployment value without real secrets.
 
-`model-init` downloads the public BGE embedding model once into a named volume.
-Only the worker mounts that volume read-only. Its first run needs outbound
-internet access; later restarts reuse the persisted model. For an HTTP-only
-release, build and recreate only `api`; this avoids rebuilding the ML worker:
+`model-init` downloads the public BGE embedding model and the MS MARCO
+cross-encoder once into a named volume. The API and worker mount that volume
+read-only; the API uses the cross-encoder to rerank `/create` evidence. Its first
+run needs outbound internet access; later restarts reuse the persisted models.
+For an HTTP-only release, build and recreate only `api`; this avoids rebuilding
+the extraction worker:
 
 ```bash
 docker compose --env-file .env.production -f compose.production.yaml build api

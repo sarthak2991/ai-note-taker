@@ -15,6 +15,10 @@ COPY apps/api/pyproject.toml /build/api/pyproject.toml
 
 FROM dependency-manifests AS api-dependencies
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN python -c "import tomllib; from pathlib import Path; projects = [tomllib.loads(path.read_text()) for path in (Path('/build/ai_kit/pyproject.toml'), Path('/build/api/pyproject.toml'))]; print('\\n'.join(requirement for project in projects for requirement in project['build-system']['requires'] + project['project']['dependencies'] if not requirement.startswith('ai-kit')))" > /tmp/requirements.txt \
     && pip install --no-cache-dir -r /tmp/requirements.txt
 
