@@ -67,6 +67,9 @@ async def test_gemini_cards_use_json_and_enforce_target_batch_budget() -> None:
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent"
     ]
     assert request_keys == ["test-key"]
+    system_instruction = requests[0]["systemInstruction"]["parts"][0]["text"]
+    assert "Produce exactly one card for each supplied chunk." in system_instruction
+    assert '"coverage_roles": ["definition"]' in system_instruction
     assert observed_requests == requests
 
 

@@ -19,9 +19,38 @@ from ai_notes.services.assistant_routes import AssistantRoute
 logger = logging.getLogger(__name__)
 
 
-JSON_RESPONSE_CONTRACT = """Return exactly one valid JSON object that conforms to the provided
-output schema. Place all response content in that object; do not emit Markdown or prose outside
-it."""
+JSON_RESPONSE_CONTRACT = """Return exactly one valid JSON object. Do not emit Markdown or prose
+outside it. Include every key shown below; use null for unused nullable values.
+
+For an answer, return exactly this shape:
+{
+  "kind": "answer",
+  "answer": "the answer text",
+  "citations": [{"source_ref": "source-or-web-ref", "name": null, "url": null}],
+  "proposal": null
+}
+
+For a proposed change, return exactly this shape:
+{
+  "kind": "proposal",
+  "answer": null,
+  "citations": [],
+  "proposal": {
+    "operation": "create_note",
+    "target_id": null,
+    "name": "note name",
+    "content": "Markdown note content",
+    "tag_ids": [],
+    "preview": "short user-facing summary",
+    "reason": "why this proposal is appropriate",
+    "source_refs": ["exact supplied source ref"],
+    "patches": [{"section": "Markdown heading", "operation": "add", "content": "section body"}]
+  }
+}
+
+For a proposal, operation must be one of create_note, update_note, trash_note, create_topic, or
+assign_tags. Patches may be [] and otherwise each operation must be add, replace, or remove.
+Do not add keys such as note, title, or body outside this exact structure."""
 
 CREATE_NOTE_SYSTEM_PROMPT = f"""You are the AI Notes note-creation assistant.
 
@@ -564,7 +593,8 @@ class BestFitGenerativeAiProvider:
         self, provider: GroqChatProvider, error: Exception | None = None
     ) -> None:
         """Preserve each provider result before a fallback changes the active provider."""
-        response = provider.last_response if isinstance(provider.last_response, dict) else None
+        raw_response = getattr(provider, "last_response", None)
+        response = raw_response if isinstance(raw_response, dict) else None
         if response is not None:
             self.last_response = response
         attempt = {

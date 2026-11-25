@@ -183,7 +183,9 @@ ai-note-taker/
   Markdown headings are mapped to Docs heading styles so the Docs outline is available,
   then reconstructed as Markdown for the existing editor and ingestion boundary.
   `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
-  assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini. It
+  assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini. Every
+  assistant request includes literal answer and proposal JSON templates, while rule, topic, and
+  chunk-card calls each include their own exact output structure. It
   filters by encrypted per-user credentials and required capabilities, chooses the smallest
   context/quota capacity that fits, and falls back after bounded provider/model failures while
   recording the selected provider, model, estimate, and fallback count. `ai_credentials.py`
@@ -355,7 +357,7 @@ flowchart TD
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ
-    LQ -->|explicit apply only| LM[Local Markdown]
+    LQ -->|literal route JSON contract; explicit apply only| LM[Local Markdown]
     MI[One-time model-init image] -->|download BGE model once| MV[(Embedding model volume)]
     MV -->|read-only| W
     PG --> O[Workspace operational metrics]
