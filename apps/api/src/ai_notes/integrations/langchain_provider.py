@@ -28,6 +28,11 @@ class LangChainGenerativeAiProvider:
         self.config = config
         self.factory = factory or LangChainModelFactory()
         self.provider_name = config.provider
+        # BestFitGenerativeAiProvider checks this legacy-compatible attribute
+        # before considering request-scoped entries from ``api_keys``. LangChain
+        # credentials intentionally remain request-scoped, so this is never set
+        # to a real key.
+        self.api_key: str | None = None
         self.model = config.model
         self.max_completion_tokens = config.max_completion_tokens
         self.context_window_tokens = config.context_window_tokens

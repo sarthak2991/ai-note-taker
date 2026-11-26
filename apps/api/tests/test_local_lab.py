@@ -15,12 +15,15 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
+from ai_notes.integrations.langchain_models import LangChainModelConfig
+from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
 from ai_notes.local_lab import (
     LocalApprovedChunkCardProvider,
     LocalApprovedGenerativeAiProvider,
     LocalKnowledgeLab,
     LocalLlmApprovalRequired,
     LocalRetryingGenerativeAiProvider,
+    _configured_provider_keys,
     _lab_providers,
     _parser,
     _update_sources,
@@ -755,6 +758,103 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
         *["openrouter"] * len(settings.openrouter_ingestion_models),
         *["gemini"] * len(settings.gemini_ingestion_models),
     ]
+
+
+@pytest.mark.anyio
+async def test_local_lab_dispatches_all_configured_keys_to_langchain_without_auditing_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Response:
+        content = json.dumps(
+            {
+                "kind": "proposal",
+                "answer": None,
+                "citations": [],
+                "proposal": {
+                    "operation": "create_note",
+                    "target_id": None,
+                    "name": "Generated",
+                    "content": "# Generated",
+                    "tag_ids": [],
+                    "preview": "Generated note.",
+                    "reason": "Requested.",
+                    "source_refs": [],
+                    "patches": [],
+                },
+            }
+        )
+        response_metadata = {"token_usage": {"total_tokens": 1}}
+
+    class Model:
+        def __init__(self, *, fails: bool) -> None:
+            self.fails = fails
+
+        async def ainvoke(self, _: object) -> Response:
+            if self.fails:
+                raise RuntimeError("first provider unavailable")
+            return Response()
+
+    class Factory:
+        def __init__(self, *, fails: bool) -> None:
+            self.fails = fails
+            self.keys: list[str] = []
+
+        def create(self, *, config: LangChainModelConfig, api_key: str) -> Model:
+            self.keys.append(api_key)
+            return Model(fails=self.fails)
+
+    first_factory = Factory(fails=True)
+    fallback_factory = Factory(fails=False)
+    first = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig(
+            "nvidia_nim", "first", "https://first.test/v1", 5, 64, context_window_tokens=4_096
+        ),
+        factory=first_factory,  # type: ignore[arg-type]
+    )
+    fallback = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig(
+            "groq", "fallback", "https://fallback.test/v1", 5, 64, context_window_tokens=4_096
+        ),
+        factory=fallback_factory,  # type: ignore[arg-type]
+    )
+    approval_file = tmp_path / "llm_api_content.json"
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    provider = LocalApprovedGenerativeAiProvider(
+        BestFitGenerativeAiProvider([first, fallback]),
+        approval_file,
+        api_keys={"nvidia_nim": "nvidia-secret", "groq": "groq-secret"},
+    )
+
+    result = await provider.generate(
+        prompt="Create a note",
+        route=AssistantRoute.CREATE_NOTE,
+        sources=[],
+        instructions=[],
+        safety_identifier="local-test",
+    )
+
+    assert result.proposal is not None
+    assert first_factory.keys == ["nvidia-secret"]
+    assert fallback_factory.keys == ["groq-secret"]
+    assert "nvidia-secret" not in approval_file.read_text(encoding="utf-8")
+    assert "groq-secret" not in approval_file.read_text(encoding="utf-8")
+
+
+def test_configured_provider_keys_include_each_local_provider() -> None:
+    settings = Settings(
+        groq_api_key="groq-key",
+        gemini_api_key="gemini-key",
+        nvidia_nim_api_key="nvidia-key",
+        openrouter_api_key="openrouter-key",
+    )
+
+    assert _configured_provider_keys(settings) == {
+        "groq": "groq-key",
+        "gemini": "gemini-key",
+        "nvidia_nim": "nvidia-key",
+        "openrouter": "openrouter-key",
+    }
 
 
 def test_local_lab_packs_nvidia_and_openrouter_without_gemini(tmp_path: Path) -> None:

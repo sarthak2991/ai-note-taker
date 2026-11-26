@@ -105,7 +105,9 @@ ai-note-taker/
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its optional `--skip-cards`
   mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
   it can write approval-style
-  best-fit multi-provider note proposals to local Markdown only after explicit apply. It streams privacy-safe,
+  best-fit multi-provider note proposals to local Markdown only after explicit apply. It injects
+  configured local provider keys only into each approved in-memory request, so keys never enter
+  approval artifacts or logs. It streams privacy-safe,
   stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
@@ -388,7 +390,7 @@ flowchart TD
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
     LGC -->|immediately record every provider reply and validation outcome| LAR[.local/llm_api_response.json]
     LGC -->|retry with backoff after failure| LGC
-    LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal]
+    LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal with request-scoped configured keys]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ
     LQ -->|literal route JSON contract; explicit apply only| LM[Local Markdown]
     MI[One-time model-init image] -->|download BGE and MS MARCO cross-encoder once| MV[(Model volume)]

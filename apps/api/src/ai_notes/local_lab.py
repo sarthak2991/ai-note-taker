@@ -501,6 +501,7 @@ class LocalApprovedGenerativeAiProvider:
 
     provider: GenerativeAiProvider
     approval_file: Path
+    api_keys: dict[str, str] = field(default_factory=dict, repr=False)
     _pending_chunk_count: int | None = field(default=None, init=False, repr=False)
     _pending_operation: str = field(default="assistant", init=False, repr=False)
 
@@ -526,9 +527,16 @@ class LocalApprovedGenerativeAiProvider:
         self._pending_chunk_count = chunk_count or None
         route = kwargs.get("route")
         self._pending_operation = str(getattr(route, "value", route or "assistant"))
+        # Preserve the approval artifact's content-only boundary. Credentials are
+        # added only to the in-memory dispatch arguments after the operator has
+        # approved the request.
+        request_kwargs = {
+            **kwargs,
+            "api_keys": {**self.api_keys, **(kwargs.get("api_keys") or {})},
+        }
         try:
             if hasattr(self.provider, "before_request"):
-                result = await self.provider.generate(**kwargs)
+                result = await self.provider.generate(**request_kwargs)
             else:
                 _append_llm_request_packing_event(
                     approval_file=self.approval_file,
@@ -547,7 +555,7 @@ class LocalApprovedGenerativeAiProvider:
                     request=kwargs,
                     chunk_count=chunk_count or None,
                 )
-                result = await self.provider.generate(**kwargs)
+                result = await self.provider.generate(**request_kwargs)
         except Exception as error:
             _write_llm_response(
                 response_file=_response_file_for(self.approval_file),
@@ -2124,7 +2132,11 @@ async def _main_async(args: argparse.Namespace) -> int:
         )
     else:
         card_provider = LocalApprovedChunkCardProvider(card_provider, approval_file)
-    proposal_provider = LocalApprovedGenerativeAiProvider(proposal_provider, approval_file)
+    proposal_provider = LocalApprovedGenerativeAiProvider(
+        proposal_provider,
+        approval_file,
+        api_keys=_configured_provider_keys(settings),
+    )
     if args.knowledge_base:
         if args.action == "inspect":
             raise ValueError("local_inspect_requires_sources")
@@ -2327,6 +2339,21 @@ def _lab_providers(
         ),
         BestFitGenerativeAiProvider(proposal_providers),
     )
+
+
+def _configured_provider_keys(settings: Settings) -> dict[str, str]:
+    """Return local-lab provider credentials for one request-scoped dispatch."""
+    configured = {
+        "groq": settings.groq_api_key,
+        "gemini": settings.gemini_api_key,
+        "nvidia_nim": settings.nvidia_nim_api_key,
+        "openrouter": settings.openrouter_api_key,
+    }
+    return {
+        provider: credential.get_secret_value()
+        for provider, credential in configured.items()
+        if credential is not None
+    }
 
 
 def main() -> None:
