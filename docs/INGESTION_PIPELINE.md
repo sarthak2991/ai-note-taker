@@ -110,7 +110,7 @@ flowchart LR
 7. A new Drive revision marks earlier extraction data stale; retrieval excludes
    stale, deleted, failed, and unauthorized sources.
 8. Update suggestions match every indexed upload chunk against permitted note
-   chunks and aggregate compact cited evidence for local Qwen to produce a
+   chunks and aggregate compact cited evidence for Groq to produce a
    section-level patch proposal. Personal uploads retrieve
    only the uploader's personal notes; folder uploads retrieve folder notes by
    default and add global notes only after an explicit user action; global uploads

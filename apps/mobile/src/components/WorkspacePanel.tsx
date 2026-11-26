@@ -1115,7 +1115,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
                   >
                     <View style={styles.noteCopy}>
                       <Text style={styles.noteName}>{attachment.name}</Text>
-                      <Text style={styles.noteMeta}>{selectedAsImage ? 'Selected image (Qwen vision)' : 'Use image for update'}</Text>
+                      <Text style={styles.noteMeta}>{selectedAsImage ? 'Selected image (vision model)' : 'Use image for update'}</Text>
                     </View>
                   </Pressable>
                 );

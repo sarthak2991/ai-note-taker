@@ -120,7 +120,7 @@ describe('API client', () => {
       new Response(
         JSON.stringify({
           message: 'A connected service is unavailable. Try again shortly.',
-          detail: 'set AI_NOTES_LOCAL_QWEN_BASE_URL',
+          detail: 'configured provider unavailable',
         }),
         { status: 503 },
       ),

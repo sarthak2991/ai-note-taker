@@ -71,8 +71,8 @@ class FakeEmbeddingEncoder:
 
 
 class FakeChunkCardProvider:
-    provider_name = "local_qwen"
-    model = "test-qwen"
+    provider_name = "fake_cards"
+    model = "test-cards"
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
         return [
@@ -536,7 +536,7 @@ class SemanticDescriptionEncoder:
 
 
 class SemanticDescriptionProvider:
-    provider_name = "local_qwen"
+    provider_name = "fake_cards"
     model = "semantic-test"
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:

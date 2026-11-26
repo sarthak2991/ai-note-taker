@@ -57,7 +57,7 @@ for seven days, and can be run locally with:
 ## Local ingestion and note-action lab
 
 For development evaluation without Drive or the application database, run the
-same local extraction, chunking, embedding, heading-aware Qwen chunk-card, and
+same local extraction, chunking, embedding, heading-aware chunk-card, and
 revision-scoped create-evidence workflow used by production against files on disk:
 
 ```bash
@@ -171,8 +171,7 @@ centroid similarity, and inspect each cluster's chunk similarity. Expected chunk
 borders; retrieved chunks not expected by the golden set have brown borders.
 
 Without `--apply`, create/update writes only `.local/lab-output/note_proposal.json`
-for review. Local Qwen remains available only for isolated offline experiments:
-pass `--provider local-qwen --qwen-base-url http://127.0.0.1:8080/v1`.
+for review.
 
 In another terminal, start the Expo client:
 
@@ -235,7 +234,6 @@ Configure the server-side Groq integration in `apps/api/.env`:
 ```bash
 AI_NOTES_GROQ_API_KEY=your-groq-api-key
 AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
-AI_NOTES_LOCAL_QWEN_BASE_URL=http://127.0.0.1:8080/v1
 AI_NOTES_CREATE_CLUSTER_SIMILARITY_THRESHOLD=0.65
 AI_NOTES_CREATE_CHUNK_SIMILARITY_THRESHOLD=0.70
 AI_NOTES_QA_POST_RRF_COSINE_THRESHOLD=0.70
@@ -257,8 +255,7 @@ Matching clusters contribute only nearby `core` and `supporting` chunks; when no
 such PDF chunks are covered. The API packs selected evidence into bounded Groq drafts and merges
 them into one cited approval proposal when necessary. For `/update`, the API sends
 the deterministic global, folder, and note rule order directly to Groq, which
-generates cited section-patch proposals, including upload enrichment. No local
-Qwen server is required by production assistant requests.
+generates cited section-patch proposals, including upload enrichment.
 Users save their own Groq and LlamaParse keys in the authenticated workspace;
 they are encrypted at rest. Groq keys are required for that user's assistant
 requests and LlamaParse keys are required for that user's PDF extraction.

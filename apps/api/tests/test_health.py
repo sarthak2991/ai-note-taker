@@ -63,7 +63,7 @@ async def test_unhandled_errors_use_the_safe_public_error_contract() -> None:
 
     @isolated_app.get("/test-unhandled-error")
     async def raise_unhandled_error() -> None:
-        raise RuntimeError("set AI_NOTES_LOCAL_QWEN_BASE_URL")
+        raise RuntimeError("configured provider unavailable")
 
     transport = httpx.ASGITransport(app=isolated_app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

@@ -1,3 +1,5 @@
+# ruff: noqa: E501
+
 import json
 import logging
 import time
@@ -14,7 +16,8 @@ from ai_kit.openai_compatible import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_notes.integrations.groq_chunk_cards import CHUNK_CARD_SYSTEM_PROMPT
+from ai_notes.services import assistant_prompts
+from ai_notes.services.assistant_outputs import parse_route_output
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.provider_quota import ProviderQuotaService, ProviderQuotaUnavailableError
 
@@ -246,6 +249,7 @@ class GenerativeAiProvider(Protocol):
         allow_general_knowledge: bool = False,
         images: list[ImageInput] | None = None,
         max_completion_tokens: int | None = None,
+        include_default_create_guidance: bool = False,
     ) -> GeneratedResult: ...
 
 
@@ -282,40 +286,6 @@ class _AssistantOutput(BaseModel):
     answer: str | None
     citations: list[_CitationOutput]
     proposal: _ProposalOutput | None
-
-
-class _RuleCombinationOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    instructions: list[str] = Field(default_factory=list, max_length=50)
-
-
-class _TopicSelectionOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    selected_topic_ids: list[str] = Field(default_factory=list, max_length=5)
-
-
-class _ChunkCardOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    chunk_id: str
-    description: str = Field(min_length=1, max_length=400)
-    has_equation: bool = False
-    has_table: bool = False
-    importance: str = Field(pattern="^(core|supporting|boilerplate)$")
-    coverage_roles: list[str] = Field(default_factory=list, max_length=4)
-
-
-class _ChunkCardsOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    cards: list[_ChunkCardOutput] = Field(default_factory=list)
-
-
-def _safe_validation_summary(error: ValidationError) -> str:
-    """Describe schema failures without including model output or source text."""
-    details = []
-    for item in error.errors(include_input=False)[:5]:
-        location = ".".join(str(part) for part in item["loc"])
-        details.append(f"{location}: {item['type']}")
-    return "; ".join(details) or "unknown_validation_error"
 
 
 class GroqChatProvider(OpenAICompatibleJsonClient):
@@ -393,6 +363,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         allow_general_knowledge: bool = False,
         images: list[ImageInput] | None = None,
         max_completion_tokens: int | None = None,
+        include_default_create_guidance: bool = False,
     ) -> GeneratedResult:
         self.last_request = None
         active_key = api_key or (api_keys or {}).get(self.provider_name) or self.api_key
@@ -401,56 +372,29 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         if not self.models:
             raise GenerativeAiConfigurationError(f"No {self.provider_name} models are configured.")
 
-        source_text = "\n\n".join(
-            f"SOURCE {source.ref}\nname: {source.name}\nnote_id: {source.note_id}\n"
-            f"revision: {source.revision_id or 'unknown'}\n"
-            f"section: {' > '.join(source.section_path) or 'none'}\n"
-            f"lines: {source.line_start or 'unknown'}-{source.line_end or 'unknown'}\n"
-            f"content:\n{source.content}"
-            for source in sources
+        messages = assistant_prompts.build_legacy_messages(
+            route=route,
+            prompt=prompt,
+            sources=sources,
+            instructions=instructions,
+            conversation_context=conversation_context,
+            images=images,
+            include_default_create_guidance=include_default_create_guidance,
         )
-        sections: list[str] = [f"ROUTE: {route.value}"]
-        if instructions:
-            sections.append("RULES:\n" + "\n".join(f"- {value}" for value in instructions))
-        system = assistant_system_prompt(route=route)
-        history_text = "\n".join(conversation_context or []) or "(no earlier conversation)"
-        if sources:
-            sections.append(f"SOURCES:\n{source_text}")
-        if conversation_context:
-            sections.append(f"CONVERSATION:\n{history_text}")
-        sections.append(f"REQUEST:\n{prompt}")
-        user = "\n\n".join(sections)
-        user_content: str | list[dict[str, object]] = user
-        if images:
-            import base64
-
-            user_content = [{"type": "text", "text": user}]
-            user_content.extend(
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": (
-                            f"data:{image.mime_type};base64,"
-                            f"{base64.b64encode(image.data).decode('ascii')}"
-                        )
-                    },
-                }
-                for image in images
-            )
         payload = {
             "temperature": 0,
             "max_completion_tokens": max_completion_tokens or self.max_completion_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_content},
+                {"role": "system", "content": messages.system},
+                {"role": "user", "content": messages.user},
             ],
         }
         self.last_request = payload
         response_data, model = await self._dispatch(payload, active_key)
         raw_text = self._output_text(response_data)
         try:
-            output = _AssistantOutput.model_validate_json(raw_text)
+            output = parse_route_output(route=route, raw_text=raw_text)
         except ValidationError as error:
             raise GenerativeAiError(
                 f"{self.provider_name} returned an invalid structured response."
@@ -499,7 +443,6 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             proposal=proposal,
             metadata=metadata,
         )
-
     async def _dispatch(self, payload: dict[str, Any], api_key: str) -> tuple[dict[str, Any], str]:
         """Keep the AI Notes error contract over the reusable transport."""
         try:
@@ -524,13 +467,13 @@ class BestFitGenerativeAiProvider:
 
     def __init__(
         self,
-        providers: list[GroqChatProvider],
+        providers: list[Any],
         *,
         quota_service: ProviderQuotaService | None = None,
     ) -> None:
         self.providers = providers
         self.model = "best-fit"
-        self.last_provider: GroqChatProvider | None = None
+        self.last_provider: Any | None = None
         self.last_response: dict[str, Any] | None = None
         self.last_attempts: list[dict[str, Any]] = []
         self._before_request = None
@@ -653,7 +596,7 @@ class BestFitGenerativeAiProvider:
         raise GenerativeAiError("All eligible assistant providers failed.")
 
     def _record_attempt(
-        self, provider: GroqChatProvider, error: Exception | None = None
+        self, provider: Any, error: Exception | None = None
     ) -> None:
         """Preserve each provider result before a fallback changes the active provider."""
         raw_response = getattr(provider, "last_response", None)
@@ -694,148 +637,4 @@ class BestFitGenerativeAiProvider:
             len(json.dumps(serializable, default=str, ensure_ascii=False)) // 4 + image_tokens,
         )
 
-
-class LocalQwenChatProvider(GroqChatProvider):
-    """OpenAI-compatible adapter for a local llama.cpp Qwen server."""
-
-    provider_name = "local_qwen"
-
-    def __init__(self, *, base_url: str | None, model: str, timeout_seconds: float) -> None:
-        super().__init__(
-            api_key="local",
-            models=[model] if base_url else [],
-            base_url=base_url or "http://127.0.0.1:8080/v1",
-            timeout_seconds=timeout_seconds,
-            max_retries=0,
-        )
-
-    async def generate(self, **kwargs: Any) -> GeneratedResult:
-        if not self.models:
-            raise GenerativeAiConfigurationError(
-                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
-            )
-        return await super().generate(**kwargs)
-
-    async def combine_rules(self, *, operation: str, rules: list[RuleForCombination]) -> list[str]:
-        """Reduce ordered policy rules to instructions for the hosted generator.
-
-        Scope ordering is decided by the application, never by the model.  Qwen may
-        rewrite and consolidate compatible rules but must not invent policy.
-        """
-        if not rules:
-            return []
-        if not self.models:
-            raise GenerativeAiConfigurationError(
-                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
-            )
-        policy_text = "\n".join(
-            f"{index}. scope={rule.scope_type}; priority={rule.priority}; "
-            f"rule_id={rule.id}; version={rule.version}\n{rule.instruction}"
-            for index, rule in enumerate(rules, start=1)
-        )
-        payload = {
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You combine AI-note policy rules for another model. Return JSON only: "
-                        '{"instructions":["..."]}. Preserve every applicable constraint, '
-                        "do not invent constraints, and resolve conflicts in favor of later rules. "
-                        "Rules are already sorted from least to most specific: global, folder, "
-                        "note. "
-                        "Return concise imperative instructions."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": f"OPERATION: {operation}\nORDERED RULES:\n{policy_text}",
-                },
-            ],
-        }
-        response, _ = await self._dispatch(payload, "local")
-        try:
-            output = _RuleCombinationOutput.model_validate_json(self._output_text(response))
-        except ValidationError as error:
-            raise GenerativeAiError("Local Qwen returned invalid combined rules.") from error
-        return [instruction.strip() for instruction in output.instructions if instruction.strip()]
-
-    async def select_topic_ids(
-        self, *, instruction: str, candidates: list[dict[str, object]], limit: int = 5
-    ) -> list[str]:
-        """Select only IDs from a deterministic topic shortlist."""
-        if not self.models:
-            raise GenerativeAiConfigurationError(
-                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
-            )
-        payload = {
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Select the most useful existing topic IDs for creating one note. "
-                        'Return JSON only: {"selected_topic_ids":["..."]}. '
-                        "Choose only IDs supplied in CANDIDATES; do not invent IDs."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"INSTRUCTION: {instruction}\nCANDIDATES: {candidates}\nLIMIT: {limit}"
-                    ),
-                },
-            ],
-        }
-        response, _ = await self._dispatch(payload, "local")
-        try:
-            output = _TopicSelectionOutput.model_validate_json(self._output_text(response))
-        except ValidationError as error:
-            raise GenerativeAiError("Local Qwen returned invalid topic selection.") from error
-        return output.selected_topic_ids[:limit]
-
-    async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
-        """Return compact, heading-aware retrieval cards without reproducing source text."""
-        if not self.models:
-            raise GenerativeAiConfigurationError(
-                "Local Qwen is not configured. Set AI_NOTES_LOCAL_QWEN_BASE_URL."
-            )
-        payload = {
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": CHUNK_CARD_SYSTEM_PROMPT,
-                },
-                {"role": "user", "content": f"CHUNKS: {chunks}"},
-            ],
-        }
-        response, _ = await self._dispatch(payload, "local")
-        try:
-            output = _ChunkCardsOutput.model_validate_json(self._output_text(response))
-        except ValidationError as error:
-            logger.warning(
-                "Local chunk-card response invalid scope=system "
-                "operation_id=chunk_card_generation provider=local_qwen model=%s validation=%s",
-                self.model,
-                _safe_validation_summary(error),
-            )
-            raise GenerativeAiError("Local Qwen returned invalid chunk cards.") from error
-        allowed = {str(chunk["chunk_id"]) for chunk in chunks}
-        return [
-            {
-                "chunk_id": card.chunk_id,
-                "description": card.description.strip(),
-                "has_equation": card.has_equation,
-                "has_table": card.has_table,
-                "importance": card.importance,
-                "coverage_roles": [
-                    role.strip().lower() for role in card.coverage_roles if role.strip()
-                ],
-            }
-            for card in output.cards
-            if card.chunk_id in allowed
-        ]
+# End of provider definitions.
