@@ -528,7 +528,7 @@ stateDiagram-v2
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalRouter: /create supplies in-scope extensionless document titles and asks retrieval router for strict_metadata or semantic_cluster
-    LocalRouter --> LocalStrict: strict_metadata exactly filters local document, section, equation, and table card metadata before hybrid ranking
+    LocalRouter --> LocalStrict: strict_metadata exactly filters local card metadata, then applies the production 0.8 gate or direct non-boilerplate fallback
     LocalRouter --> LocalCreate: semantic_cluster applies production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
     LocalStrict --> LocalCreate
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings

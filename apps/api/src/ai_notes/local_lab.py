@@ -55,6 +55,7 @@ from ai_notes.services.chunk_cards import (
     ChunkCardProvider,
     ChunkReranker,
     CrossEncoderChunkReranker,
+    _bm25_scores,
     describe_chunk_cards,
 )
 from ai_notes.services.retrieval import rank_local_hybrid_candidates
@@ -1384,18 +1385,47 @@ class LocalKnowledgeLab:
             and chunk.has_equation is has_equation
             and chunk.has_table is has_table
         ]
-        selected = rank_local_hybrid_candidates(
-            [
-                (chunk.id, f"{chunk.description}\n{chunk.text}", tuple(chunk.vector), chunk)
-                for chunk in filtered
-            ],
-            prompt=prompt,
-            encoder=self.encoder,
-            limit=8,
-        )
-        selected = self._rerank_and_limit(
-            selected, prompt, reranker, rerank_retention_fraction
-        )
+        lexical_scores = _bm25_scores(prompt, [chunk.text for chunk in filtered])
+        maximum_lexical = max(lexical_scores, default=0.0)
+        try:
+            query_vector = tuple(self.encoder.encode(prompt))
+            description_vectors = self.encoder.encode_many(
+                [
+                    f"This chunk belongs to: {' > '.join(chunk.section_path) or chunk.source_name}\n\n"
+                    f"{chunk.description}"
+                    for chunk in filtered
+                ],
+                batch_size=self.embedding_batch_size,
+            )
+        except Exception:
+            query_vector = ()
+            description_vectors = [()] * len(filtered)
+        hybrid_scores = [
+            0.3 * (lexical / maximum_lexical if maximum_lexical else 0.0)
+            + 0.7 * max(0.0, _cosine(query_vector, tuple(description_vector)))
+            for lexical, description_vector in zip(
+                lexical_scores, description_vectors, strict=True
+            )
+        ]
+        threshold_filtered = [
+            chunk
+            for chunk, score in zip(filtered, hybrid_scores, strict=True)
+            if score >= 0.8
+        ]
+        if threshold_filtered:
+            selected = self._rerank_and_limit(
+                threshold_filtered, prompt, reranker, rerank_retention_fraction
+            )
+        else:
+            selected = _sort_chunks(
+                [chunk for chunk in filtered if chunk.importance != "boilerplate"]
+            )
+            logger.info(
+                "Local strict fallback excluded boilerplate scope=system operation_id=local_lab "
+                "candidate_count=%s retained_count=%s",
+                len(filtered),
+                len(selected),
+            )
         logger.info(
             "Local strict metadata selected scope=system operation_id=local_lab "
             "candidate_count=%s chunk_count=%s",

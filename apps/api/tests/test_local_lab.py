@@ -21,6 +21,7 @@ from ai_notes.local_lab import (
     LocalApprovedChunkCardProvider,
     LocalApprovedGenerativeAiProvider,
     LocalKnowledgeLab,
+    LocalChunk,
     LocalLlmApprovalRequired,
     LocalRetryingGenerativeAiProvider,
     _configured_provider_keys,
@@ -625,6 +626,36 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
     assert provider.router_calls == 1
     assert '"alpha", "beta"' in provider.router_prompt
     assert [chunk.source_name for chunk in evidence] == ["alpha"]
+
+
+def test_local_lab_strict_fallback_excludes_boilerplate_without_reranking() -> None:
+    class FailingReranker:
+        def score(self, *_: object) -> list[float]:
+            raise AssertionError("strict fallback must not rerank")
+
+    def chunk(chunk_id: str, ordinal: int, importance: str) -> LocalChunk:
+        return LocalChunk(
+            id=chunk_id, source_path=f"{chunk_id}.md", source_name="paper",
+            source_revision="revision", ordinal=ordinal, text=f"Evidence {chunk_id}",
+            section_path=("Overview",), line_start=None, line_end=None, page_start=None,
+            page_end=None, vector=[0.0, 1.0], description="General overview",
+            importance=importance, coverage_roles=(),
+        )
+
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
+    lab.chunks = [
+        chunk("boilerplate", 1, "boilerplate"),
+        chunk("later", 3, "supporting"),
+        chunk("first", 2, "core"),
+    ]
+
+    evidence = lab.strict_metadata_context(
+        "Interview briefing", source_paths=None, document_title="paper", section_topic=None,
+        has_equation=False, has_table=False, reranker=FailingReranker(),
+        rerank_retention_fraction=0.15,
+    )
+
+    assert [chunk.id for chunk in evidence] == ["first", "later"]
 
 
 def test_local_lab_rejects_unindexed_selected_source_paths(tmp_path: Path) -> None:
