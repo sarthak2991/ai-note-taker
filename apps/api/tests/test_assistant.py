@@ -356,7 +356,8 @@ async def test_create_retrieval_router_accepts_only_its_strict_filter_shape() ->
     )
 
     filters = await service._create_retrieval_filters(
-        provider=provider, prompt="Use the relativity equation.", safety_identifier="safe",
+        provider=provider, prompt="Use the relativity equation.",
+        available_document_titles=("Physics Primer", "Other Notes"), safety_identifier="safe",
         api_key=None, api_keys={},
     )
 
@@ -366,6 +367,7 @@ async def test_create_retrieval_router_accepts_only_its_strict_filter_shape() ->
         "retrieval_path": "strict_metadata",
     }
     assert provider.calls[0]["max_completion_tokens"] == 160
+    assert '"Physics Primer", "Other Notes"' in str(provider.calls[0]["prompt"])
 
 
 @pytest.mark.anyio

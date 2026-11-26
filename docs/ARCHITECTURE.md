@@ -76,7 +76,7 @@ ai-note-taker/
   enter the derived knowledge index through citation-aware chunks and local embeddings. For
   imported documents, the background worker also creates section cards using the smallest eligible
   capacity among the source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, and Groq credentials.
-  Card metadata takes document title and section topic directly from the chunk heading path;
+  Card metadata stores the extensionless source filename as document title and the chunk heading path as section topic;
   description embeddings prefix that heading metadata before the generated description. It packs
   larger-provider batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
@@ -523,7 +523,7 @@ stateDiagram-v2
     AskAI --> ProviderKeys: configure one or more encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
-    LocalLab[Local lab] --> LocalRouter: /create asks retrieval router for strict_metadata or semantic_cluster
+    LocalLab[Local lab] --> LocalRouter: /create supplies in-scope extensionless document titles and asks retrieval router for strict_metadata or semantic_cluster
     LocalRouter --> LocalStrict: strict_metadata exactly filters local document, section, equation, and table card metadata before hybrid ranking
     LocalRouter --> LocalCreate: semantic_cluster applies production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
     LocalStrict --> LocalCreate

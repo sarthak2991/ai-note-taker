@@ -212,6 +212,7 @@ class ChunkCardService:
         self, session: AsyncSession, *, chunks: list[ContentChunk], document_title: str
     ) -> None:
         pending = []
+        normalized_document_title = Path(document_title).stem
         model_revisions = tuple(getattr(self.provider, "models", (self.provider.model,)))
         for chunk in chunks:
             exists = await session.scalar(
@@ -246,8 +247,8 @@ class ChunkCardService:
                     model_revision=card.model_revision or self.provider.model,
                     input_checksum=chunk.content_checksum,
                     description=card.description,
-                    document_title=(chunk.section_path or [document_title])[0],
-                    section_topic=" > ".join(chunk.section_path or [document_title]),
+                    document_title=normalized_document_title,
+                    section_topic=" > ".join(chunk.section_path or [normalized_document_title]),
                     has_equation=card.has_equation,
                     has_table=card.has_table,
                     importance=card.importance,

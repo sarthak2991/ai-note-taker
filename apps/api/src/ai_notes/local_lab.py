@@ -1021,7 +1021,7 @@ class LocalKnowledgeLab:
                     LocalChunk(
                         id=_chunk_id(path, ordinal),
                         source_path=str(path),
-                        source_name=path.name,
+                        source_name=path.stem,
                         source_revision=_file_revision(path),
                         ordinal=ordinal,
                         text=part.text,
@@ -1127,6 +1127,7 @@ class LocalKnowledgeLab:
                 LocalChunk(
                     **{
                         **chunk,
+                        "source_name": Path(str(chunk["source_path"])).stem,
                         "section_path": tuple(chunk["section_path"]),
                         "coverage_roles": tuple(chunk["coverage_roles"]),
                         "has_equation": bool(chunk.get("has_equation", False)),
@@ -1318,6 +1319,9 @@ class LocalKnowledgeLab:
         filters = await router._create_retrieval_filters(
             provider=provider,
             prompt=prompt,
+            available_document_titles=(
+                chunk.source_name for chunk in self._source_scoped_chunks(source_paths)
+            ),
             safety_identifier="local-lab",
             api_key=None,
             api_keys={},

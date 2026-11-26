@@ -2,8 +2,10 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from sqlalchemy import select, update
@@ -549,6 +551,7 @@ class AssistantService:
                     filters = await self._create_retrieval_filters(
                         provider=active_provider,
                         prompt=prompt,
+                        available_document_titles=(Path(source.name).stem for source in sources),
                         safety_identifier=safety_identifier,
                         api_key=provider_api_key,
                         api_keys=provider_api_keys,
@@ -676,13 +679,23 @@ class AssistantService:
         *,
         provider: GenerativeAiProvider,
         prompt: str,
+        available_document_titles: Iterable[str] = (),
         safety_identifier: str,
         api_key: str | None,
         api_keys: dict[str, str],
     ) -> dict[str, str | bool | None]:
         """Route retrieval and extract only the strict-metadata constraints."""
+        titles = tuple(
+            dict.fromkeys(title.strip() for title in available_document_titles if title.strip())
+        )
+        router_prompt = prompt
+        if titles:
+            router_prompt += (
+                "\n\nAVAILABLE DOCUMENT TITLES (metadata; copy exactly when applicable):\n"
+                + json.dumps(titles, ensure_ascii=False)
+            )
         result = await provider.generate(
-            prompt=prompt,
+            prompt=router_prompt,
             route=AssistantRoute.CREATE_RETRIEVAL_FILTER,
             sources=[],
             instructions=[],

@@ -127,7 +127,7 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
     assert [chunk.description for chunk in loaded.chunks] == [
         chunk.description for chunk in lab.chunks
     ]
-    assert [chunk.source_name for chunk in loaded.context("Alpha")] == ["alpha.md"]
+    assert [chunk.source_name for chunk in loaded.context("Alpha")] == ["alpha"]
 
 
 @pytest.mark.anyio
@@ -557,7 +557,7 @@ async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_
                 return _semantic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
-            assert [source.name for source in sources] == ["beta.md"]
+            assert [source.name for source in sources] == ["beta"]
             return GeneratedResult(
                 kind="proposal",
                 proposal=GeneratedProposal(
@@ -601,14 +601,16 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
         def __init__(self) -> None:
             super().__init__()
             self.router_calls = 0
+            self.router_prompt = ""
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
             assert kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER
             self.router_calls += 1
+            self.router_prompt = str(kwargs["prompt"])
             return GeneratedResult(
                 kind="answer",
                 answer=(
-                    '{"document_title":"alpha.md","section_topic":"Alpha",'
+                    '{"document_title":"alpha","section_topic":"Alpha",'
                     '"has_equation":false,"has_table":false,'
                     '"retrieval_path":"strict_metadata"}'
                 ),
@@ -621,7 +623,8 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
     evidence = await lab.create_context("Create an alpha note", provider=provider)
 
     assert provider.router_calls == 1
-    assert [chunk.source_name for chunk in evidence] == ["alpha.md"]
+    assert '"alpha", "beta"' in provider.router_prompt
+    assert [chunk.source_name for chunk in evidence] == ["alpha"]
 
 
 def test_local_lab_rejects_unindexed_selected_source_paths(tmp_path: Path) -> None:
@@ -675,7 +678,7 @@ async def test_local_lab_create_context_reranks_then_applies_production_fraction
         rerank_retention_fraction=0.5,
     )
 
-    assert [chunk.source_name for chunk in evidence] == ["beta.md"]
+    assert [chunk.source_name for chunk in evidence] == ["beta"]
 
 
 @pytest.mark.anyio
