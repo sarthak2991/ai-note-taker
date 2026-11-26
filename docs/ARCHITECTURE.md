@@ -101,12 +101,12 @@ ai-note-taker/
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
   command-line harness. It reuses production extraction, chunking, embedding, the sequential
   Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
-  that survive restarts, dynamically packed input-plus-output card payloads, revision-scoped cluster selection, optional create-source-path filtering, bounded create-draft merging,
+  that survive restarts, dynamically packed input-plus-output card payloads, router-selected strict metadata or revision-scoped cluster retrieval, optional create-source-path filtering, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its optional `--skip-cards`
   mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
   it can write approval-style
-  best-fit multi-provider note proposals to local Markdown only after explicit apply. Local Qwen is an explicit offline-only
-  override. It streams privacy-safe, stage-level local-ingestion progress to the console (source name,
+  best-fit multi-provider note proposals to local Markdown only after explicit apply. It streams privacy-safe,
+  stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
   `evaluation/retrieval_evaluation.py` evaluates a frozen CSV against a previously
@@ -156,7 +156,7 @@ ai-note-taker/
   action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
   the direct query or Add-to-Note context, then users select targets and evidence sections.
   Semantic retrieval maps matching target chunks back to their Markdown heading sections rather
-  than sending whole selected notes to Groq. Image-bearing updates are bounded and routed to Qwen;
+  than sending whole selected notes to Groq. Image-bearing updates are bounded and routed to Groq vision;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
   destinations stored with their approval. Workspace settings can define an editable
@@ -179,7 +179,13 @@ ai-note-taker/
   It executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
   full-document or overlapping updates require a fresh proposal.
-  General-answer prompts omit note sources and policy rules, use a dedicated
+  Every non-general assistant request keeps its immutable route contract first, then places
+  deterministically resolved workspace rules above the current user request in the per-request
+  system policy. Create-specific default authoring guidance is supplied only when a create action
+  has neither a user request nor any workspace rule or default-create instruction, rather than
+  competing with a supplied instruction;
+  sources and conversation remain explicitly untrusted user-message reference data.
+  General-answer prompts omit note sources and workspace rules, use a dedicated
   general-knowledge, answer-only system prompt, and include the four latest
   ask/general exchanges. General responses may contain model-provided HTTPS
   web citations; these are stored with the AI run, marked unverified, and
@@ -194,7 +200,11 @@ ai-note-taker/
   Markdown headings are mapped to Docs heading styles so the Docs outline is available,
   then reconstructed as Markdown for the existing editor and ingestion boundary.
   `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
-  assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini. Every
+  assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini.
+  `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
+  for that same contract. It creates a model per credential-bearing attempt and declares explicit
+  vision capability, while the existing dispatcher continues to own model selection, quota, and
+  fallback. Every
   assistant request includes literal answer and proposal JSON templates, while rule, topic, and
   chunk-card calls each include their own exact output structure. It
   filters by encrypted per-user credentials and required capabilities, chooses the smallest
@@ -409,17 +419,19 @@ flowchart TD
     LQ -->|serialized token pack: configured/provider context and quota capacity; 4,096-token draft reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
-    AK --> X[Best-fit assistant dispatcher: smallest eligible context/quota, then provider fallback]
-    X --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
-    QL --> X
-    X -->|model failure: 20s × failures, max 60s cooldown| X
+    AK --> PP[Prompt policy: route contract, workspace rules, then request; empty/unruled create gets default guidance]
+    PP --> LCX[LangChain best-fit assistant dispatcher]
+    LCX -->|capability-eligible model| PX[Selected provider/model]
+    PX --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
+    QL --> PX
+    PX -->|model failure: bounded dispatcher fallback| PX
+    PX -->|structured proposal or answer| S
     Q -->|/update note| UC
     UC -->|unique candidate notes: one Drive access check each| UT[Verified update targets]
-    UT -->|selected notes: latest indexed content, no Drive draft read| X
-    Q -->|Notes: direct note chunks plus attachment knowledge retrieval| X
-    Q -->|General: bounded conversation context| X
-    Q -->|Combined: grounded and general drafts, then cited synthesis| X
-    X -->|structured proposal or answer| S
+    UT -->|selected notes: latest indexed content, no Drive draft read| PP
+    Q -->|Notes: direct note chunks plus attachment knowledge retrieval| PP
+    Q -->|General: bounded conversation context| PP
+    Q -->|Combined: grounded and general drafts, then cited synthesis| PP
     S -->|answer, citations, or preview| M
     M -->|approve/reject one, or batch pending patches by note| A[Approval service]
     A -->|atomically claim proposals; one Docs write per note| S
@@ -465,7 +477,7 @@ stateDiagram-v2
     RuleSetup --> RuleCombine: resolved scope and operation policy
     UpdateSource[Command /update] --> CandidateSearch: query or Add-to-Note context retrieves note sections
     CandidateSearch --> ScopeFilter: user selects or deselects targets and evidence sections
-    ScopeFilter --> VisionRoute: images route to Qwen within image and rate limits; text stays on Groq
+    ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits; text stays on Groq
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
     GroqJudge --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
@@ -506,7 +518,10 @@ stateDiagram-v2
     AskAI --> ProviderKeys: configure one or more encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
-    LocalLab[Local lab] --> LocalCreate: /create mirrors production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
+    LocalLab[Local lab] --> LocalRouter: /create asks retrieval router for strict_metadata or semantic_cluster
+    LocalRouter --> LocalStrict: strict_metadata exactly filters local document, section, equation, and table card metadata before hybrid ranking
+    LocalRouter --> LocalCreate: semantic_cluster applies production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
+    LocalStrict --> LocalCreate
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls

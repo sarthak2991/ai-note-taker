@@ -1,0 +1,141 @@
+"""Route-specific, content-free validation contracts for model output."""
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, model_validator
+
+from ai_notes.services.assistant_routes import AssistantRoute
+
+
+class CitationOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_ref: str = Field(min_length=1, max_length=80)
+    name: str | None = Field(default=None, max_length=200)
+    url: HttpUrl | None = None
+
+
+class SectionPatchOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    section: str = Field(min_length=1, max_length=500)
+    operation: Literal["add", "replace", "remove"]
+    content: str = Field(default="", max_length=200_000)
+
+
+class ProposalOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["create_note", "update_note", "trash_note", "create_topic", "assign_tags"]
+    target_id: str | None = Field(default=None, max_length=80)
+    name: str | None = Field(default=None, max_length=500)
+    content: str | None = Field(default=None, max_length=200_000)
+    tag_ids: list[str] = Field(default_factory=list, max_length=100)
+    preview: str = Field(max_length=4_000)
+    reason: str = Field(max_length=4_000)
+    source_refs: list[str] = Field(default_factory=list, max_length=500)
+    patches: list[SectionPatchOutput] = Field(default_factory=list, max_length=200)
+
+
+class AnswerOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["answer"]
+    answer: str = Field(min_length=1, max_length=200_000)
+    citations: list[CitationOutput] = Field(default_factory=list, max_length=500)
+    proposal: None = None
+
+
+class _ProposalRouteOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["proposal"]
+    answer: None = None
+    citations: list[CitationOutput] = Field(default_factory=list, max_length=500)
+    proposal: ProposalOutput
+
+
+class CreateNoteOutput(_ProposalRouteOutput):
+    @model_validator(mode="after")
+    def require_create_operation(self) -> "CreateNoteOutput":
+        if self.proposal.operation != "create_note":
+            raise ValueError("proposal operation must be create_note")
+        if not self.proposal.name or not self.proposal.content:
+            raise ValueError("create_note requires name and content")
+        return self
+
+
+class UpdateNoteOutput(_ProposalRouteOutput):
+    @model_validator(mode="after")
+    def require_update_operation(self) -> "UpdateNoteOutput":
+        if self.proposal.operation != "update_note":
+            raise ValueError("proposal operation must be update_note")
+        if not self.proposal.target_id:
+            raise ValueError("update_note requires target_id")
+        return self
+
+
+class RetrievalFilterOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_title: str | None = Field(default=None, max_length=500)
+    section_topic: str | None = Field(default=None, max_length=500)
+    has_equation: bool
+    has_table: bool
+    retrieval_path: Literal["strict_metadata", "semantic_cluster"]
+
+
+class RuleCombinationOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instructions: list[str] = Field(default_factory=list, max_length=50)
+
+
+class TopicSelectionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selected_topic_ids: list[str] = Field(default_factory=list, max_length=5)
+
+
+class ChunkCardOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1, max_length=80)
+    description: str = Field(min_length=1, max_length=400)
+    has_equation: bool = False
+    has_table: bool = False
+    importance: str = Field(pattern="^(core|supporting|boilerplate)$")
+    coverage_roles: list[str] = Field(default_factory=list, max_length=4)
+
+
+class ChunkCardsOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[ChunkCardOutput] = Field(default_factory=list, max_length=500)
+
+
+RouteOutput = AnswerOutput | CreateNoteOutput | UpdateNoteOutput
+
+
+def parse_route_output(*, route: AssistantRoute, raw_text: str) -> RouteOutput:
+    """Parse only the schema authorized for the already-resolved route."""
+    if route in {
+        AssistantRoute.ANSWER_FROM_NOTES,
+        AssistantRoute.GENERAL_ANSWER,
+        AssistantRoute.COMBINED_ANSWER,
+    }:
+        return AnswerOutput.model_validate_json(raw_text)
+    if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.MERGE_NOTE}:
+        return CreateNoteOutput.model_validate_json(raw_text)
+    if route == AssistantRoute.UPDATE_NOTE:
+        return UpdateNoteOutput.model_validate_json(raw_text)
+    raise ValueError(f"Unsupported assistant route: {route}")
+
+
+def safe_validation_summary(error: ValidationError) -> str:
+    """Describe schema failures without retaining model or source content."""
+    details = [
+        f"{'.'.join(str(part) for part in item['loc'])}: {item['type']}"
+        for item in error.errors(include_input=False)[:5]
+    ]
+    return "; ".join(details) or "unknown_validation_error"

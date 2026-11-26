@@ -44,11 +44,11 @@ from ai_notes.integrations.generative_ai import (
     GeneratedProposal,
     GeneratedResult,
     GenerativeAiProvider,
-    GroqChatProvider,
     GroundingSource,
-    LocalQwenChatProvider,
 )
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
+from ai_notes.integrations.langchain_models import LangChainModelConfig
+from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import (
@@ -83,6 +83,8 @@ class LocalChunk:
     description: str
     importance: str
     coverage_roles: tuple[str, ...]
+    has_equation: bool = False
+    has_table: bool = False
 
 
 @dataclass(frozen=True)
@@ -505,6 +507,9 @@ class LocalApprovedGenerativeAiProvider:
     def __post_init__(self) -> None:
         if isinstance(self.provider, BestFitGenerativeAiProvider):
             self.provider.set_attempt_observer(self._record_provider_attempt)
+            for candidate in self.provider.providers:
+                if isinstance(candidate, LangChainGenerativeAiProvider):
+                    candidate.capture_raw_response = True
         if hasattr(self.provider, "before_request"):
             self.provider.before_request = self._approve_http_request  # type: ignore[attr-defined]
 
@@ -1042,6 +1047,8 @@ class LocalKnowledgeLab:
                 chunk.description = " > ".join(chunk.section_path) or chunk.source_name
                 chunk.importance = "supporting"
                 chunk.coverage_roles = ()
+                chunk.has_equation = False
+                chunk.has_table = False
             self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
             logger.info(
                 "Local card generation skipped scope=system operation_id=local_lab "
@@ -1072,6 +1079,8 @@ class LocalKnowledgeLab:
             chunk.description = card.description
             chunk.importance = card.importance
             chunk.coverage_roles = card.coverage_roles
+            chunk.has_equation = card.has_equation
+            chunk.has_table = card.has_table
         self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
         logger.info(
             "Local card generation complete scope=system operation_id=local_lab "
@@ -1117,6 +1126,8 @@ class LocalKnowledgeLab:
                         **chunk,
                         "section_path": tuple(chunk["section_path"]),
                         "coverage_roles": tuple(chunk["coverage_roles"]),
+                        "has_equation": bool(chunk.get("has_equation", False)),
+                        "has_table": bool(chunk.get("has_table", False)),
                     }
                 )
                 for chunk in payload["chunks"]
@@ -1287,6 +1298,123 @@ class LocalKnowledgeLab:
         )
         return self._rerank_and_limit(selected, prompt, reranker, rerank_retention_fraction)
 
+    async def create_context(
+        self,
+        prompt: str,
+        *,
+        provider: GenerativeAiProvider,
+        source_paths: Iterable[Path] | None = None,
+        reranker: ChunkReranker | None = None,
+        rerank_retention_fraction: float = 1.0,
+    ) -> list[LocalChunk]:
+        """Route local create-note retrieval to strict metadata or semantic clusters."""
+        router = AssistantService(
+            workspace_service=None,  # type: ignore[arg-type]
+            provider=provider,
+        )
+        filters = await router._create_retrieval_filters(
+            provider=provider,
+            prompt=prompt,
+            safety_identifier="local-lab",
+            api_key=None,
+            api_keys={},
+        )
+        retrieval_path = filters.pop("retrieval_path")
+        if retrieval_path == "strict_metadata":
+            selected = self.strict_metadata_context(
+                prompt,
+                source_paths=source_paths,
+                document_title=filters["document_title"],
+                section_topic=filters["section_topic"],
+                has_equation=filters["has_equation"],
+                has_table=filters["has_table"],
+                reranker=reranker,
+                rerank_retention_fraction=rerank_retention_fraction,
+            )
+        else:
+            selected = self.context(
+                prompt,
+                source_paths=source_paths,
+                reranker=reranker,
+                rerank_retention_fraction=rerank_retention_fraction,
+            )
+        logger.info(
+            "Local create route resolved scope=system operation_id=local_lab "
+            "selected_path=%s chunk_count=%s",
+            retrieval_path,
+            len(selected),
+        )
+        return selected
+
+    def strict_metadata_context(
+        self,
+        prompt: str,
+        *,
+        source_paths: Iterable[Path] | None,
+        document_title: str | bool | None,
+        section_topic: str | bool | None,
+        has_equation: str | bool | None,
+        has_table: str | bool | None,
+        reranker: ChunkReranker | None = None,
+        rerank_retention_fraction: float = 1.0,
+    ) -> list[LocalChunk]:
+        """Apply production-equivalent exact metadata filters then local hybrid ranking."""
+        if not (
+            isinstance(document_title, str | type(None))
+            and isinstance(section_topic, str | type(None))
+        ):
+            raise ValueError("local_strict_metadata_text_filter_invalid")
+        if not isinstance(has_equation, bool) or not isinstance(has_table, bool):
+            raise ValueError("local_strict_metadata_boolean_filter_invalid")
+        candidates = self._source_scoped_chunks(source_paths)
+        title = _normalize_local_metadata(document_title)
+        topic = _normalize_local_metadata(section_topic)
+        filtered = [
+            chunk
+            for chunk in candidates
+            if (not title or _normalize_local_metadata(chunk.source_name) == title)
+            and (not topic or _normalize_local_metadata(" > ".join(chunk.section_path)) == topic)
+            and chunk.has_equation is has_equation
+            and chunk.has_table is has_table
+        ]
+        selected = rank_local_hybrid_candidates(
+            [
+                (chunk.id, f"{chunk.description}\n{chunk.text}", tuple(chunk.vector), chunk)
+                for chunk in filtered
+            ],
+            prompt=prompt,
+            encoder=self.encoder,
+            limit=8,
+        )
+        selected = self._rerank_and_limit(
+            selected, prompt, reranker, rerank_retention_fraction
+        )
+        logger.info(
+            "Local strict metadata selected scope=system operation_id=local_lab "
+            "candidate_count=%s chunk_count=%s",
+            len(filtered),
+            len(selected),
+        )
+        return selected
+
+    def _source_scoped_chunks(self, source_paths: Iterable[Path] | None) -> list[LocalChunk]:
+        """Return indexed chunks, optionally limited to explicit local source selections."""
+        selected_paths = tuple(path.resolve() for path in source_paths) if source_paths else ()
+        if not selected_paths:
+            return list(self.chunks)
+        candidates = [
+            chunk
+            for chunk in self.chunks
+            if any(
+                (chunk_path := Path(chunk.source_path).resolve()) == selected_path
+                or selected_path in chunk_path.parents
+                for selected_path in selected_paths
+            )
+        ]
+        if not candidates:
+            raise ValueError("local_selected_source_paths_not_found")
+        return candidates
+
     @staticmethod
     def _rerank_and_limit(
         chunks: list[LocalChunk],
@@ -1444,8 +1572,9 @@ async def run_note_action(
     if not isinstance(provider, LocalRetryingGenerativeAiProvider):
         provider = LocalRetryingGenerativeAiProvider(provider)
     evidence = (
-        lab.context(
+        await lab.create_context(
             prompt,
+            provider=provider,
             source_paths=source_paths,
             reranker=create_reranker,
             rerank_retention_fraction=create_rerank_retention_fraction,
@@ -1706,6 +1835,11 @@ def _sort_chunks(chunks: list[LocalChunk]) -> list[LocalChunk]:
     return sorted(chunks, key=lambda chunk: (chunk.source_revision, chunk.ordinal))
 
 
+def _normalize_local_metadata(value: str | None) -> str:
+    """Normalize local card metadata using production's exact-match semantics."""
+    return " ".join((value or "").casefold().split())
+
+
 def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
     if not left or len(left) != len(right):
         return -1.0
@@ -1934,7 +2068,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt")
     parser.add_argument(
         "--provider",
-        choices=("groq", "local-qwen"),
+        choices=("groq",),
         default="groq",
         help="Model provider for the lab; Groq mirrors production and is the default.",
     )
@@ -1944,8 +2078,6 @@ def _parser() -> argparse.ArgumentParser:
         default=Path(".env.production"),
         help="Environment file for the Groq key and production model settings.",
     )
-    parser.add_argument("--qwen-base-url")
-    parser.add_argument("--qwen-model", default="qwen3-1.7b")
     parser.add_argument("--notes-dir", type=Path, default=Path(".local/lab-notes"))
     parser.add_argument("--target-note", type=Path)
     parser.add_argument(
@@ -2058,16 +2190,7 @@ def _lab_providers(
     settings: Settings,
     quota_state_path: Path = Path(".local/llm_quota_state.json"),
 ) -> tuple[ChunkCardProvider, GenerativeAiProvider]:
-    """Create the production card-fallback chain, with local Qwen as an opt-in."""
-    if args.provider == "local-qwen":
-        if not args.qwen_base_url:
-            raise ValueError("local_lab_requires_qwen_base_url_for_local_qwen")
-        provider = LocalQwenChatProvider(
-            base_url=args.qwen_base_url,
-            model=args.qwen_model,
-            timeout_seconds=settings.groq_timeout_seconds,
-        )
-        return provider, provider
+    """Create the production card-fallback chain for the local lab."""
     groq_key = settings.groq_api_key.get_secret_value() if settings.groq_api_key else None
     if not any(
         (
@@ -2152,7 +2275,7 @@ def _lab_providers(
             == settings.openrouter_ingestion_base_url.rstrip("/")
         ):
             provider.provider_name = "openrouter"
-    proposal_providers: list[GroqChatProvider] = []
+    proposal_providers: list[LangChainGenerativeAiProvider] = []
     for provider_name, key, models, base_url, context_tokens, tokens_per_minute in (
         (
             "groq", groq_key, settings.groq_models, settings.groq_base_url,
@@ -2181,17 +2304,19 @@ def _lab_providers(
         ),
     ):
         if key:
-            proposal_providers.append(
-                GroqChatProvider(
-                    api_key=key,
-                    models=models,
-                    base_url=base_url,
-                    timeout_seconds=settings.groq_timeout_seconds,
-                    max_completion_tokens=settings.assistant_max_completion_tokens,
-                    context_window_tokens=context_tokens,
-                    tokens_per_minute=tokens_per_minute,
-                    provider_name=provider_name,
+            proposal_providers.extend(
+                LangChainGenerativeAiProvider(
+                    config=LangChainModelConfig(
+                        provider=provider_name,
+                        model=model,
+                        base_url=base_url,
+                        timeout_seconds=settings.groq_timeout_seconds,
+                        max_completion_tokens=settings.assistant_max_completion_tokens,
+                        context_window_tokens=context_tokens,
+                        tokens_per_minute=tokens_per_minute,
+                    )
                 )
+                for model in models
             )
     return (
         SequentialChunkCardProvider(

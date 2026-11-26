@@ -35,7 +35,7 @@ class FakeEmbeddingEncoder:
         self.batch_sizes: list[int] = []
 
     def encode(self, text: str) -> tuple[float, ...]:
-        if "Alpha" in text:
+        if "alpha" in text.casefold():
             return (1.0, 0.0)
         return (0.0, 1.0)
 
@@ -47,8 +47,8 @@ class FakeEmbeddingEncoder:
 
 
 class FakeChunkCardProvider:
-    provider_name = "local_qwen"
-    model = "test-qwen"
+    provider_name = "fake_cards"
+    model = "test-cards"
 
     def __init__(self) -> None:
         self.batches: list[list[dict[str, object]]] = []
@@ -70,6 +70,16 @@ class FakeChunkCardProvider:
             }
             for chunk in chunks
         ]
+
+
+def _semantic_router_result() -> GeneratedResult:
+    return GeneratedResult(
+        kind="answer",
+        answer=(
+            '{"document_title":null,"section_topic":null,"has_equation":false,'
+            '"has_table":false,"retrieval_path":"semantic_cluster"}'
+        ),
+    )
 
 
 @pytest.mark.anyio
@@ -354,6 +364,8 @@ async def test_local_lab_retries_invalid_proposal_validation(
             self.attempts = 0
 
         async def generate(self, **values: object) -> GeneratedResult:
+            if values["route"] == AssistantRoute.GENERAL_ANSWER:
+                return _semantic_router_result()
             self.attempts += 1
             sources = values["sources"]
             assert isinstance(sources, list) and sources
@@ -464,6 +476,8 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
             super().__init__()
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
+            if kwargs["route"] == AssistantRoute.GENERAL_ANSWER:
+                return _semantic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
             evidence_ref = sources[0].ref
@@ -503,7 +517,7 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
     created = await run_note_action(
         lab=lab,
         route=AssistantRoute.CREATE_NOTE,
-        prompt="Create a brief",
+        prompt="Create an alpha brief",
         provider=FakeProvider(),
         output_dir=output_dir,
         notes_dir=notes_dir,
@@ -536,6 +550,8 @@ async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_
 
     class FakeProvider(FakeChunkCardProvider):
         async def generate(self, **kwargs: object) -> GeneratedResult:
+            if kwargs["route"] == AssistantRoute.GENERAL_ANSWER:
+                return _semantic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
             assert [source.name for source in sources] == ["beta.md"]
@@ -559,7 +575,7 @@ async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_
     proposal = await run_note_action(
         lab=lab,
         route=AssistantRoute.CREATE_NOTE,
-        prompt="Create an alpha brief",
+        prompt="Create a beta brief",
         provider=FakeProvider(),
         output_dir=tmp_path / "output",
         notes_dir=tmp_path / "notes",
@@ -567,6 +583,42 @@ async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_
     )
 
     assert proposal.name == "note_proposal.json"
+
+
+@pytest.mark.anyio
+async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_filters(
+    tmp_path: Path,
+) -> None:
+    alpha = tmp_path / "alpha.md"
+    beta = tmp_path / "beta.md"
+    alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    beta.write_text("# Beta\n\nBeta knowledge.", encoding="utf-8")
+
+    class StrictRouterProvider(FakeChunkCardProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.router_calls = 0
+
+        async def generate(self, **kwargs: object) -> GeneratedResult:
+            assert kwargs["route"] == AssistantRoute.GENERAL_ANSWER
+            self.router_calls += 1
+            return GeneratedResult(
+                kind="answer",
+                answer=(
+                    '{"document_title":"alpha.md","section_topic":"Alpha",'
+                    '"has_equation":false,"has_table":false,'
+                    '"retrieval_path":"strict_metadata"}'
+                ),
+            )
+
+    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
+    await lab.ingest([alpha, beta])
+    provider = StrictRouterProvider()
+
+    evidence = await lab.create_context("Create an alpha note", provider=provider)
+
+    assert provider.router_calls == 1
+    assert [chunk.source_name for chunk in evidence] == ["alpha.md"]
 
 
 def test_local_lab_rejects_unindexed_selected_source_paths(tmp_path: Path) -> None:
@@ -638,6 +690,8 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
             super().__init__()
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
+            if kwargs["route"] == AssistantRoute.GENERAL_ANSWER:
+                return _semantic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
             refs = [source.ref for source in sources]
@@ -668,7 +722,7 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
     proposal = await run_note_action(
         lab=lab,
         route=AssistantRoute.CREATE_NOTE,
-        prompt="Create a brief",
+        prompt="Create an alpha brief",
         provider=FakeProvider(),
         output_dir=tmp_path / "output",
         notes_dir=tmp_path / "notes",
@@ -687,7 +741,7 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
         nvidia_nim_api_key="nvidia-test-key",
         openrouter_api_key="openrouter-test-key",
     )
-    args = type("Args", (), {"provider": "groq", "qwen_base_url": None, "qwen_model": "test"})()
+    args = type("Args", (), {"provider": "groq"})()
 
     card_provider, proposal_provider = _lab_providers(args, settings, tmp_path / "quota.json")
 
@@ -696,10 +750,10 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
     assert isinstance(card_provider.providers[-1].provider, GroqChunkCardProvider)
     assert isinstance(proposal_provider, BestFitGenerativeAiProvider)
     assert [provider.provider_name for provider in proposal_provider.providers] == [
-        "groq",
-        "nvidia_nim",
-        "openrouter",
-        "gemini",
+        *["groq"] * len(settings.groq_models),
+        *["nvidia_nim"] * len(settings.nvidia_ingestion_models),
+        *["openrouter"] * len(settings.openrouter_ingestion_models),
+        *["gemini"] * len(settings.gemini_ingestion_models),
     ]
 
 
@@ -710,7 +764,7 @@ def test_local_lab_packs_nvidia_and_openrouter_without_gemini(tmp_path: Path) ->
         nvidia_nim_api_key="nvidia-test-key",
         openrouter_api_key="openrouter-test-key",
     )
-    args = type("Args", (), {"provider": "groq", "qwen_base_url": None, "qwen_model": "test"})()
+    args = type("Args", (), {"provider": "groq"})()
 
     card_provider, _ = _lab_providers(args, settings, tmp_path / "quota.json")
 
@@ -762,14 +816,14 @@ def test_local_lab_records_chunk_card_packing_decisions(tmp_path: Path) -> None:
     assert accepted["timestamp"]
     assert rejected["timestamp"]
     assert {key: value for key, value in accepted.items() if key != "timestamp"} == {
-        "provider": "local_qwen", "model": "test-qwen", "chunk_count": 2,
+        "provider": "fake_cards", "model": "test-cards", "chunk_count": 2,
         "estimated_input_tokens": 4, "reserved_output_tokens": 4,
         "total_reserved_tokens": 8, "target_input_tokens": 10,
         "tokens_per_minute": None, "quota_state": None, "accepted": True,
         "rejection_reasons": [],
     }
     assert {key: value for key, value in rejected.items() if key != "timestamp"} == {
-        "provider": "local_qwen", "model": "test-qwen", "chunk_count": 1,
+        "provider": "fake_cards", "model": "test-cards", "chunk_count": 1,
         "estimated_input_tokens": 9, "reserved_output_tokens": 2,
         "total_reserved_tokens": 11, "target_input_tokens": 10,
         "tokens_per_minute": None, "quota_state": None, "accepted": False,
@@ -871,32 +925,57 @@ async def test_local_lab_records_packing_for_qa_create_and_update_requests(
     monkeypatch.setattr("builtins.input", lambda _: "y")
     approvals: list[dict[str, object]] = []
 
-    async def respond(_: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         approvals.append(json.loads(approval_file.read_text(encoding="utf-8")))
+        system_prompt = json.loads(request.content)["messages"][0]["content"]
+        if 'Return kind="answer"' in system_prompt:
+            content = {
+                "kind": "answer",
+                "answer": "Grounded answer",
+                "citations": [],
+                "proposal": None,
+            }
+        elif "note-update assistant" in system_prompt:
+            content = {
+                "kind": "proposal",
+                "answer": None,
+                "citations": [],
+                "proposal": {
+                    "operation": "update_note",
+                    "target_id": "note",
+                    "name": None,
+                    "content": None,
+                    "tag_ids": [],
+                    "preview": "Updated note.",
+                    "reason": "Requested.",
+                    "source_refs": [],
+                    "patches": [],
+                },
+            }
+        else:
+            content = {
+                "kind": "proposal",
+                "answer": None,
+                "citations": [],
+                "proposal": {
+                    "operation": "create_note",
+                    "target_id": None,
+                    "name": "Generated.md",
+                    "content": "# Generated",
+                    "tag_ids": [],
+                    "preview": "Generated note.",
+                    "reason": "Requested.",
+                    "source_refs": [],
+                    "patches": [],
+                },
+            }
         return httpx.Response(
             200,
             json={
                 "choices": [
                     {
                         "message": {
-                            "content": json.dumps(
-                                {
-                                    "kind": "proposal",
-                                    "answer": None,
-                                    "citations": [],
-                                    "proposal": {
-                                        "operation": "create_note",
-                                        "target_id": None,
-                                        "name": "Generated.md",
-                                        "content": "# Generated",
-                                        "tag_ids": [],
-                                        "preview": "Generated note.",
-                                        "reason": "Requested.",
-                                        "source_refs": [],
-                                        "patches": [],
-                                    },
-                                }
-                            )
+                            "content": json.dumps(content)
                         }
                     }
                 ]

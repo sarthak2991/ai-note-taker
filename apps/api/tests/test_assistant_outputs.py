@@ -1,0 +1,32 @@
+# ruff: noqa: E501
+
+import pytest
+from pydantic import ValidationError
+
+from ai_notes.services.assistant_outputs import (
+    AnswerOutput,
+    CreateNoteOutput,
+    RetrievalFilterOutput,
+    UpdateNoteOutput,
+)
+
+
+def test_answer_output_rejects_extra_fields_and_invalid_urls() -> None:
+    with pytest.raises(ValidationError):
+        AnswerOutput.model_validate({"kind": "answer", "answer": "ok", "proposal": None, "extra": 1})
+    with pytest.raises(ValidationError):
+        AnswerOutput.model_validate({"kind": "answer", "answer": "ok", "proposal": None, "citations": [{"source_ref": "web-1", "url": "not-a-url"}]})
+
+
+def test_create_and_update_outputs_enforce_route_operations() -> None:
+    with pytest.raises(ValidationError):
+        CreateNoteOutput.model_validate({"kind": "proposal", "answer": None, "citations": [], "proposal": {"operation": "update_note", "target_id": "n", "name": "N", "content": "# N", "tag_ids": [], "preview": "p", "reason": "r"}})
+    with pytest.raises(ValidationError):
+        UpdateNoteOutput.model_validate({"kind": "proposal", "answer": None, "citations": [], "proposal": {"operation": "update_note", "target_id": None, "name": None, "content": None, "tag_ids": [], "preview": "p", "reason": "r", "patches": [{"section": "A", "operation": "unknown", "content": ""}]}})
+
+
+def test_retrieval_filters_have_only_approved_values() -> None:
+    value = RetrievalFilterOutput.model_validate({"document_title": None, "section_topic": "Topic", "has_equation": False, "has_table": True, "retrieval_path": "strict_metadata"})
+    assert value.retrieval_path == "strict_metadata"
+    with pytest.raises(ValidationError):
+        RetrievalFilterOutput.model_validate({"document_title": None, "section_topic": None, "has_equation": False, "has_table": False, "retrieval_path": "all_documents"})
