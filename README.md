@@ -244,8 +244,8 @@ AI_NOTES_CREATE_EVIDENCE_BATCH_CHARACTERS=40000
 
 New notes are native Google Docs. Markdown `#` through `######` headings are
 applied as native Docs heading styles, so they appear in the Google Docs outline.
-Assistant answers, summaries, and task extraction are grounded in notes the
-user explicitly selects. AI changes produce persisted previews and are applied
+Assistant Q&A is grounded in notes the user explicitly selects. The same flow
+can answer questions, produce summaries, and identify tasks or deadlines. AI changes produce persisted previews and are applied
 only after approval; Drive revision checks reject stale proposals. The API key
 must never be placed in an Expo environment variable.
 

@@ -649,6 +649,19 @@ def test_response_mode_controls_requests_without_an_action_command() -> None:
     assert response_mode == "general"
 
 
+@pytest.mark.parametrize(
+    "legacy_route",
+    ["search_notes", "summarize", "extract_tasks", "organize_notes", "manage_topics"],
+)
+def test_legacy_assistant_routes_are_not_supported(legacy_route: str) -> None:
+    with pytest.raises(AssistantError, match="not supported"):
+        AssistantService._resolve_request(
+            prompt="Find my onboarding plan.",
+            explicit_route=legacy_route,
+            response_mode=None,
+        )
+
+
 def test_action_command_without_a_request_uses_a_default_prompt() -> None:
     route, prompt, response_mode = AssistantService._resolve_request(
         prompt="/create",
@@ -814,7 +827,7 @@ async def test_personal_llamaparse_key_is_encrypted_and_isolated_from_groq(
 
 
 @pytest.mark.anyio
-async def test_read_only_answer_persists_audit_and_validated_citation(
+async def test_note_question_persists_audit_and_validated_citation(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
@@ -838,7 +851,6 @@ async def test_read_only_answer_persists_audit_and_validated_citation(
         workspace=workspace,
         prompt="Summarize this note",
         note_ids=["note-1"],
-        explicit_route="summarize",
     )
 
     assert result.kind == "answer"
@@ -851,7 +863,7 @@ async def test_read_only_answer_persists_audit_and_validated_citation(
 
 
 @pytest.mark.anyio
-async def test_workspace_grounding_searches_ranked_current_chunks_without_selection(
+async def test_workspace_question_retrieves_ranked_current_chunks_without_selection(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
@@ -875,7 +887,6 @@ async def test_workspace_grounding_searches_ranked_current_chunks_without_select
         prompt="Find the delivery plan",
         note_ids=[],
         grounding_scope="workspace",
-        explicit_route="search_notes",
     )
 
     assert result.answer == "Ship the assistant this week."

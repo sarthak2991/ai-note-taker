@@ -91,7 +91,7 @@ ai-note-taker/
   card generation, and PDF conversion.
   `services/retrieval.py`
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
-  with a post-RRF cosine gate for note-grounded Q&A/search and a SQLite-safe lexical fallback
+  with a post-RRF cosine gate for note-grounded Q&A and a SQLite-safe lexical fallback
   for lightweight development and tests.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
@@ -148,8 +148,9 @@ ai-note-taker/
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
   global knowledge, folder inheritance, organization ownership, relationships, and
   deterministic rule resolution.
-- `apps/api/src/ai_notes/services/assistant_routes.py` defines typed assistant
-  operations. `services/assistant.py` accepts only explicit `/create` and `/update`
+- `apps/api/src/ai_notes/services/assistant_routes.py` defines the small set of typed
+  assistant operations. `services/assistant.py` routes all read-only requests through Q&A
+  (including requests to summarize or identify tasks), and accepts only explicit `/create` and `/update`
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI has users select up to ten sources before an
   action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
@@ -478,7 +479,7 @@ stateDiagram-v2
     Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
-    Library --> AskAI: choose Notes, General, or Combined
+    Library --> AskAI: ask questions, summaries, or task/deadline requests in Notes, General, or Combined mode
     AskAI --> AssistantPending: press Enter; sent-to-API confirmation and processing state
     AssistantPending --> Answer: selected sources
     AssistantPending --> GeneralAnswer: explicit selected-draft context plus general response

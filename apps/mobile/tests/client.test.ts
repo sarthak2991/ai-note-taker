@@ -453,7 +453,7 @@ describe('API client', () => {
         JSON.stringify({
           conversation_id: 'conversation-1',
           run_id: 'run-1',
-          route: 'summarize',
+          route: 'answer_from_notes',
           kind: 'answer',
           answer: 'Summary',
           citations: [],
@@ -467,10 +467,10 @@ describe('API client', () => {
     await submitAssistantRequest(
       'app-session',
       {
-        prompt: 'Summarize',
+        prompt: 'Summarize my selected notes.',
         note_ids: ['note-1'],
         source_note_ids: ['note-2'],
-        route: 'summarize',
+        response_mode: 'notes',
         grounding_scope: 'workspace',
       },
       fetcher,
@@ -481,10 +481,10 @@ describe('API client', () => {
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({
-          prompt: 'Summarize',
+          prompt: 'Summarize my selected notes.',
           note_ids: ['note-1'],
           source_note_ids: ['note-2'],
-          route: 'summarize',
+          response_mode: 'notes',
           grounding_scope: 'workspace',
         }),
       }),

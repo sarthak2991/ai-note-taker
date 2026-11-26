@@ -49,19 +49,14 @@ from ai_notes.services.workspace import (
 logger = logging.getLogger(__name__)
 
 READ_ROUTES = {
-    AssistantRoute.SEARCH_NOTES,
     AssistantRoute.ANSWER_FROM_NOTES,
     AssistantRoute.GENERAL_ANSWER,
     AssistantRoute.COMBINED_ANSWER,
-    AssistantRoute.SUMMARIZE,
-    AssistantRoute.EXTRACT_TASKS,
 }
 PROPOSAL_OPERATIONS = {
     AssistantRoute.CREATE_NOTE: "create_note",
     AssistantRoute.UPDATE_NOTE: "update_note",
     AssistantRoute.TRASH_NOTE: "trash_note",
-    AssistantRoute.ORGANIZE_NOTES: "assign_tags",
-    AssistantRoute.MANAGE_TOPICS: "create_topic",
 }
 
 CREATE_RETRIEVAL_ROUTER_PROMPT = """You route a create-note retrieval request and extract
@@ -338,7 +333,6 @@ class AssistantService:
             in {
                 AssistantRoute.UPDATE_NOTE,
                 AssistantRoute.TRASH_NOTE,
-                AssistantRoute.ORGANIZE_NOTES,
             }
             and not unique_note_ids
         ):
@@ -1833,7 +1827,6 @@ class AssistantService:
     def _qa_post_rrf_cosine_threshold(self, route: AssistantRoute) -> float | None:
         """Apply the validated post-RRF gate only to note-grounded Q&A routes."""
         if route in {
-            AssistantRoute.SEARCH_NOTES,
             AssistantRoute.ANSWER_FROM_NOTES,
             AssistantRoute.COMBINED_ANSWER,
         }:
