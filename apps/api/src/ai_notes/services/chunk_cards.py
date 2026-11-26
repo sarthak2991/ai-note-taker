@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 from collections.abc import Awaitable, Callable
@@ -22,6 +23,8 @@ from ai_notes.db.models import (
     ContentEmbedding,
     ContentExtraction,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ChunkCardProvider(Protocol):
@@ -381,9 +384,25 @@ class CardContextBuilder:
             for candidate, score in zip(candidates, hybrid, strict=True)
             if score >= 0.8
         ]
-        return await self._rerank_and_limit(
-            threshold_filtered or candidates,
-            instruction,
+        if threshold_filtered:
+            return await self._rerank_and_limit(threshold_filtered, instruction)
+        # A broad request can leave no high-confidence match.  Preserve all substantive,
+        # metadata-matched evidence for the token-bounded proposal batches rather than
+        # letting a text-only reranker promote incidental boilerplate or references.
+        fallback = [
+            candidate
+            for candidate in candidates
+            if candidate.value[1].importance != "boilerplate"
+        ]
+        logger.info(
+            "Strict fallback excluded boilerplate scope=system operation=create_retrieval "
+            "candidate_count=%s retained_count=%s",
+            len(candidates),
+            len(fallback),
+        )
+        return sorted(
+            fallback,
+            key=lambda candidate: (candidate.source_order, candidate.ordinal),
         )
 
     async def _select_cluster_evidence(

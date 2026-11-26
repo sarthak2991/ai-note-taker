@@ -175,7 +175,8 @@ ai-note-taker/
   `core`/`supporting` chunks. When attachments are selected, it deterministically uses strict
   card metadata filtering (document title, section topic, equation flag, and table flag), then a
   30/70 BM25/semantic hybrid rank with a 0.8 threshold and cross-encoder reranking; if the gate
-  retains none, it reranks every strict-filtered chunk. If no evidence qualifies, it suppresses the create proposal
+  retains none, it excludes `boilerplate` cards and forwards the remaining strict-filtered chunks without reranking.
+  If no evidence qualifies, it suppresses the create proposal
   rather than sending unrelated evidence. Evidence is packed from the serialized create request into
   token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
   merging while multi-batch creates are merged into
@@ -410,7 +411,7 @@ flowchart TD
     TC -->|yes| CR[LLM recommends strict metadata or semantic cluster; selected attachment overrides to strict]
     CR --> SF[Deterministic metadata filter]
     SF --> HR[30/70 BM25/semantic hybrid; threshold 0.8]
-    HR -->|no threshold matches| RA[Rerank all filtered chunks]
+    HR -->|no threshold matches| RA[Exclude boilerplate; preserve filtered chunks]
     HR -->|threshold matches| RR[Rerank threshold-filtered chunks]
     TC -->|no| SQ[Semantic cluster query]
     DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
@@ -514,7 +515,10 @@ stateDiagram-v2
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create scores selected attachment clusters against its instruction
     TopicSelect --> CrossEncoder: no selected attachment uses semantic cluster and chunk cosine gates
-    TopicSelect --> CrossEncoder: selected attachment applies strict metadata filtering, 30/70 BM25/semantic ranking, 0.8 gating, then reranking
+    TopicSelect --> StrictRank: selected attachment applies strict metadata filtering and 30/70 BM25/semantic ranking
+    StrictRank --> CrossEncoder: score >= 0.8; rerank retained evidence
+    StrictRank --> StrictFallback: no score >= 0.8; exclude boilerplate and preserve remaining evidence
+    StrictFallback --> RuleCombine: direct token-bounded evidence batches
     TopicSelect --> Library: no matching cluster; suppress grounded create proposal
     CrossEncoder --> RuleCombine: local MS MARCO cross-encoder reranks evidence, then retains the ceiling-rounded top 15 percent
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks

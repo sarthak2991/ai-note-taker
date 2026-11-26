@@ -340,6 +340,68 @@ async def test_card_context_strict_selection_matches_all_generated_metadata() ->
 
 
 @pytest.mark.anyio
+async def test_card_context_strict_fallback_excludes_boilerplate_without_reranking() -> None:
+    def chunk(chunk_id: str, ordinal: int) -> ContentChunk:
+        return ContentChunk(
+            id=chunk_id, workspace_id="workspace", content_extraction_id="extraction",
+            ordinal=ordinal, text=f"Evidence {chunk_id}", section_path=[chunk_id],
+            page_start=None, page_end=None, line_start=None, line_end=None,
+            character_start=0, character_end=10, content_checksum=f"checksum-{chunk_id}",
+            search_text=f"{chunk_id} evidence",
+        )
+
+    class FailingReranker:
+        def score(self, *_: object) -> list[float]:
+            raise AssertionError("strict fallback must not rerank")
+
+    builder = CardContextBuilder(
+        provider_name="groq", model="test", reranker=FailingReranker(),
+        rerank_retention_fraction=0.15,
+    )
+
+    async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, None, str, str, str]]:
+        return [
+            (
+                chunk("boilerplate", 1),
+                ChunkCard(
+                    description="Administrative notice", document_title="Paper",
+                    section_topic="Notice", has_equation=False, has_table=False,
+                    description_vector_data=[0.0, 1.0], importance="boilerplate", coverage_roles=[],
+                ),
+                None, "attachment", "attachment", "revision",
+            ),
+            (
+                chunk("later", 3),
+                ChunkCard(
+                    description="Useful later detail", document_title="Paper",
+                    section_topic="Later", has_equation=False, has_table=False,
+                    description_vector_data=[0.0, 1.0], importance="supporting", coverage_roles=[],
+                ),
+                None, "attachment", "attachment", "revision",
+            ),
+            (
+                chunk("first", 2),
+                ChunkCard(
+                    description="Useful first detail", document_title="Paper",
+                    section_topic="First", has_equation=False, has_table=False,
+                    description_vector_data=[0.0, 1.0], importance="core", coverage_roles=[],
+                ),
+                None, "attachment", "attachment", "revision",
+            ),
+        ]
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build_strict_selected_context(
+        None, workspace_id="workspace", attachment_revisions={"attachment": "revision"},
+        document_title="paper", section_topic=None, has_equation=False, has_table=False,
+        instruction="interview-ready notes", query_vector=(1.0, 0.0),
+    )
+
+    assert context is not None
+    assert [item[0].id for item in context.chunks] == ["first", "later"]
+
+
+@pytest.mark.anyio
 async def test_create_retrieval_router_accepts_only_its_strict_filter_shape() -> None:
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
