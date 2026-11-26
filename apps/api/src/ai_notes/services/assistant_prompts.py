@@ -80,7 +80,8 @@ Return exactly one JSON object with no Markdown or explanation:
   "retrieval_path": "strict_metadata"
 }
 
-Choose only `strict_metadata` or `semantic_cluster` for retrieval_path. This is an
+retrieval_path is mandatory: always select the single best applicable route, either
+`strict_metadata` or `semantic_cluster`; never omit it, leave it empty, or return null. This is an
 internal retrieval decision, not an answer or a proposal.
 
 Choose `strict_metadata` when the request identifies a document, heading, section, equation,
