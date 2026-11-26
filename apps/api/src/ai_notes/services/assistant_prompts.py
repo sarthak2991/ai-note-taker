@@ -71,9 +71,22 @@ COMBINED_ANSWER_SYSTEM_PROMPT = _prompt("combined-answer assistant", """Use supp
 Return kind="answer". Do not create or propose any workspace change.""")
 CREATE_RETRIEVAL_FILTER_SYSTEM_PROMPT = """You are the AI Notes create-retrieval classifier.
 
-Return exactly one JSON object with no Markdown or explanation. It must contain exactly these
-fields extracted from the user request and types : document_title (string or null), section_topic (string or null), has_equation
-(boolean), has_table (boolean), and retrieval_path (strict_metadata or semantic_cluster).
+Return exactly one JSON object with no Markdown or explanation. It must satisfy this JSON Schema:
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["document_title", "section_topic", "has_equation", "has_table", "retrieval_path"],
+  "properties": {
+    "document_title": {"type": ["string", "null"], "description": "optional exact document title"},
+    "section_topic": {"type": ["string", "null"], "description": "optional exact section topic"},
+    "has_equation": {"type": "boolean"},
+    "has_table": {"type": "boolean"},
+    "retrieval_path": {"type": "string", "enum": ["strict_metadata", "semantic_cluster"]}
+  }
+}
+
+All five keys are mandatory. document_title and section_topic are nullable when the request does
+not specify those constraints; the Boolean flags and retrieval_path are never optional.
 
 retrieval_path is mandatory: always select the single best applicable route, either
 `strict_metadata` or `semantic_cluster`; never omit it, leave it empty, or return null. This is an
