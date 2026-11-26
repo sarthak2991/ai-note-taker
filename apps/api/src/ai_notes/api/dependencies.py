@@ -1,3 +1,5 @@
+# ruff: noqa: E501
+
 from dataclasses import dataclass
 from functools import lru_cache
 from hmac import compare_digest
@@ -18,7 +20,11 @@ from ai_notes.core.security import (
 )
 from ai_notes.db.models import User, Workspace, WorkspaceMember
 from ai_notes.db.session import get_session
-from ai_notes.integrations.generative_ai import BestFitGenerativeAiProvider, GroqChatProvider
+from ai_notes.integrations.generative_ai import (
+    BestFitGenerativeAiProvider,
+)
+from ai_notes.integrations.langchain_models import LangChainModelConfig
+from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant import AssistantService
 from ai_notes.services.chunk_cards import CardContextBuilder, CrossEncoderChunkReranker
@@ -120,80 +126,92 @@ def get_provider_quota_service() -> ProviderQuotaService:
     return ProviderQuotaService(fingerprint_secret=key)
 
 
+def _langchain_assistant_providers(settings: object) -> list[LangChainGenerativeAiProvider]:
+    """Build explicit, capability-scoped adapters for supported assistant models."""
+    configs: list[LangChainModelConfig] = []
+
+    def add_models(
+        provider: str,
+        models: list[str],
+        base_url: str,
+        *,
+        max_completion_tokens: int,
+        supports_vision: bool = False,
+        context_window_tokens: int = 131_072,
+        tokens_per_minute: int | None = None,
+        requests_per_minute: int | None = None,
+        tokens_per_day: int | None = None,
+        requests_per_day: int | None = None,
+    ) -> None:
+        configs.extend(
+            LangChainModelConfig(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                timeout_seconds=settings.groq_timeout_seconds,  # type: ignore[attr-defined]
+                max_completion_tokens=max_completion_tokens,
+                supports_vision=supports_vision,
+                tokens_per_minute=tokens_per_minute,
+                requests_per_minute=requests_per_minute,
+                tokens_per_day=tokens_per_day,
+                requests_per_day=requests_per_day,
+                context_window_tokens=context_window_tokens,
+            )
+            for model in models
+        )
+
+    add_models(
+        "groq", settings.groq_models, settings.groq_base_url,  # type: ignore[attr-defined]
+        max_completion_tokens=settings.assistant_max_completion_tokens,  # type: ignore[attr-defined]
+        tokens_per_minute=settings.groq_free_tokens_per_minute,  # type: ignore[attr-defined]
+        requests_per_minute=settings.groq_free_requests_per_minute,  # type: ignore[attr-defined]
+        tokens_per_day=settings.groq_free_tokens_per_day,  # type: ignore[attr-defined]
+        requests_per_day=settings.groq_free_requests_per_day,  # type: ignore[attr-defined]
+    )
+    add_models(
+        "groq", settings.groq_vision_models, settings.groq_base_url,  # type: ignore[attr-defined]
+        max_completion_tokens=settings.assistant_vision_max_completion_tokens,  # type: ignore[attr-defined]
+        supports_vision=True,
+        tokens_per_minute=settings.groq_free_tokens_per_minute,  # type: ignore[attr-defined]
+        requests_per_minute=settings.groq_free_requests_per_minute,  # type: ignore[attr-defined]
+        tokens_per_day=settings.groq_free_tokens_per_day,  # type: ignore[attr-defined]
+        requests_per_day=settings.groq_free_requests_per_day,  # type: ignore[attr-defined]
+    )
+    add_models(
+        "nvidia_nim", settings.nvidia_ingestion_models, settings.nvidia_ingestion_base_url,  # type: ignore[attr-defined]
+        max_completion_tokens=settings.assistant_max_completion_tokens,  # type: ignore[attr-defined]
+        tokens_per_minute=settings.nvidia_ingestion_tokens_per_minute,  # type: ignore[attr-defined]
+        requests_per_minute=settings.nvidia_ingestion_requests_per_minute,  # type: ignore[attr-defined]
+        requests_per_day=settings.nvidia_ingestion_requests_per_day,  # type: ignore[attr-defined]
+    )
+    add_models(
+        "openrouter", settings.openrouter_ingestion_models, settings.openrouter_ingestion_base_url,  # type: ignore[attr-defined]
+        max_completion_tokens=settings.assistant_max_completion_tokens,  # type: ignore[attr-defined]
+        tokens_per_minute=settings.openrouter_ingestion_tokens_per_minute,  # type: ignore[attr-defined]
+        requests_per_minute=settings.openrouter_ingestion_requests_per_minute,  # type: ignore[attr-defined]
+        requests_per_day=settings.openrouter_ingestion_requests_per_day,  # type: ignore[attr-defined]
+    )
+    add_models(
+        "gemini", settings.gemini_ingestion_models, "https://generativelanguage.googleapis.com/v1beta/openai",  # type: ignore[attr-defined]
+        max_completion_tokens=settings.assistant_max_completion_tokens,  # type: ignore[attr-defined]
+        context_window_tokens=1_000_000,
+        tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,  # type: ignore[attr-defined]
+        requests_per_minute=settings.gemini_ingestion_requests_per_minute,  # type: ignore[attr-defined]
+        requests_per_day=settings.gemini_ingestion_requests_per_day,  # type: ignore[attr-defined]
+    )
+    return [LangChainGenerativeAiProvider(config=config) for config in configs]
+
+
 @lru_cache
 def get_assistant_service() -> AssistantService:
     settings = get_settings()
-    dispatcher = BestFitGenerativeAiProvider(
-        [
-            GroqChatProvider(
-                api_key=None,
-                models=settings.groq_models,
-                base_url=settings.groq_base_url,
-                timeout_seconds=settings.groq_timeout_seconds,
-                max_completion_tokens=settings.assistant_max_completion_tokens,
-                tokens_per_minute=settings.groq_free_tokens_per_minute,
-                requests_per_minute=settings.groq_free_requests_per_minute,
-                tokens_per_day=settings.groq_free_tokens_per_day,
-                requests_per_day=settings.groq_free_requests_per_day,
-                provider_name="groq",
-            ),
-            GroqChatProvider(
-                api_key=None,
-                models=settings.groq_vision_models,
-                base_url=settings.groq_base_url,
-                timeout_seconds=settings.groq_timeout_seconds,
-                max_completion_tokens=settings.assistant_vision_max_completion_tokens,
-                tokens_per_minute=settings.groq_free_tokens_per_minute,
-                requests_per_minute=settings.groq_free_requests_per_minute,
-                tokens_per_day=settings.groq_free_tokens_per_day,
-                requests_per_day=settings.groq_free_requests_per_day,
-                provider_name="groq",
-                supports_vision=True,
-            ),
-            GroqChatProvider(
-                api_key=None,
-                models=settings.nvidia_ingestion_models,
-                base_url=settings.nvidia_ingestion_base_url,
-                timeout_seconds=settings.groq_timeout_seconds,
-                max_completion_tokens=settings.assistant_max_completion_tokens,
-                tokens_per_minute=settings.nvidia_ingestion_tokens_per_minute,
-                requests_per_minute=settings.nvidia_ingestion_requests_per_minute,
-                requests_per_day=settings.nvidia_ingestion_requests_per_day,
-                provider_name="nvidia_nim",
-                supports_vision=True,
-            ),
-            GroqChatProvider(
-                api_key=None,
-                models=settings.openrouter_ingestion_models,
-                base_url=settings.openrouter_ingestion_base_url,
-                timeout_seconds=settings.groq_timeout_seconds,
-                max_completion_tokens=settings.assistant_max_completion_tokens,
-                tokens_per_minute=settings.openrouter_ingestion_tokens_per_minute,
-                requests_per_minute=settings.openrouter_ingestion_requests_per_minute,
-                requests_per_day=settings.openrouter_ingestion_requests_per_day,
-                provider_name="openrouter",
-                supports_vision=True,
-            ),
-            GroqChatProvider(
-                api_key=None,
-                models=settings.gemini_ingestion_models,
-                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-                timeout_seconds=settings.groq_timeout_seconds,
-                max_completion_tokens=settings.assistant_max_completion_tokens,
-                context_window_tokens=1_000_000,
-                tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,
-                requests_per_minute=settings.gemini_ingestion_requests_per_minute,
-                requests_per_day=settings.gemini_ingestion_requests_per_day,
-                provider_name="gemini",
-                supports_vision=True,
-            ),
-        ],
-        quota_service=get_provider_quota_service(),
+    provider = BestFitGenerativeAiProvider(
+        _langchain_assistant_providers(settings), quota_service=get_provider_quota_service()
     )
     return AssistantService(
         workspace_service=get_workspace_service(),
-        provider=dispatcher,
-        vision_provider=dispatcher,
+        provider=provider,
+        vision_provider=provider,
         credential_service=get_ai_credential_service(),
         max_context_characters=settings.assistant_max_context_characters,
         retrieval_service=get_retrieval_service(),

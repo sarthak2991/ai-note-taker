@@ -261,13 +261,19 @@ class AssistantService:
         route, prompt, effective_response_mode = self._resolve_request(
             prompt=prompt, explicit_route=explicit_route, response_mode=response_mode
         )
-        if route == AssistantRoute.CREATE_NOTE and self._is_default_create_request(
-            raw_prompt, explicit_route
-        ):
+        uses_default_create_request = (
+            route == AssistantRoute.CREATE_NOTE
+            and self._is_default_create_request(raw_prompt, explicit_route)
+        )
+        workspace_default_create_instruction = (
+            workspace.default_create_instruction.strip()
+            if workspace.default_create_instruction and workspace.default_create_instruction.strip()
+            else None
+        )
+        if uses_default_create_request:
             prompt = (
-                workspace.default_create_instruction.strip()
-                if workspace.default_create_instruction
-                and workspace.default_create_instruction.strip()
+                workspace_default_create_instruction
+                if workspace_default_create_instruction
                 else DEFAULT_ACTION_PROMPTS[AssistantRoute.CREATE_NOTE]
             )
         if (
@@ -471,6 +477,11 @@ class AssistantService:
 
         try:
             instructions = await self._combined_instructions(route=route, rules=rules)
+            include_default_create_guidance = (
+                uses_default_create_request
+                and not workspace_default_create_instruction
+                and not instructions
+            )
             if topic_labels:
                 instructions = [
                     *instructions,
@@ -629,6 +640,7 @@ class AssistantService:
                     api_key=provider_api_key,
                     api_keys=provider_api_keys,
                     conversation_context=conversation_context,
+                    include_default_create_guidance=include_default_create_guidance,
                 )
             else:
                 generated = await active_provider.generate(
@@ -741,6 +753,7 @@ class AssistantService:
         api_key: str | None,
         conversation_context: list[str],
         api_keys: dict[str, str] | None = None,
+        include_default_create_guidance: bool = False,
     ) -> GeneratedResult:
         """Draft bounded evidence batches, then merge them into one approvable proposal."""
         batches = self._source_batches(
@@ -760,6 +773,7 @@ class AssistantService:
                 api_key=api_key,
                 api_keys=api_keys or {},
                 conversation_context=conversation_context,
+                include_default_create_guidance=include_default_create_guidance,
             )
         drafts: list[GeneratedProposal] = []
         batch_refs: dict[str, tuple[str, ...]] = {}
@@ -773,6 +787,7 @@ class AssistantService:
                 api_key=api_key,
                 api_keys=api_keys or {},
                 conversation_context=[],
+                include_default_create_guidance=include_default_create_guidance,
             )
             if result.kind != "proposal" or result.proposal is None:
                 raise GenerativeAiError("Groq did not return a create-note draft.")

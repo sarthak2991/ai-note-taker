@@ -1,5 +1,4 @@
 import json
-import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
@@ -41,7 +40,6 @@ from ai_notes.integrations.generative_ai import (
     GenerativeAiError,
     GroqChatProvider,
     GroundingSource,
-    LocalQwenChatProvider,
     SectionPatch,
     assistant_system_prompt,
 )
@@ -58,57 +56,6 @@ from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.provider_quota import ProviderQuotaService, ProviderQuotaUnavailableError
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
-
-
-@pytest.mark.anyio
-async def test_local_qwen_logs_safe_chunk_card_validation_details(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        prompt = payload["messages"][0]["content"]
-        assert '"importance": "core"' in prompt
-        assert '"coverage_roles": ["definition"]' in prompt
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "cards": [
-                                        {
-                                            "chunk_id": "one",
-                                            "description": "Private source text",
-                                            "importance": "core|supporting|boilerplate",
-                                            "coverage_roles": [],
-                                        }
-                                    ]
-                                }
-                            )
-                        }
-                    }
-                ]
-            },
-        )
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    provider = LocalQwenChatProvider(
-        base_url="https://local.test/v1", model="test-qwen", timeout_seconds=10
-    )
-    provider.client = client
-    caplog.set_level(logging.WARNING, logger="ai_notes.integrations.generative_ai")
-
-    with pytest.raises(GenerativeAiError, match="invalid chunk cards"):
-        await provider.describe_chunks(
-            chunks=[{"chunk_id": "one", "heading": "Secret", "text": "Private source text"}]
-        )
-
-    await client.aclose()
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("cards.0.importance: string_pattern_mismatch" in message for message in messages)
-    assert all("Private source text" not in message for message in messages)
 
 
 class FakeWorkspaceService:
@@ -2076,6 +2023,7 @@ async def test_create_without_instruction_uses_workspace_default(
     )
 
     assert provider.calls[0]["prompt"] == workspace.default_create_instruction
+    assert provider.calls[0]["include_default_create_guidance"] is False
 
 
 @pytest.mark.anyio

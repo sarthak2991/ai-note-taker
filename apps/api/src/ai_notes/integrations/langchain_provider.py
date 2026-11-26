@@ -1,0 +1,79 @@
+"""Disabled LangChain implementation of the existing provider contract."""
+# ruff: noqa: E501
+
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+
+from ai_notes.integrations.generative_ai import (
+    GeneratedCitation,
+    GeneratedProposal,
+    GeneratedResult,
+    GenerativeAiConfigurationError,
+    GenerativeAiError,
+    GroundingSource,
+    ImageInput,
+    SectionPatch,
+)
+from ai_notes.integrations.langchain_models import LangChainModelConfig, LangChainModelFactory
+from ai_notes.services.assistant_outputs import parse_route_output
+from ai_notes.services.assistant_prompts import build_legacy_messages
+from ai_notes.services.assistant_routes import AssistantRoute
+
+
+class LangChainGenerativeAiProvider:
+    """Provider adapter with no retries; dispatcher retains quota and fallback ownership."""
+
+    def __init__(self, *, config: LangChainModelConfig, factory: LangChainModelFactory | None = None) -> None:
+        self.config = config
+        self.factory = factory or LangChainModelFactory()
+        self.provider_name = config.provider
+        self.model = config.model
+        self.max_completion_tokens = config.max_completion_tokens
+        self.context_window_tokens = config.context_window_tokens
+        self.tokens_per_minute = config.tokens_per_minute
+        self.requests_per_minute = config.requests_per_minute
+        self.tokens_per_day = config.tokens_per_day
+        self.requests_per_day = config.requests_per_day
+        self.supports_vision = config.supports_vision
+        self.before_request: Callable[[dict[str, object]], Awaitable[None]] | None = None
+        self.capture_raw_response = False
+        self.last_request: dict[str, object] | None = None
+        self.last_response: dict[str, object] | None = None
+
+    def create_input_token_capacity(self, *, completion_tokens: int, safety_margin_tokens: int) -> int:
+        return self.context_window_tokens - completion_tokens - safety_margin_tokens
+
+    async def generate(self, *, prompt: str, route: AssistantRoute, sources: list[GroundingSource], instructions: list[str], safety_identifier: str, api_key: str | None = None, api_keys: dict[str, str] | None = None, conversation_context: list[str] | None = None, allow_general_knowledge: bool = False, images: list[ImageInput] | None = None, max_completion_tokens: int | None = None, include_default_create_guidance: bool = False) -> GeneratedResult:
+        key = api_key or (api_keys or {}).get(self.provider_name)
+        if not key:
+            raise GenerativeAiConfigurationError(f"{self.provider_name} API key is not configured.")
+        messages = build_legacy_messages(route=route, prompt=prompt, sources=sources, instructions=instructions, conversation_context=conversation_context, images=images, include_default_create_guidance=include_default_create_guidance)
+        self.last_request = {"route": route.value, "model": self.model, "message_count": 2}
+        try:
+            config = replace(
+                self.config,
+                max_completion_tokens=max_completion_tokens or self.max_completion_tokens,
+            )
+            if self.before_request is not None:
+                await self.before_request(self.last_request)
+            response = await self.factory.create(config=config, api_key=key).ainvoke([
+                ("system", messages.system), ("human", messages.user)
+            ])
+            raw = response.content if isinstance(response.content, str) else json.dumps(response.content)
+            output = parse_route_output(route=route, raw_text=raw)
+        except (ValueError, TypeError) as error:
+            raise GenerativeAiError(f"{self.provider_name} returned an invalid structured response.") from error
+        except Exception as error:
+            raise GenerativeAiError(f"{self.provider_name} request failed.") from error
+        usage = response.response_metadata.get("token_usage", {}) if hasattr(response, "response_metadata") else {}
+        self.last_response = {
+            "model": self.model,
+            "usage": usage if isinstance(usage, dict) else {},
+            **({"content": raw} if self.capture_raw_response else {}),
+        }
+        proposal = None
+        if getattr(output, "proposal", None):
+            value = output.proposal
+            proposal = GeneratedProposal(value.operation, value.target_id, value.name, value.content, tuple(value.tag_ids), value.preview, value.reason, tuple(value.source_refs), tuple(SectionPatch(item.section, item.operation, item.content) for item in value.patches))
+        return GeneratedResult(kind=output.kind, answer=output.answer, citations=tuple(GeneratedCitation(item.source_ref, item.name, str(item.url) if item.url else None) for item in output.citations), proposal=proposal, metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model})
