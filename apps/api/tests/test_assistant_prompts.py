@@ -71,6 +71,22 @@ def test_explicit_create_request_does_not_receive_default_authoring_guidance() -
     assert "DEFAULT CREATE GUIDANCE" not in messages.system
 
 
+def test_create_retrieval_filter_keeps_routing_policy_in_system_prompt() -> None:
+    messages = build_legacy_messages(
+        route=AssistantRoute.CREATE_RETRIEVAL_FILTER,
+        prompt="Create notes from Attention is all you need.",
+        sources=[],
+        instructions=[],
+        conversation_context=None,
+        images=None,
+    )
+
+    assert "Choose `strict_metadata` when the request identifies a document" in messages.system
+    assert "semantic_cluster" in messages.system
+    assert "Create notes from Attention is all you need." in messages.system
+    assert "REQUEST:" not in messages.system
+
+
 def test_sources_remain_delimited_untrusted_user_data_and_keep_order() -> None:
     serialized = serialize_sources([Source(ref="first"), Source(ref="second")])
     assert serialized.index("SOURCE first") < serialized.index("SOURCE second")

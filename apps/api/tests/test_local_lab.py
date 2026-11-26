@@ -367,7 +367,7 @@ async def test_local_lab_retries_invalid_proposal_validation(
             self.attempts = 0
 
         async def generate(self, **values: object) -> GeneratedResult:
-            if values["route"] == AssistantRoute.GENERAL_ANSWER:
+            if values["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
                 return _semantic_router_result()
             self.attempts += 1
             sources = values["sources"]
@@ -479,7 +479,7 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
             super().__init__()
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
-            if kwargs["route"] == AssistantRoute.GENERAL_ANSWER:
+            if kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
                 return _semantic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
@@ -553,7 +553,7 @@ async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_
 
     class FakeProvider(FakeChunkCardProvider):
         async def generate(self, **kwargs: object) -> GeneratedResult:
-            if kwargs["route"] == AssistantRoute.GENERAL_ANSWER:
+            if kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
                 return _semantic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
@@ -603,7 +603,7 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
             self.router_calls = 0
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
-            assert kwargs["route"] == AssistantRoute.GENERAL_ANSWER
+            assert kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER
             self.router_calls += 1
             return GeneratedResult(
                 kind="answer",
@@ -693,7 +693,7 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
             super().__init__()
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
-            if kwargs["route"] == AssistantRoute.GENERAL_ANSWER:
+            if kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
                 return _semantic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
@@ -837,8 +837,15 @@ async def test_local_lab_dispatches_all_configured_keys_to_langchain_without_aud
     assert result.proposal is not None
     assert first_factory.keys == ["nvidia-secret"]
     assert fallback_factory.keys == ["groq-secret"]
-    assert "nvidia-secret" not in approval_file.read_text(encoding="utf-8")
-    assert "groq-secret" not in approval_file.read_text(encoding="utf-8")
+    approval = approval_file.read_text(encoding="utf-8")
+    assert "nvidia-secret" not in approval
+    assert "groq-secret" not in approval
+    assert '"messages"' in approval
+    response = approval_file.with_name("llm_api_response.json").read_text(encoding="utf-8")
+    assert '"content"' in response
+    transcript = approval_file.with_name("llm_api_transcript.jsonl").read_text(encoding="utf-8")
+    assert '"event": "request"' in transcript
+    assert '"event": "response"' in transcript
 
 
 def test_configured_provider_keys_include_each_local_provider() -> None:

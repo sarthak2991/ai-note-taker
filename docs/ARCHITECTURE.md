@@ -107,7 +107,10 @@ ai-note-taker/
   it can write approval-style
   best-fit multi-provider note proposals to local Markdown only after explicit apply. It injects
   configured local provider keys only into each approved in-memory request, so keys never enter
-  approval artifacts or logs. It streams privacy-safe,
+  approval artifacts or logs. Before each approved call it writes the complete request payload to
+  `.local/llm_api_content.json`; immediately after each provider reply it writes the raw response
+  (including schema failures) to `.local/llm_api_response.json`, and appends both events to
+  `.local/llm_api_transcript.jsonl`. It streams privacy-safe,
   stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
@@ -385,10 +388,10 @@ flowchart TD
     LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval evaluator]
     LE -->|create experiment: semantic, existing lexical/cosine, or 20/80 raw-cosine/normalized-BM25 and raw-cosine/Jaccard reranks with 0.55 hybrid filtering; Q&A: bounded hybrid RRF, optional pre/post-fusion cosine gate| ER[CSV: retrieved, missing, and extra chunk IDs]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive cluster debugger HTML]
-    LL -->|write request; wait for y| LA[.local/llm_api_content.json]
+    LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
     LL -->|record card candidates and every local LLM request's content-free packing| LCP[.local/chunk_card_packing.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
-    LGC -->|immediately record every provider reply and validation outcome| LAR[.local/llm_api_response.json]
+    LGC -->|immediately record raw reply and validation outcome| LAR[.local/llm_api_response.json + transcript]
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal with request-scoped configured keys]
     LL -->|/update: local note SQLite-style hybrid retrieval| LQ

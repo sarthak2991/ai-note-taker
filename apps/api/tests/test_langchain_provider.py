@@ -43,8 +43,49 @@ async def test_gateway_maps_malformed_response_to_application_error() -> None:
         def create(self, **_: object) -> BadModel:
             return BadModel()
     provider = LangChainGenerativeAiProvider(config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256), factory=BadFactory())  # type: ignore[arg-type]
+    provider.capture_raw_response = True
     with pytest.raises(Exception, match="invalid structured"):
         await provider.generate(prompt="Question", route=AssistantRoute.GENERAL_ANSWER, sources=[], instructions=[], safety_identifier="id", api_key="secret")
+    assert provider.last_response == {"model": "model", "usage": {}, "content": '{"bad": true}'}
+
+
+@pytest.mark.anyio
+async def test_gateway_parses_dedicated_create_retrieval_filters() -> None:
+    class FilterModel:
+        async def ainvoke(self, _: object) -> Response:
+            return Response(
+                '{"document_title":"Attention is all you need","section_topic":null,"has_equation":false,"has_table":false,"retrieval_path":"strict_metadata"}',
+                {},
+            )
+
+    class FilterFactory:
+        def create(self, **_: object) -> FilterModel:
+            return FilterModel()
+
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256),
+        factory=FilterFactory(),  # type: ignore[arg-type]
+    )
+
+    result = await provider.generate(
+        prompt="Classify this retrieval request.",
+        route=AssistantRoute.CREATE_RETRIEVAL_FILTER,
+        sources=[],
+        instructions=[],
+        safety_identifier="id",
+        api_key="secret",
+    )
+
+    assert json.loads(result.answer or "") == {
+        "document_title": "Attention is all you need",
+        "section_topic": None,
+        "has_equation": False,
+        "has_table": False,
+        "retrieval_path": "strict_metadata",
+    }
+    assert provider.last_request is not None
+    assert provider.last_request["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER
+    assert "secret" not in str(provider.last_request)
 
 
 @pytest.mark.anyio

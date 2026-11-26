@@ -114,7 +114,7 @@ class ChunkCardsOutput(BaseModel):
     cards: list[ChunkCardOutput] = Field(default_factory=list, max_length=500)
 
 
-RouteOutput = AnswerOutput | CreateNoteOutput | UpdateNoteOutput
+RouteOutput = AnswerOutput | CreateNoteOutput | UpdateNoteOutput | RetrievalFilterOutput
 
 
 def parse_route_output(*, route: AssistantRoute, raw_text: str) -> RouteOutput:
@@ -125,6 +125,8 @@ def parse_route_output(*, route: AssistantRoute, raw_text: str) -> RouteOutput:
         AssistantRoute.COMBINED_ANSWER,
     }:
         return AnswerOutput.model_validate_json(raw_text)
+    if route == AssistantRoute.CREATE_RETRIEVAL_FILTER:
+        return RetrievalFilterOutput.model_validate_json(raw_text)
     if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.MERGE_NOTE}:
         return CreateNoteOutput.model_validate_json(raw_text)
     if route == AssistantRoute.UPDATE_NOTE:

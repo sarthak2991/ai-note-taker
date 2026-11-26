@@ -619,6 +619,13 @@ def _response_file_for(approval_file: Path) -> Path:
     return approval_file.with_name("llm_api_response.json")
 
 
+def _append_llm_transcript_event(directory: Path, event: str, payload: dict[str, Any]) -> None:
+    """Append each local request/response immediately without logging credentials."""
+    transcript = directory / "llm_api_transcript.jsonl"
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"event": event, **payload}, ensure_ascii=False) + "\n")
+
+
 def _append_chunk_card_packing_event(
     *,
     approval_file: Path,
@@ -823,28 +830,23 @@ def _write_llm_response(
     validation: dict[str, Any] | None = None,
 ) -> None:
     """Write the local raw reply and validation outcome; never emit either to logs."""
-    response_file.parent.mkdir(parents=True, exist_ok=True)
-    response_file.write_text(
-        json.dumps(
-            {
-                "created_at": datetime.now(UTC).isoformat(),
-                "provider": provider_name,
-                "model": model,
-                "operation": operation,
-                "validation": validation
-                or (
-                    {"status": "error", "error": _response_error(error)}
-                    if error is not None
-                    else {"status": "success"}
-                ),
-                "response": _approval_json_value(response) if response is not None else None,
-                "attempts": _approval_json_value(attempts or []),
-            },
-            indent=2,
-            ensure_ascii=False,
+    payload = {
+        "created_at": datetime.now(UTC).isoformat(),
+        "provider": provider_name,
+        "model": model,
+        "operation": operation,
+        "validation": validation
+        or (
+            {"status": "error", "error": _response_error(error)}
+            if error is not None
+            else {"status": "success"}
         ),
-        encoding="utf-8",
-    )
+        "response": _approval_json_value(response) if response is not None else None,
+        "attempts": _approval_json_value(attempts or []),
+    }
+    response_file.parent.mkdir(parents=True, exist_ok=True)
+    response_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    _append_llm_transcript_event(response_file.parent, "response", payload)
 
 
 async def _approve_llm_request(
@@ -858,24 +860,17 @@ async def _approve_llm_request(
 ) -> None:
     """Save the exact request content and block until the operator approves it."""
     approval_file.parent.mkdir(parents=True, exist_ok=True)
-    approval_file.write_text(
-        json.dumps(
-            {
-                "request_id": hashlib.sha256(
-                    f"{time.time_ns()}:{operation}".encode()
-                ).hexdigest()[:16],
-                "created_at": datetime.now(UTC).isoformat(),
-                "provider": provider_name,
-                "model": model,
-                "operation": operation,
-                "request": _approval_json_value(request),
-                **({"chunk_count": chunk_count} if chunk_count is not None else {}),
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    payload = {
+        "request_id": hashlib.sha256(f"{time.time_ns()}:{operation}".encode()).hexdigest()[:16],
+        "created_at": datetime.now(UTC).isoformat(),
+        "provider": provider_name,
+        "model": model,
+        "operation": operation,
+        "request": _approval_json_value(request),
+        **({"chunk_count": chunk_count} if chunk_count is not None else {}),
+    }
+    approval_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    _append_llm_transcript_event(approval_file.parent, "request", payload)
     fields = f" chunk_count={chunk_count}" if chunk_count is not None else ""
     logger.info(
         "Local LLM approval requested scope=system operation_id=local_lab file=%s operation=%s%s",

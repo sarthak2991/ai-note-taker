@@ -8,7 +8,9 @@ from ai_notes.services.assistant_outputs import (
     CreateNoteOutput,
     RetrievalFilterOutput,
     UpdateNoteOutput,
+    parse_route_output,
 )
+from ai_notes.services.assistant_routes import AssistantRoute
 
 
 def test_answer_output_rejects_extra_fields_and_invalid_urls() -> None:
@@ -30,3 +32,13 @@ def test_retrieval_filters_have_only_approved_values() -> None:
     assert value.retrieval_path == "strict_metadata"
     with pytest.raises(ValidationError):
         RetrievalFilterOutput.model_validate({"document_title": None, "section_topic": None, "has_equation": False, "has_table": False, "retrieval_path": "all_documents"})
+
+
+def test_create_retrieval_filter_route_parses_only_filter_json() -> None:
+    output = parse_route_output(
+        route=AssistantRoute.CREATE_RETRIEVAL_FILTER,
+        raw_text='{"document_title":"Attention is all you need","section_topic":null,"has_equation":false,"has_table":false,"retrieval_path":"strict_metadata"}',
+    )
+
+    assert isinstance(output, RetrievalFilterOutput)
+    assert output.document_title == "Attention is all you need"

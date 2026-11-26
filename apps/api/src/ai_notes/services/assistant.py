@@ -59,28 +59,6 @@ PROPOSAL_OPERATIONS = {
     AssistantRoute.TRASH_NOTE: "trash_note",
 }
 
-CREATE_RETRIEVAL_ROUTER_PROMPT = """You route a create-note retrieval request and extract
-strict retrieval constraints.
-
-Return JSON only, with exactly this shape:
-{"document_title": string|null, "section_topic": string|null,
-"has_equation": boolean, "has_table": boolean,
-"retrieval_path": "strict_metadata"|"semantic_cluster"}
-
-Choose `strict_metadata` for a document-oriented request that identifies a document, heading,
-section, equation, table, or another clear, bounded topic. It is optimized for exact metadata
-filtering followed by hybrid chunk ranking. Choose `semantic_cluster` for a broad, exploratory,
-cross-topic request where the user does not identify a bounded document section.
-
-Use a document title only when the request explicitly names one. Use a section topic only when the
-request explicitly names or unambiguously describes one. Set has_equation or has_table true only
-when
-the request asks for that content; otherwise set them false. Do not infer constraints from general
-knowledge, do not add keys, and do not explain your decision. The JSON is a retrieval filter, not an
-answer to the user.
-
-REQUEST:
-"""
 ACTION_COMMAND_ROUTES = {
     "/create": AssistantRoute.CREATE_NOTE,
     "/update": AssistantRoute.UPDATE_NOTE,
@@ -704,8 +682,8 @@ class AssistantService:
     ) -> dict[str, str | bool | None]:
         """Route retrieval and extract only the strict-metadata constraints."""
         result = await provider.generate(
-            prompt=CREATE_RETRIEVAL_ROUTER_PROMPT + prompt,
-            route=AssistantRoute.GENERAL_ANSWER,
+            prompt=prompt,
+            route=AssistantRoute.CREATE_RETRIEVAL_FILTER,
             sources=[],
             instructions=[],
             safety_identifier=safety_identifier,

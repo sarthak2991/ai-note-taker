@@ -16,7 +16,7 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.integrations.langchain_models import LangChainModelConfig, LangChainModelFactory
-from ai_notes.services.assistant_outputs import parse_route_output
+from ai_notes.services.assistant_outputs import RetrievalFilterOutput, parse_route_output
 from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant_routes import AssistantRoute
 
@@ -54,7 +54,14 @@ class LangChainGenerativeAiProvider:
         if not key:
             raise GenerativeAiConfigurationError(f"{self.provider_name} API key is not configured.")
         messages = build_legacy_messages(route=route, prompt=prompt, sources=sources, instructions=instructions, conversation_context=conversation_context, images=images, include_default_create_guidance=include_default_create_guidance)
-        self.last_request = {"route": route.value, "model": self.model, "message_count": 2}
+        self.last_request = {
+            "route": route.value,
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": messages.system},
+                {"role": "human", "content": messages.user},
+            ],
+        }
         try:
             config = replace(
                 self.config,
@@ -66,17 +73,19 @@ class LangChainGenerativeAiProvider:
                 ("system", messages.system), ("human", messages.user)
             ])
             raw = response.content if isinstance(response.content, str) else json.dumps(response.content)
+            usage = response.response_metadata.get("token_usage", {}) if hasattr(response, "response_metadata") else {}
+            self.last_response = {
+                "model": self.model,
+                "usage": usage if isinstance(usage, dict) else {},
+                **({"content": raw} if self.capture_raw_response else {}),
+            }
             output = parse_route_output(route=route, raw_text=raw)
         except (ValueError, TypeError) as error:
             raise GenerativeAiError(f"{self.provider_name} returned an invalid structured response.") from error
         except Exception as error:
             raise GenerativeAiError(f"{self.provider_name} request failed.") from error
-        usage = response.response_metadata.get("token_usage", {}) if hasattr(response, "response_metadata") else {}
-        self.last_response = {
-            "model": self.model,
-            "usage": usage if isinstance(usage, dict) else {},
-            **({"content": raw} if self.capture_raw_response else {}),
-        }
+        if isinstance(output, RetrievalFilterOutput):
+            return GeneratedResult(kind="answer", answer=output.model_dump_json(), metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model})
         proposal = None
         if getattr(output, "proposal", None):
             value = output.proposal
