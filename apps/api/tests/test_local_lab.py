@@ -822,11 +822,22 @@ async def test_local_lab_dispatches_all_configured_keys_to_langchain_without_aud
     class Model:
         def __init__(self, *, fails: bool) -> None:
             self.fails = fails
+            self.schema: object | None = None
 
-        async def ainvoke(self, _: object) -> Response:
+        def with_structured_output(self, schema: object, **_: object) -> "Model":
+            self.schema = schema
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
             if self.fails:
                 raise RuntimeError("first provider unavailable")
-            return Response()
+            response = Response()
+            value = json.loads(response.content)
+            return {
+                "raw": response,
+                "parsed": self.schema.model_validate(value),  # type: ignore[union-attr]
+                "parsing_error": None,
+            }
 
     class Factory:
         def __init__(self, *, fails: bool) -> None:

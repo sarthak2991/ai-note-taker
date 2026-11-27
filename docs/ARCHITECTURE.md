@@ -217,8 +217,9 @@ ai-note-taker/
   `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
   assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini.
   `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
-  for that same contract. It creates a model per credential-bearing attempt and declares explicit
-  vision capability, while the existing dispatcher continues to own model selection, quota, and
+  for that same contract. It creates a model per credential-bearing attempt, enforces the configured
+  route-specific structured-output strategy, and retains provider finish metadata for audit diagnosis;
+  it declares explicit vision capability while the existing dispatcher continues to own model selection, quota, and
   fallback. Every
   assistant request includes literal answer and proposal JSON templates, while rule, topic, and
   chunk-card calls each include their own exact output structure. It
@@ -435,7 +436,7 @@ flowchart TD
     M --> WS[Workspace default create instruction]
     WS --> Q
     AK --> PP[Prompt policy: route contract, workspace rules, then request; empty/unruled create gets default guidance]
-    PP --> LCX[LangChain best-fit assistant dispatcher]
+    PP --> LCX[LangChain best-fit dispatcher with route schema enforcement]
     LCX -->|capability-eligible model| PX[Selected provider/model]
     PX --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
     QL --> PX

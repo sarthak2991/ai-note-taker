@@ -48,7 +48,9 @@ async def test_openai_compatible_model_is_async_key_isolated_and_exposes_usage()
     async def handler(request: httpx.Request) -> httpx.Response:
         observed_keys.append(request.headers["authorization"])
         assert request.url.path == "/v1/chat/completions"
-        assert json.loads(request.content)["model"] == "fake-groq-model"
+        payload = json.loads(request.content)
+        assert payload["model"] == "fake-groq-model"
+        assert payload["messages"][0]["role"] == "user"
         return httpx.Response(
             200,
             json=_completion({"role": "assistant", "content": "safe answer"}),
@@ -59,8 +61,8 @@ async def test_openai_compatible_model_is_async_key_isolated_and_exposes_usage()
     second = _model(api_key="second-secret", client=client)
     try:
         first_result, second_result = await asyncio.gather(
-            first.ainvoke([("human", "first request")]),
-            second.ainvoke([("human", "second request")]),
+            first.ainvoke([("user", "first request")]),
+            second.ainvoke([("user", "second request")]),
         )
     finally:
         await client.aclose()

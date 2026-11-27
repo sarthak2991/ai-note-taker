@@ -17,28 +17,46 @@ class Response:
 
 
 class Model:
-    async def ainvoke(self, _: object) -> Response:
-        return Response('{"kind":"answer","answer":"ok","citations":[],"proposal":null}', {"token_usage": {"total_tokens": 5}})
+    def with_structured_output(self, schema: object, **kwargs: object) -> "Model":
+        self.schema = schema
+        self.structured_kwargs = kwargs
+        return self
+
+    async def ainvoke(self, _: object) -> dict[str, object]:
+        return {
+            "raw": Response('{"kind":"answer","answer":"ok","citations":[],"proposal":null}', {"token_usage": {"total_tokens": 5}, "finish_reason": "stop"}),
+            "parsed": self.schema.model_validate({"kind": "answer", "answer": "ok", "citations": [], "proposal": None}),  # type: ignore[attr-defined]
+            "parsing_error": None,
+        }
 
 
 class Factory:
+    def __init__(self) -> None:
+        self.model = Model()
+
     def create(self, **_: object) -> Model:
-        return Model()
+        return self.model
 
 
 @pytest.mark.anyio
 async def test_gateway_converts_answer_without_exposing_key() -> None:
-    provider = LangChainGenerativeAiProvider(config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256), factory=Factory())  # type: ignore[arg-type]
+    factory = Factory()
+    provider = LangChainGenerativeAiProvider(config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256), factory=factory)  # type: ignore[arg-type]
     result = await provider.generate(prompt="Question", route=AssistantRoute.GENERAL_ANSWER, sources=[], instructions=[], safety_identifier="id", api_key="secret")
     assert result.answer == "ok" and result.metadata["total_tokens"] == 5
+    assert result.metadata["finish_reason"] == "stop"
+    assert factory.model.structured_kwargs == {"method": "json_mode", "include_raw": True}
     assert "secret" not in str(provider.last_request)
 
 
 @pytest.mark.anyio
 async def test_gateway_maps_malformed_response_to_application_error() -> None:
     class BadModel:
-        async def ainvoke(self, _: object) -> Response:
-            return Response(json.dumps({"bad": True}), {})
+        def with_structured_output(self, _: object, **__: object) -> "BadModel":
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            return {"raw": Response(json.dumps({"bad": True}), {"finish_reason": "stop"}), "parsed": None, "parsing_error": ValueError("bad")}
     class BadFactory:
         def create(self, **_: object) -> BadModel:
             return BadModel()
@@ -46,17 +64,19 @@ async def test_gateway_maps_malformed_response_to_application_error() -> None:
     provider.capture_raw_response = True
     with pytest.raises(Exception, match="invalid structured"):
         await provider.generate(prompt="Question", route=AssistantRoute.GENERAL_ANSWER, sources=[], instructions=[], safety_identifier="id", api_key="secret")
-    assert provider.last_response == {"model": "model", "usage": {}, "content": '{"bad": true}'}
+    assert provider.last_response == {"model": "model", "usage": {}, "finish_reason": "stop", "content": '{"bad": true}'}
 
 
 @pytest.mark.anyio
 async def test_gateway_parses_dedicated_create_retrieval_filters() -> None:
     class FilterModel:
-        async def ainvoke(self, _: object) -> Response:
-            return Response(
-                '{"document_title":"Attention is all you need","section_topic":null,"has_equation":false,"has_table":false,"retrieval_path":"strict_metadata"}',
-                {},
-            )
+        def with_structured_output(self, schema: object, **__: object) -> "FilterModel":
+            self.schema = schema
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            value = {"document_title": "Attention is all you need", "section_topic": None, "has_equation": False, "has_table": False, "retrieval_path": "strict_metadata"}
+            return {"raw": Response(json.dumps(value), {}), "parsed": self.schema.model_validate(value), "parsing_error": None}  # type: ignore[attr-defined]
 
     class FilterFactory:
         def create(self, **_: object) -> FilterModel:

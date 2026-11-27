@@ -16,7 +16,7 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
 )
 from ai_notes.integrations.langchain_models import LangChainModelConfig, LangChainModelFactory
-from ai_notes.services.assistant_outputs import RetrievalFilterOutput, parse_route_output
+from ai_notes.services.assistant_outputs import RetrievalFilterOutput, route_output_schema
 from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant_routes import AssistantRoute
 
@@ -59,7 +59,7 @@ class LangChainGenerativeAiProvider:
             "model": self.model,
             "messages": [
                 {"role": "system", "content": messages.system},
-                {"role": "human", "content": messages.user},
+                {"role": "user", "content": messages.user},
             ],
         }
         try:
@@ -69,25 +69,48 @@ class LangChainGenerativeAiProvider:
             )
             if self.before_request is not None:
                 await self.before_request(self.last_request)
-            response = await self.factory.create(config=config, api_key=key).ainvoke([
-                ("system", messages.system), ("human", messages.user)
+            model = self.factory.create(config=config, api_key=key)
+            structured_model = model.with_structured_output(
+                route_output_schema(route),
+                method=config.structured_output,  # type: ignore[arg-type]
+                include_raw=True,
+            )
+            structured = await structured_model.ainvoke([
+                ("system", messages.system), ("user", messages.user)
             ])
-            raw = response.content if isinstance(response.content, str) else json.dumps(response.content)
-            usage = response.response_metadata.get("token_usage", {}) if hasattr(response, "response_metadata") else {}
+            if not isinstance(structured, dict):
+                raise TypeError("Structured LangChain response must include raw and parsed values.")
+            response = structured.get("raw")
+            output = structured.get("parsed")
+            if response is None:
+                raise ValueError("Provider did not return a parseable structured response.")
+            raw_content = getattr(response, "content", "")
+            raw = raw_content if isinstance(raw_content, str) else json.dumps(raw_content)
+            response_metadata = getattr(response, "response_metadata", {})
+            if not isinstance(response_metadata, dict):
+                response_metadata = {}
+            usage = response_metadata.get("token_usage", {})
+            finish_reason = response_metadata.get("finish_reason")
             self.last_response = {
                 "model": self.model,
                 "usage": usage if isinstance(usage, dict) else {},
+                **(
+                    {"finish_reason": finish_reason}
+                    if isinstance(finish_reason, str)
+                    else {}
+                ),
                 **({"content": raw} if self.capture_raw_response else {}),
             }
-            output = parse_route_output(route=route, raw_text=raw)
+            if output is None:
+                raise ValueError("Provider did not return a parseable structured response.")
         except (ValueError, TypeError) as error:
             raise GenerativeAiError(f"{self.provider_name} returned an invalid structured response.") from error
         except Exception as error:
             raise GenerativeAiError(f"{self.provider_name} request failed.") from error
         if isinstance(output, RetrievalFilterOutput):
-            return GeneratedResult(kind="answer", answer=output.model_dump_json(), metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model})
+            return GeneratedResult(kind="answer", answer=output.model_dump_json(), metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model} | ({"finish_reason": finish_reason} if isinstance(finish_reason, str) else {}))
         proposal = None
         if getattr(output, "proposal", None):
             value = output.proposal
             proposal = GeneratedProposal(value.operation, value.target_id, value.name, value.content, tuple(value.tag_ids), value.preview, value.reason, tuple(value.source_refs), tuple(SectionPatch(item.section, item.operation, item.content) for item in value.patches))
-        return GeneratedResult(kind=output.kind, answer=output.answer, citations=tuple(GeneratedCitation(item.source_ref, item.name, str(item.url) if item.url else None) for item in output.citations), proposal=proposal, metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model})
+        return GeneratedResult(kind=output.kind, answer=output.answer, citations=tuple(GeneratedCitation(item.source_ref, item.name, str(item.url) if item.url else None) for item in output.citations), proposal=proposal, metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model} | ({"finish_reason": finish_reason} if isinstance(finish_reason, str) else {}))

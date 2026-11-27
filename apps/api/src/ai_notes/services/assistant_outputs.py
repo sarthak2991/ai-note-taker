@@ -117,21 +117,26 @@ class ChunkCardsOutput(BaseModel):
 RouteOutput = AnswerOutput | CreateNoteOutput | UpdateNoteOutput | RetrievalFilterOutput
 
 
-def parse_route_output(*, route: AssistantRoute, raw_text: str) -> RouteOutput:
-    """Parse only the schema authorized for the already-resolved route."""
+def route_output_schema(route: AssistantRoute) -> type[BaseModel]:
+    """Return the Pydantic schema authorized for the already-resolved route."""
     if route in {
         AssistantRoute.ANSWER_FROM_NOTES,
         AssistantRoute.GENERAL_ANSWER,
         AssistantRoute.COMBINED_ANSWER,
     }:
-        return AnswerOutput.model_validate_json(raw_text)
+        return AnswerOutput
     if route == AssistantRoute.CREATE_RETRIEVAL_FILTER:
-        return RetrievalFilterOutput.model_validate_json(raw_text)
+        return RetrievalFilterOutput
     if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.MERGE_NOTE}:
-        return CreateNoteOutput.model_validate_json(raw_text)
+        return CreateNoteOutput
     if route == AssistantRoute.UPDATE_NOTE:
-        return UpdateNoteOutput.model_validate_json(raw_text)
+        return UpdateNoteOutput
     raise ValueError(f"Unsupported assistant route: {route}")
+
+
+def parse_route_output(*, route: AssistantRoute, raw_text: str) -> RouteOutput:
+    """Parse only the schema authorized for the already-resolved route."""
+    return route_output_schema(route).model_validate_json(raw_text)  # type: ignore[return-value]
 
 
 def safe_validation_summary(error: ValidationError) -> str:
