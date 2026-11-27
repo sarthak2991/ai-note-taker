@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -148,3 +149,32 @@ async def test_expiry_removes_encrypted_content_and_confirmation_primitive(
 def test_session_record_has_no_plaintext_content_column() -> None:
     assert "content" not in McpAddSession.__table__.columns
     assert "encrypted_selected_content" in McpAddSession.__table__.columns
+
+
+@pytest.mark.anyio
+async def test_session_logs_redact_selected_content_and_secrets(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    user, workspace = await _owner(db_session)
+    service = _service()
+    selected = [
+        SelectedContent(
+            "Private label", "Private host-selected content", "assistant", "host_conversation"
+        )
+    ]
+    with caplog.at_level(logging.INFO, logger="ai_notes.services.mcp_add_sessions"):
+        created = await service.create(
+            db_session,
+            workspace=workspace,
+            user=user,
+            selected_content=selected,
+            idempotency_key="private-idempotency-key",
+        )
+
+    assert "MCP session storage created" in caplog.text
+    assert "workspace_id=" in caplog.text
+    assert "actor_email=one@example.test" in caplog.text
+    assert "Private host-selected content" not in caplog.text
+    assert "Private label" not in caplog.text
+    assert "private-idempotency-key" not in caplog.text
+    assert created.browser_state not in caplog.text
