@@ -56,6 +56,7 @@ class McpKnowledgeService:
             grounding_scope="selected" if (unique_notes or unique_attachments) else "workspace",
             explicit_route=AssistantRoute.ANSWER_FROM_NOTES.value,
             response_mode="notes",
+            retrieval_strategy=retrieval_strategy,
         )
         citations = self._authorized_citations(
             reply,

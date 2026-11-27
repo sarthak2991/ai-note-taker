@@ -46,6 +46,36 @@ async def test_knowledge_service_uses_notes_only_and_returns_origin_marker() -> 
     assert result.origin == "ai_notes.ask_knowledge"
     assert assistant.calls[0]["explicit_route"] == "answer_from_notes"
     assert assistant.calls[0]["response_mode"] == "notes"
+    assert assistant.calls[0]["retrieval_strategy"] == RetrievalStrategy.QA_HYBRID
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "strategy", [RetrievalStrategy.QA_HYBRID, RetrievalStrategy.STRICT_METADATA]
+)
+async def test_knowledge_service_forwards_requested_retrieval_strategy(
+    strategy: RetrievalStrategy,
+) -> None:
+    assistant = FakeAssistant(
+        _reply(
+            answer="Authentication is required.",
+            citations=(Citation("chunk-1", "note-1", None, "note", "drive", "Plan", "rev-1"),),
+        )
+    )
+    service = McpKnowledgeService(assistant=assistant)  # type: ignore[arg-type]
+    user = User(id="user", google_subject="subject", email="owner@example.test")
+    workspace = Workspace(id="workspace", name="Workspace")
+
+    await service.answer(
+        None,
+        user=user,
+        workspace=workspace,
+        question="What was decided?",
+        note_ids=["note-1"],
+        retrieval_strategy=strategy,
+    )
+
+    assert assistant.calls[0]["retrieval_strategy"] == strategy
 
 
 @pytest.mark.anyio

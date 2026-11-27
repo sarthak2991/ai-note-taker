@@ -238,6 +238,7 @@ class AssistantService:
         provider: GenerativeAiProvider | None = None,
         allow_no_change: bool = False,
         additional_sources: list[GroundingSource] | None = None,
+        retrieval_strategy: RetrievalStrategy | None = None,
     ) -> AssistantReply:
         raw_prompt = prompt.strip()
         route, prompt, effective_response_mode = self._resolve_request(
@@ -267,6 +268,8 @@ class AssistantService:
             raise AssistantError("Grounding scope must be selected or workspace.")
         if grounding_scope == "workspace" and route not in READ_ROUTES:
             raise AssistantError("Workspace grounding is available only for read-only requests.")
+        if retrieval_strategy is not None and route != AssistantRoute.ANSWER_FROM_NOTES:
+            raise AssistantError("A retrieval strategy is available only for notes answers.")
         unique_note_ids = list(dict.fromkeys(note_ids))
         unique_source_note_ids = list(dict.fromkeys(source_note_ids or unique_note_ids))
         if route == AssistantRoute.UPDATE_NOTE:
@@ -350,6 +353,7 @@ class AssistantService:
             target_note_ids=set(unique_note_ids),
             selected_chunk_ids=set(selected_chunk_ids or ()),
             require_indexed=route == AssistantRoute.CREATE_NOTE,
+            retrieval_strategy=retrieval_strategy,
         )
         if additional_sources:
             sources.extend(additional_sources)
@@ -1661,15 +1665,27 @@ class AssistantService:
         target_note_ids: set[str] | None = None,
         selected_chunk_ids: set[str] | None = None,
         require_indexed: bool = False,
+        retrieval_strategy: RetrievalStrategy | None = None,
     ) -> list[GroundingSource]:
+        effective_strategy = retrieval_strategy or RetrievalStrategy.QA_HYBRID
         if grounding_scope == "workspace":
-            return await self._workspace_sources(
+            sources = await self._workspace_sources(
                 session,
                 user=user,
                 workspace=workspace,
                 prompt=prompt,
-                post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(route),
+                post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(
+                    route, effective_strategy
+                ),
             )
+            if route == AssistantRoute.ANSWER_FROM_NOTES:
+                RetrievalStrategyRouter.log_candidate_count(
+                    workspace_id=workspace.id,
+                    actor_email=user.email,
+                    strategy=effective_strategy,
+                    candidate_count=len(sources),
+                )
+            return sources
         sources: list[GroundingSource] = []
         selected_notes: list[tuple[int, NoteView]] = []
         total = 0
@@ -1833,8 +1849,17 @@ class AssistantService:
                     if attachment.revision_id is not None
                 },
                 limit=self.retrieval_limit,
-                post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(route),
+                post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(
+                    route, effective_strategy
+                ),
             )
+            if route == AssistantRoute.ANSWER_FROM_NOTES:
+                RetrievalStrategyRouter.log_candidate_count(
+                    workspace_id=workspace.id,
+                    actor_email=user.email,
+                    strategy=effective_strategy,
+                    candidate_count=len(retrieved),
+                )
             for chunk in retrieved:
                 sources.append(
                     GroundingSource(
@@ -1857,12 +1882,14 @@ class AssistantService:
                 )
         return sources
 
-    def _qa_post_rrf_cosine_threshold(self, route: AssistantRoute) -> float | None:
+    def _qa_post_rrf_cosine_threshold(
+        self, route: AssistantRoute, strategy: RetrievalStrategy = RetrievalStrategy.QA_HYBRID
+    ) -> float | None:
         """Apply the validated post-RRF gate only to note-grounded Q&A routes."""
         if route in {
             AssistantRoute.ANSWER_FROM_NOTES,
             AssistantRoute.COMBINED_ANSWER,
-        }:
+        } and strategy == RetrievalStrategy.QA_HYBRID:
             return self.qa_post_rrf_cosine_threshold
         return None
 
