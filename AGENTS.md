@@ -111,4 +111,5 @@ For each task, follow this sequence:
 8. update any affected plan-file navigation graph and quick line map,
 9. if tests fail, return to step 4 and iterate.
 10. Stage the files after changes.
-11. run the local models present in .local directory. if model is missing there, then download and run.
+11. Do not run the local Qwen model for testing. Run another local model only when the user
+    explicitly requests it; do not download a model merely for verification.
