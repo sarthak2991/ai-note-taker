@@ -91,6 +91,7 @@ AI_NOTES_MCP_AUTH0_DOMAIN=your-test-tenant.us.auth0.com
 AI_NOTES_MCP_AUTH0_ISSUER=https://your-test-tenant.us.auth0.com/
 AI_NOTES_MCP_AUTH0_AUDIENCE=https://api.staging.example.com/mcp
 AI_NOTES_MCP_AUTH0_JWKS_URL=https://your-test-tenant.us.auth0.com/.well-known/jwks.json
+AI_NOTES_MCP_AUTH0_CLAIM_NAMESPACE=https://ai-notes.example.com/mcp
 AI_NOTES_MCP_REQUIRED_SCOPE=notes:read
 AI_NOTES_MCP_ALLOWED_HOST_ORIGINS=["https://exact-host-origin.example"]
 AI_NOTES_MCP_ALLOWED_APP_ORIGINS=["https://exact-app-origin.example"]
@@ -111,6 +112,7 @@ for name in \
   AI_NOTES_MCP_AUTH0_ISSUER \
   AI_NOTES_MCP_AUTH0_AUDIENCE \
   AI_NOTES_MCP_AUTH0_JWKS_URL \
+ AI_NOTES_MCP_AUTH0_CLAIM_NAMESPACE \
   AI_NOTES_MCP_REQUIRED_SCOPE \
   AI_NOTES_MCP_ALLOWED_HOST_ORIGINS \
   AI_NOTES_MCP_ALLOWED_APP_ORIGINS \

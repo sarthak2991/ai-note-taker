@@ -21,6 +21,8 @@ from ai_notes.services.mcp_auth import (
     McpPrincipalService,
 )
 
+MCP_CLAIM_NAMESPACE = "https://ai-notes.example.com/mcp"
+
 
 @pytest.fixture
 async def db_session():
@@ -65,8 +67,8 @@ async def test_auth0_claims_map_only_verified_matching_user_and_workspace(
         db_session,
         {
             "sub": "auth0|subject",
-            "email": "OWNER@EXAMPLE.TEST",
-            "email_verified": True,
+            f"{MCP_CLAIM_NAMESPACE}/email": "OWNER@EXAMPLE.TEST",
+            f"{MCP_CLAIM_NAMESPACE}/email_verified": True,
             "scope": "notes:read",
         },
     )
@@ -76,7 +78,11 @@ async def test_auth0_claims_map_only_verified_matching_user_and_workspace(
     with pytest.raises(McpAuthenticationError, match="mcp_verified_email_required"):
         await service.from_auth0_claims(
             db_session,
-            {"sub": "auth0|subject", "email": user.email, "scope": "notes:read"},
+            {
+                "sub": "auth0|subject",
+                f"{MCP_CLAIM_NAMESPACE}/email": user.email,
+                "scope": "notes:read",
+            },
         )
 
 
@@ -137,8 +143,8 @@ async def test_auth0_jwks_validation_rejects_wrong_audience_and_rotated_key() ->
     valid = jwt.encode(
         {
             "sub": "auth0|subject",
-            "email": "owner@example.test",
-            "email_verified": True,
+            f"{MCP_CLAIM_NAMESPACE}/email": "owner@example.test",
+            f"{MCP_CLAIM_NAMESPACE}/email_verified": True,
             "scope": "notes:read",
             "iss": "https://tenant.example.test/",
             "aud": "https://notes.example.test/mcp",
@@ -152,8 +158,8 @@ async def test_auth0_jwks_validation_rejects_wrong_audience_and_rotated_key() ->
     wrong_audience = jwt.encode(
         {
             "sub": "auth0|subject",
-            "email": "owner@example.test",
-            "email_verified": True,
+            f"{MCP_CLAIM_NAMESPACE}/email": "owner@example.test",
+            f"{MCP_CLAIM_NAMESPACE}/email_verified": True,
             "scope": "notes:read",
             "iss": "https://tenant.example.test/",
             "aud": "https://other.example.test/mcp",

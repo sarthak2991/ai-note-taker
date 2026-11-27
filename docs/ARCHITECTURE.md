@@ -105,7 +105,7 @@ ai-note-taker/
   Drive write, approval-decision, or public route.
 - `apps/api/src/ai_notes/mcp/server.py` is the read-only Streamable HTTP adapter, enabled only by
   complete Auth0/MCP configuration. `services/mcp_auth.py` validates Auth0 RS256/JWKS tokens or
-  hash-only personal tokens, maps verified email to an existing user/workspace, and never accepts
+  hash-only personal tokens, maps an Auth0 Action's namespaced verified email to an existing user/workspace, and never accepts
   user or workspace identity from a tool argument. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
@@ -372,7 +372,7 @@ flowchart TD
     API -->|app session and root status| M
     H[MCP host] -->|Bearer token| MCP[Streamable HTTP /mcp]
     MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
-    MCP -->|verified email maps server-side| API
+    MCP -->|namespaced verified email maps server-side| API
     MCP -->|ask_knowledge only| AK[MCP knowledge service]
     AK --> C
     M -->|workspace open or manual Sync| API

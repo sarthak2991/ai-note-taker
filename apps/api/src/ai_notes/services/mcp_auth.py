@@ -62,13 +62,14 @@ class Auth0JwksVerifier:
         scopes = _scopes(claims)
         if self._settings.mcp_required_scope not in scopes:
             raise McpAuthenticationError("mcp_scope_missing")
-        if claims.get("email_verified") is not True or not isinstance(claims.get("email"), str):
+        email, email_verified = _mcp_identity_claims(claims, self._settings)
+        if email_verified is not True or not isinstance(email, str):
             logger.info(
                 "MCP claims inspected scope=system operation_id=mcp_claim_diagnostic "
                 "has_email=%s email_verified=%s email_verified_type=%s",
-                isinstance(claims.get("email"), str),
-                claims.get("email_verified") is True,
-                type(claims.get("email_verified")).__name__,
+                isinstance(email, str),
+                email_verified is True,
+                type(email_verified).__name__,
             )
             raise McpAuthenticationError("mcp_verified_email_required")
         return claims
@@ -103,10 +104,11 @@ class McpPrincipalService:
     async def from_auth0_claims(
         self, session: AsyncSession, claims: dict[str, Any]
     ) -> McpPrincipal:
-        if claims.get("email_verified") is not True or not isinstance(claims.get("email"), str):
+        email, email_verified = _mcp_identity_claims(claims, self._settings)
+        if email_verified is not True or not isinstance(email, str):
             raise McpAuthenticationError("mcp_verified_email_required")
-        email = str(claims["email"]).strip().casefold()
-        user = await session.scalar(select(User).where(User.email == email))
+        normalized_email = email.strip().casefold()
+        user = await session.scalar(select(User).where(User.email == normalized_email))
         if user is None:
             raise McpAuthenticationError("mcp_user_not_linked")
         return await self._principal_for_user(session, user, _scopes(claims), str(claims["sub"]))
@@ -176,6 +178,12 @@ class McpPrincipalService:
 def _scopes(claims: dict[str, Any]) -> tuple[str, ...]:
     scope = claims.get("scope", "")
     return tuple(value for value in scope.split() if value) if isinstance(scope, str) else ()
+
+
+def _mcp_identity_claims(claims: dict[str, Any], settings: Settings) -> tuple[Any, Any]:
+    """Read identity claims issued by the Auth0 MCP Post-Login Action."""
+    namespace = settings.mcp_auth0_claim_namespace.rstrip("/")
+    return claims.get(f"{namespace}/email"), claims.get(f"{namespace}/email_verified")
 
 
 def _digest(value: str) -> str:

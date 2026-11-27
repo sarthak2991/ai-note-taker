@@ -135,6 +135,7 @@ class Settings(BaseSettings):
     mcp_auth0_issuer: str | None = None
     mcp_auth0_audience: str | None = None
     mcp_auth0_jwks_url: str | None = None
+    mcp_auth0_claim_namespace: str = "https://ai-notes.example.com/mcp"
     mcp_required_scope: str = "notes:read"
     mcp_allowed_host_origins: list[str] = Field(default_factory=list)
     mcp_allowed_app_origins: list[str] = Field(default_factory=list)
