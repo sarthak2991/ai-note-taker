@@ -1,11 +1,12 @@
 import asyncio
-from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import ToolAnnotations
+
+from ai_notes.main import create_lifespan
 
 
 def _server() -> FastMCP:
@@ -77,17 +78,27 @@ def test_isolated_mcp_sdk_maps_tool_errors_and_propagates_cancellation() -> None
     asyncio.run(exercise())
 
 
-def test_sdk_streamable_app_mounts_under_fastapi_lifespan_without_active_route() -> None:
-    started = False
+def test_mounted_streamable_http_app_starts_session_manager_with_api_lifespan() -> None:
+    server = _server()
+    server.settings.transport_security.allowed_hosts.append("testserver")
+    app = FastAPI(lifespan=create_lifespan(server))
+    app.mount("/isolated-mcp", server.streamable_http_app())
 
-    @asynccontextmanager
-    async def lifespan(_: FastAPI):
-        nonlocal started
-        started = True
-        yield
+    with TestClient(app) as client:
+        response = client.post(
+            "/isolated-mcp/mcp",
+            headers={"accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1"},
+                },
+            },
+        )
 
-    app = FastAPI(lifespan=lifespan)
-    app.mount("/isolated-mcp", _server().streamable_http_app())
-
-    with TestClient(app):
-        assert started is True
+    assert response.status_code == 200
+    assert '"protocolVersion":"2025-06-18"' in response.text

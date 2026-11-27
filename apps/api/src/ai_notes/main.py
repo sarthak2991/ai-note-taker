@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from mcp.server.fastmcp import FastMCP
 
 from ai_notes.api.errors import (
     public_http_exception_handler,
@@ -33,24 +34,38 @@ settings = get_settings()
 logger = logging.getLogger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    configure_logging(settings.log_level)
-    if settings.auto_create_schema:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-        logger.info("Database schema prepared scope=system operation_id=startup")
-    logger.info("API startup completed scope=system operation_id=startup")
-    yield
-    logger.info("API shutdown completed scope=system operation_id=shutdown")
-    await engine.dispose()
+def create_lifespan(mcp_server: FastMCP | None):
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        configure_logging(settings.log_level)
+        if settings.auto_create_schema:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            logger.info("Database schema prepared scope=system operation_id=startup")
+        if mcp_server is not None:
+            async with mcp_server.session_manager.run():
+                logger.info("MCP session manager started scope=system operation_id=startup")
+                logger.info("API startup completed scope=system operation_id=startup")
+                yield
+        else:
+            logger.info("API startup completed scope=system operation_id=startup")
+            yield
+        logger.info("API shutdown completed scope=system operation_id=shutdown")
+        await engine.dispose()
+
+    return lifespan
 
 
 def create_app() -> FastAPI:
+    mcp_server = None
+    if settings.mcp_enabled:
+        if not settings.mcp_is_configured:
+            raise RuntimeError("MCP is enabled without complete Auth0 configuration.")
+        mcp_server = create_mcp_server(settings)
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
-        lifespan=lifespan,
+        lifespan=create_lifespan(mcp_server),
     )
     app.add_middleware(
         CORSMiddleware,
@@ -120,10 +135,8 @@ def create_app() -> FastAPI:
     app.include_router(mcp_connections_router, prefix="/api/v1/mcp")
     app.include_router(internal_logs_router, prefix="/api/v1/internal")
     app.include_router(docker_operations_router, prefix="/api/v1/internal")
-    if settings.mcp_enabled:
-        if not settings.mcp_is_configured:
-            raise RuntimeError("MCP is enabled without complete Auth0 configuration.")
-        app.mount("/", create_mcp_server(settings).streamable_http_app())
+    if mcp_server is not None:
+        app.mount("/", mcp_server.streamable_http_app())
     return app
 
 
