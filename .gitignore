@@ -1,6 +1,7 @@
 .DS_Store
 .env
 .env.local
+.env.mcp
 .venv/
 .local/
 __pycache__/

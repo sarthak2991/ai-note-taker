@@ -102,6 +102,11 @@ ai-note-taker/
   expiring session. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
   host-selected data, and delegates proposal creation to the existing update path; it exposes no
   Drive write, approval-decision, or public route.
+- `apps/api/src/ai_notes/mcp/server.py` is the read-only Streamable HTTP adapter, enabled only by
+  complete Auth0/MCP configuration. `services/mcp_auth.py` validates Auth0 RS256/JWKS tokens or
+  hash-only personal tokens, maps verified email to an existing user/workspace, and never accepts
+  user or workspace identity from a tool argument. `routes/mcp_connections.py` is the website
+  control plane for one-time personal-token display, listing, and revocation.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
@@ -362,6 +367,11 @@ flowchart TD
     D -->|HTTPS changes notification| API
     D -->|discover or create app root| API
     API -->|app session and root status| M
+    H[MCP host] -->|Bearer token| MCP[Streamable HTTP /mcp]
+    MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
+    MCP -->|verified email maps server-side| API
+    MCP -->|ask_knowledge only| AK[MCP knowledge service]
+    AK --> C
     M -->|workspace open or manual Sync| API
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG

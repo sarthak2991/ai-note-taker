@@ -1,0 +1,180 @@
+import json
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from jwt.algorithms import RSAAlgorithm
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from ai_notes.core.config import Settings
+from ai_notes.db.models import Base, User, Workspace, WorkspaceMember
+from ai_notes.mcp.server import create_mcp_server
+from ai_notes.services.mcp_auth import (
+    Auth0JwksVerifier,
+    McpAuthenticationError,
+    McpPrincipalService,
+)
+
+
+@pytest.fixture
+async def db_session():
+    engine = create_async_engine(
+        "sqlite+aiosqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        yield session
+    await engine.dispose()
+
+
+async def _principal_owner(session: AsyncSession) -> tuple[User, Workspace]:
+    user = User(google_subject="google-subject", email="owner@example.test")
+    workspace = Workspace(name="Workspace")
+    session.add_all([user, workspace])
+    await session.flush()
+    session.add(WorkspaceMember(user_id=user.id, workspace_id=workspace.id, role="owner"))
+    await session.flush()
+    return user, workspace
+
+
+def _settings() -> Settings:
+    return Settings(
+        mcp_canonical_url="https://notes.example.test/mcp",
+        mcp_auth0_issuer="https://tenant.example.test/",
+        mcp_auth0_audience="https://notes.example.test/mcp",
+        mcp_auth0_jwks_url="https://tenant.example.test/.well-known/jwks.json",
+    )
+
+
+@pytest.mark.anyio
+async def test_auth0_claims_map_only_verified_matching_user_and_workspace(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _principal_owner(db_session)
+    service = McpPrincipalService(settings=_settings())
+
+    principal = await service.from_auth0_claims(
+        db_session,
+        {
+            "sub": "auth0|subject",
+            "email": "OWNER@EXAMPLE.TEST",
+            "email_verified": True,
+            "scope": "notes:read",
+        },
+    )
+
+    assert principal.user.id == user.id
+    assert principal.workspace.id == workspace.id
+    with pytest.raises(McpAuthenticationError, match="mcp_verified_email_required"):
+        await service.from_auth0_claims(
+            db_session,
+            {"sub": "auth0|subject", "email": user.email, "scope": "notes:read"},
+        )
+
+
+@pytest.mark.anyio
+async def test_personal_token_is_one_time_revealed_hash_only_and_revocable(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _principal_owner(db_session)
+    service = McpPrincipalService(settings=_settings())
+    record, token = await service.issue_personal_token(
+        db_session,
+        user=user,
+        workspace=workspace,
+        label="Cursor",
+        expires_in_days=1,
+    )
+    await db_session.commit()
+
+    assert token not in record.token_hash
+    assert token.startswith(f"{record.token_prefix}.")
+    principal = await service.from_personal_token(db_session, token)
+    assert principal.user.id == user.id
+    record.revoked_at = datetime.now(UTC)
+    with pytest.raises(McpAuthenticationError, match="mcp_personal_token_invalid"):
+        await service.from_personal_token(db_session, token)
+
+
+@pytest.mark.anyio
+async def test_personal_token_rejects_expired_or_wrong_scope(db_session: AsyncSession) -> None:
+    user, workspace = await _principal_owner(db_session)
+    service = McpPrincipalService(settings=_settings())
+    record, token = await service.issue_personal_token(
+        db_session, user=user, workspace=workspace, label="Claude", expires_in_days=1
+    )
+    record.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    with pytest.raises(McpAuthenticationError, match="mcp_personal_token_invalid"):
+        await service.from_personal_token(db_session, token)
+    record.expires_at = None
+    record.scopes = "notes:propose"
+    with pytest.raises(McpAuthenticationError, match="mcp_scope_missing"):
+        await service.from_personal_token(db_session, token)
+
+
+@pytest.mark.anyio
+async def test_auth0_jwks_validation_rejects_wrong_audience_and_rotated_key() -> None:
+    first = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    second = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys = []
+    for key, key_id in ((first, "first"), (second, "second")):
+        jwk = json.loads(RSAAlgorithm.to_jwk(key.public_key()))
+        jwk.update({"kid": key_id, "alg": "RS256", "use": "sig"})
+        keys.append(jwk)
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"keys": keys}))
+    )
+    verifier = Auth0JwksVerifier(settings=_settings(), client=client)
+    now = datetime.now(UTC)
+    valid = jwt.encode(
+        {
+            "sub": "auth0|subject",
+            "email": "owner@example.test",
+            "email_verified": True,
+            "scope": "notes:read",
+            "iss": "https://tenant.example.test/",
+            "aud": "https://notes.example.test/mcp",
+            "exp": now + timedelta(minutes=5),
+        },
+        second,
+        algorithm="RS256",
+        headers={"kid": "second"},
+    )
+    assert (await verifier.verify(valid))["sub"] == "auth0|subject"
+    wrong_audience = jwt.encode(
+        {
+            "sub": "auth0|subject",
+            "email": "owner@example.test",
+            "email_verified": True,
+            "scope": "notes:read",
+            "iss": "https://tenant.example.test/",
+            "aud": "https://other.example.test/mcp",
+            "exp": now + timedelta(minutes=5),
+        },
+        first,
+        algorithm="RS256",
+        headers={"kid": "first"},
+    )
+    with pytest.raises(McpAuthenticationError, match="mcp_token_invalid"):
+        await verifier.verify(wrong_audience)
+    await client.aclose()
+
+
+def test_mcp_server_publishes_protected_resource_and_challenges_without_token() -> None:
+    app = FastAPI()
+    app.mount("/", create_mcp_server(_settings()).streamable_http_app())
+
+    with TestClient(app) as client:
+        metadata = client.get("/.well-known/oauth-protected-resource/mcp")
+        assert metadata.status_code == 200
+        assert metadata.json()["resource"] == "https://notes.example.test/mcp"
+        denied = client.post("/mcp", json={})
+        assert denied.status_code == 401
+        assert "resource_metadata" in denied.headers["www-authenticate"]

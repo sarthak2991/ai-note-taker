@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     """Runtime configuration read from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=(".env", "apps/api/.env"),
+        env_file=(".env", "apps/api/.env", ".env.mcp"),
         env_prefix="AI_NOTES_",
         extra="ignore",
     )
@@ -129,6 +129,30 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:8081", "http://localhost:19006"]
     )
+    mcp_enabled: bool = False
+    mcp_canonical_url: str | None = None
+    mcp_auth0_domain: str | None = None
+    mcp_auth0_issuer: str | None = None
+    mcp_auth0_audience: str | None = None
+    mcp_auth0_jwks_url: str | None = None
+    mcp_required_scope: str = "notes:read"
+    mcp_allowed_host_origins: list[str] = Field(default_factory=list)
+    mcp_allowed_app_origins: list[str] = Field(default_factory=list)
+    mcp_oauth_callback_urls: list[str] = Field(default_factory=list)
+    mcp_dynamic_client_registration_enabled: bool = False
+    mcp_user_access_policy: str = "require_client_grant"
+    mcp_client_access_policy: str = "deny_all"
+
+    @property
+    def mcp_is_configured(self) -> bool:
+        return all(
+            (
+                self.mcp_canonical_url,
+                self.mcp_auth0_issuer,
+                self.mcp_auth0_audience,
+                self.mcp_auth0_jwks_url,
+            )
+        )
 
     @field_validator("drive_notification_callback_url")
     @classmethod

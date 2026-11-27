@@ -1,6 +1,6 @@
 # MCP Incremental Execution Plan and Owner Decisions
 
-> **Status:** Increments 0–2 and 4 verified. Increment 3 is deferred; Increments 5–9 have not started.
+> **Status:** Increments 0–4 verified locally. Increment 3 awaits deployed-host allowlist verification; Increments 5–9 have not started.
 > Detailed architecture, tool contracts, security rules, and proposed state flows remain in
 > [`MCP_IMPLEMENTATION_PLAN.md`](MCP_IMPLEMENTATION_PLAN.md).
 
@@ -31,13 +31,13 @@ flowchart TD
 - Execution rules — line 141
 - Execution roadmap — line 159
 - Increments 0–2: foundations — line 174
-- Increments 0, 1, 2, and 4 work log — line 210
-- Increments 3–5: MCP and proposals — line 303
-- Increments 6–8: review and writes — line 362
-- Increment 9: release — line 415
-- Verification matrix — line 433
-- Work log template — line 449
-- Completion criteria — line 469
+- Increments 0–4 work log — line 210
+- Increments 3–5: MCP and proposals — line 323
+- Increments 6–8: review and writes — line 382
+- Increment 9: release — line 435
+- Verification matrix — line 453
+- Work log template — line 469
+- Completion criteria — line 489
 
 ## Owner Decision Checklist
 
@@ -207,7 +207,7 @@ Verification: strategy parser/router tests and create-note, retrieval, and assis
 Exit gate: internal callers obtain authorized, current evidence through either strategy without a
 model call or existing behavior change.
 
-### Increments 0, 1, 2, and 4 Work Log
+### Increments 0–4 Work Log
 
 ```text
 Increment: 0
@@ -280,6 +280,26 @@ Staged files: Pending final staging.
 Exit gate evidence: Encrypted owner-scoped sessions persist and expire safely; no model, approval,
   or Drive write path was added.
 Next allowed increment: 5 after Increment 3 is verified.
+
+Increment: 3
+Status: verified_locally
+Decision dependencies: Increments 2 and 4 complete; D1, D2, D7 configured in Auth0; D5 host/App
+  origins and OAuth callback allowlists remain empty pending host-provided values.
+Files changed: core/config.py; db/models.py; alembic/versions/20261127_0024_mcp_personal_access_tokens.py;
+  services/mcp_auth.py; mcp/server.py; routes/mcp_connections.py; main.py; focused tests; docs.
+Commands run: focused MCP/Auth0/PAT/protocol/migration tests; regression pytest; ruff check;
+  application-config smoke; local embedding smoke.
+Focused test results: Protected-resource metadata and unauthenticated 401 challenge passed; Auth0
+  issuer/audience/signature/key-ID/scope/expiry validation and JWKS key rotation fixtures passed;
+  verified-email user/workspace mapping, PAT hash-only/revocation/expiry, and migration roundtrip passed.
+Regression results: 110 focused MCP, session, Add-to-Notes, LangChain, assistant, and retrieval tests passed.
+Local-model result: Existing BAAI bge-small local embedding model loaded; 384-dimension smoke passed.
+Warnings/failures: Alembic emitted path_separator deprecation warnings. Deployed host smoke tests
+  remain blocked until D5 exact origin/callback allowlists are supplied and the route is enabled.
+Architecture/diagram impact: File map and state flow updated for the disabled-by-default MCP route.
+Staged files: Pending final staging.
+Exit gate evidence: Local protocol and security verification passed; production-like host verification remains a deployment gate.
+Next allowed increment: 5 after deployed Increment 3 host verification completes.
 ```
 
 ### Increment 2 — LangChain-backed knowledge service

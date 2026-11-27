@@ -766,6 +766,30 @@ class McpAddSession(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class McpPersonalAccessToken(Base):
+    """Revocable, hash-only token for hosts without OAuth support."""
+
+    __tablename__ = "mcp_personal_access_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_prefix", name="uq_mcp_personal_access_tokens_prefix"),
+        Index("ix_mcp_personal_access_tokens_owner", "workspace_id", "requested_by_user_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    requested_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE")
+    )
+    label: Mapped[str] = mapped_column(String(100))
+    token_prefix: Mapped[str] = mapped_column(String(16))
+    token_hash: Mapped[str] = mapped_column(String(64))
+    scopes: Mapped[str] = mapped_column(String(255))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
     __table_args__ = (
