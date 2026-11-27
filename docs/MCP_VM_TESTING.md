@@ -236,10 +236,10 @@ to the synthetic test note. The result must identify
 `ai_notes.ask_knowledge` as its origin. A response based on general knowledge,
 an uncited response, or any write/proposal tool is a failure.
 
-This runbook currently tests Cursor only. That validates the initial deployed
-VM path, but the broader Increment 3 host matrix—Claude, ChatGPT, and one
-generic Streamable-HTTP MCP client—remains pending before Increment 3 can be
-marked fully verified. When those clients are available, run the compact
+This runbook currently tests Cursor only. Cursor accessibility was confirmed on
+2026-11-28 and satisfies the initial deployed Increment 3 gate. The broader
+host matrix—Claude, ChatGPT, and one generic Streamable-HTTP MCP client—remains
+follow-up verification. When those clients are available, run the compact
 discovery, sentinel-query, citation, and no-write-tool smoke test for each.
 
 ## 6. Run Isolation and Negative Checks

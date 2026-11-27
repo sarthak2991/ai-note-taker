@@ -1,6 +1,8 @@
 # MCP Incremental Execution Plan and Owner Decisions
 
-> **Status:** Increments 0–4 verified locally. Increment 3 awaits deployed-host allowlist verification; Increments 5–9 have not started.
+> **Status:** Increments 0–4 are verified. Increment 3 has completed its deployed Cursor
+> accessibility gate; additional host-matrix coverage is follow-up verification, not a blocker for
+> Increment 5. Increments 6–9 have not started.
 > Detailed architecture, tool contracts, security rules, and proposed state flows remain in
 > [`MCP_IMPLEMENTATION_PLAN.md`](MCP_IMPLEMENTATION_PLAN.md).
 
@@ -26,18 +28,18 @@ flowchart TD
 
 ## Quick Line Map
 
-- Owner decision checklist — line 42
-- Fixed architectural decisions — line 121
-- Execution rules — line 141
-- Execution roadmap — line 159
-- Increments 0–2: foundations — line 174
-- Increments 0–4 work log — line 210
-- Increments 3–5: MCP and proposals — line 323
-- Increments 6–8: review and writes — line 382
-- Increment 9: release — line 435
-- Verification matrix — line 453
-- Work log template — line 469
-- Completion criteria — line 489
+- Owner decision checklist — line 44
+- Fixed architectural decisions — line 123
+- Execution rules — line 143
+- Execution roadmap — line 161
+- Increments 0–2: foundations — line 176
+- Increments 0–4 work log — line 212
+- Increments 3–5: MCP and proposals — line 347
+- Increments 6–8: review and writes — line 406
+- Increment 9: release — line 459
+- Verification matrix — line 477
+- Work log template — line 493
+- Completion criteria — line 513
 
 ## Owner Decision Checklist
 
@@ -282,7 +284,7 @@ Exit gate evidence: Encrypted owner-scoped sessions persist and expire safely; n
 Next allowed increment: 5 after Increment 3 is verified.
 
 Increment: 3
-Status: verified_locally
+Status: verified
 Decision dependencies: Increments 2 and 4 complete; D1, D2, D7 configured in Auth0; D5 host/App
   origins and OAuth callback allowlists remain empty pending host-provided values.
 Files changed: core/config.py; db/models.py; alembic/versions/20261127_0024_mcp_personal_access_tokens.py;
@@ -294,12 +296,34 @@ Focused test results: Protected-resource metadata and unauthenticated 401 challe
   verified-email user/workspace mapping, PAT hash-only/revocation/expiry, and migration roundtrip passed.
 Regression results: 110 focused MCP, session, Add-to-Notes, LangChain, assistant, and retrieval tests passed.
 Local-model result: Existing BAAI bge-small local embedding model loaded; 384-dimension smoke passed.
-Warnings/failures: Alembic emitted path_separator deprecation warnings. Deployed host smoke tests
-  remain blocked until D5 exact origin/callback allowlists are supplied and the route is enabled.
+Warnings/failures: Alembic emitted path_separator deprecation warnings. Deployed Cursor access was
+  confirmed by the project owner on 2026-11-28. Claude, ChatGPT, and generic-client smoke coverage
+  remains follow-up verification.
 Architecture/diagram impact: File map and state flow updated for the disabled-by-default MCP route.
 Staged files: Pending final staging.
-Exit gate evidence: Local protocol and security verification passed; production-like host verification remains a deployment gate.
-Next allowed increment: 5 after deployed Increment 3 host verification completes.
+Exit gate evidence: Local protocol and security verification passed; the deployed Cursor MCP path is
+  accessible. The initial Increment 3 completion gate is satisfied.
+Next allowed increment: 5.
+
+Increment: 5
+Status: verified
+Decision dependencies: Increments 3 and 4 complete.
+Files changed: mcp/server.py; tests/test_mcp_auth.py; docs/ARCHITECTURE.md;
+  docs/MCP_EXECUTION_PLAN.md.
+Commands run: focused MCP/auth and Add-to-Notes pytest; ruff check; Markdown diff validation.
+Focused test results: The MCP server advertises `add_to_notes` with proposal-only annotations;
+  encrypted host content is passed to the existing proposal service and no Drive execution path exists.
+Regression results: 10 focused MCP/auth and Add-to-Notes tests passed.
+Local-model result: Not run; Increment 5 reuses the existing dispatcher and no local-model invocation
+  is required for this adapter change.
+Warnings/failures: Initial test command used the API directory and could not locate the root `.venv`;
+  rerun from the repository root passed. No code failures remain.
+Architecture/diagram impact: Updated the MCP adapter ownership and state-flow diagram for the
+  encrypted proposal-only Add-to-Notes path.
+Staged files: Pending final staging.
+Exit gate evidence: Authenticated `notes:propose` callers can create persisted, reviewable update
+  proposals from exact host content; the public MCP surface has no Drive execution path.
+Next allowed increment: 6 and 7.
 ```
 
 ### Increment 2 — LangChain-backed knowledge service
