@@ -102,12 +102,14 @@ ai-note-taker/
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
   expiring session. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
   host-selected data, and delegates proposal creation to the existing update path; it exposes no
-  Drive write, approval-decision, or public route.
-- `apps/api/src/ai_notes/mcp/server.py` is the read-only Streamable HTTP adapter, enabled only by
+  Drive write or approval-decision path. The MCP adapter is its only public entry point.
+- `apps/api/src/ai_notes/mcp/server.py` is the Streamable HTTP adapter, enabled only by
   complete Auth0/MCP configuration. It accepts MCP requests only for the canonical endpoint Host
   header, preserving DNS-rebinding protection behind Caddy. `services/mcp_auth.py` validates Auth0 RS256/JWKS tokens or
   hash-only personal tokens, maps an Auth0 Action's namespaced verified email to an existing user/workspace, and never accepts
-  user or workspace identity from a tool argument. `main.py` runs the mounted FastMCP session
+  user or workspace identity from a tool argument. It exposes grounded `ask_knowledge` plus
+  proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
+  host-supplied content, and never executes a Drive write. `main.py` runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
@@ -376,8 +378,11 @@ flowchart TD
     H[MCP host] -->|canonical Host + Bearer token| MCP[Streamable HTTP /mcp]
     MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
     MCP -->|namespaced verified email maps server-side| API
-    MCP -->|ask_knowledge only| AK[MCP knowledge service]
+    MCP -->|ask_knowledge| AK[MCP knowledge service]
     AK --> C
+    MCP -->|notes:propose + exact host content| ATN[Add-to-Notes proposal service]
+    ATN -->|encrypted session + pending approvals| PG
+    ATN -->|reviewable diffs; no Drive write| H
     M -->|workspace open or manual Sync| API
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG

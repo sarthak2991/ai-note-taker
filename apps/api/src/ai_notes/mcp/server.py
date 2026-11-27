@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -15,7 +16,14 @@ from mcp.types import ToolAnnotations
 
 from ai_notes.api.dependencies import get_assistant_service
 from ai_notes.core.config import Settings
+from ai_notes.core.security import TokenCipher
 from ai_notes.db.session import session_factory
+from ai_notes.services.add_to_notes import AddToNotesService
+from ai_notes.services.mcp_add_sessions import (
+    McpAddSessionService,
+    McpSessionError,
+    SelectedContent,
+)
 from ai_notes.services.mcp_auth import (
     Auth0JwksVerifier,
     McpAuthenticationError,
@@ -143,5 +151,82 @@ def create_mcp_server(settings: Settings) -> FastMCP:
             "citations": [citation.__dict__ for citation in answer.citations],
             "request_id": ctx.request_id if ctx else None,
         }
+
+    @server.tool(
+        description=(
+            "Create reviewable, non-writing note-update proposals from exact host-supplied "
+            "content. "
+            "Do not supply content originating from ai_notes.ask_knowledge."
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=False,
+        ),
+    )
+    async def add_to_notes(
+        selected_content: list[dict[str, str]],
+        instruction: str,
+        target_note_ids: list[str],
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Translate the public tool call; proposal generation remains in application services."""
+        access_token = get_access_token()
+        if access_token is None:
+            return {"status": "authentication_required", "origin": "ai_notes.add_to_notes"}
+        if "notes:propose" not in access_token.scopes:
+            return {"status": "authorization_required", "origin": "ai_notes.add_to_notes"}
+        try:
+            supplied = [SelectedContent(**item) for item in selected_content]
+            encryption_key = (
+                settings.token_encryption_key.get_secret_value()
+                if settings.token_encryption_key else None
+            )
+            sessions = McpAddSessionService(cipher=TokenCipher(encryption_key))
+            async with session_factory() as session:
+                principals = McpPrincipalService(settings=settings)
+                principal = (
+                    await principals.from_personal_token(session, access_token.token)
+                    if access_token.claims and access_token.claims.get("auth_type") == "personal"
+                    else await principals.from_auth0_claims(session, access_token.claims or {})
+                )
+                created = await sessions.create(
+                    session,
+                    workspace=principal.workspace,
+                    user=principal.user,
+                    selected_content=supplied,
+                    idempotency_key=(
+                        ctx.request_id if ctx and ctx.request_id else secrets.token_urlsafe(24)
+                    ),
+                )
+                result = await AddToNotesService(
+                    sessions=sessions, assistant=get_assistant_service()
+                ).propose(
+                    session,
+                    workspace=principal.workspace,
+                    user=principal.user,
+                    session_id=created.session.id,
+                    instruction=instruction,
+                    target_note_ids=target_note_ids,
+                )
+                await session.commit()
+            return {
+                "status": "proposal_ready",
+                "origin": "ai_notes.add_to_notes",
+                "session_id": result.session_id,
+                "approval_required": True,
+                "proposals": [
+                    {"approval_id": proposal.approval_id, "proposal": proposal.proposal}
+                    for proposal in result.proposals
+                ],
+                "request_id": ctx.request_id if ctx else None,
+            }
+        except (McpSessionError, TypeError, ValueError) as error:
+            return {
+                "status": "invalid_request",
+                "origin": "ai_notes.add_to_notes",
+                "error": str(error),
+            }
 
     return server

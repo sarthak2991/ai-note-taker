@@ -230,6 +230,18 @@ def test_mcp_server_publishes_protected_resource_and_challenges_without_token() 
 
 
 @pytest.mark.anyio
+async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
+    tools = await create_mcp_server(_settings()).list_tools()
+    by_name = {tool.name: tool for tool in tools}
+
+    assert set(by_name) == {"ask_knowledge", "add_to_notes"}
+    annotations = by_name["add_to_notes"].annotations
+    assert annotations is not None
+    assert annotations.readOnlyHint is False
+    assert annotations.destructiveHint is False
+
+
+@pytest.mark.anyio
 async def test_mcp_token_verifier_logs_only_rejection_category(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
