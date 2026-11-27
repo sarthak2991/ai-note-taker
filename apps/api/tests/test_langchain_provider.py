@@ -68,6 +68,40 @@ async def test_gateway_maps_malformed_response_to_application_error() -> None:
 
 
 @pytest.mark.anyio
+async def test_gateway_records_safe_http_failure_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
+    class ProviderFailure(Exception):
+        status_code = 400
+        body = {"error": {"code": "invalid_request_error", "message": "must not be logged"}}
+
+    class FailingModel:
+        def with_structured_output(self, _: object, **__: object) -> "FailingModel":
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            raise ProviderFailure()
+
+    class FailingFactory:
+        def create(self, **_: object) -> FailingModel:
+            return FailingModel()
+
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig("groq", "openai/gpt-oss-20b", "https://provider.test/v1", 12, 256),
+        factory=FailingFactory(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(Exception, match="HTTP 400, invalid_request_error"):
+        await provider.generate(prompt="Question", route=AssistantRoute.GENERAL_ANSWER, sources=[], instructions=[], safety_identifier="id", api_key="secret")
+
+    assert provider.last_response == {
+        "model": "openai/gpt-oss-20b",
+        "error_status": 400,
+        "error_code": "invalid_request_error",
+    }
+    assert "must not be logged" not in caplog.text
+    assert "status=400 error_code=invalid_request_error" in caplog.text
+
+
+@pytest.mark.anyio
 async def test_gateway_parses_dedicated_create_retrieval_filters() -> None:
     class FilterModel:
         def with_structured_output(self, schema: object, **__: object) -> "FilterModel":

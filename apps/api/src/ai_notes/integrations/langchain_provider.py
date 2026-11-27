@@ -2,6 +2,7 @@
 # ruff: noqa: E501
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
@@ -19,6 +20,22 @@ from ai_notes.integrations.langchain_models import LangChainModelConfig, LangCha
 from ai_notes.services.assistant_outputs import RetrievalFilterOutput, route_output_schema
 from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant_routes import AssistantRoute
+
+logger = logging.getLogger(__name__)
+
+
+def _provider_error_details(error: Exception) -> tuple[int | None, str | None]:
+    """Extract safe diagnostic identifiers without retaining provider response text."""
+    status = getattr(error, "status_code", None)
+    status_code = status if isinstance(status, int) else None
+    body = getattr(error, "body", None)
+    if not isinstance(body, dict):
+        return status_code, None
+    payload = body.get("error", body)
+    if not isinstance(payload, dict):
+        return status_code, None
+    code = payload.get("code") or payload.get("type")
+    return status_code, code if isinstance(code, str) else None
 
 
 class LangChainGenerativeAiProvider:
@@ -106,7 +123,26 @@ class LangChainGenerativeAiProvider:
         except (ValueError, TypeError) as error:
             raise GenerativeAiError(f"{self.provider_name} returned an invalid structured response.") from error
         except Exception as error:
-            raise GenerativeAiError(f"{self.provider_name} request failed.") from error
+            status_code, provider_code = _provider_error_details(error)
+            self.last_response = {
+                "model": self.model,
+                "error_status": status_code,
+                **({"error_code": provider_code} if provider_code else {}),
+            }
+            logger.warning(
+                "LLM provider request failed scope=system operation_id=assistant_generation "
+                "provider=%s model=%s status=%s error_code=%s",
+                self.provider_name,
+                self.model,
+                status_code if status_code is not None else "unknown",
+                provider_code or "unknown",
+            )
+            diagnostic = (
+                f" (HTTP {status_code}{f', {provider_code}' if provider_code else ''})"
+                if status_code is not None
+                else ""
+            )
+            raise GenerativeAiError(f"{self.provider_name} request failed{diagnostic}.") from error
         if isinstance(output, RetrievalFilterOutput):
             return GeneratedResult(kind="answer", answer=output.model_dump_json(), metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model} | ({"finish_reason": finish_reason} if isinstance(finish_reason, str) else {}))
         proposal = None
