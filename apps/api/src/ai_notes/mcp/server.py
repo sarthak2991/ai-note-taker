@@ -256,4 +256,40 @@ if (Array.isArray(proposals)) document.querySelector('#proposals').replaceChildr
                 "error": str(error),
             }
 
+    @server.tool(
+        description="Execute one explicitly reviewed Add-to-Notes proposal group using stored IDs and a single-use confirmation token.",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
+    async def confirm_add_to_notes(
+        session_id: str, approval_ids: list[str], confirmation_token: str, ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        access_token = get_access_token()
+        if access_token is None:
+            return {"status": "authentication_required", "origin": "ai_notes.confirm_add_to_notes"}
+        if "notes:propose" not in access_token.scopes:
+            return {"status": "authorization_required", "origin": "ai_notes.confirm_add_to_notes"}
+        try:
+            key = settings.token_encryption_key.get_secret_value() if settings.token_encryption_key else None
+            sessions = McpAddSessionService(cipher=TokenCipher(key))
+            async with session_factory() as session:
+                principals = McpPrincipalService(settings=settings)
+                principal = (await principals.from_personal_token(session, access_token.token)
+                    if access_token.claims and access_token.claims.get("auth_type") == "personal"
+                    else await principals.from_auth0_claims(session, access_token.claims or {}))
+                replay = await sessions.consume_confirmation(session, workspace=principal.workspace, user=principal.user,
+                    session_id=session_id, approval_ids=approval_ids, token=confirmation_token)
+                if replay is not None:
+                    return replay
+                values = await get_assistant_service().decide_note_approvals(session, user=principal.user,
+                    workspace=principal.workspace, approval_ids=approval_ids, approve=True)
+                result = {"status": "completed", "origin": "ai_notes.confirm_add_to_notes",
+                    "results": [{"approval_id": value.id, "status": value.status} for value in values],
+                    "request_id": ctx.request_id if ctx else None}
+                await sessions.store_confirmation_result(session, workspace=principal.workspace, user=principal.user,
+                    session_id=session_id, approval_ids=approval_ids, token=confirmation_token, result=result)
+                await session.commit()
+            return result
+        except (McpSessionError, ValueError) as error:
+            return {"status": "invalid_request", "origin": "ai_notes.confirm_add_to_notes", "error": str(error)}
+
     return server

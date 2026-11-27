@@ -2,7 +2,7 @@
 
 > **Status:** Increments 0–5 are verified. Increment 3 has completed its deployed Cursor
 > accessibility gate; additional host-matrix coverage is follow-up verification, not a blocker.
-> Increments 6 and 7 are in progress in parallel. Increments 8–9 have not started.
+> Increments 0–7 are verified. Increment 8 is in progress. Increment 9 has not started.
 > Detailed architecture, tool contracts, security rules, and proposed state flows remain in
 > [`MCP_IMPLEMENTATION_PLAN.md`](MCP_IMPLEMENTATION_PLAN.md).
 

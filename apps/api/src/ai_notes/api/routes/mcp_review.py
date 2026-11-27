@@ -44,6 +44,10 @@ class ReviewContentRequest(BaseModel):
     selected_content: list[ReviewContentItem] = Field(min_length=1, max_length=20)
 
 
+class ConfirmationRequest(BaseModel):
+    approval_ids: list[str] = Field(min_length=1, max_length=100)
+
+
 class ReviewApproval(BaseModel):
     id: str
     status: str
@@ -213,3 +217,22 @@ async def cancel_review(
         selected_content=[], approvals=[ReviewApproval.model_validate(value, from_attributes=True) for value in approvals],
         csrf_token=_csrf_token(browser_state, auth.user.id),
     )
+
+
+@router.post("/reviews/{browser_state}/confirmation")
+async def mint_confirmation(
+    browser_state: str, payload: ConfirmationRequest, request: Request, auth: CurrentAuth,
+    session: DatabaseSession, x_mcp_review_csrf: str | None = Header(default=None),
+) -> dict[str, str]:
+    _require_trusted_origin(request)
+    _require_csrf(browser_state, auth.user.id, x_mcp_review_csrf)
+    record, approvals = await _review(session, auth, browser_state)
+    visible = {approval.id for approval in approvals if approval.status == "pending"}
+    if set(payload.approval_ids) - visible:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approval is unavailable.")
+    token = await _sessions().mint_confirmation(
+        session, workspace=auth.workspace, user=auth.user, session_id=record.id,
+        approval_ids=payload.approval_ids,
+    )
+    await session.commit()
+    return {"session_id": record.id, "confirmation_token": token}

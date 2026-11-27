@@ -761,6 +761,8 @@ class McpAddSession(Base):
     character_count: Mapped[int] = mapped_column(Integer)
     browser_state_hash: Mapped[str] = mapped_column(String(64), unique=True)
     confirmation_token_hash: Mapped[str | None] = mapped_column(String(64))
+    confirmation_request_hash: Mapped[str | None] = mapped_column(String(64))
+    confirmation_result: Mapped[dict[str, object] | None] = mapped_column(JSON)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

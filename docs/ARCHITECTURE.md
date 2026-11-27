@@ -117,6 +117,9 @@ ai-note-taker/
   for edits, regeneration, and cancellation, emits no-store/CSP/frame protections, and exposes no
   Drive-write action. The MCP adapter also publishes a small `ui://` review resource that renders the
   returned proposal result when a host supports MCP Apps; the secure browser route remains the fallback.
+  An explicit review action mints a hash-only, single-use confirmation token tied to the exact
+  session and displayed approval IDs; `confirm_add_to_notes` consumes only that token and stored
+  identifiers before delegating same-note writes to the existing approval service.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
@@ -391,6 +394,8 @@ flowchart TD
     H -->|MCP App resource when supported| MR[ui:// review enhancement]
     H -->|HTTPS fallback link| BR[CSRF-protected browser review]
     BR -->|edit, regenerate, cancel; no execution| ATN
+    BR -->|explicit approval: single-use stored token| MCP
+    MCP -->|stored IDs + token only| A
     M -->|workspace open or manual Sync| API
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG

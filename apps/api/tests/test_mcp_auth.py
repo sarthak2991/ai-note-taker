@@ -235,11 +235,12 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     tools = await server.list_tools()
     by_name = {tool.name: tool for tool in tools}
 
-    assert set(by_name) == {"ask_knowledge", "add_to_notes"}
+    assert set(by_name) == {"ask_knowledge", "add_to_notes", "confirm_add_to_notes"}
     annotations = by_name["add_to_notes"].annotations
     assert annotations is not None
     assert annotations.readOnlyHint is False
     assert annotations.destructiveHint is False
+    assert by_name["confirm_add_to_notes"].annotations is not None
     resources = await server.list_resources()
     assert [str(resource.uri) for resource in resources] == [
         "ui://ai-notes/add-to-notes-review.html"

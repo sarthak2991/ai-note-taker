@@ -146,6 +146,56 @@ class McpAddSessionService:
         self._log("MCP review content updated", workspace, user, record.id)
         return record
 
+    async def mint_confirmation(
+        self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str,
+        approval_ids: list[str],
+    ) -> str:
+        """Mint one owner-bound token for one exact displayed proposal set."""
+        record = await self._owner_record(
+            session, workspace=workspace, user=user, session_id=session_id
+        )
+        self._raise_if_expired(record)
+        identifiers = self._approval_identifiers(approval_ids)
+        token = secrets.token_urlsafe(32)
+        request_hash = self._digest(f"{token}:{identifiers}")
+        record.confirmation_token_hash = request_hash
+        record.confirmation_request_hash = request_hash
+        record.confirmation_result = None
+        self._log("MCP confirmation token minted", workspace, user, record.id)
+        return token
+
+    async def consume_confirmation(
+        self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str,
+        approval_ids: list[str], token: str,
+    ) -> dict[str, object] | None:
+        record = await self._owner_record(
+            session, workspace=workspace, user=user, session_id=session_id
+        )
+        self._raise_if_expired(record)
+        expected = self._digest(f"{token}:{self._approval_identifiers(approval_ids)}")
+        if record.confirmation_request_hash == expected and record.confirmation_result is not None:
+            return record.confirmation_result
+        if not record.confirmation_token_hash or not secrets.compare_digest(
+            record.confirmation_token_hash, expected
+        ):
+            raise McpSessionError("mcp_confirmation_invalid")
+        record.confirmation_token_hash = None
+        self._log("MCP confirmation token consumed", workspace, user, record.id)
+        return None
+
+    async def store_confirmation_result(
+        self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str,
+        approval_ids: list[str], token: str, result: dict[str, object],
+    ) -> None:
+        record = await self._owner_record(
+            session, workspace=workspace, user=user, session_id=session_id
+        )
+        if record.confirmation_request_hash != self._digest(
+            f"{token}:{self._approval_identifiers(approval_ids)}"
+        ):
+            raise McpSessionError("mcp_confirmation_invalid")
+        record.confirmation_result = result
+
     async def expire_due(self, session: AsyncSession, *, now: datetime | None = None) -> int:
         current = now or datetime.now(UTC)
         records = list(
@@ -187,6 +237,13 @@ class McpAddSessionService:
     @staticmethod
     def _digest(value: str) -> str:
         return hashlib.sha256(value.encode()).hexdigest()
+
+    @staticmethod
+    def _approval_identifiers(approval_ids: list[str]) -> str:
+        identifiers = sorted(set(approval_ids))
+        if not identifiers:
+            raise McpSessionError("mcp_confirmation_approvals_required")
+        return ":".join(identifiers)
 
     @staticmethod
     def _validate(values: list[SelectedContent]) -> tuple[str, int, int]:
