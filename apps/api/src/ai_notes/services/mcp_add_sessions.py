@@ -1,0 +1,185 @@
+"""Encrypted, short-lived Add-to-Notes session storage without proposal generation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ai_notes.core.security import TokenCipher
+from ai_notes.db.models import McpAddSession, User, Workspace
+
+logger = logging.getLogger(__name__)
+
+MAX_ITEMS = 20
+MAX_ITEM_CHARACTERS = 20_000
+MAX_TOTAL_CHARACTERS = 100_000
+
+
+class McpSessionError(ValueError):
+    pass
+
+
+class McpSessionNotFoundError(McpSessionError):
+    pass
+
+
+class McpSessionExpiredError(McpSessionError):
+    pass
+
+
+@dataclass(frozen=True)
+class SelectedContent:
+    source_label: str
+    content: str
+    role: str
+    origin: str
+
+
+@dataclass(frozen=True)
+class CreatedMcpSession:
+    session: McpAddSession
+    browser_state: str | None
+    reused: bool
+
+
+class McpAddSessionService:
+    def __init__(self, *, cipher: TokenCipher, lifetime: timedelta = timedelta(minutes=30)) -> None:
+        self._cipher = cipher
+        self._lifetime = lifetime
+
+    async def create(
+        self,
+        session: AsyncSession,
+        *,
+        workspace: Workspace,
+        user: User,
+        selected_content: list[SelectedContent],
+        idempotency_key: str,
+        now: datetime | None = None,
+    ) -> CreatedMcpSession:
+        serialized, item_count, character_count = self._validate(selected_content)
+        if not idempotency_key.strip():
+            raise McpSessionError("idempotency_key_required")
+        idempotency_key_hash = self._digest(idempotency_key)
+        existing = await session.scalar(
+            select(McpAddSession).where(
+                McpAddSession.workspace_id == workspace.id,
+                McpAddSession.requested_by_user_id == user.id,
+                McpAddSession.idempotency_key_hash == idempotency_key_hash,
+            )
+        )
+        if existing is not None:
+            self._raise_if_expired(existing, now=now)
+            return CreatedMcpSession(session=existing, browser_state=None, reused=True)
+        browser_state = secrets.token_urlsafe(32)
+        created_at = now or datetime.now(UTC)
+        record = McpAddSession(
+            workspace_id=workspace.id,
+            requested_by_user_id=user.id,
+            encrypted_selected_content=self._cipher.encrypt(serialized),
+            content_digest=self._digest(serialized),
+            idempotency_key_hash=idempotency_key_hash,
+            item_count=item_count,
+            character_count=character_count,
+            browser_state_hash=self._digest(browser_state),
+            expires_at=created_at + self._lifetime,
+        )
+        session.add(record)
+        await session.flush()
+        self._log("MCP session storage created", workspace, user, record.id)
+        return CreatedMcpSession(session=record, browser_state=browser_state, reused=False)
+
+    async def read_content(
+        self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str
+    ) -> tuple[SelectedContent, ...]:
+        record = await self._owner_record(
+            session, workspace=workspace, user=user, session_id=session_id
+        )
+        self._raise_if_expired(record)
+        if not record.encrypted_selected_content:
+            raise McpSessionExpiredError("mcp_session_content_unavailable")
+        values = json.loads(self._cipher.decrypt(record.encrypted_selected_content))
+        return tuple(SelectedContent(**value) for value in values)
+
+    async def expire_due(self, session: AsyncSession, *, now: datetime | None = None) -> int:
+        current = now or datetime.now(UTC)
+        records = list(
+            await session.scalars(
+                select(McpAddSession).where(
+                    McpAddSession.status == "active", McpAddSession.expires_at <= current
+                )
+            )
+        )
+        for record in records:
+            self._expire(record)
+        return len(records)
+
+    async def _owner_record(
+        self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str
+    ) -> McpAddSession:
+        record = await session.scalar(
+            select(McpAddSession).where(
+                McpAddSession.id == session_id,
+                McpAddSession.workspace_id == workspace.id,
+                McpAddSession.requested_by_user_id == user.id,
+            )
+        )
+        if record is None:
+            raise McpSessionNotFoundError("mcp_session_not_found")
+        return record
+
+    def _raise_if_expired(self, record: McpAddSession, *, now: datetime | None = None) -> None:
+        if record.status != "active" or record.expires_at <= (now or datetime.now(UTC)):
+            self._expire(record)
+            raise McpSessionExpiredError("mcp_session_expired")
+
+    @staticmethod
+    def _expire(record: McpAddSession) -> None:
+        record.status = "expired"
+        record.encrypted_selected_content = None
+        record.confirmation_token_hash = None
+
+    @staticmethod
+    def _digest(value: str) -> str:
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    @staticmethod
+    def _validate(values: list[SelectedContent]) -> tuple[str, int, int]:
+        if not values or len(values) > MAX_ITEMS:
+            raise McpSessionError("selected_content_item_limit")
+        normalized: list[dict[str, str]] = []
+        total = 0
+        for value in values:
+            if value.origin == "ai_notes.ask_knowledge":
+                raise McpSessionError("ask_knowledge_origin_rejected")
+            if len(value.content) > MAX_ITEM_CHARACTERS:
+                raise McpSessionError("selected_content_item_too_large")
+            total += len(value.content)
+            normalized.append(
+                {
+                    "source_label": value.source_label,
+                    "content": value.content,
+                    "role": value.role,
+                    "origin": value.origin,
+                }
+            )
+        if total > MAX_TOTAL_CHARACTERS:
+            raise McpSessionError("selected_content_total_too_large")
+        return json.dumps(normalized, ensure_ascii=False, separators=(",", ":")), len(values), total
+
+    @staticmethod
+    def _log(message: str, workspace: Workspace, user: User, session_id: str) -> None:
+        logger.info(
+            "%s workspace_id=%s actor_email=%s session_id=%s",
+            message,
+            workspace.id,
+            user.email.strip().casefold(),
+            session_id,
+        )

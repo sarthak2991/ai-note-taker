@@ -92,7 +92,16 @@ ai-note-taker/
   `services/retrieval.py`
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with a post-RRF cosine gate for note-grounded Q&A and a SQLite-safe lexical fallback
-  for lightweight development and tests.
+  for lightweight development and tests. `services/retrieval_strategy.py` validates
+  retrieval metadata constraints and selects strict-metadata or Q&A-hybrid paths without
+  duplicating retrieval, authorization, revision, or ranking behavior.
+- `apps/api/src/ai_notes/services/mcp_knowledge.py` is an internal, transport-neutral
+  notes-only answer boundary. It invokes the existing assistant/provider path and returns a
+  deterministic no-evidence result if verified citations are unavailable. `mcp_add_sessions.py`
+  stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
+  expiring session. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
+  host-selected data, and delegates proposal creation to the existing update path; it exposes no
+  Drive write, approval-decision, or public route.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a

@@ -736,6 +736,36 @@ class LlmAuditRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class McpAddSession(Base):
+    """Short-lived encrypted host-supplied content; never an assistant conversation."""
+
+    __tablename__ = "mcp_add_sessions"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "requested_by_user_id", "idempotency_key_hash",
+            name="uq_mcp_add_sessions_owner_idempotency",
+        ),
+        Index("ix_mcp_add_sessions_expiry", "status", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    requested_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    encrypted_selected_content: Mapped[str | None] = mapped_column(Text)
+    content_digest: Mapped[str] = mapped_column(String(64))
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64))
+    item_count: Mapped[int] = mapped_column(Integer)
+    character_count: Mapped[int] = mapped_column(Integer)
+    browser_state_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    confirmation_token_hash: Mapped[str | None] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
     __table_args__ = (

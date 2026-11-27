@@ -41,6 +41,7 @@ from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.llm_audit import LlmAuditService
 from ai_notes.services.retrieval import RetrievalService, RetrievedChunk
+from ai_notes.services.retrieval_strategy import RetrievalStrategy, RetrievalStrategyRouter
 from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
@@ -236,6 +237,7 @@ class AssistantService:
         response_mode: str | None = None,
         provider: GenerativeAiProvider | None = None,
         allow_no_change: bool = False,
+        additional_sources: list[GroundingSource] | None = None,
     ) -> AssistantReply:
         raw_prompt = prompt.strip()
         route, prompt, effective_response_mode = self._resolve_request(
@@ -284,7 +286,9 @@ class AssistantService:
                     session, user=user, workspace=workspace, attachment_id=attachment_id
                 )
                 if not attachment.mime_type.startswith("image/"):
-                    raise AssistantError("Only image attachments can be used for direct note updates.")
+                    raise AssistantError(
+                        "Only image attachments can be used for direct note updates."
+                    )
                 if len(image) > 20 * 1024 * 1024:
                     raise AssistantError(f"{attachment.name} exceeds the 20 MB image limit.")
                 image_bytes += len(image)
@@ -347,6 +351,8 @@ class AssistantService:
             selected_chunk_ids=set(selected_chunk_ids or ()),
             require_indexed=route == AssistantRoute.CREATE_NOTE,
         )
+        if additional_sources:
+            sources.extend(additional_sources)
         topic_labels: tuple[str, ...] = ()
         if (
             route == AssistantRoute.CREATE_NOTE
@@ -578,12 +584,19 @@ class AssistantService:
                             "No indexed evidence matched the selected-document retrieval filters. "
                             "Refine the request or select different sources."
                         )
+                    RetrievalStrategyRouter.log_candidate_count(
+                        workspace_id=workspace.id,
+                        actor_email=user.email,
+                        strategy=RetrievalStrategy.STRICT_METADATA,
+                        candidate_count=len(strict_context.chunks),
+                    )
                     source_metadata = {
                         source.attachment_id: source for source in sources if source.attachment_id
                     }
                     sources = [
                         GroundingSource(
-                            ref=f"chunk-{chunk.id}", attachment_id=attachment_id,
+                            ref=f"chunk-{chunk.id}",
+                            attachment_id=attachment_id,
                             source_type=source_type,
                             drive_file_id=source_metadata[attachment_id].drive_file_id,
                             name=source_metadata[attachment_id].name,
@@ -706,32 +719,12 @@ class AssistantService:
             max_completion_tokens=160,
         )
         try:
-            value = json.loads(result.answer or "")
-        except json.JSONDecodeError as error:
+            decision = RetrievalStrategyRouter.from_untrusted_output(
+                json.loads(result.answer or "")
+            )
+        except (json.JSONDecodeError, ValueError) as error:
             raise AssistantError("Create retrieval router returned invalid filters.") from error
-        if not isinstance(value, dict) or set(value) != {
-            "document_title", "section_topic", "has_equation", "has_table", "retrieval_path"
-        }:
-            raise AssistantError("Create retrieval router returned invalid filters.")
-        title, topic = value["document_title"], value["section_topic"]
-        equation, table, retrieval_path = (
-            value["has_equation"],
-            value["has_table"],
-            value["retrieval_path"],
-        )
-        if not isinstance(title, str | type(None)) or not isinstance(topic, str | type(None)):
-            raise AssistantError("Create retrieval router returned invalid filters.")
-        if not isinstance(equation, bool) or not isinstance(table, bool):
-            raise AssistantError("Create retrieval router returned invalid filters.")
-        if retrieval_path not in {"strict_metadata", "semantic_cluster"}:
-            raise AssistantError("Create retrieval router returned invalid filters.")
-        return {
-            "document_title": title.strip() if isinstance(title, str) else None,
-            "section_topic": topic.strip() if isinstance(topic, str) else None,
-            "has_equation": equation,
-            "has_table": table,
-            "retrieval_path": retrieval_path,
-        }
+        return {**decision.constraints.as_card_filters(), "retrieval_path": decision.strategy.value}
 
     async def _generate_create_proposal(
         self,
@@ -823,9 +816,7 @@ class AssistantService:
                 resolved_ref
                 for reference in merged.proposal.source_refs
                 for resolved_ref in (
-                    batch_refs[reference]
-                    if reference in batch_refs
-                    else (reference,)
+                    batch_refs[reference] if reference in batch_refs else (reference,)
                 )
             )
         )
@@ -875,14 +866,24 @@ class AssistantService:
                 and sum(len(value.content) for value in candidate)
                 > self.create_evidence_batch_characters
             )
-            if batch and (exceeds_legacy_character_budget or self._create_request_tokens(
-                candidate, prompt=prompt, instructions=instructions, conversation_context=conversation_context
-            ) > self._create_input_budget(provider)):
+            if batch and (
+                exceeds_legacy_character_budget
+                or self._create_request_tokens(
+                    candidate,
+                    prompt=prompt,
+                    instructions=instructions,
+                    conversation_context=conversation_context,
+                )
+                > self._create_input_budget(provider)
+            ):
                 batches.append(batch)
                 batch = []
             batch.append(source)
             if self.create_evidence_batch_characters is None and self._create_request_tokens(
-                batch, prompt=prompt, instructions=instructions, conversation_context=conversation_context
+                batch,
+                prompt=prompt,
+                instructions=instructions,
+                conversation_context=conversation_context,
             ) > self._create_input_budget(provider):
                 # A single source is kept intact for citation integrity; the provider
                 # receives a clear bounded error instead of silently truncating it.
@@ -1010,7 +1011,9 @@ class AssistantService:
     ) -> list[UpdateCandidate]:
         """Return permission-checked, chunk-level targets before an update is drafted."""
         if self.retrieval_service is None:
-            raise AssistantUnavailableError("Update target retrieval is unavailable on this server.")
+            raise AssistantUnavailableError(
+                "Update target retrieval is unavailable on this server."
+            )
         retrieved = await self.retrieval_service.retrieve_workspace(
             session,
             workspace_id=workspace.id,
@@ -1056,6 +1059,7 @@ class AssistantService:
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
+        additional_sources: list[GroundingSource] | None = None,
     ) -> list[AssistantReply]:
         """Create one independently approvable update proposal for each selected note."""
         unique_note_ids = list(dict.fromkeys(note_ids))
@@ -1079,6 +1083,7 @@ class AssistantService:
                     selected_chunk_ids=selected_chunk_ids,
                     grounding_scope="selected",
                     explicit_route=AssistantRoute.UPDATE_NOTE.value,
+                    additional_sources=additional_sources,
                 )
             )
         self._log("Selected note updates proposed", workspace, user, workspace.id)
@@ -1234,28 +1239,35 @@ class AssistantService:
     ) -> list[ApprovalRequest]:
         """Decide one note's proposals together, writing its content at most once."""
         unique_ids = list(dict.fromkeys(approval_ids))
-        approvals = list(await session.scalars(
-            select(ApprovalRequest).where(
-                ApprovalRequest.workspace_id == workspace.id,
-                ApprovalRequest.id.in_(unique_ids),
+        approvals = list(
+            await session.scalars(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.workspace_id == workspace.id,
+                    ApprovalRequest.id.in_(unique_ids),
+                )
             )
-        ))
+        )
         if len(approvals) != len(unique_ids):
             raise AssistantNotFoundError("Approval request not found.")
         if any(approval.status != "pending" for approval in approvals):
             raise AssistantConflictError("Approval request has already been decided.")
         target_ids = {approval.target_id for approval in approvals}
-        if (
-            len(target_ids) != 1
-            or any(approval.target_type != "note" or approval.operation != "update_note" for approval in approvals)
+        if len(target_ids) != 1 or any(
+            approval.target_type != "note" or approval.operation != "update_note"
+            for approval in approvals
         ):
             raise AssistantError("A batch must contain pending updates for one note.")
         now = datetime.now(UTC)
         claimed = await session.execute(
             update(ApprovalRequest)
             .where(ApprovalRequest.id.in_(unique_ids), ApprovalRequest.status == "pending")
-            .values(status="executing", decided_by_user_id=user.id, decided_at=now,
-                    error_code=None, error_message=None)
+            .values(
+                status="executing",
+                decided_by_user_id=user.id,
+                decided_at=now,
+                error_code=None,
+                error_message=None,
+            )
         )
         if claimed.rowcount != len(unique_ids):
             await session.rollback()
@@ -1268,10 +1280,17 @@ class AssistantService:
             self._log("Batch approval rejection completed", workspace, user, approvals[0].target_id)
             return approvals
         try:
-            proposals = [self._validated_stored_proposal(approval.proposal) for approval in approvals]
-            if any(not proposal.patches or proposal.content is not None or proposal.name is not None for proposal in proposals):
+            proposals = [
+                self._validated_stored_proposal(approval.proposal) for approval in approvals
+            ]
+            if any(
+                not proposal.patches or proposal.content is not None or proposal.name is not None
+                for proposal in proposals
+            ):
                 raise AssistantError("Batch approvals must contain section-only patches.")
-            sections = [patch.section.casefold() for proposal in proposals for patch in proposal.patches]
+            sections = [
+                patch.section.casefold() for proposal in proposals for patch in proposal.patches
+            ]
             if len(sections) != len(set(sections)):
                 raise AssistantConflictError("Batch approvals contain overlapping note sections.")
             current = await self.workspace_service.get_note(
@@ -1280,13 +1299,19 @@ class AssistantService:
             for approval, proposal in zip(approvals, proposals, strict=True):
                 if approval.expected_drive_revision_id != current.revision_id:
                     self._validate_stale_section_patch_proposal(
-                        proposal=proposal, stored_proposal=approval.proposal, current_content=current.content
+                        proposal=proposal,
+                        stored_proposal=approval.proposal,
+                        current_content=current.content,
                     )
             patches = tuple(patch for proposal in proposals for patch in proposal.patches)
             content = self._apply_section_patches(current.content or "", patches)
             await self.workspace_service.update_note(
-                session, user=user, workspace=workspace, note_id=approvals[0].target_id,
-                content=content, expected_revision_id=current.revision_id,
+                session,
+                user=user,
+                workspace=workspace,
+                note_id=approvals[0].target_id,
+                content=content,
+                expected_revision_id=current.revision_id,
             )
         except AssistantConflictError:
             for approval in approvals:
@@ -1299,7 +1324,9 @@ class AssistantService:
             for approval in approvals:
                 approval.status = "recovery_required"
                 approval.error_code = "batch_execution_uncertain"
-                approval.error_message = "Could not confirm this note update. Do not retry automatically."
+                approval.error_message = (
+                    "Could not confirm this note update. Do not retry automatically."
+                )
             await session.commit()
             self._log("Batch approval recovery required", workspace, user, approvals[0].target_id)
             raise
@@ -2225,7 +2252,9 @@ class AssistantService:
                 else base_section is not None and current_section == base_section
             )
             if not unchanged:
-                raise AssistantConflictError("A proposed target section changed after this proposal was created.")
+                raise AssistantConflictError(
+                    "A proposed target section changed after this proposal was created."
+                )
 
     @staticmethod
     def _section_snapshot(content: str, section: str) -> str | None:

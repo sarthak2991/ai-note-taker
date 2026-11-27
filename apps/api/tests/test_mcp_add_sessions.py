@@ -1,0 +1,150 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from cryptography.fernet import Fernet
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from ai_notes.core.security import TokenCipher
+from ai_notes.db.models import Base, McpAddSession, User, Workspace
+from ai_notes.services.mcp_add_sessions import (
+    McpAddSessionService,
+    McpSessionError,
+    McpSessionExpiredError,
+    McpSessionNotFoundError,
+    SelectedContent,
+)
+
+
+@pytest.fixture
+async def db_session():
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        yield session
+    await engine.dispose()
+
+
+async def _owner(session: AsyncSession, suffix: str = "one") -> tuple[User, Workspace]:
+    user = User(google_subject=f"subject-{suffix}", email=f"{suffix}@example.test")
+    workspace = Workspace(name=f"Workspace {suffix}")
+    session.add_all([user, workspace])
+    await session.flush()
+    return user, workspace
+
+
+def _service() -> McpAddSessionService:
+    return McpAddSessionService(cipher=TokenCipher(Fernet.generate_key().decode()))
+
+
+def _content(*, origin: str = "host_conversation") -> list[SelectedContent]:
+    return [SelectedContent("Suggestion", "Private host-selected content", "assistant", origin)]
+
+
+@pytest.mark.anyio
+async def test_session_encrypts_content_and_reuses_owner_idempotency_key(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _owner(db_session)
+    service = _service()
+    created = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="same-request",
+    )
+    await db_session.commit()
+
+    assert created.browser_state
+    assert "Private host-selected content" not in created.session.encrypted_selected_content
+    repeated = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="same-request",
+    )
+    assert repeated.reused is True
+    assert repeated.session.id == created.session.id
+    assert await service.read_content(
+        db_session, workspace=workspace, user=user, session_id=created.session.id
+    ) == tuple(_content())
+
+
+@pytest.mark.anyio
+async def test_session_rejects_knowledge_origin_limits_and_cross_workspace_reads(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _owner(db_session)
+    other_user, other_workspace = await _owner(db_session, "two")
+    service = _service()
+    with pytest.raises(McpSessionError, match="ask_knowledge_origin_rejected"):
+        await service.create(
+            db_session,
+            workspace=workspace,
+            user=user,
+            selected_content=_content(origin="ai_notes.ask_knowledge"),
+            idempotency_key="rejected",
+        )
+    with pytest.raises(McpSessionError, match="selected_content_item_limit"):
+        await service.create(
+            db_session,
+            workspace=workspace,
+            user=user,
+            selected_content=_content() * 21,
+            idempotency_key="too-many",
+        )
+    created = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="private",
+    )
+    with pytest.raises(McpSessionNotFoundError):
+        await service.read_content(
+            db_session,
+            workspace=other_workspace,
+            user=other_user,
+            session_id=created.session.id,
+        )
+
+
+@pytest.mark.anyio
+async def test_expiry_removes_encrypted_content_and_confirmation_primitive(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _owner(db_session)
+    service = _service()
+    now = datetime.now(UTC)
+    created = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="expiring",
+        now=now,
+    )
+    created.session.confirmation_token_hash = "not-an-executable-token"
+    expired = await service.expire_due(db_session, now=now + timedelta(minutes=31))
+
+    assert expired == 1
+    assert created.session.status == "expired"
+    assert created.session.encrypted_selected_content is None
+    assert created.session.confirmation_token_hash is None
+    with pytest.raises(McpSessionExpiredError):
+        await service.read_content(
+            db_session, workspace=workspace, user=user, session_id=created.session.id
+        )
+
+
+def test_session_record_has_no_plaintext_content_column() -> None:
+    assert "content" not in McpAddSession.__table__.columns
+    assert "encrypted_selected_content" in McpAddSession.__table__.columns
