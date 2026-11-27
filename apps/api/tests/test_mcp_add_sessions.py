@@ -119,6 +119,48 @@ async def test_session_rejects_knowledge_origin_limits_and_cross_workspace_reads
 
 
 @pytest.mark.anyio
+async def test_review_state_is_owner_scoped_and_content_can_be_replaced(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _owner(db_session)
+    other_user, other_workspace = await _owner(db_session, "two")
+    service = _service()
+    created = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="review-state",
+    )
+
+    record = await service.review_record(
+        db_session,
+        workspace=workspace,
+        user=user,
+        browser_state=created.browser_state or "",
+    )
+    assert record.id == created.session.id
+    with pytest.raises(McpSessionNotFoundError):
+        await service.review_record(
+            db_session,
+            workspace=other_workspace,
+            user=other_user,
+            browser_state=created.browser_state or "",
+        )
+    replacement = [SelectedContent("Edited", "Reviewed content", "user", "browser_review")]
+    await service.replace_content(
+        db_session,
+        workspace=workspace,
+        user=user,
+        session_id=record.id,
+        selected_content=replacement,
+    )
+    assert await service.read_content(
+        db_session, workspace=workspace, user=user, session_id=record.id
+    ) == tuple(replacement)
+
+
+@pytest.mark.anyio
 async def test_expiry_removes_encrypted_content_and_confirmation_primitive(
     db_session: AsyncSession,
 ) -> None:

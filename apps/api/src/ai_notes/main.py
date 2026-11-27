@@ -22,6 +22,7 @@ from ai_notes.api.routes.drive import router as drive_router
 from ai_notes.api.routes.health import router as health_router
 from ai_notes.api.routes.internal_logs import router as internal_logs_router
 from ai_notes.api.routes.mcp_connections import router as mcp_connections_router
+from ai_notes.api.routes.mcp_review import router as mcp_review_router
 from ai_notes.api.routes.notes import router as notes_router
 from ai_notes.api.routes.organization import router as organization_router
 from ai_notes.core.config import get_settings
@@ -133,6 +134,7 @@ def create_app() -> FastAPI:
     app.include_router(organization_router, prefix="/api/v1")
     app.include_router(assistant_router, prefix="/api/v1/assistant")
     app.include_router(mcp_connections_router, prefix="/api/v1/mcp")
+    app.include_router(mcp_review_router, prefix="/api/v1/mcp")
     app.include_router(internal_logs_router, prefix="/api/v1/internal")
     app.include_router(docker_operations_router, prefix="/api/v1/internal")
     if mcp_server is not None:

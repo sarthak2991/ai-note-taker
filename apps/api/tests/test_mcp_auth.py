@@ -231,7 +231,8 @@ def test_mcp_server_publishes_protected_resource_and_challenges_without_token() 
 
 @pytest.mark.anyio
 async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
-    tools = await create_mcp_server(_settings()).list_tools()
+    server = create_mcp_server(_settings())
+    tools = await server.list_tools()
     by_name = {tool.name: tool for tool in tools}
 
     assert set(by_name) == {"ask_knowledge", "add_to_notes"}
@@ -239,6 +240,13 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     assert annotations is not None
     assert annotations.readOnlyHint is False
     assert annotations.destructiveHint is False
+    resources = await server.list_resources()
+    assert [str(resource.uri) for resource in resources] == [
+        "ui://ai-notes/add-to-notes-review.html"
+    ]
+    contents = list(await server.read_resource("ui://ai-notes/add-to-notes-review.html"))
+    assert "window.openai.toolOutput" in contents[0].content
+    assert "transcript" not in contents[0].content
 
 
 @pytest.mark.anyio

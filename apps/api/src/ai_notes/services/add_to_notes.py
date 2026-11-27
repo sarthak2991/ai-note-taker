@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_notes.db.models import User, Workspace
+from ai_notes.db.models import ApprovalRequest, User, Workspace
 from ai_notes.integrations.generative_ai import GroundingSource
 from ai_notes.services.assistant import AssistantReply, AssistantService
 from ai_notes.services.mcp_add_sessions import McpAddSessionService
@@ -69,6 +70,15 @@ class AddToNotesService:
             note_ids=targets,
             additional_sources=sources,
         )
+        approval_ids = [proposal.approval_id for proposal in proposals if proposal.approval_id]
+        if approval_ids and session is not None:
+            approvals = list(
+                await session.scalars(
+                    select(ApprovalRequest).where(ApprovalRequest.id.in_(approval_ids))
+                )
+            )
+            for approval in approvals:
+                approval.mcp_add_session_id = session_id
         logger.info(
             "MCP proposals created workspace_id=%s actor_email=%s session_id=%s target_count=%s",
             workspace.id,

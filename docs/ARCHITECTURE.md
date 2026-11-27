@@ -111,7 +111,12 @@ ai-note-taker/
   proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
   host-supplied content, and never executes a Drive write. `main.py` runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
-  control plane for one-time personal-token display, listing, and revocation.
+  control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
+  is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
+  selected content and linked proposals only to the session owner, requires an origin-bound CSRF token
+  for edits, regeneration, and cancellation, emits no-store/CSP/frame protections, and exposes no
+  Drive-write action. The MCP adapter also publishes a small `ui://` review resource that renders the
+  returned proposal result when a host supports MCP Apps; the secure browser route remains the fallback.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
@@ -382,7 +387,10 @@ flowchart TD
     AK --> C
     MCP -->|notes:propose + exact host content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
-    ATN -->|reviewable diffs; no Drive write| H
+    ATN -->|opaque state + reviewable diffs; no Drive write| H
+    H -->|MCP App resource when supported| MR[ui:// review enhancement]
+    H -->|HTTPS fallback link| BR[CSRF-protected browser review]
+    BR -->|edit, regenerate, cancel; no execution| ATN
     M -->|workspace open or manual Sync| API
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG

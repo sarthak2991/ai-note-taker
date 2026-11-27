@@ -805,6 +805,9 @@ class ApprovalRequest(Base):
     ai_run_id: Mapped[str | None] = mapped_column(
         ForeignKey("ai_runs.id", ondelete="SET NULL"), index=True
     )
+    mcp_add_session_id: Mapped[str | None] = mapped_column(
+        ForeignKey("mcp_add_sessions.id", ondelete="SET NULL"), index=True
+    )
     requested_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     status: Mapped[str] = mapped_column(String(30), default="pending")
     operation: Mapped[str] = mapped_column(String(30))

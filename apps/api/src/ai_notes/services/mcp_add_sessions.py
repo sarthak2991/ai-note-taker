@@ -108,6 +108,44 @@ class McpAddSessionService:
         values = json.loads(self._cipher.decrypt(record.encrypted_selected_content))
         return tuple(SelectedContent(**value) for value in values)
 
+    async def review_record(
+        self, session: AsyncSession, *, workspace: Workspace, user: User, browser_state: str
+    ) -> McpAddSession:
+        """Resolve opaque browser state only for its authenticated owner."""
+        record = await session.scalar(
+            select(McpAddSession).where(
+                McpAddSession.browser_state_hash == self._digest(browser_state),
+                McpAddSession.workspace_id == workspace.id,
+                McpAddSession.requested_by_user_id == user.id,
+            )
+        )
+        if record is None:
+            raise McpSessionNotFoundError("mcp_review_not_found")
+        self._raise_if_expired(record)
+        return record
+
+    async def replace_content(
+        self,
+        session: AsyncSession,
+        *,
+        workspace: Workspace,
+        user: User,
+        session_id: str,
+        selected_content: list[SelectedContent],
+    ) -> McpAddSession:
+        """Replace owner-reviewed content and invalidate prior pending proposals."""
+        serialized, item_count, character_count = self._validate(selected_content)
+        record = await self._owner_record(
+            session, workspace=workspace, user=user, session_id=session_id
+        )
+        self._raise_if_expired(record)
+        record.encrypted_selected_content = self._cipher.encrypt(serialized)
+        record.content_digest = self._digest(serialized)
+        record.item_count = item_count
+        record.character_count = character_count
+        self._log("MCP review content updated", workspace, user, record.id)
+        return record
+
     async def expire_due(self, session: AsyncSession, *, now: datetime | None = None) -> int:
         current = now or datetime.now(UTC)
         records = list(

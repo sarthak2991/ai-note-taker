@@ -1,4 +1,5 @@
 """Read-only MCP adapter mounted only after explicit configuration."""
+# ruff: noqa: E501
 
 from __future__ import annotations
 
@@ -103,6 +104,22 @@ def create_mcp_server(settings: Settings) -> FastMCP:
             allowed_origins=allowed_origins,
         ),
     )
+
+    @server.resource(
+        "ui://ai-notes/add-to-notes-review.html",
+        name="AI Notes Add-to-Notes review",
+        mime_type="text/html",
+    )
+    def add_to_notes_review_app() -> str:
+        """Host-rendered enhancement; the HTTPS review URL remains the complete fallback."""
+        return """<!doctype html><meta charset=\"utf-8\"><title>AI Notes review</title>
+<main aria-live=\"polite\"><h1>Review note proposals</h1><p id=\"status\">Loading proposal…</p><section id=\"proposals\"></section></main>
+<script>
+const output = window.openai && window.openai.toolOutput;
+const proposals = output && output.proposals;
+document.querySelector('#status').textContent = proposals ? 'Review generated proposals below. Applying changes is unavailable.' : 'Open the secure review link to continue.';
+if (Array.isArray(proposals)) document.querySelector('#proposals').replaceChildren(...proposals.map(({approval_id, proposal}) => { const article=document.createElement('article'); const title=document.createElement('h2'); title.textContent=`Proposal ${approval_id}`; const pre=document.createElement('pre'); pre.textContent=JSON.stringify(proposal, null, 2); article.append(title, pre); return article; }));
+</script>"""
 
     @server.tool(
         description=(
@@ -216,6 +233,16 @@ def create_mcp_server(settings: Settings) -> FastMCP:
                 "origin": "ai_notes.add_to_notes",
                 "session_id": result.session_id,
                 "approval_required": True,
+                "review": {
+                    "resource_uri": "ui://ai-notes/add-to-notes-review.html",
+                    "browser_url": (
+                        f"{(settings.mcp_canonical_url or '').removesuffix('/mcp')}/api/v1/mcp/reviews/"
+                        f"{created.browser_state}"
+                        if created.browser_state
+                        else None
+                    ),
+                    "execution_available": False,
+                },
                 "proposals": [
                     {"approval_id": proposal.approval_id, "proposal": proposal.proposal}
                     for proposal in result.proposals

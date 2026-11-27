@@ -1,8 +1,8 @@
 # MCP Incremental Execution Plan and Owner Decisions
 
-> **Status:** Increments 0–4 are verified. Increment 3 has completed its deployed Cursor
-> accessibility gate; additional host-matrix coverage is follow-up verification, not a blocker for
-> Increment 5. Increments 6–9 have not started.
+> **Status:** Increments 0–5 are verified. Increment 3 has completed its deployed Cursor
+> accessibility gate; additional host-matrix coverage is follow-up verification, not a blocker.
+> Increments 6 and 7 are in progress in parallel. Increments 8–9 have not started.
 > Detailed architecture, tool contracts, security rules, and proposed state flows remain in
 > [`MCP_IMPLEMENTATION_PLAN.md`](MCP_IMPLEMENTATION_PLAN.md).
 
@@ -28,18 +28,18 @@ flowchart TD
 
 ## Quick Line Map
 
-- Owner decision checklist — line 44
-- Fixed architectural decisions — line 123
-- Execution rules — line 143
-- Execution roadmap — line 161
-- Increments 0–2: foundations — line 176
-- Increments 0–4 work log — line 212
-- Increments 3–5: MCP and proposals — line 347
-- Increments 6–8: review and writes — line 406
-- Increment 9: release — line 459
-- Verification matrix — line 477
-- Work log template — line 493
-- Completion criteria — line 513
+- Owner decision checklist — line 45
+- Fixed architectural decisions — line 124
+- Execution rules — line 144
+- Execution roadmap — line 162
+- Increments 0–2: foundations — line 177
+- Increments 0–4 work log — line 213
+- Increments 3–5: MCP and proposals — line 348
+- Increments 6–8: review and writes — line 407
+- Increment 9: release — line 460
+- Verification matrix — line 478
+- Work log template — line 494
+- Completion criteria — line 514
 
 ## Owner Decision Checklist
 
