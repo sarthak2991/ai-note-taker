@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -164,6 +165,42 @@ async def test_auth0_jwks_validation_rejects_wrong_audience_and_rotated_key() ->
     )
     with pytest.raises(McpAuthenticationError, match="mcp_token_invalid"):
         await verifier.verify(wrong_audience)
+    await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_auth0_jwks_validation_logs_redacted_missing_identity_claim_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk.update({"kid": "first", "alg": "RS256", "use": "sig"})
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"keys": [jwk]}))
+    )
+    verifier = Auth0JwksVerifier(settings=_settings(), client=client)
+    token = jwt.encode(
+        {
+            "sub": "auth0|subject",
+            "scope": "notes:read",
+            "iss": "https://tenant.example.test/",
+            "aud": "https://notes.example.test/mcp",
+            "exp": datetime.now(UTC) + timedelta(minutes=5),
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "first"},
+    )
+
+    caplog.set_level(logging.INFO, logger="ai_notes.services.mcp_auth")
+    with pytest.raises(McpAuthenticationError, match="mcp_verified_email_required"):
+        await verifier.verify(token)
+
+    assert "MCP claims inspected scope=system operation_id=mcp_claim_diagnostic" in caplog.text
+    assert "has_email=False" in caplog.text
+    assert "email_verified=False" in caplog.text
+    assert "email_verified_type=NoneType" in caplog.text
+    assert token not in caplog.text
     await client.aclose()
 
 

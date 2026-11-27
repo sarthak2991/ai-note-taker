@@ -63,6 +63,13 @@ class Auth0JwksVerifier:
         if self._settings.mcp_required_scope not in scopes:
             raise McpAuthenticationError("mcp_scope_missing")
         if claims.get("email_verified") is not True or not isinstance(claims.get("email"), str):
+            logger.info(
+                "MCP claims inspected scope=system operation_id=mcp_claim_diagnostic "
+                "has_email=%s email_verified=%s email_verified_type=%s",
+                isinstance(claims.get("email"), str),
+                claims.get("email_verified") is True,
+                type(claims.get("email_verified")).__name__,
+            )
             raise McpAuthenticationError("mcp_verified_email_required")
         return claims
 
