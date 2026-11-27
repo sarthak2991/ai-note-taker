@@ -212,13 +212,19 @@ async def test_auth0_jwks_validation_logs_redacted_missing_identity_claim_diagno
 
 def test_mcp_server_publishes_protected_resource_and_challenges_without_token() -> None:
     app = FastAPI()
-    app.mount("/", create_mcp_server(_settings()).streamable_http_app())
+    server = create_mcp_server(_settings())
+    assert server.settings.transport_security is not None
+    assert server.settings.transport_security.allowed_hosts == [
+        "notes.example.test",
+        "notes.example.test:*",
+    ]
+    app.mount("/", server.streamable_http_app())
 
     with TestClient(app) as client:
         metadata = client.get("/.well-known/oauth-protected-resource/mcp")
         assert metadata.status_code == 200
         assert metadata.json()["resource"] == "https://notes.example.test/mcp"
-        denied = client.post("/mcp", json={})
+        denied = client.post("/mcp", json={}, headers={"host": "notes.example.test"})
         assert denied.status_code == 401
         assert "resource_metadata" in denied.headers["www-authenticate"]
 

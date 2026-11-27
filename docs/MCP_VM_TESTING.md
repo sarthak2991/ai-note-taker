@@ -179,6 +179,10 @@ Expected results:
 The protected-resource metadata endpoint is always
 `https://<API-host>/.well-known/oauth-protected-resource/mcp`.
 
+The reverse proxy must preserve the public canonical `Host` header. The MCP
+transport rejects any other authenticated request with HTTP 421 as
+DNS-rebinding protection.
+
 ## 5. Connect Authenticated MCP Hosts
 
 Use Cursor Desktop first. It is the current VM smoke-test client and must

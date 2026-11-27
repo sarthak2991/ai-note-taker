@@ -104,7 +104,8 @@ ai-note-taker/
   host-selected data, and delegates proposal creation to the existing update path; it exposes no
   Drive write, approval-decision, or public route.
 - `apps/api/src/ai_notes/mcp/server.py` is the read-only Streamable HTTP adapter, enabled only by
-  complete Auth0/MCP configuration. `services/mcp_auth.py` validates Auth0 RS256/JWKS tokens or
+  complete Auth0/MCP configuration. It accepts MCP requests only for the canonical endpoint Host
+  header, preserving DNS-rebinding protection behind Caddy. `services/mcp_auth.py` validates Auth0 RS256/JWKS tokens or
   hash-only personal tokens, maps an Auth0 Action's namespaced verified email to an existing user/workspace, and never accepts
   user or workspace identity from a tool argument. `main.py` runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
@@ -372,7 +373,7 @@ flowchart TD
     D -->|discover or create app root| API
     API -->|app session and root status| M
     API -->|lifespan starts session manager| MCP
-    H[MCP host] -->|Bearer token| MCP[Streamable HTTP /mcp]
+    H[MCP host] -->|canonical Host + Bearer token| MCP[Streamable HTTP /mcp]
     MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
     MCP -->|namespaced verified email maps server-side| API
     MCP -->|ask_knowledge only| AK[MCP knowledge service]

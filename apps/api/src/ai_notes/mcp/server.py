@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
 from ai_notes.api.dependencies import get_assistant_service
@@ -66,6 +68,15 @@ class McpTokenVerifier:
 def create_mcp_server(settings: Settings) -> FastMCP:
     if not settings.mcp_is_configured:
         raise ValueError("mcp_configuration_required")
+    canonical_url = urlsplit(settings.mcp_canonical_url or "")
+    if not canonical_url.hostname:
+        raise ValueError("mcp_canonical_url_host_required")
+    canonical_host = canonical_url.netloc
+    allowed_hosts = [canonical_host]
+    if canonical_url.port is None:
+        allowed_hosts.append(f"{canonical_host}:*")
+    allowed_origins = [f"{canonical_url.scheme}://{canonical_host}"]
+    allowed_origins.extend(settings.mcp_allowed_host_origins)
     server = FastMCP(
         "AI Notes MCP",
         instructions="Answer from the authenticated user's AI Notes evidence only.",
@@ -78,6 +89,11 @@ def create_mcp_server(settings: Settings) -> FastMCP:
         ),
         streamable_http_path="/mcp",
         stateless_http=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
+        ),
     )
 
     @server.tool(
