@@ -13,7 +13,7 @@ from sqlalchemy.pool import StaticPool
 
 from ai_notes.core.config import Settings
 from ai_notes.db.models import Base, User, Workspace, WorkspaceMember
-from ai_notes.mcp.server import create_mcp_server
+from ai_notes.mcp.server import McpTokenVerifier, create_mcp_server
 from ai_notes.services.mcp_auth import (
     Auth0JwksVerifier,
     McpAuthenticationError,
@@ -178,3 +178,16 @@ def test_mcp_server_publishes_protected_resource_and_challenges_without_token() 
         denied = client.post("/mcp", json={})
         assert denied.status_code == 401
         assert "resource_metadata" in denied.headers["www-authenticate"]
+
+
+@pytest.mark.anyio
+async def test_mcp_token_verifier_logs_only_rejection_category(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    verifier = McpTokenVerifier(settings=_settings())
+
+    assert await verifier.verify_token("not-a-real-bearer-token") is None
+
+    assert "MCP token rejected scope=system operation_id=mcp_token_verification" in caplog.text
+    assert "reason=mcp_token_invalid" in caplog.text
+    assert "not-a-real-bearer-token" not in caplog.text

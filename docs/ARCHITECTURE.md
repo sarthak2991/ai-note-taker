@@ -12,6 +12,7 @@ ai-note-taker/
 ├── docs/
 │   ├── ARCHITECTURE.md            # Runtime design, file map, and state flow
 │   ├── EVALUATION_METRICS.md      # Quality metrics for ingestion through note actions
+│   ├── MCP_VM_TESTING.md          # Stepwise staging-VM checks for read-only MCP
 │   └── PLANNING.md                # Product plan and delivery milestones
 ├── .editorconfig                  # Shared editor whitespace defaults
 ├── .gitignore                     # Generated and secret-file exclusions
@@ -308,6 +309,8 @@ ai-note-taker/
   parity checks; SQLite remains available for lightweight development and tests.
 - `README.md` contains the runnable local setup. `docs/PLANNING.md` defines the
   product scope and ordered milestones; this document maps implemented flow.
+- `docs/MCP_VM_TESTING.md` provides the staged deployment, Auth0 connection,
+  read-only MCP smoke-test, isolation-check, evidence, and disable procedure.
 
 ## Runtime Boundaries
 

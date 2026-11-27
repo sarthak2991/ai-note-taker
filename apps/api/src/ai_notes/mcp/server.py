@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -20,6 +21,8 @@ from ai_notes.services.mcp_auth import (
 )
 from ai_notes.services.mcp_knowledge import McpKnowledgeService
 from ai_notes.services.retrieval_strategy import RetrievalStrategy
+
+logger = logging.getLogger(__name__)
 
 
 class McpTokenVerifier:
@@ -52,7 +55,11 @@ class McpTokenVerifier:
                 resource=self._settings.mcp_auth0_audience,
                 claims=claims,
             )
-        except McpAuthenticationError:
+        except McpAuthenticationError as error:
+            logger.warning(
+                "MCP token rejected scope=system operation_id=mcp_token_verification reason=%s",
+                error,
+            )
             return None
 
 
