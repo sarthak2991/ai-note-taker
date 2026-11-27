@@ -1,6 +1,6 @@
 # MCP Incremental Execution Plan and Owner Decisions
 
-> **Status:** Increments 0–1 verified; Increments 2 and 4 are in progress. Increment 3 is deferred; Increments 6–8 have not started.
+> **Status:** Increments 0–2 and 4 verified. Increment 3 is deferred; Increments 5–9 have not started.
 > Detailed architecture, tool contracts, security rules, and proposed state flows remain in
 > [`MCP_IMPLEMENTATION_PLAN.md`](MCP_IMPLEMENTATION_PLAN.md).
 
@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TD
-    A[Recorded owner decisions D1-D6] --> B[Execution rules]
+    A[Recorded owner decisions D1-D7] --> B[Execution rules]
     B --> C[Increment 0: baseline and protocol spike]
     C --> D[Increment 1: retrieval strategy]
     D --> E[Increment 2: LangChain knowledge service]
@@ -27,17 +27,17 @@ flowchart TD
 ## Quick Line Map
 
 - Owner decision checklist — line 42
-- Fixed architectural decisions — line 109
-- Execution rules — line 127
-- Execution roadmap — line 145
-- Increments 0–2: foundations — line 160
-- Increments 0–1 work log — line 195
-- Increments 3–5: MCP and proposals — line 252
-- Increments 6–8: review and writes — line 308
-- Increment 9: release — line 361
-- Verification matrix — line 378
-- Work log template — line 394
-- Completion criteria — line 414
+- Fixed architectural decisions — line 121
+- Execution rules — line 141
+- Execution roadmap — line 159
+- Increments 0–2: foundations — line 174
+- Increments 0, 1, 2, and 4 work log — line 210
+- Increments 3–5: MCP and proposals — line 303
+- Increments 6–8: review and writes — line 362
+- Increment 9: release — line 415
+- Verification matrix — line 433
+- Work log template — line 449
+- Completion criteria — line 469
 
 ## Owner Decision Checklist
 
@@ -54,8 +54,8 @@ environment configuration to supply before deployed host tests; credentials neve
 ### D2 — Website setup and credentials
 
 - **Selected:** Users manage MCP connections from the AI Notes website.
-- **OAuth path:** ChatGPT requires OAuth; use standards-compliant OAuth as the default cross-host
-  setup and map the verified subject to the existing AI Notes user/workspace.
+- **OAuth path:** ChatGPT requires OAuth; Auth0 supplies the standards-compliant default cross-host
+  flow and AI Notes maps the verified Auth0 subject to the existing user/workspace.
 - **Manual-token path:** For Claude/Cursor configurations that support authorization headers, the
   website may create a high-entropy personal access token. Display it once, then store only its
   lookup prefix, strong hash, scopes, user/workspace binding, timestamps, and revocation state.
@@ -95,6 +95,17 @@ environment configuration to supply before deployed host tests; credentials neve
 - **Operational safeguard:** Retain a tested global disable and rollback control for incidents;
   this is not a staged cohort rollout.
 
+### D7 — MCP OAuth authorization server
+
+- **Selected:** Auth0 is the external OAuth/OIDC authorization server for MCP.
+- **Execution consequence:** AI Notes implements only the MCP OAuth resource-server boundary:
+  protected-resource metadata, `401` challenges, Auth0 JWT/JWKS validation, audience/scope
+  enforcement, and subject-to-user/workspace mapping. It does not deploy Keycloak, issue OAuth
+  tokens, proxy Auth0 authorization/token endpoints, or reuse Google Drive tokens.
+- **Tenant posture:** Use a separate Auth0 development/test tenant and a dedicated MCP API
+  resource. Keep Dynamic Client Registration disabled unless a supported host demonstrably requires
+  it and its open-registration risk is explicitly accepted.
+
 ### Decision record
 
 | Decision | Selected option | Owner | Date | Blocking status |
@@ -105,6 +116,7 @@ environment configuration to supply before deployed host tests; credentials neve
 | D4 Limits/persistence | 20,000 characters/item; encrypted dedicated DB session | Project owner | 2026-11-27 | 20 items, 100,000 total, 30 minutes |
 | D5 Origins/callbacks | Explicit allowlists; no wildcards | Project owner | 2026-11-27 | Concrete values are environment config |
 | D6 Release approach | No cohorts or cohort gates | Project owner | 2026-11-27 | Full verification plus rollback control |
+| D7 MCP OAuth authority | Auth0 external authorization server | Project owner | 2026-11-27 | AI Notes is the MCP resource server, not an OAuth server |
 
 ## Fixed Architectural Decisions
 
@@ -115,6 +127,8 @@ environment configuration to supply before deployed host tests; credentials neve
   remain the only assistant model path. MCP code does not construct chat models directly.
 - The website is the MCP connection control plane. OAuth is the default and required for ChatGPT;
   optional manual personal tokens are displayed once and stored only as hashes.
+- Auth0 owns OAuth login, consent, authorization-code-with-PKCE, access-token issuance, and signing
+  keys. AI Notes validates Auth0 access tokens for its configured MCP audience and scopes only.
 - LangChain generates typed answers or proposals only. It does not select MCP tools, authorize
   sources/targets, approve changes, or execute writes.
 - LangGraph, agents, memory, model-selected tools, raw search, general knowledge, note creation,
@@ -149,7 +163,7 @@ For every increment:
 | 0 | Baseline and MCP SDK/protocol proof | None | No application route |
 | 1 | Shared typed retrieval strategy | 0 | Existing callers only |
 | 2 | LangChain-backed grounded knowledge service | 1 | Internal service |
-| 3 | Authenticated read-only MCP | 2, D1, D2, D5 | `ask_knowledge` only |
+| 3 | Auth0-authenticated read-only MCP | 2, D1, D2, D5, D7 | `ask_knowledge` only |
 | 4 | Durable encrypted Add-to-Notes sessions | 0, D4 | Internal/session API |
 | 5 | Proposal-only `add_to_notes` | 3, 4 | No Drive writes |
 | 6 | Secure browser review | 5, D5 | Human review, no execution |
@@ -163,7 +177,8 @@ For every increment:
 
 Deliverables:
 
-1. Treat D1–D6 as recorded and collect D5 environment URLs when deployed host testing begins.
+1. Treat D1–D7 as recorded and collect D5 environment URLs plus Auth0 development/test issuer,
+   API audience, permissions, and client-registration posture when deployed host testing begins.
 2. Capture privacy-safe retrieval, citation, proposal, quota, latency, cost, and fallback baselines.
 3. Pin the official MCP Python SDK in the API dependency/lock files.
 4. Prove Streamable HTTP initialization, discovery, typed results, annotations, cancellation, and
@@ -174,7 +189,7 @@ Deliverables:
 Verification: dependency lock check, LangChain compatibility tests, baseline reproducibility, and
 isolated MCP protocol tests.
 
-Exit gate: evidence is recorded, D5 environment values needed for deployed testing are identified,
+Exit gate: evidence is recorded, D5 environment values and D7 Auth0 tenant/API values needed for deployed testing are identified,
 and no runtime route is exposed.
 
 ### Increment 1 — Shared typed retrieval strategy
@@ -192,7 +207,7 @@ Verification: strategy parser/router tests and create-note, retrieval, and assis
 Exit gate: internal callers obtain authorized, current evidence through either strategy without a
 model call or existing behavior change.
 
-### Increments 0–1 Work Log
+### Increments 0, 1, 2, and 4 Work Log
 
 ```text
 Increment: 0
@@ -229,6 +244,42 @@ Staged files: Pending final staging.
 Exit gate evidence: Typed strict_metadata/qa_hybrid selection reuses current retrieval paths;
   strict create retrieval keeps its existing card-context flow and web assistant regressions pass.
 Next allowed increment: 2
+
+Increment: 2
+Status: verified
+Decision dependencies: Increment 1 complete.
+Files changed: services/assistant.py; services/mcp_knowledge.py; tests/test_mcp_knowledge.py;
+  docs/MCP_EXECUTION_PLAN.md
+Commands run: focused MCP knowledge tests; LangChain/assistant/retrieval regressions; ruff check;
+  local embedding smoke.
+Focused test results: Requested strict_metadata and qa_hybrid strategies reach the existing
+  notes-answer retrieval boundary; uncited or inaccessible evidence returns deterministic no_evidence.
+Regression results: 101 focused MCP, session, Add-to-Notes, LangChain, assistant, and retrieval
+  tests passed.
+Local-model result: Existing BAAI bge-small local embedding model loaded; 384-dimension smoke passed.
+Warnings/failures: No code failures. The full retrieval-evaluation suite remains unavailable because
+  its evaluation package is absent from this workspace.
+Architecture/diagram impact: No active MCP route or user-visible state-flow change; current diagram remains accurate.
+Staged files: Pending final staging with Increment 4 files.
+Exit gate evidence: Direct service calls are notes-only, preserve the existing provider/dispatcher path,
+  enforce verified citations, and apply the requested retrieval strategy without exposing MCP transport.
+Next allowed increment: 3 after D1, D2, D5, and D7 deployment inputs are configured.
+
+Increment: 4
+Status: verified
+Decision dependencies: Increment 0 and D4 complete.
+Files changed: tests/test_mcp_add_sessions.py; tests/test_mcp_add_sessions_migration.py;
+  docs/MCP_EXECUTION_PLAN.md
+Commands run: focused session/migration tests; ruff check.
+Focused test results: Encryption, owner/workspace isolation, bounds, origin rejection, expiry cleanup,
+  idempotency, content-free logging, and disposable-database migration upgrade/downgrade passed.
+Regression results: Included in the 101 focused passing tests above.
+Warnings/failures: Alembic emitted two pre-existing path_separator deprecation warnings.
+Architecture/diagram impact: No active MCP route or user-visible state-flow change; current diagram remains accurate.
+Staged files: Pending final staging.
+Exit gate evidence: Encrypted owner-scoped sessions persist and expire safely; no model, approval,
+  or Drive write path was added.
+Next allowed increment: 5 after Increment 3 is verified.
 ```
 
 ### Increment 2 — LangChain-backed knowledge service
@@ -251,20 +302,23 @@ there is still no MCP route.
 
 ## Increments 3–5: MCP and Proposals
 
-### Increment 3 — Authenticated read-only MCP
+### Increment 3 — Auth0-authenticated read-only MCP
 
 Deliverables:
 
-1. Mount the configured Streamable HTTP endpoint and protected-resource metadata.
-2. Add authenticated website APIs/UI to list connection metadata, start OAuth setup, create a named
-   personal token for supported manual-header hosts, reveal it once, and revoke connections.
-3. Validate OAuth issuer/audience/expiry/scopes/subject or personal-token hash/expiry/scopes, then
+1. Mount the configured Streamable HTTP endpoint and protected-resource metadata naming the Auth0
+   issuer and canonical MCP resource URL. Return `401` challenges for invalid or absent tokens.
+2. Add authenticated website APIs/UI to list connection metadata, direct default-host OAuth setup to
+   Auth0, create a named personal token for supported manual-header hosts, reveal it once, and
+   revoke connections. Do not implement or proxy OAuth authorization/token endpoints.
+3. Discover/cache Auth0 JWKS and validate issuer/audience/signature/key ID/expiry/scopes/subject or personal-token hash/expiry/scopes, then
    map to the existing user/workspace; never accept identity in tool arguments.
 4. Advertise only `ask_knowledge` with exact schemas, annotations, origin markers, bounded errors,
    request correlation, and rate limiting.
 5. Keep the handler as input/output translation around the Increment 2 service.
 
-Verification: MCP conformance; OAuth rejection matrix; personal-token one-time reveal, hash-only
+Verification: MCP protected-resource discovery and `401` challenge; mocked Auth0 JWKS rotation;
+issuer/audience/signature/key ID/scope/expiry rejection matrix; personal-token one-time reveal, hash-only
 persistence, expiry/scope/revocation; two-workspace isolation; malformed input; cancellation; and
 Claude, Cursor, ChatGPT, and generic-client smoke tests.
 
@@ -362,10 +416,11 @@ results and no claim of global atomicity.
 
 Deliverables:
 
-1. Add privacy-safe metrics/alerts for protocol/auth failures, latency, LangChain attempts,
+1. Add privacy-safe metrics/alerts for protocol/Auth0-JWKS validation failures, latency, LangChain attempts,
    quota/fallback, citation rejection, proposal outcomes, conflicts, recovery, and cleanup backlog.
-2. Validate production discovery, HTTPS, callbacks, origins, CSP, rate limits, retention, key
-   rotation, deployment, and immediate-disable/rollback runbooks.
+2. Validate Auth0 tenant/API permissions, issuer/audience, signing-key rotation, dynamic-client-
+   registration posture, production discovery, HTTPS, callbacks, origins, CSP, rate limits,
+   retention, deployment, and immediate-disable/rollback runbooks.
 3. Run all API, migration, MCP, browser, App, LangChain, assistant, and local-model checks.
 4. Update `docs/ARCHITECTURE.md`, its Mermaid flow, README, and both MCP plan navigation maps to
    implemented behavior.
@@ -382,7 +437,7 @@ tested global disable/rollback path.
 | LangChain | Typed-output and provider contract tests; dispatcher retains quota/fallback ownership |
 | Retrieval | Strategy tests, permission/revision checks, citation validation, regression evaluation |
 | MCP protocol | Initialization, discovery, annotations, typed results, cancellation, safe errors |
-| Identity | OAuth claim checks; personal-token one-time reveal/hash/expiry/scope/revocation; subject/owner mapping; two-workspace isolation |
+| Identity | Auth0 issuer/audience/signature/key ID/expiry/scope checks; JWKS rotation; personal-token one-time reveal/hash/expiry/scope/revocation; subject/owner mapping; two-workspace isolation |
 | Sessions | Encryption, bounds, expiry, cleanup, idempotency, origin rejection, log redaction |
 | Review UI | Auth, CSRF, CSP/origins, XSS, accessibility, App-to-browser fallback |
 | Writes | Explicit approval binding, atomic same-note batches, conflicts, replay, recovery |

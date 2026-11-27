@@ -9,7 +9,8 @@
 ```mermaid
 flowchart TD
     A[Decisions and scope] --> A2[Recorded owner decisions]
-    A2 --> B[Protocol and host boundaries]
+    A2 --> A3[Auth0 authorization boundary]
+    A3 --> B[Protocol and host boundaries]
     B --> C[Target architecture]
     C --> D[Tool contracts]
     D --> E[Knowledge retrieval routing]
@@ -25,20 +26,21 @@ flowchart TD
 ## Quick Line Map
 
 - Decisions and scope — line 43
-- Recorded owner decisions — line 107
-- Protocol and host boundaries — line 144
-- Target architecture — line 199
-- Public MCP tool contracts — line 244
-- Knowledge retrieval routing — line 409
-- Host-resolved context — line 456
-- Multi-note proposal and approval — line 510
-- Security, identity, and persistence — line 547
-- Proposed application state flow — line 609
-- Files expected to change — line 650
-- Incremental execution plan — line 722
-- Testing and verification — line 937
-- Risks and mitigations — line 997
-- Completion criteria — line 1017
+- Recorded owner decisions — line 109
+- Auth0 authorization boundary — line 148
+- Protocol and host boundaries — line 170
+- Target architecture — line 225
+- Public MCP tool contracts — line 275
+- Knowledge retrieval routing — line 440
+- Host-resolved context — line 487
+- Multi-note proposal and approval — line 541
+- Security, identity, and persistence — line 578
+- Proposed application state flow — line 642
+- Files expected to change — line 683
+- Incremental execution plan — line 755
+- Testing and verification — line 975
+- Risks and mitigations — line 1036
+- Completion criteria — line 1058
 
 ## Decisions and Scope
 
@@ -117,6 +119,7 @@ URLs remain deployment configuration, not an unresolved product decision.
 | D4 | Selected-content storage and limits | Store host-supplied content in a dedicated encrypted, workspace-scoped MCP session in PostgreSQL—not in existing `AiMessage` rows. Limit each item to 20,000 characters, keep the 20-item/100,000-character session caps, expire active sessions after 30 minutes, and delete encrypted content after terminal completion or expiry. | Increment 4 schema/configuration. |
 | D5 | Origins and callbacks | One canonical HTTPS API origin and explicit per-environment allowlists for host/App origins and OAuth callbacks; no wildcards. | Increments 3, 6, and 9 deployment verification. |
 | D6 | Release approach | Do not use rollout cohorts or cohort gates. Release after all automated and production-like verification passes; retain a global disable/rollback control for incident response. | Increment 9 verification and release. |
+| D7 | OAuth authorization server | Auth0 is the external OAuth/OIDC authorization server. AI Notes remains the MCP resource server and never issues OAuth access tokens. | Increments 3 and 9. |
 
 ### Decisions already fixed by this plan
 
@@ -140,6 +143,29 @@ URLs remain deployment configuration, not an unresolved product decision.
 | D4 Limits/retention | 20,000 characters/item; encrypted dedicated DB session | Project owner | 2026-11-27 | Keep 20-item, 100,000-character, and 30-minute caps. |
 | D5 Origins/callbacks | Recommended explicit allowlists | Project owner | 2026-11-27 | Concrete URLs remain environment configuration. |
 | D6 Release approach | No rollout cohorts or cohort gates | Project owner | 2026-11-27 | Full verification plus global rollback control. |
+| D7 MCP OAuth authority | Auth0 external authorization server | Project owner | 2026-11-27 | No Keycloak or self-hosted OAuth server is deployed. |
+
+### Auth0 authorization boundary
+
+Auth0 is the external OAuth/OIDC authorization server for MCP. It owns interactive login, consent,
+authorization-code-with-PKCE exchanges, access-token issuance, signing keys, and user-facing
+authentication policy. The AI Notes API is an OAuth resource server: it never proxies Auth0's
+`/authorize` or `/oauth/token` endpoints and never mints OAuth access tokens.
+
+The MCP endpoint must publish RFC 9728 protected-resource metadata naming the Auth0 issuer,
+challenge unauthenticated requests with `401` and `WWW-Authenticate`, and validate Auth0 JWTs
+against Auth0-discovered signing keys. Validation requires exact configured issuer, MCP API audience,
+expiry, supported signing algorithm/key ID, required scope, and subject. The verified Auth0 subject
+is mapped to the existing AI Notes user/workspace only at the backend boundary; actor/workspace IDs
+from MCP tool arguments are never trusted.
+
+Configure a separate Auth0 development/test tenant and a dedicated API resource whose identifier is
+the canonical MCP URL, for example `https://api.example.com/mcp`. Start with `notes:read`, then add
+`notes:propose` and `notes:confirm` only with the increment that exposes each operation. Auth0
+Dynamic Client Registration is not enabled by default: it permits open registration, so any
+host-specific registration or Client ID Metadata Document requirement must be assessed and recorded
+before enablement. Google Drive OAuth and user AI-provider keys remain separate credentials and are
+never exchanged for or accepted as Auth0/MCP credentials.
 
 ## Protocol and Host Boundaries
 
@@ -201,6 +227,9 @@ The tool result must state which mode was selected and what user action remains.
 ```mermaid
 flowchart TD
     U[User] --> H[MCP host and agent]
+    H -->|OAuth code + PKCE| A0[Auth0]
+    A0 -->|JWT access token for MCP audience| MA[AI Notes MCP auth boundary]
+    MA -->|authorized request| AK
     H -->|private workspace question| AK[ask_knowledge]
     AK --> KR{Retrieval strategy router}
     KR -->|document, section, table, equation constraints| SM[Strict metadata plus hybrid rerank]
@@ -228,6 +257,8 @@ flowchart TD
 ### Architectural rules
 
 - MCP handlers are adapters and contain no Drive or retrieval business logic.
+- Auth0 is the authorization server; the AI Notes MCP adapter is a resource server and validates,
+  but never issues or forwards, OAuth tokens.
 - Existing `AssistantService`, `RetrievalService`, `WorkspaceService`, and approval execution are
   extended or composed rather than duplicated.
 - New grounded-answer and proposal generation reuses the existing request-scoped LangChain model
@@ -549,17 +580,19 @@ The existing `submit_note_updates` behavior should be extended or wrapped rather
 ### MCP authentication
 
 - Add an authenticated MCP setup page to the AI Notes website where users can view the endpoint,
-  connect through OAuth, create a named personal access token for supported manual-header hosts,
+  view the Auth0-backed OAuth connection requirements, create a named personal access token for supported manual-header hosts,
   review scopes/last use, and revoke a connection.
-- Implement the MCP endpoint as an OAuth-protected resource over HTTPS for ChatGPT and the default
-  cross-host flow. Advertise protected-resource metadata and return protocol-compliant challenges.
+- Implement the MCP endpoint as an Auth0-protected resource over HTTPS for ChatGPT and the default
+  cross-host flow. Publish protected-resource metadata naming the configured Auth0 issuer and
+  canonical MCP resource, then return protocol-compliant `401` challenges.
 - For Claude/Cursor manual setup, optionally accept a high-entropy personal access token in the
   standard bearer header. Display it exactly once and persist only a lookup prefix, strong hash,
   scopes, owner/workspace binding, created/expiry/last-used timestamps, and revocation state.
-- Validate OAuth issuer, audience, expiry, scopes, and subject or validate the personal token hash
-  at the HTTP boundary. Resolve the same user/workspace identity for both credential types; never
+- Validate Auth0 JWT issuer, MCP audience, expiry, key ID/signature, scopes, and subject—or validate
+  the personal token hash—at the HTTP boundary. Resolve the same user/workspace identity for both credential types; never
   accept actor or workspace IDs from tool arguments.
-- Start with scopes equivalent to `notes:read`, `notes:propose`, and `notes:write`.
+- Start with Auth0 permissions `notes:read`, `notes:propose`, and `notes:confirm`; do not grant a
+  broad write scope.
 - Keep Google OAuth credentials and AI provider keys server-side and encrypted.
 - Never use a Google token, AI provider key, MCP token, or confirmation token interchangeably.
 
@@ -665,7 +698,7 @@ Exact names may be adjusted during implementation, but preserve these boundaries
 - `apps/api/src/ai_notes/mcp/tools.py`
   - Adapt authenticated tool calls to application services.
 - `apps/api/src/ai_notes/mcp/auth.py`
-  - Validate MCP OAuth claims or website-issued personal access tokens and map both to the current
+  - Discover/cache Auth0 JWKS; validate Auth0 claims or website-issued personal access tokens and map both to the current
     user/workspace dependency model.
 - `apps/api/src/ai_notes/api/routes/mcp_connections.py`
   - Let an authenticated website user create, list, and revoke MCP connections; reveal a new
@@ -699,7 +732,7 @@ Exact names may be adjusted during implementation, but preserve these boundaries
 - `apps/api/alembic/versions/<revision>_add_mcp_add_sessions.py`
   - Add the new durable session schema and indexes for expiry cleanup.
 - `apps/api/src/ai_notes/core/config.py`
-  - Add bounded MCP URL, OAuth, token-expiry, session-expiry, selected-content-limit, and
+  - Add bounded MCP URL, Auth0 issuer/audience/JWKS-discovery/cache settings, token-expiry, session-expiry, selected-content-limit, and
     App-resource settings.
 
 ### MCP App
@@ -732,7 +765,7 @@ exit gate returns work to the same increment; it does not justify starting a dep
 | 0 | Decisions, baseline, SDK/protocol spike | None | None |
 | 1 | Shared typed retrieval strategy | 0 | Existing paths only |
 | 2 | LangChain-backed grounded knowledge service | 1 | Internal service only |
-| 3 | Authenticated read-only MCP server | 2, D1, D2, D5 | `ask_knowledge` only |
+| 3 | Auth0-authenticated read-only MCP server | 2, D1, D2, D5, D7 | `ask_knowledge` only |
 | 4 | Durable encrypted Add-to-Notes session | 0, D4 | Internal/session API only |
 | 5 | Proposal-only `add_to_notes` | 3, 4 | No Drive writes |
 | 6 | Secure browser review flow | 5, D5 | Human review, no execution |
@@ -795,22 +828,26 @@ no-evidence behavior, and assistant regressions.
 Exit gate: a direct service call returns a grounded structured answer through either retrieval
 strategy, with no MCP transport and no behavior change to existing assistant routes.
 
-### Increment 3 — Expose authenticated read-only MCP
+### Increment 3 — Expose Auth0-authenticated read-only MCP
 
 Deliverables:
 
-1. Mount Streamable HTTP at the configured endpoint with protected-resource metadata.
-2. Add the authenticated website connection setup and revocation UI/API. Support OAuth for
-   ChatGPT/default host setup and one-time-displayed, hash-only personal tokens for Claude/Cursor
+1. Mount Streamable HTTP at the configured endpoint with protected-resource metadata that names
+   the configured Auth0 issuer and canonical MCP resource URL.
+2. Add the authenticated website connection setup and revocation UI/API. Direct ChatGPT/default
+   host OAuth setup to Auth0; do not implement an authorization server or proxy `/authorize` or
+   `/oauth/token`. Retain one-time-displayed, hash-only personal tokens for Claude/Cursor
    manual headers.
-3. Validate OAuth issuer/audience/expiry/scopes/subject or the personal-token hash/expiry/scopes;
+3. Discover and cache Auth0 JWKS, then validate Auth0 issuer/audience/signature/key ID/expiry/
+   scopes/subject or the personal-token hash/expiry/scopes;
    map both to the existing user/workspace dependency without accepting identity in tool input.
 4. Advertise only `ask_knowledge`, with exact schemas, annotations, origin markers, bounded errors,
    and request correlation.
 5. Keep handlers thin: translate MCP input/output and call `McpKnowledgeService`.
 6. Add per-user rate limiting and content-free operational events.
 
-Verification: MCP conformance; wrong OAuth issuer/audience/scope/expiry; token creation reveals the
+Verification: MCP protected-resource discovery and `401` challenge; mocked Auth0 JWKS rotation;
+wrong issuer/audience/signature/key ID/scope/expiry; token creation reveals the
 secret once; only a hash remains; revoked/expired/wrong-scope token rejection; two-workspace
 isolation; malformed inputs; cancellation; and Claude, Cursor, ChatGPT, and generic-client smoke
 tests.
@@ -917,10 +954,11 @@ and no false cross-note atomicity.
 
 Deliverables:
 
-1. Add dashboards/alerts for protocol errors, auth failures, latency, LangChain provider attempts,
+1. Add dashboards/alerts for protocol errors, Auth0/JWKS validation failures, latency, LangChain provider attempts,
    quota/fallback, citation rejection, proposal outcomes, conflicts, recovery, and cleanup backlog.
-2. Validate production discovery metadata, HTTPS origins, callbacks, CSP, rate limits, retention,
-   key rotation, and deployment/runbook rollback.
+2. Validate Auth0 tenant/API permissions, issuer/audience, signing-key rotation, client registration
+   posture, production discovery metadata, HTTPS origins, callbacks, CSP, rate limits, retention,
+   and deployment/runbook rollback.
 3. Run the full API, migration, MCP, App, browser, LangChain compatibility, and existing assistant
    regression suites.
 4. Run available local models from `.local/models` through the existing `.venv` local-lab path for
@@ -950,7 +988,8 @@ tested global disable/rollback path.
 ### Integration tests
 
 - MCP initialization, tool discovery, annotations, structured outputs, and error results.
-- OAuth challenge and wrong issuer/audience/scope/expiry; personal-token one-time reveal, hash-only
+- Auth0 protected-resource challenge; wrong issuer/audience/signature/key ID/scope/expiry; JWKS
+  cache and signing-key rotation; personal-token one-time reveal, hash-only
   persistence, scope/expiry/revocation; and workspace isolation for both credential types.
 - `ask_knowledge` against authorized notes and indexed attachments.
 - Add-to-Notes session creation with selected content supplied by a simulated host.
@@ -1013,6 +1052,8 @@ work log. If a check fails, isolate the phase, revise, and rerun until stable or
 | MCP App unsupported or inconsistently implemented | Embedded approval may not render. | Capability detection plus complete browser fallback and ordinary-link fallback. |
 | Oversized selected content | Context, model, database, or UI limits may be exceeded. | Count/character limits, host-side selection, token-aware packing, and reject rather than silently alter. |
 | MCP dependency/protocol drift | Hosts may negotiate different capabilities or versions. | Pin tested SDK versions, protocol conformance tests, and capability-based behavior. |
+| Auth0 outage or tenant misconfiguration | MCP authentication may fail for all OAuth hosts. | Separate dev/test tenant, exact issuer/audience configuration, short JWKS-cache outage behavior, monitored auth failures, documented tenant rollback, and manual-token fallback only where intentionally supported. |
+| Open dynamic client registration | Untrusted parties could register OAuth clients in the tenant. | Keep Auth0 DCR disabled by default; enable only after host-specific need, tenant isolation, rate limits, and security review are recorded. |
 
 ## Completion Criteria
 
