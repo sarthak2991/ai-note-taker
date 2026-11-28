@@ -148,16 +148,22 @@ class McpAddSessionService:
 
     async def mint_confirmation(
         self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str,
-        approval_ids: list[str],
+        approval_ids: list[str] | None = None,
+        reviewed_approval_ids: list[str] | None = None,
+        selected_approval_ids: list[str] | None = None,
     ) -> str:
-        """Mint one owner-bound token for one exact displayed proposal set."""
+        """Mint one owner-bound token for one exact reviewed and selected proposal set."""
         record = await self._owner_record(
             session, workspace=workspace, user=user, session_id=session_id
         )
         self._raise_if_expired(record)
-        identifiers = self._approval_identifiers(approval_ids)
+        reviewed, selected = self._decision_identifiers(
+            approval_ids=approval_ids,
+            reviewed_approval_ids=reviewed_approval_ids,
+            selected_approval_ids=selected_approval_ids,
+        )
         token = secrets.token_urlsafe(32)
-        request_hash = self._digest(f"{token}:{identifiers}")
+        request_hash = self._digest(f"{token}:reviewed:{reviewed}:selected:{selected}")
         record.confirmation_token_hash = request_hash
         record.confirmation_request_hash = request_hash
         record.confirmation_result = None
@@ -166,13 +172,20 @@ class McpAddSessionService:
 
     async def consume_confirmation(
         self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str,
-        approval_ids: list[str], token: str,
+        approval_ids: list[str] | None = None, token: str = "",
+        reviewed_approval_ids: list[str] | None = None,
+        selected_approval_ids: list[str] | None = None,
     ) -> dict[str, object] | None:
         record = await self._owner_record(
             session, workspace=workspace, user=user, session_id=session_id
         )
         self._raise_if_expired(record)
-        expected = self._digest(f"{token}:{self._approval_identifiers(approval_ids)}")
+        reviewed, selected = self._decision_identifiers(
+            approval_ids=approval_ids,
+            reviewed_approval_ids=reviewed_approval_ids,
+            selected_approval_ids=selected_approval_ids,
+        )
+        expected = self._digest(f"{token}:reviewed:{reviewed}:selected:{selected}")
         if record.confirmation_request_hash == expected and record.confirmation_result is not None:
             return record.confirmation_result
         if not record.confirmation_token_hash or not secrets.compare_digest(
@@ -185,16 +198,25 @@ class McpAddSessionService:
 
     async def store_confirmation_result(
         self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str,
-        approval_ids: list[str], token: str, result: dict[str, object],
+        approval_ids: list[str] | None = None,
+        token: str = "",
+        result: dict[str, object] | None = None,
+        reviewed_approval_ids: list[str] | None = None,
+        selected_approval_ids: list[str] | None = None,
     ) -> None:
         record = await self._owner_record(
             session, workspace=workspace, user=user, session_id=session_id
         )
+        reviewed, selected = self._decision_identifiers(
+            approval_ids=approval_ids,
+            reviewed_approval_ids=reviewed_approval_ids,
+            selected_approval_ids=selected_approval_ids,
+        )
         if record.confirmation_request_hash != self._digest(
-            f"{token}:{self._approval_identifiers(approval_ids)}"
+            f"{token}:reviewed:{reviewed}:selected:{selected}"
         ):
             raise McpSessionError("mcp_confirmation_invalid")
-        record.confirmation_result = result
+        record.confirmation_result = result or {}
 
     async def expire_due(self, session: AsyncSession, *, now: datetime | None = None) -> int:
         current = now or datetime.now(UTC)
@@ -244,6 +266,32 @@ class McpAddSessionService:
         if not identifiers:
             raise McpSessionError("mcp_confirmation_approvals_required")
         return ":".join(identifiers)
+
+    @classmethod
+    def _decision_identifiers(
+        cls,
+        *,
+        approval_ids: list[str] | None,
+        reviewed_approval_ids: list[str] | None,
+        selected_approval_ids: list[str] | None,
+    ) -> tuple[str, str]:
+        if reviewed_approval_ids is None:
+            reviewed_approval_ids = approval_ids
+        if selected_approval_ids is None:
+            selected_approval_ids = approval_ids
+        if not reviewed_approval_ids or not selected_approval_ids:
+            raise McpSessionError("mcp_confirmation_approvals_required")
+        if (
+            len(set(reviewed_approval_ids)) != len(reviewed_approval_ids)
+            or len(set(selected_approval_ids)) != len(selected_approval_ids)
+        ):
+            raise McpSessionError("mcp_confirmation_approvals_must_be_unique")
+        if set(selected_approval_ids) - set(reviewed_approval_ids):
+            raise McpSessionError("mcp_confirmation_selection_invalid")
+        return (
+            cls._approval_identifiers(reviewed_approval_ids),
+            cls._approval_identifiers(selected_approval_ids),
+        )
 
     @staticmethod
     def _validate(values: list[SelectedContent]) -> tuple[str, int, int]:

@@ -197,6 +197,48 @@ async def test_confirmation_token_is_single_use_and_bound_to_exact_approvals(
 
 
 @pytest.mark.anyio
+async def test_confirmation_token_binds_reviewed_and_selected_sets(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _owner(db_session)
+    service = _service()
+    created = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="confirm-group",
+    )
+    token = await service.mint_confirmation(
+        db_session,
+        workspace=workspace,
+        user=user,
+        session_id=created.session.id,
+        reviewed_approval_ids=["a", "b"],
+        selected_approval_ids=["a"],
+    )
+    with pytest.raises(McpSessionError, match="mcp_confirmation_invalid"):
+        await service.consume_confirmation(
+            db_session,
+            workspace=workspace,
+            user=user,
+            session_id=created.session.id,
+            reviewed_approval_ids=["a", "b"],
+            selected_approval_ids=["b"],
+            token=token,
+        )
+    assert await service.consume_confirmation(
+        db_session,
+        workspace=workspace,
+        user=user,
+        session_id=created.session.id,
+        reviewed_approval_ids=["b", "a"],
+        selected_approval_ids=["a"],
+        token=token,
+    ) is None
+
+
+@pytest.mark.anyio
 async def test_expiry_removes_encrypted_content_and_confirmation_primitive(
     db_session: AsyncSession,
 ) -> None:

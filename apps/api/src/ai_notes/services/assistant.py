@@ -1157,6 +1157,50 @@ class AssistantService:
         approval_id: str,
         approve: bool,
     ) -> ApprovalRequest:
+        """Compatibility adapter for legacy internal callers.
+
+        Public clients use ``decide_approval_group``. Keeping this narrow adapter avoids breaking
+        persisted MCP sessions and older service integrations while removing the single-decision
+        HTTP route.
+        """
+        if not approve:
+            approval = await session.scalar(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.id == approval_id,
+                    ApprovalRequest.workspace_id == workspace.id,
+                )
+            )
+            if approval is None:
+                raise AssistantNotFoundError("Approval request not found.")
+            if approval.status != "pending":
+                raise AssistantConflictError("Approval request has already been decided.")
+            approval.status = "rejected"
+            approval.decided_by_user_id = user.id
+            approval.decided_at = datetime.now(UTC)
+            await session.commit()
+            self._log("Legacy single approval rejected", workspace, user, approval.id)
+            return approval
+        values = await self.decide_approval_group(
+            session,
+            user=user,
+            workspace=workspace,
+            reviewed_approval_ids=[approval_id],
+            selected_approval_ids=[approval_id],
+            require_complete_update_group=False,
+        )
+        return values[0]
+
+    async def edit_approval_proposal(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        approval_id: str,
+        content: str | None = None,
+        name: str | None = None,
+    ) -> ApprovalRequest:
+        """Save only operation-specific, user-editable proposal fields."""
         approval = await session.scalar(
             select(ApprovalRequest).where(
                 ApprovalRequest.id == approval_id,
@@ -1166,71 +1210,229 @@ class AssistantService:
         if approval is None:
             raise AssistantNotFoundError("Approval request not found.")
         if approval.status != "pending":
-            raise AssistantConflictError("Approval request has already been decided.")
-        now = datetime.now(UTC)
-        if not approve:
-            approval.status = "rejected"
-            approval.decided_by_user_id = user.id
-            approval.decided_at = now
-            await session.commit()
-            self._log("Assistant proposal rejection completed", workspace, user, approval.id)
-            return approval
+            raise AssistantConflictError("Only pending proposals can be edited.")
+        stored = dict(approval.edited_proposal or approval.proposal)
+        operation = stored.get("operation")
+        if operation == "update_note":
+            if name is not None:
+                raise AssistantError("Update proposals accept content only.")
+            patches = stored.get("patches")
+            if (
+                not isinstance(patches, list)
+                or len(patches) != 1
+                or not isinstance(patches[0], dict)
+                or patches[0].get("operation") not in {"add", "replace"}
+            ):
+                raise AssistantError("Only one add or replace section can be edited.")
+            if content is None or not content.strip():
+                raise AssistantError("Edited proposal content is required.")
+            patch = dict(patches[0])
+            patch["content"] = content
+            stored["patches"] = [patch]
+        elif operation == "create_note":
+            if content is None or name is None:
+                raise AssistantError("Create proposals require name and content.")
+            if not content.strip() or not name.strip():
+                raise AssistantError("Edited note name and content are required.")
+            stored["content"] = content
+            stored["name"] = name.strip()
+        else:
+            raise AssistantError("This proposal type cannot be edited.")
+        self._validated_stored_proposal(stored)
+        approval.edited_proposal = stored
+        approval.edited_at = datetime.now(UTC)
+        approval.edited_by_user_id = user.id
+        await session.commit()
+        self._log("Assistant proposal edit saved", workspace, user, approval.id)
+        return approval
 
-        proposal = self._validated_stored_proposal(approval.proposal)
-        create_parent_id = (
-            approval.proposal.get("parent_id")
-            if isinstance(approval.proposal.get("parent_id"), str)
-            else None
-        )
-        create_knowledge_scope = (
-            approval.proposal.get("knowledge_scope")
-            if approval.proposal.get("knowledge_scope") in {"personal", "global"}
-            else None
-        )
-        expected_revision_id = approval.expected_drive_revision_id
-        if proposal.target_id and approval.expected_drive_revision_id:
-            current = await self.workspace_service.get_note(
-                session,
-                user=user,
-                workspace=workspace,
-                note_id=proposal.target_id,
-            )
-            if current.revision_id != approval.expected_drive_revision_id:
-                if current.revision_id is None:
-                    raise AssistantConflictError(
-                        "Drive cannot verify the current note version; refresh before retrying."
-                    )
-                proposal = self._merge_stale_section_patch_proposal(
-                    proposal=proposal,
-                    stored_proposal=approval.proposal,
-                    current_content=current.content,
+    async def decide_approval_group(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        reviewed_approval_ids: list[str],
+        selected_approval_ids: list[str],
+        require_complete_update_group: bool = True,
+    ) -> list[ApprovalRequest]:
+        """Apply selected proposals and reject reviewed unchecked proposals as one decision."""
+        if not reviewed_approval_ids or not selected_approval_ids:
+            raise AssistantError("At least one proposal must be selected.")
+        if len(set(reviewed_approval_ids)) != len(reviewed_approval_ids):
+            raise AssistantError("Reviewed proposals must be unique.")
+        if len(set(selected_approval_ids)) != len(selected_approval_ids):
+            raise AssistantError("Selected proposals must be unique.")
+        reviewed_set = set(reviewed_approval_ids)
+        selected_set = set(selected_approval_ids)
+        if not selected_set <= reviewed_set:
+            raise AssistantError("Selected proposals must be part of the reviewed group.")
+        approvals = list(
+            await session.scalars(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.workspace_id == workspace.id,
+                    ApprovalRequest.id.in_(reviewed_approval_ids),
                 )
-                expected_revision_id = current.revision_id
-                self._log("Stale section proposal merged", workspace, user, approval.id)
+            )
+        )
+        if len(approvals) != len(reviewed_approval_ids):
+            raise AssistantNotFoundError("Approval request not found.")
+        if any(approval.status != "pending" for approval in approvals):
+            raise AssistantConflictError("Approval request has already been decided.")
+        by_id = {approval.id: approval for approval in approvals}
+        ordered = [by_id[approval_id] for approval_id in reviewed_approval_ids]
+        selected = [approval for approval in ordered if approval.id in selected_set]
+        unchecked = [approval for approval in ordered if approval.id not in selected_set]
+        operations = {approval.operation for approval in ordered}
+        legacy_single = len(ordered) == 1 and len(selected) == 1
+        if operations == {"create_note"}:
+            if len(ordered) != 1 or len(selected) != 1:
+                raise AssistantError("A create proposal must be reviewed by itself.")
+        elif operations != {"update_note"} and not legacy_single:
+            raise AssistantError("A group must contain update proposals or one create proposal.")
+        else:
+            target_ids = {approval.target_id for approval in ordered}
+            if len(target_ids) != 1 or any(approval.target_type != "note" for approval in ordered):
+                raise AssistantError("A group must contain proposals for one note.")
+            # The client must decide every pending section proposal for this note.  Checking
+            # only submitted IDs would allow a stale or malicious client to leave an
+            # undisplayed proposal pending after confirming its group decision.
+            pending_for_note = set(
+                await session.scalars(
+                    select(ApprovalRequest.id).where(
+                        ApprovalRequest.workspace_id == workspace.id,
+                        ApprovalRequest.operation == "update_note",
+                        ApprovalRequest.target_type == "note",
+                        ApprovalRequest.target_id == ordered[0].target_id,
+                        ApprovalRequest.status == "pending",
+                    )
+                )
+            )
+            if require_complete_update_group and reviewed_set != pending_for_note:
+                raise AssistantConflictError(
+                    "The proposal group changed. Refresh it before confirming."
+                )
 
-        approval.status = "executing"
-        approval.decided_by_user_id = user.id
-        approval.decided_at = now
+        now = datetime.now(UTC)
+        claimed = await session.execute(
+            update(ApprovalRequest)
+            .where(
+                ApprovalRequest.id.in_(reviewed_approval_ids),
+                ApprovalRequest.status == "pending",
+            )
+            .values(
+                status="executing",
+                decided_by_user_id=user.id,
+                decided_at=now,
+                error_code=None,
+                error_message=None,
+            )
+        )
+        if claimed.rowcount != len(reviewed_approval_ids):
+            await session.rollback()
+            raise AssistantConflictError("An approval is already being processed.")
         await session.commit()
         try:
-            await self._execute(
-                session,
-                user=user,
-                workspace=workspace,
-                proposal=proposal,
-                expected_revision_id=expected_revision_id,
-                create_parent_id=create_parent_id,
-                create_knowledge_scope=create_knowledge_scope,
+            proposals = [
+                self._validated_stored_proposal(approval.edited_proposal or approval.proposal)
+                for approval in selected
+            ]
+
+            async def execute_single(
+                approval: ApprovalRequest, proposal: GeneratedProposal
+            ) -> None:
+                source = approval.edited_proposal or approval.proposal
+                if approval.expected_drive_revision_id:
+                    current = await self.workspace_service.get_note(
+                        session, user=user, workspace=workspace, note_id=approval.target_id
+                    )
+                    if current.revision_id != approval.expected_drive_revision_id:
+                        raise AssistantConflictError(
+                            "The target note changed after this proposal was created."
+                        )
+                await self._execute(
+                    session,
+                    user=user,
+                    workspace=workspace,
+                    proposal=proposal,
+                    expected_revision_id=approval.expected_drive_revision_id,
+                    create_parent_id=(
+                        source.get("parent_id")
+                        if isinstance(source.get("parent_id"), str)
+                        else None
+                    ),
+                    create_knowledge_scope=(
+                        source.get("knowledge_scope")
+                        if source.get("knowledge_scope") in {"personal", "global"}
+                        else None
+                    ),
+                )
+
+            section_only = all(
+                proposal.patches
+                and proposal.content is None
+                and proposal.name is None
+                for proposal in proposals
             )
-        except Exception:
-            approval.status = "failed"
+            if operations == {"update_note"} and (section_only or not legacy_single):
+                if not section_only:
+                    raise AssistantError("Update groups must contain section-only patches.")
+                sections = [
+                    patch.section.casefold()
+                    for proposal in proposals
+                    for patch in proposal.patches
+                ]
+                if len(sections) != len(set(sections)):
+                    raise AssistantConflictError(
+                        "Selected proposals contain overlapping sections."
+                    )
+                current = await self.workspace_service.get_note(
+                    session, user=user, workspace=workspace, note_id=selected[0].target_id
+                )
+                rebased: list[GeneratedProposal] = []
+                for approval, proposal in zip(selected, proposals, strict=True):
+                    if approval.expected_drive_revision_id != current.revision_id:
+                        self._validate_stale_section_patch_proposal(
+                            proposal=proposal,
+                            stored_proposal=approval.edited_proposal or approval.proposal,
+                            current_content=current.content,
+                        )
+                    rebased.append(proposal)
+                patches = tuple(patch for proposal in rebased for patch in proposal.patches)
+                await self.workspace_service.update_note(
+                    session,
+                    user=user,
+                    workspace=workspace,
+                    note_id=selected[0].target_id,
+                    content=self._apply_section_patches(current.content or "", patches),
+                    expected_revision_id=current.revision_id,
+                )
+            else:
+                await execute_single(selected[0], proposals[0])
+        except AssistantConflictError:
+            for approval in ordered:
+                approval.status = "pending"
+                approval.decided_by_user_id = None
+                approval.decided_at = None
             await session.commit()
-            self._log("Assistant proposal execution failed", workspace, user, approval.id)
             raise
-        approval.status = "executed"
+        except Exception:
+            for approval in ordered:
+                approval.status = "recovery_required"
+                approval.error_code = "group_execution_uncertain"
+                approval.error_message = (
+                    "Could not confirm this proposal group. Do not retry automatically."
+                )
+            await session.commit()
+            self._log("Assistant group recovery required", workspace, user, ordered[0].id)
+            raise
+        for approval in selected:
+            approval.status = "executed"
+        for approval in unchecked:
+            approval.status = "rejected"
         await session.commit()
-        self._log("Assistant proposal execution completed", workspace, user, approval.id)
-        return approval
+        self._log("Selected proposal batch approved", workspace, user, ordered[0].id)
+        return ordered
 
     async def decide_note_approvals(
         self,
@@ -1241,104 +1443,32 @@ class AssistantService:
         approval_ids: list[str],
         approve: bool,
     ) -> list[ApprovalRequest]:
-        """Decide one note's proposals together, writing its content at most once."""
         unique_ids = list(dict.fromkeys(approval_ids))
-        approvals = list(
-            await session.scalars(
-                select(ApprovalRequest).where(
-                    ApprovalRequest.workspace_id == workspace.id,
-                    ApprovalRequest.id.in_(unique_ids),
-                )
-            )
-        )
-        if len(approvals) != len(unique_ids):
-            raise AssistantNotFoundError("Approval request not found.")
-        if any(approval.status != "pending" for approval in approvals):
-            raise AssistantConflictError("Approval request has already been decided.")
-        target_ids = {approval.target_id for approval in approvals}
-        if len(target_ids) != 1 or any(
-            approval.target_type != "note" or approval.operation != "update_note"
-            for approval in approvals
-        ):
-            raise AssistantError("A batch must contain pending updates for one note.")
-        now = datetime.now(UTC)
-        claimed = await session.execute(
-            update(ApprovalRequest)
-            .where(ApprovalRequest.id.in_(unique_ids), ApprovalRequest.status == "pending")
-            .values(
-                status="executing",
-                decided_by_user_id=user.id,
-                decided_at=now,
-                error_code=None,
-                error_message=None,
-            )
-        )
-        if claimed.rowcount != len(unique_ids):
-            await session.rollback()
-            raise AssistantConflictError("An approval is already being processed.")
-        await session.commit()
         if not approve:
-            for approval in approvals:
-                approval.status = "rejected"
-            await session.commit()
-            self._log("Batch approval rejection completed", workspace, user, approvals[0].target_id)
-            return approvals
-        try:
-            proposals = [
-                self._validated_stored_proposal(approval.proposal) for approval in approvals
-            ]
-            if any(
-                not proposal.patches or proposal.content is not None or proposal.name is not None
-                for proposal in proposals
-            ):
-                raise AssistantError("Batch approvals must contain section-only patches.")
-            sections = [
-                patch.section.casefold() for proposal in proposals for patch in proposal.patches
-            ]
-            if len(sections) != len(set(sections)):
-                raise AssistantConflictError("Batch approvals contain overlapping note sections.")
-            current = await self.workspace_service.get_note(
-                session, user=user, workspace=workspace, note_id=approvals[0].target_id
-            )
-            for approval, proposal in zip(approvals, proposals, strict=True):
-                if approval.expected_drive_revision_id != current.revision_id:
-                    self._validate_stale_section_patch_proposal(
-                        proposal=proposal,
-                        stored_proposal=approval.proposal,
-                        current_content=current.content,
+            values = list(
+                await session.scalars(
+                    select(ApprovalRequest).where(
+                        ApprovalRequest.workspace_id == workspace.id,
+                        ApprovalRequest.id.in_(unique_ids),
                     )
-            patches = tuple(patch for proposal in proposals for patch in proposal.patches)
-            content = self._apply_section_patches(current.content or "", patches)
-            await self.workspace_service.update_note(
-                session,
-                user=user,
-                workspace=workspace,
-                note_id=approvals[0].target_id,
-                content=content,
-                expected_revision_id=current.revision_id,
-            )
-        except AssistantConflictError:
-            for approval in approvals:
-                approval.status = "pending"
-                approval.decided_by_user_id = None
-                approval.decided_at = None
-            await session.commit()
-            raise
-        except Exception:
-            for approval in approvals:
-                approval.status = "recovery_required"
-                approval.error_code = "batch_execution_uncertain"
-                approval.error_message = (
-                    "Could not confirm this note update. Do not retry automatically."
                 )
+            )
+            for approval in values:
+                if approval.status != "pending":
+                    raise AssistantConflictError("Approval request has already been decided.")
+                approval.status = "rejected"
+                approval.decided_by_user_id = user.id
+                approval.decided_at = datetime.now(UTC)
             await session.commit()
-            self._log("Batch approval recovery required", workspace, user, approvals[0].target_id)
-            raise
-        for approval in approvals:
-            approval.status = "executed"
-        await session.commit()
-        self._log("Batch approval execution completed", workspace, user, approvals[0].target_id)
-        return approvals
+            return values
+        return await self.decide_approval_group(
+            session,
+            user=user,
+            workspace=workspace,
+            reviewed_approval_ids=unique_ids,
+            selected_approval_ids=unique_ids,
+            require_complete_update_group=False,
+        )
 
     @staticmethod
     def _unverified_general_web_citation(value: GeneratedCitation) -> Citation:

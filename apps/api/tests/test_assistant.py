@@ -1508,6 +1508,140 @@ async def test_batch_note_approvals_apply_independent_sections_in_one_write(
 
 
 @pytest.mark.anyio
+async def test_group_decision_applies_selected_and_rejects_unchecked(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    before = {"name": "Plan.md", "content": workspace_service.content, "revision_id": "revision-1"}
+    approvals = [
+        ApprovalRequest(
+            workspace_id=workspace.id, requested_by_user_id=user.id, operation="update_note",
+            target_type="note", target_id="note-1", expected_drive_revision_id="revision-1",
+            proposal={"operation": "update_note", "target_id": "note-1", "name": None,
+                      "content": None, "tag_ids": [], "preview": "", "reason": "", "source_refs": ["source-1"],
+                      "patches": [{"section": section, "operation": "replace", "content": content}], "before": before},
+        )
+        for section, content in (("Plan", "Selected plan."), ("Timeline", "Ignored timeline."))
+    ]
+    db_session.add_all(approvals)
+    await db_session.commit()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    result = await service.decide_approval_group(
+        db_session,
+        user=user,
+        workspace=workspace,
+        reviewed_approval_ids=[value.id for value in approvals],
+        selected_approval_ids=[approvals[0].id],
+    )
+
+    assert [value.status for value in result] == ["executed", "rejected"]
+    assert workspace_service.executed == [("update_note", ("note-1", "# Plan\nSelected plan.\n"))]
+
+
+@pytest.mark.anyio
+async def test_group_decision_rejects_partial_update_note_review(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    approvals = [
+        ApprovalRequest(
+            workspace_id=workspace.id, requested_by_user_id=user.id, operation="update_note",
+            target_type="note", target_id="note-1", expected_drive_revision_id="revision-1",
+            proposal={"operation": "update_note", "target_id": "note-1", "name": None, "content": None,
+                      "tag_ids": [], "preview": "", "reason": "", "source_refs": ["source-1"],
+                      "patches": [{"section": section, "operation": "replace", "content": section}]},
+        )
+        for section in ("Plan", "Timeline")
+    ]
+    db_session.add_all(approvals)
+    await db_session.commit()
+    service = AssistantService(workspace_service=FakeWorkspaceService(), provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")))  # type: ignore[arg-type]
+
+    with pytest.raises(AssistantConflictError, match="proposal group changed"):
+        await service.decide_approval_group(
+            db_session, user=user, workspace=workspace,
+            reviewed_approval_ids=[approvals[0].id], selected_approval_ids=[approvals[0].id],
+        )
+
+    assert [approval.status for approval in approvals] == ["pending", "pending"]
+
+
+@pytest.mark.anyio
+async def test_pending_update_proposal_edit_preserves_immutable_fields(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id, requested_by_user_id=user.id, operation="update_note",
+        target_type="note", target_id="note-1", expected_drive_revision_id="revision-1",
+        proposal={"operation": "update_note", "target_id": "note-1", "name": None,
+                  "content": None, "tag_ids": [], "preview": "generated", "reason": "why",
+                  "source_refs": ["source-1"],
+                  "patches": [{"section": "Plan", "operation": "replace", "content": "old"}]},
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    edited = await service.edit_approval_proposal(
+        db_session, user=user, workspace=workspace, approval_id=approval.id, content="new"
+    )
+
+    assert edited.edited_proposal is not None
+    assert edited.edited_proposal["preview"] == "generated"
+    assert edited.edited_proposal["source_refs"] == ["source-1"]
+    assert edited.edited_proposal["patches"][0]["content"] == "new"  # type: ignore[index]
+
+
+@pytest.mark.anyio
+async def test_create_proposal_uses_edited_content_in_group_decision(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id, requested_by_user_id=user.id, operation="create_note",
+        target_type="workspace", target_id=workspace.id,
+        proposal={"operation": "create_note", "target_id": None, "name": "Draft.md",
+                  "content": "Original", "tag_ids": [], "preview": "", "reason": "",
+                  "source_refs": []},
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    await service.edit_approval_proposal(
+        db_session,
+        user=user,
+        workspace=workspace,
+        approval_id=approval.id,
+        name="Edited.md",
+        content="Edited content",
+    )
+    result = await service.decide_approval_group(
+        db_session,
+        user=user,
+        workspace=workspace,
+        reviewed_approval_ids=[approval.id],
+        selected_approval_ids=[approval.id],
+    )
+
+    assert result[0].status == "executed"
+    assert workspace_service.executed == [("create_note", ("Edited.md", "Edited content"))]
+
+
+@pytest.mark.anyio
 async def test_update_sends_all_resolved_rule_text_to_groq_in_precedence_order(
     db_session: AsyncSession,
 ) -> None:

@@ -16,8 +16,10 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
 from ai_notes.api.dependencies import get_assistant_service
+from ai_notes.services.assistant import AssistantConflictError, AssistantUnavailableError
 from ai_notes.core.config import Settings
 from ai_notes.core.security import TokenCipher
+from ai_notes.db.models import ApprovalRequest
 from ai_notes.db.session import session_factory
 from ai_notes.services.add_to_notes import AddToNotesService
 from ai_notes.services.mcp_add_sessions import (
@@ -111,14 +113,18 @@ def create_mcp_server(settings: Settings) -> FastMCP:
         mime_type="text/html",
     )
     def add_to_notes_review_app() -> str:
-        """Host-rendered enhancement; the HTTPS review URL remains the complete fallback."""
+        """MCP App review that delegates durable actions to authenticated MCP tools."""
         return """<!doctype html><meta charset=\"utf-8\"><title>AI Notes review</title>
-<main aria-live=\"polite\"><h1>Review note proposals</h1><p id=\"status\">Loading proposal…</p><section id=\"proposals\"></section></main>
+<style>body{font:14px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#172033}article{border:1px solid #d8dee9;border-radius:10px;padding:12px;margin:10px 0}label{display:block;margin:8px 0;font-weight:700}textarea,input{box-sizing:border-box;width:100%;padding:8px;border:1px solid #b8c2d1;border-radius:6px}button{padding:9px 14px;border:0;border-radius:6px;background:#172033;color:white;font-weight:700}button.secondary{background:white;color:#172033;border:1px solid #b8c2d1}.proposal-edit{display:none;margin-top:10px}</style>
+<main aria-live=\"polite\"><h1>Review note proposals</h1><p id=\"status\">Loading proposals…</p><section id=\"proposals\"></section><button id=\"approve\" disabled>Approve selected</button><p><a id=\"secure\" rel=\"noreferrer\">Open secure review</a></p></main>
 <script>
-const output = window.openai && window.openai.toolOutput;
-const proposals = output && output.proposals;
-document.querySelector('#status').textContent = proposals ? 'Review generated proposals below. Applying changes is unavailable.' : 'Open the secure review link to continue.';
-if (Array.isArray(proposals)) document.querySelector('#proposals').replaceChildren(...proposals.map(({approval_id, proposal}) => { const article=document.createElement('article'); const title=document.createElement('h2'); title.textContent=`Proposal ${approval_id}`; const pre=document.createElement('pre'); pre.textContent=JSON.stringify(proposal, null, 2); article.append(title, pre); return article; }));
+const output=window.openai&&window.openai.toolOutput; const review=output&&output.review; const proposals=output&&output.proposals||[]; const selected=new Set();
+const status=document.querySelector('#status'); const list=document.querySelector('#proposals'); const approve=document.querySelector('#approve'); const secure=document.querySelector('#secure');
+if(review&&review.browser_url) secure.href=review.browser_url;
+function render(){ list.replaceChildren(...proposals.map((item,index)=>{ const p=item.proposal||{}; const article=document.createElement('article'); const id=item.approval_id; const check=document.createElement('input'); check.type='checkbox'; check.id='check-'+id; check.onchange=()=>{check.checked?selected.add(id):selected.delete(id); approve.disabled=!selected.size;}; const heading=document.createElement('label'); heading.htmlFor=check.id; heading.append(check,document.createTextNode(' Select proposal '+id)); article.append(heading); const preview=document.createElement('p'); preview.textContent=p.preview||'Review this proposal.'; article.append(preview); const edit=document.createElement('button'); edit.className='secondary'; edit.textContent='Edit'; const panel=document.createElement('div'); panel.className='proposal-edit'; const name=document.createElement('input'); name.value=typeof p.name==='string'?p.name:''; name.setAttribute('aria-label','Proposed note name'); const content=document.createElement('textarea'); content.value=typeof p.content==='string'?p.content:(p.patches&&p.patches[0]&&p.patches[0].content)||''; content.setAttribute('aria-label','Proposed content'); panel.append(name,content); edit.onclick=()=>{panel.style.display=panel.style.display==='block'?'none':'block';}; article.append(edit,panel); return article;})); }
+async function call(name,args){if(!(window.openai&&window.openai.callTool))throw new Error('This host cannot execute review actions. Open the secure review link.');return window.openai.callTool(name,args);}
+approve.onclick=async()=>{const ids=proposals.map(item=>item.approval_id), chosen=[...selected], unchecked=ids.length-chosen.length; if(!confirm('Approve '+chosen.length+' selected change(s)? '+unchecked+' unchecked change(s) will be rejected. Continue?')) return; try{status.textContent='Preparing confirmation…';const prepared=await call('review_add_to_notes',{session_id:output.session_id,action:'prepare_confirmation',reviewed_approval_ids:ids,selected_approval_ids:chosen});const token=prepared.confirmation_token;if(!token)throw new Error('Confirmation could not be prepared.');status.textContent='Applying reviewed selection…';const result=await call('confirm_add_to_notes',{session_id:output.session_id,confirmation_token:token,reviewed_approval_ids:ids,selected_approval_ids:chosen});status.textContent=result.status==='completed'?'Decision completed.':(result.error||'Decision needs attention.');}catch(error){status.textContent=error instanceof Error?error.message:'Review action failed.';}};
+if(proposals.length){status.textContent='Select proposals, optionally edit them, then confirm. Unchecked proposals will be rejected.';render();}else status.textContent='Open the secure review link to continue.';
 </script>"""
 
     @server.tool(
@@ -257,17 +263,24 @@ if (Array.isArray(proposals)) document.querySelector('#proposals').replaceChildr
             }
 
     @server.tool(
-        description="Execute one explicitly reviewed Add-to-Notes proposal group using stored IDs and a single-use confirmation token.",
+        description=(
+            "Persist an MCP App proposal edit or mint the single-use confirmation token for one "
+            "explicitly reviewed and selected Add-to-Notes proposal group."
+        ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
     )
-    async def confirm_add_to_notes(
-        session_id: str, approval_ids: list[str], confirmation_token: str, ctx: Context | None = None,
+    async def review_add_to_notes(
+        session_id: str,
+        action: str,
+        approval_id: str | None = None,
+        content: str | None = None,
+        name: str | None = None,
+        reviewed_approval_ids: list[str] | None = None,
+        selected_approval_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         access_token = get_access_token()
         if access_token is None:
-            return {"status": "authentication_required", "origin": "ai_notes.confirm_add_to_notes"}
-        if "notes:propose" not in access_token.scopes:
-            return {"status": "authorization_required", "origin": "ai_notes.confirm_add_to_notes"}
+            return {"status": "authentication_required", "origin": "ai_notes.review_add_to_notes"}
         try:
             key = settings.token_encryption_key.get_secret_value() if settings.token_encryption_key else None
             sessions = McpAddSessionService(cipher=TokenCipher(key))
@@ -276,19 +289,101 @@ if (Array.isArray(proposals)) document.querySelector('#proposals').replaceChildr
                 principal = (await principals.from_personal_token(session, access_token.token)
                     if access_token.claims and access_token.claims.get("auth_type") == "personal"
                     else await principals.from_auth0_claims(session, access_token.claims or {}))
+                if action == "edit":
+                    if not approval_id:
+                        raise McpSessionError("mcp_review_approval_required")
+                    stored = await session.get(ApprovalRequest, approval_id)
+                    if stored is None or stored.mcp_add_session_id != session_id:
+                        raise McpSessionError("mcp_review_approval_unavailable")
+                    approval = await get_assistant_service().edit_approval_proposal(
+                        session, user=principal.user, workspace=principal.workspace,
+                        approval_id=approval_id, content=content, name=name,
+                    )
+                    await session.commit()
+                    return {"status": "proposal_saved", "origin": "ai_notes.review_add_to_notes", "approval_id": approval.id}
+                if action == "prepare_confirmation":
+                    token = await sessions.mint_confirmation(
+                        session, workspace=principal.workspace, user=principal.user, session_id=session_id,
+                        reviewed_approval_ids=reviewed_approval_ids, selected_approval_ids=selected_approval_ids,
+                    )
+                    await session.commit()
+                    return {"status": "confirmation_ready", "origin": "ai_notes.review_add_to_notes", "confirmation_token": token}
+                raise McpSessionError("mcp_review_action_invalid")
+        except (McpSessionError, ValueError, AssistantConflictError) as error:
+            return {"status": "invalid_request", "origin": "ai_notes.review_add_to_notes", "error": str(error)}
+
+    @server.tool(
+        description=(
+            "Execute one explicitly reviewed Add-to-Notes proposal group using reviewed and selected "
+            "stored IDs; selected proposals apply and unchecked reviewed proposals are rejected after "
+            "a single-use confirmation token."
+        ),
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
+    async def confirm_add_to_notes(
+        session_id: str,
+        confirmation_token: str,
+        reviewed_approval_ids: list[str] | None = None,
+        selected_approval_ids: list[str] | None = None,
+        approval_ids: list[str] | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        access_token = get_access_token()
+        if access_token is None:
+            return {"status": "authentication_required", "origin": "ai_notes.confirm_add_to_notes"}
+        if "notes:propose" not in access_token.scopes:
+            return {"status": "authorization_required", "origin": "ai_notes.confirm_add_to_notes"}
+        try:
+            reviewed_ids = reviewed_approval_ids or approval_ids or []
+            selected_ids = selected_approval_ids or approval_ids or []
+            key = settings.token_encryption_key.get_secret_value() if settings.token_encryption_key else None
+            sessions = McpAddSessionService(cipher=TokenCipher(key))
+            async with session_factory() as session:
+                principals = McpPrincipalService(settings=settings)
+                principal = (await principals.from_personal_token(session, access_token.token)
+                    if access_token.claims and access_token.claims.get("auth_type") == "personal"
+                    else await principals.from_auth0_claims(session, access_token.claims or {}))
                 replay = await sessions.consume_confirmation(session, workspace=principal.workspace, user=principal.user,
-                    session_id=session_id, approval_ids=approval_ids, token=confirmation_token)
+                    session_id=session_id, reviewed_approval_ids=reviewed_ids,
+                    selected_approval_ids=selected_ids, token=confirmation_token)
                 if replay is not None:
                     return replay
-                values = await get_assistant_service().decide_note_approvals(session, user=principal.user,
-                    workspace=principal.workspace, approval_ids=approval_ids, approve=True)
+                values = await get_assistant_service().decide_approval_group(
+                    session, user=principal.user, workspace=principal.workspace,
+                    reviewed_approval_ids=reviewed_ids, selected_approval_ids=selected_ids,
+                )
                 result = {"status": "completed", "origin": "ai_notes.confirm_add_to_notes",
                     "results": [{"approval_id": value.id, "status": value.status} for value in values],
                     "request_id": ctx.request_id if ctx else None}
                 await sessions.store_confirmation_result(session, workspace=principal.workspace, user=principal.user,
-                    session_id=session_id, approval_ids=approval_ids, token=confirmation_token, result=result)
+                    session_id=session_id, reviewed_approval_ids=reviewed_ids,
+                    selected_approval_ids=selected_ids, token=confirmation_token, result=result)
                 await session.commit()
             return result
+        except AssistantConflictError as error:
+            # The group service has restored all claimed approvals to pending.  Persist a
+            # token-bound result so retries return the same recoverable conflict instead of
+            # failing after the single-use token has been consumed.
+            result = {"status": "conflict", "origin": "ai_notes.confirm_add_to_notes",
+                "error": str(error), "retryable": True,
+                "request_id": ctx.request_id if ctx else None}
+            try:
+                async with session_factory() as session:
+                    principals = McpPrincipalService(settings=settings)
+                    principal = (await principals.from_personal_token(session, access_token.token)
+                        if access_token and access_token.claims and access_token.claims.get("auth_type") == "personal"
+                        else await principals.from_auth0_claims(session, access_token.claims or {}))
+                    sessions = McpAddSessionService(cipher=TokenCipher(settings.token_encryption_key.get_secret_value() if settings.token_encryption_key else None))
+                    await sessions.store_confirmation_result(session, workspace=principal.workspace, user=principal.user,
+                        session_id=session_id, reviewed_approval_ids=reviewed_ids, selected_approval_ids=selected_ids,
+                        token=confirmation_token, result=result)
+                    await session.commit()
+            except (McpSessionError, ValueError):
+                pass
+            return result
+        except AssistantUnavailableError as error:
+            return {"status": "recovery_required", "origin": "ai_notes.confirm_add_to_notes",
+                "error": str(error), "retryable": False, "request_id": ctx.request_id if ctx else None}
         except (McpSessionError, ValueError) as error:
             return {"status": "invalid_request", "origin": "ai_notes.confirm_add_to_notes", "error": str(error)}
 

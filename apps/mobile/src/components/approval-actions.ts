@@ -7,6 +7,36 @@ export function pendingNoteApprovals(approvals: Approval[]): Approval[] {
   ));
 }
 
+export function pendingProposalApprovals(approvals: Approval[]): Approval[] {
+  // Every operation accepted by the approval service needs a safe review path.
+  // Update proposals share a note group; every other operation is an isolated group.
+  return approvals.filter((approval) => approval.status === 'pending');
+}
+
+export function proposalGroupKey(approval: Approval): string {
+  return approval.operation === 'update_note'
+    ? `note:${approval.target_id}`
+    : `${approval.operation}:${approval.id}`;
+}
+
+export function groupProposalApprovals(approvals: Approval[]): Approval[][] {
+  return Object.values(pendingProposalApprovals(approvals).reduce<Record<string, Approval[]>>(
+    (groups, approval) => ({
+      ...groups,
+      [proposalGroupKey(approval)]: [...(groups[proposalGroupKey(approval)] ?? []), approval],
+    }),
+    {},
+  ));
+}
+
+export function pruneSelection(selection: Record<string, string[]>, approvals: Approval[]): Record<string, string[]> {
+  const pending = new Set(pendingProposalApprovals(approvals).map((approval) => approval.id));
+  return Object.fromEntries(Object.entries(selection).map(([key, ids]) => [
+    key,
+    ids.filter((id) => pending.has(id)),
+  ]));
+}
+
 export function groupApprovalsByNote(approvals: Approval[]): Approval[][] {
   return Object.values(pendingNoteApprovals(approvals).reduce<Record<string, Approval[]>>(
     (groups, approval) => ({

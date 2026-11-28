@@ -113,13 +113,15 @@ ai-note-taker/
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
   is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
-  selected content and linked proposals only to the session owner, requires an origin-bound CSRF token
-  for edits, regeneration, and cancellation, emits no-store/CSP/frame protections, and exposes no
-  Drive-write action. The MCP adapter also publishes a small `ui://` review resource that renders the
-  returned proposal result when a host supports MCP Apps; the secure browser route remains the fallback.
-  An explicit review action mints a hash-only, single-use confirmation token tied to the exact
-  session and displayed approval IDs; `confirm_add_to_notes` consumes only that token and stored
-  identifiers before delegating same-note writes to the existing approval service.
+  selected content and grouped proposals only to the session owner, requires an origin-bound CSRF token
+  for editing, regeneration, cancellation, and proposal decisions, emits no-store/CSP/frame
+  protections, and exposes no Drive-write action. The MCP adapter also publishes a small `ui://`
+  review resource that renders the same checkbox/edit/confirmation flow when a host supports MCP Apps;
+  the secure browser route remains the fallback. An explicit review action mints a hash-only,
+  single-use confirmation token tied to the exact reviewed and selected approval IDs;
+  `confirm_add_to_notes` consumes only that token and stored identifiers before delegating grouped
+  writes and confirmed unchecked rejections to the existing approval service. Complete pending
+  update-note groups are required; stale conflicts return a replayable, privacy-safe MCP result.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
@@ -297,8 +299,9 @@ ai-note-taker/
   an operational summary, and topic/tag controls plus full global/folder/note rule
   management (operation targeting, edit, enable/disable, and deletion)
   controls plus selected-source or workspace-grounded assistant and approval controls for an
-  authenticated workspace. Pending section proposals can be accepted/rejected as atomic per-note
-  batches; up to three distinct notes run concurrently with visible progress.
+  authenticated workspace. Pending create and update proposals share checkbox selection, optional
+  editing, and explicit confirmation that applies selected proposals while rejecting unchecked
+  proposals; each update-note group writes once with revision checks.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
@@ -390,12 +393,13 @@ flowchart TD
     AK --> C
     MCP -->|notes:propose + exact host content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
-    ATN -->|opaque state + reviewable diffs; no Drive write| H
-    H -->|MCP App resource when supported| MR[ui:// review enhancement]
-    H -->|HTTPS fallback link| BR[CSRF-protected browser review]
-    BR -->|edit, regenerate, cancel; no execution| ATN
-    BR -->|explicit approval: single-use stored token| MCP
-    MCP -->|stored IDs + token only| A
+    ATN -->|opaque state + grouped reviewable proposals; no Drive write| H
+    H -->|MCP App checkbox/edit/confirm resource| MR[ui:// grouped review]
+    H -->|HTTPS fallback link| BR[CSRF-protected grouped review]
+    MR -->|select, edit, confirm| ATN
+    BR -->|select, edit, confirm; no direct execution| ATN
+    BR -->|reviewed + selected IDs; single-use token| MCP
+    MCP -->|stored decision IDs + token only| A
     M -->|workspace open or manual Sync| API
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
@@ -483,8 +487,8 @@ flowchart TD
     Q -->|General: bounded conversation context| PP
     Q -->|Combined: grounded and general drafts, then cited synthesis| PP
     S -->|answer, citations, or preview| M
-    M -->|approve/reject one, or batch pending patches by note| A[Approval service]
-    A -->|atomically claim proposals; one Docs write per note| S
+    M -->|select proposals; confirm unchecked rejection| A[Approval service]
+    A -->|atomically claim group; one Docs write per selected note patches| S
 ```
 
 ### Current and planned user journey
@@ -587,8 +591,10 @@ stateDiagram-v2
     LocalGroqWait --> LocalApproval: retry delay elapses; write next request and wait for y
     LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown
     LocalUpdate --> LocalProposal
-    RuleCombine --> Approval: one cited approval per changed section
-    Approval --> BatchByNote: bulk action groups same-note patches, claims them atomically, and writes each note once; up to three notes run concurrently
+    RuleCombine --> Approval: create or update proposal group with editable preview
+    Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
+    Decision --> BatchByNote: group decision claims selected and unchecked IDs atomically
+    BatchByNote --> Rejected: confirmed unchecked proposals become rejected
     BatchByNote --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards/clusters
     Approval --> ApprovalConflict: stale full-document or overlapping section change
     ApprovalConflict --> Library: submit a fresh proposal

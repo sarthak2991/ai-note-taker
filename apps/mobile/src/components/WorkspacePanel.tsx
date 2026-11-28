@@ -1,15 +1,15 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Linking, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
   createRule,
   createFolder,
   createTag,
   createTopic,
-  decideApproval,
-  decideNoteApprovals,
+  decideApprovalGroup,
   deleteRule,
+  editApprovalProposal,
   dismissInterruptedApproval,
   deleteProviderCredential,
   deleteLlamaParseCredential,
@@ -54,7 +54,7 @@ import {
   type UpdateCandidate,
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
-import { groupApprovalsByNote, pendingNoteApprovals, runWithConcurrency } from './approval-actions';
+import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
 
 type Props = {
   sessionToken: string;
@@ -106,8 +106,12 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [actionDestination, setActionDestination] = useState<{ parentId?: string; knowledgeScope?: 'personal' | 'global' }>({ knowledgeScope: 'personal' });
   const [newFolderName, setNewFolderName] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [selectedApprovalIds, setSelectedApprovalIds] = useState<Record<string, string[]>>({});
+  const [editingApproval, setEditingApproval] = useState<Approval | null>(null);
+  const [editProposalContent, setEditProposalContent] = useState('');
+  const [editProposalName, setEditProposalName] = useState('');
+  const [savingProposalEdit, setSavingProposalEdit] = useState(false);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
-  const [approvalProgress, setApprovalProgress] = useState<{ complete: number; total: number } | null>(null);
   const [providerKeys, setProviderKeys] = useState<Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', string>>({ groq: '', gemini: '', nvidia_nim: '', openrouter: '' });
   const [configuredProviders, setConfiguredProviders] = useState<Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>>({ groq: false, gemini: false, nvidia_nim: false, openrouter: false });
   const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
@@ -142,6 +146,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
       setTags(nextTags);
       setRules(nextRules);
       setApprovals(nextApprovals);
+      setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
       setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
       setHasLlamaParseCredential(llamaParseCredential.configured);
       setOperationMetrics(metrics);
@@ -178,6 +183,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         setTags(nextTags);
         setRules(nextRules);
         setApprovals(nextApprovals);
+        setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
         setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
         setHasLlamaParseCredential(llamaParseCredential.configured);
         setOperationMetrics(metrics);
@@ -710,49 +716,78 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     beginNoteAction('/update', enrichmentPrompt);
   };
 
-  const reviewApproval = async (approvalId: string, approve: boolean) => {
-    setBusy(true);
+  const proposalValue = (approval: Approval): Record<string, unknown> => approval.edited_proposal ?? approval.proposal;
+
+  const toggleApprovalSelection = (approval: Approval) => {
+    const key = proposalGroupKey(approval);
+    setSelectedApprovalIds((current) => {
+      const selected = new Set(current[key] ?? []);
+      if (selected.has(approval.id)) selected.delete(approval.id);
+      else selected.add(approval.id);
+      return { ...current, [key]: [...selected] };
+    });
+  };
+
+  const openApprovalEdit = (approval: Approval) => {
+    const proposal = proposalValue(approval);
+    const patches = Array.isArray(proposal.patches) ? proposal.patches : [];
+    const patch = patches[0] && typeof patches[0] === 'object' ? patches[0] as Record<string, unknown> : null;
+    setEditingApproval(approval);
+    setEditProposalContent(typeof proposal.content === 'string'
+      ? proposal.content
+      : typeof patch?.content === 'string' ? patch.content : '');
+    setEditProposalName(typeof proposal.name === 'string' ? proposal.name : '');
+  };
+
+  const saveApprovalEdit = async () => {
+    if (!editingApproval) return;
+    setSavingProposalEdit(true);
     try {
-      await decideApproval(sessionToken, approvalId, approve);
-      setMessage(approve ? 'Approved change applied.' : 'Assistant proposal rejected.');
+      const values = editingApproval.operation === 'create_note'
+        ? { content: editProposalContent, name: editProposalName }
+        : { content: editProposalContent };
+      await editApprovalProposal(sessionToken, editingApproval.id, values);
+      setEditingApproval(null);
+      setMessage('Proposal edit saved.');
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Approval decision failed.');
-      setBusy(false);
+      setMessage(error instanceof Error ? error.message : 'Proposal edit could not be saved.');
+    } finally {
+      setSavingProposalEdit(false);
     }
   };
 
-  const reviewAllPendingNoteApprovals = async (approve: boolean) => {
-    const approvalGroups = groupApprovalsByNote(approvals);
-    if (!approvalGroups.length) return;
-
-    setBusy(true);
-    setApprovalProgress({ complete: 0, total: approvalGroups.length });
-    const failures: Error[] = [];
-    try {
-      await runWithConcurrency(approvalGroups, 3, async (group) => {
-        try {
-          await decideNoteApprovals(sessionToken, group.map((approval) => approval.id), approve);
-        } catch (error) {
-          failures.push(error instanceof Error ? error : new Error('Bulk approval decision failed.'));
-        } finally {
-          setApprovalProgress((value) => value && { ...value, complete: value.complete + 1 });
-        }
-      });
-      await refresh();
-      setMessage(
-        failures.length
-          ? `${approvalGroups.length - failures.length} notes completed; ${failures.length} need review.`
-          : approve
-            ? `Approved changes in ${approvalGroups.length} notes.`
-            : `Rejected changes in ${approvalGroups.length} notes.`,
-      );
-    } catch (error) {
-      await refresh();
-      setMessage(error instanceof Error ? error.message : 'Bulk approval decision failed.');
-    } finally {
-      setApprovalProgress(null);
-    }
+  const approveProposalGroup = (group: Approval[]) => {
+    const key = proposalGroupKey(group[0]);
+    const selected = selectedApprovalIds[key] ?? [];
+    if (!selected.length) return;
+    const unchecked = group.length - selected.length;
+    const subject = group[0].operation === 'create_note'
+      ? 'this new note'
+      : group[0].operation === 'update_note' ? 'this note' : 'this change';
+    Alert.alert(
+      'Confirm proposal decision',
+      `Approve ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Confirm',
+          onPress: () => {
+            void (async () => {
+              setBusy(true);
+              try {
+                await decideApprovalGroup(sessionToken, group.map((approval) => approval.id), selected);
+                setMessage(`Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`);
+                await refresh();
+              } catch (error) {
+                setMessage(error instanceof Error ? error.message : 'Proposal decision failed.');
+                setBusy(false);
+              }
+            })();
+          },
+        },
+      ],
+    );
   };
 
   const dismissInterrupted = async (approvalId: string) => {
@@ -1250,36 +1285,22 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             ) : null}
           </View>
         ) : null}
-        {pendingNoteApprovals(approvals).length ? (
-          <View style={styles.approvalBulkActions}>
-            {approvalProgress ? (
-              <View style={styles.approvalProgress}>
-                <ActivityIndicator color={colors.ink} size="small" />
-                <Text style={styles.helper}>Applying {approvalProgress.complete} of {approvalProgress.total} notes</Text>
-              </View>
-            ) : null}
-            <View style={styles.toolbar}>
-              <SmallButton
-                label="Approve all note changes"
-                onPress={() => void reviewAllPendingNoteApprovals(true)}
-                disabled={busy}
-              />
-              <SmallButton
-                label="Reject all note changes"
-                onPress={() => void reviewAllPendingNoteApprovals(false)}
-                secondary
-                disabled={busy}
-              />
-            </View>
-          </View>
-        ) : null}
-        {approvals.filter((value) => value.status === 'pending').map((approval) => (
-          <ApprovalReview
-            approval={approval}
-            key={approval.id}
-            onDecide={(approve) => void reviewApproval(approval.id, approve)}
-          />
-        ))}
+        {groupProposalApprovals(approvals).map((group) => {
+          const key = proposalGroupKey(group[0]);
+          return (
+            <ProposalReviewGroup
+              approvals={group}
+              busy={busy}
+              key={key}
+              selectedIds={selectedApprovalIds[key] ?? []}
+              onApprove={() => approveProposalGroup(group)}
+              onEdit={openApprovalEdit}
+              onToggle={toggleApprovalSelection}
+              onSelectAll={() => setSelectedApprovalIds((current) => ({ ...current, [key]: group.map((approval) => approval.id) }))}
+              onClear={() => setSelectedApprovalIds((current) => ({ ...current, [key]: [] }))}
+            />
+          );
+        })}
         {approvals.filter((value) => value.status === 'recovery_required').map((approval) => (
           <View key={approval.id} style={styles.approvalCard}>
             <Text style={styles.subheading}>Interrupted AI change</Text>
@@ -1295,6 +1316,38 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             <Text style={styles.helper}>{approval.error_message ?? 'Submit a fresh proposal to try again.'}</Text>
           </View>
         ))}
+        {editingApproval ? (
+          <Modal animationType="slide" onRequestClose={() => setEditingApproval(null)} transparent visible>
+            <View style={styles.editPanelBackdrop}>
+              <View style={styles.editPanel}>
+                <Text style={styles.subheading}>Edit proposal</Text>
+                <Text style={styles.helper}>Only the generated proposal content can be edited. The target, citations, and destination stay fixed.</Text>
+                {editingApproval.operation === 'create_note' ? (
+                  <TextInput
+                    accessibilityLabel="Proposed note name"
+                    onChangeText={setEditProposalName}
+                    placeholder="Note name"
+                    style={styles.input}
+                    value={editProposalName}
+                  />
+                ) : null}
+                <TextInput
+                  accessibilityLabel="Proposed content"
+                  multiline
+                  onChangeText={setEditProposalContent}
+                  placeholder="Proposed content"
+                  style={[styles.input, styles.proposalEditInput]}
+                  textAlignVertical="top"
+                  value={editProposalContent}
+                />
+                <View style={styles.toolbar}>
+                  <SmallButton label="Cancel" onPress={() => setEditingApproval(null)} secondary />
+                  <SmallButton label={savingProposalEdit ? 'Saving…' : 'Save edit'} disabled={savingProposalEdit} onPress={() => void saveApprovalEdit()} />
+                </View>
+              </View>
+            </View>
+          </Modal>
+        ) : null}
       </View>
 
       <View style={styles.organization}>
@@ -1393,53 +1446,99 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   );
 }
 
-function ApprovalReview({
-  approval,
-  onDecide,
+function ProposalReviewGroup({
+  approvals,
+  busy,
+  selectedIds,
+  onApprove,
+  onClear,
+  onEdit,
+  onSelectAll,
+  onToggle,
 }: {
-  approval: Approval;
-  onDecide: (approve: boolean) => void;
+  approvals: Approval[];
+  busy: boolean;
+  selectedIds: string[];
+  onApprove: () => void;
+  onClear: () => void;
+  onEdit: (approval: Approval) => void;
+  onSelectAll: () => void;
+  onToggle: (approval: Approval) => void;
 }) {
-  const before = recordValue(approval.proposal.before);
-  const action = approval.operation.replaceAll('_', ' ');
-  const proposedName = textValue(approval.proposal.name);
-  const proposedContent = textValue(approval.proposal.content);
-  const patches = Array.isArray(approval.proposal.patches) ? approval.proposal.patches : [];
-  const patch = recordValue(patches[0]);
-  const patchSection = textValue(patch?.section);
-  const patchOperation = textValue(patch?.operation);
-  const patchContent = textValue(patch?.content);
-  const currentName = textValue(before?.name) ?? (approval.target_type === 'note' ? 'Selected note' : 'No existing item');
-  const currentContent = textValue(before?.content);
-  const proposedTitle = patchSection ? `${currentName} · ${patchSection}` : proposedName ?? currentName;
-  const proposedBody = proposedContent ?? patchContent
-    ?? (patchOperation === 'remove' ? 'This section will be removed.' : 'No content change');
-
+  const first = approvals[0];
+  const title = first.operation === 'create_note'
+    ? 'Create note proposal'
+    : first.operation === 'update_note'
+      ? `Changes for ${textValue(recordValue((first.edited_proposal ?? first.proposal).before)?.name) ?? 'selected note'}`
+      : `${first.operation.replaceAll('_', ' ')} proposal`;
   return (
     <View style={styles.approvalCard}>
-      <Text style={styles.subheading}>Review AI change</Text>
-      <Text style={styles.noteName}>Action: {action}</Text>
-      <Text style={styles.helper}>
-        {typeof approval.proposal.preview === 'string'
-          ? approval.proposal.preview
-          : 'Review this proposed change.'}
-      </Text>
-      <View style={styles.comparisonRow}>
-        <View style={styles.comparisonColumn}>
-          <Text style={styles.comparisonLabel}>CURRENT</Text>
-          <Text style={styles.comparisonTitle}>{currentName}</Text>
-          <Text style={styles.comparisonBody}>{currentContent || 'No current content'}</Text>
-        </View>
-        <View style={styles.comparisonColumn}>
-          <Text style={styles.comparisonLabel}>PROPOSED</Text>
-          <Text style={styles.comparisonTitle}>{proposedTitle}</Text>
-          <Text style={styles.comparisonBody}>{proposedBody}</Text>
-        </View>
-      </View>
+      <Text style={styles.subheading}>{title}</Text>
+      <Text style={styles.helper}>{selectedIds.length} of {approvals.length} selected. Unchecked proposals will be rejected after confirmation.</Text>
       <View style={styles.toolbar}>
-        <SmallButton label="Approve" onPress={() => onDecide(true)} />
-        <SmallButton label="Reject" onPress={() => onDecide(false)} secondary />
+        <SmallButton label="Select all" onPress={onSelectAll} secondary disabled={busy} />
+        <SmallButton label="Clear" onPress={onClear} secondary disabled={busy} />
       </View>
+      {approvals.map((approval) => (
+        <ProposalSelectionRow
+          approval={approval}
+          checked={selectedIds.includes(approval.id)}
+          key={approval.id}
+          onEdit={() => onEdit(approval)}
+          onToggle={() => onToggle(approval)}
+        />
+      ))}
+      <SmallButton
+        disabled={busy || selectedIds.length === 0}
+        label={`Approve selected (${selectedIds.length})`}
+        onPress={onApprove}
+      />
+    </View>
+  );
+}
+
+function ProposalSelectionRow({
+  approval,
+  checked,
+  onEdit,
+  onToggle,
+}: {
+  approval: Approval;
+  checked: boolean;
+  onEdit: () => void;
+  onToggle: () => void;
+}) {
+  const proposal = approval.edited_proposal ?? approval.proposal;
+  const before = recordValue(proposal.before);
+  const patches = Array.isArray(proposal.patches) ? proposal.patches : [];
+  const patch = recordValue(patches[0]);
+  const patchSection = textValue(patch?.section);
+  const patchContent = textValue(patch?.content);
+  const currentName = textValue(before?.name) ?? (approval.operation === 'create_note' ? 'New note' : 'Selected note');
+  const currentContent = textValue(before?.content);
+  const proposedName = textValue(proposal.name) ?? currentName;
+  const proposedContent = textValue(proposal.content) ?? patchContent ?? 'No content change';
+  const editable = approval.operation === 'create_note' || (
+    approval.operation === 'update_note' && (patch?.operation === 'add' || patch?.operation === 'replace')
+  );
+  return (
+    <View style={styles.proposalRow}>
+      <Pressable
+        accessibilityLabel={`Select proposal ${patchSection ?? proposedName}`}
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked }}
+        onPress={onToggle}
+        style={styles.checkbox}
+      >
+        <Text style={styles.checkboxText}>{checked ? '☑' : '☐'}</Text>
+      </Pressable>
+      <View style={styles.proposalCopy}>
+        <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
+        <Text style={styles.helper}>{textValue(proposal.preview) ?? 'Review this proposed change.'}</Text>
+        <Text style={styles.comparisonBody}>{currentContent ? `Current: ${currentContent}` : 'Current: no content'} </Text>
+        <Text style={styles.comparisonBody}>Proposed: {proposedContent}</Text>
+      </View>
+      {editable ? <SmallButton label="Edit" onPress={onEdit} secondary /> : null}
     </View>
   );
 }
@@ -1648,7 +1747,6 @@ const styles = StyleSheet.create({
   subheading: { color: colors.ink, fontSize: 18, fontWeight: '800' },
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   approvalBulkActions: { gap: spacing.xs },
-  approvalProgress: { alignItems: 'center', flexDirection: 'row', gap: spacing.xs },
   smallButton: {
     backgroundColor: colors.ink,
     borderRadius: radius.md,
@@ -1727,6 +1825,34 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     padding: spacing.md,
   },
+  proposalRow: {
+    alignItems: 'flex-start',
+    borderColor: colors.line,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: spacing.sm,
+    padding: spacing.sm,
+  },
+  checkbox: { paddingTop: 2 },
+  checkboxText: { color: colors.ink, fontSize: 22, lineHeight: 24 },
+  proposalCopy: { flex: 1, gap: 3 },
+  editPanelBackdrop: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(17, 24, 39, 0.45)',
+    flex: 1,
+    justifyContent: 'center',
+    padding: spacing.lg,
+  },
+  editPanel: {
+    backgroundColor: colors.white,
+    borderRadius: radius.lg,
+    gap: spacing.sm,
+    maxWidth: 720,
+    padding: spacing.lg,
+    width: '100%',
+  },
+  proposalEditInput: { minHeight: 220 },
   comparisonRow: { flexDirection: 'row', gap: spacing.sm },
   comparisonColumn: {
     backgroundColor: colors.paper,

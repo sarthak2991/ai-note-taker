@@ -84,13 +84,15 @@ class UpdateCandidateRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=20_000)
 
 
-class ApprovalDecisionRequest(BaseModel):
-    approve: bool
+class GroupApprovalDecisionRequest(BaseModel):
+    reviewed_approval_ids: list[str] = Field(min_length=1, max_length=100)
+    selected_approval_ids: list[str] = Field(min_length=1, max_length=100)
+    decision: str = Field(pattern="^approve_selected_reject_unselected$")
 
 
-class BatchApprovalDecisionRequest(BaseModel):
-    approval_ids: list[str] = Field(min_length=1, max_length=100)
-    approve: bool
+class ApprovalProposalEditRequest(BaseModel):
+    content: str | None = Field(default=None, max_length=100_000)
+    name: str | None = Field(default=None, max_length=255)
 
 
 class ProviderCredentialStatus(BaseModel):
@@ -117,6 +119,8 @@ class ApprovalResponse(BaseModel):
     target_id: str
     expected_drive_revision_id: str | None
     proposal: dict[str, object]
+    edited_proposal: dict[str, object] | None = None
+    edited_at: datetime | None = None
     created_at: datetime
     decided_at: datetime | None
     error_code: str | None
@@ -358,43 +362,47 @@ async def list_approvals(
     return [_approval(value) for value in values]
 
 
-@router.post("/approvals/{approval_id}/decision", response_model=ApprovalResponse)
-async def decide_approval(
-    approval_id: str,
-    payload: ApprovalDecisionRequest,
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    operations: AssistantOperations,
-) -> ApprovalResponse:
-    try:
-        result = await operations.decide_approval(
-            session,
-            user=auth.user,
-            workspace=auth.workspace,
-            approval_id=approval_id,
-            approve=payload.approve,
-        )
-        return _approval(result)
-    except Exception as error:
-        _raise_api_error(error)
-
-
-@router.post("/approvals/batch-decision", response_model=list[ApprovalResponse])
-async def decide_batch_approvals(
-    payload: BatchApprovalDecisionRequest,
+@router.post("/approvals/group-decision", response_model=list[ApprovalResponse])
+async def decide_approval_group(
+    payload: GroupApprovalDecisionRequest,
     auth: CurrentAuth,
     session: DatabaseSession,
     operations: AssistantOperations,
 ) -> list[ApprovalResponse]:
     try:
-        values = await operations.decide_note_approvals(
+        values = await operations.decide_approval_group(
             session,
             user=auth.user,
             workspace=auth.workspace,
-            approval_ids=payload.approval_ids,
-            approve=payload.approve,
+            reviewed_approval_ids=payload.reviewed_approval_ids,
+            selected_approval_ids=payload.selected_approval_ids,
         )
         return [_approval(value) for value in values]
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.patch("/approvals/{approval_id}/proposal", response_model=ApprovalResponse)
+async def edit_approval_proposal(
+    approval_id: str,
+    payload: ApprovalProposalEditRequest,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+) -> ApprovalResponse:
+    try:
+        if payload.content is None and payload.name is None:
+            raise AssistantError("An editable proposal field is required.")
+        return _approval(
+            await operations.edit_approval_proposal(
+                session,
+                user=auth.user,
+                workspace=auth.workspace,
+                approval_id=approval_id,
+                content=payload.content,
+                name=payload.name,
+            )
+        )
     except Exception as error:
         _raise_api_error(error)
 

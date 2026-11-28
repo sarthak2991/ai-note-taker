@@ -4,7 +4,7 @@ import {
   assignNoteTags,
   createNote,
   createRule,
-  decideApproval,
+  decideApprovalGroup,
   exchangeGoogleCode,
   getApiBaseUrl,
   getApiHealth,
@@ -542,16 +542,23 @@ describe('API client', () => {
     );
   });
 
-  it('sends explicit assistant approval decisions', async () => {
+  it('sends reviewed and selected group approval decisions', async () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(
       new Response(JSON.stringify({ id: 'approval-1', status: 'executed' }), { status: 200 }),
     );
 
-    await decideApproval('app-session', 'approval-1', true, fetcher);
+    await decideApprovalGroup('app-session', ['approval-1', 'approval-2'], ['approval-1'], fetcher);
 
     expect(fetcher).toHaveBeenCalledWith(
-      'http://localhost:8000/api/v1/assistant/approvals/approval-1/decision',
-      expect.objectContaining({ method: 'POST', body: JSON.stringify({ approve: true }) }),
+      'http://localhost:8000/api/v1/assistant/approvals/group-decision',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          reviewed_approval_ids: ['approval-1', 'approval-2'],
+          selected_approval_ids: ['approval-1'],
+          decision: 'approve_selected_reject_unselected',
+        }),
+      }),
     );
   });
 });

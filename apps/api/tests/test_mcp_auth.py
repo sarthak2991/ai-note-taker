@@ -235,7 +235,9 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     tools = await server.list_tools()
     by_name = {tool.name: tool for tool in tools}
 
-    assert set(by_name) == {"ask_knowledge", "add_to_notes", "confirm_add_to_notes"}
+    assert set(by_name) == {
+        "ask_knowledge", "add_to_notes", "review_add_to_notes", "confirm_add_to_notes",
+    }
     annotations = by_name["add_to_notes"].annotations
     assert annotations is not None
     assert annotations.readOnlyHint is False

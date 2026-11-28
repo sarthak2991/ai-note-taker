@@ -45,7 +45,14 @@ class ReviewContentRequest(BaseModel):
 
 
 class ConfirmationRequest(BaseModel):
-    approval_ids: list[str] = Field(min_length=1, max_length=100)
+    reviewed_approval_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    selected_approval_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    approval_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
+
+
+class ProposalEditRequest(BaseModel):
+    content: str | None = Field(default=None, max_length=100_000)
+    name: str | None = Field(default=None, max_length=255)
 
 
 class ReviewApproval(BaseModel):
@@ -54,6 +61,8 @@ class ReviewApproval(BaseModel):
     target_id: str
     expected_drive_revision_id: str | None
     proposal: dict[str, object]
+    edited_proposal: dict[str, object] | None = None
+    edited_at: datetime | None = None
     created_at: datetime
     error_code: str | None
     error_message: str | None
@@ -196,6 +205,29 @@ async def generate_review_proposals(
     return await _response(session, auth, record, approvals, browser_state)
 
 
+@router.patch("/reviews/{browser_state}/approvals/{approval_id}/proposal", response_model=ReviewResponse)
+async def edit_review_proposal(
+    browser_state: str, approval_id: str, payload: ProposalEditRequest, request: Request,
+    response: Response, auth: CurrentAuth, session: DatabaseSession,
+    x_mcp_review_csrf: str | None = Header(default=None),
+) -> ReviewResponse:
+    _require_trusted_origin(request)
+    _require_csrf(browser_state, auth.user.id, x_mcp_review_csrf)
+    record, approvals = await _review(session, auth, browser_state)
+    if approval_id not in {approval.id for approval in approvals}:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval is unavailable.")
+    try:
+        await get_assistant_service().edit_approval_proposal(
+            session, user=auth.user, workspace=auth.workspace, approval_id=approval_id,
+            content=payload.content, name=payload.name,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
+    record, approvals = await _review(session, auth, browser_state)
+    _secure_response(response)
+    return await _response(session, auth, record, approvals, browser_state)
+
+
 @router.post("/reviews/{browser_state}/cancel", response_model=ReviewResponse)
 async def cancel_review(
     browser_state: str, request: Request, response: Response, auth: CurrentAuth, session: DatabaseSession,
@@ -227,12 +259,18 @@ async def mint_confirmation(
     _require_trusted_origin(request)
     _require_csrf(browser_state, auth.user.id, x_mcp_review_csrf)
     record, approvals = await _review(session, auth, browser_state)
+    reviewed_ids = payload.reviewed_approval_ids or payload.approval_ids or []
+    selected_ids = payload.selected_approval_ids or payload.approval_ids or []
     visible = {approval.id for approval in approvals if approval.status == "pending"}
-    if set(payload.approval_ids) - visible:
+    if set(reviewed_ids) != visible or set(selected_ids) - set(reviewed_ids):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approval is unavailable.")
-    token = await _sessions().mint_confirmation(
-        session, workspace=auth.workspace, user=auth.user, session_id=record.id,
-        approval_ids=payload.approval_ids,
-    )
+    try:
+        token = await _sessions().mint_confirmation(
+            session, workspace=auth.workspace, user=auth.user, session_id=record.id,
+            reviewed_approval_ids=reviewed_ids,
+            selected_approval_ids=selected_ids,
+        )
+    except McpSessionError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
     await session.commit()
     return {"session_id": record.id, "confirmation_token": token}

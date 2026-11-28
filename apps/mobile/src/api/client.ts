@@ -156,6 +156,8 @@ export type Approval = {
   target_id: string;
   expected_drive_revision_id: string | null;
   proposal: Record<string, unknown>;
+  edited_proposal?: Record<string, unknown> | null;
+  edited_at?: string | null;
   created_at: string;
   decided_at: string | null;
   error_code: string | null;
@@ -1010,28 +1012,58 @@ export function listApprovals(
   );
 }
 
+export function decideApprovalGroup(
+  sessionToken: string,
+  reviewedApprovalIds: string[],
+  selectedApprovalIds: string[],
+  fetcher: Fetcher = fetch,
+): Promise<Approval[]> {
+  return requestJson<Approval[]>(
+    '/api/v1/assistant/approvals/group-decision',
+    authorizedJson('POST', sessionToken, {
+      reviewed_approval_ids: reviewedApprovalIds,
+      selected_approval_ids: selectedApprovalIds,
+      decision: 'approve_selected_reject_unselected',
+    }),
+    fetcher,
+  );
+}
+
+/** @deprecated Use decideApprovalGroup with the complete reviewed group. */
 export function decideApproval(
   sessionToken: string,
   approvalId: string,
   approve: boolean,
   fetcher: Fetcher = fetch,
-): Promise<Approval> {
-  return requestJson<Approval>(
-    `/api/v1/assistant/approvals/${approvalId}/decision`,
-    authorizedJson('POST', sessionToken, { approve }),
-    fetcher,
-  );
+): Promise<Approval[]> {
+  if (!approve) {
+    return Promise.reject(new Error('Individual rejection is no longer supported; review the proposal group.'));
+  }
+  return decideApprovalGroup(sessionToken, [approvalId], [approvalId], fetcher);
 }
 
+/** @deprecated Use decideApprovalGroup. */
 export function decideNoteApprovals(
   sessionToken: string,
   approvalIds: string[],
   approve: boolean,
   fetcher: Fetcher = fetch,
 ): Promise<Approval[]> {
-  return requestJson<Approval[]>(
-    '/api/v1/assistant/approvals/batch-decision',
-    authorizedJson('POST', sessionToken, { approval_ids: approvalIds, approve }),
+  if (!approve) {
+    return Promise.reject(new Error('Individual rejection is no longer supported; review the proposal group.'));
+  }
+  return decideApprovalGroup(sessionToken, approvalIds, approvalIds, fetcher);
+}
+
+export function editApprovalProposal(
+  sessionToken: string,
+  approvalId: string,
+  values: { content?: string; name?: string },
+  fetcher: Fetcher = fetch,
+): Promise<Approval> {
+  return requestJson<Approval>(
+    `/api/v1/assistant/approvals/${approvalId}/proposal`,
+    authorizedJson('PATCH', sessionToken, values),
     fetcher,
   );
 }

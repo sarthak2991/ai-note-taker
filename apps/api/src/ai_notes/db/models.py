@@ -817,6 +817,11 @@ class ApprovalRequest(Base):
     target_id: Mapped[str] = mapped_column(String(255))
     expected_drive_revision_id: Mapped[str | None] = mapped_column(String(255))
     proposal: Mapped[dict[str, object]] = mapped_column(JSON)
+    edited_proposal: Mapped[dict[str, object] | None] = mapped_column(JSON)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    edited_by_user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
+    )
     decided_by_user_id: Mapped[str | None] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT")
     )
