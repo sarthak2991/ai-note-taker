@@ -27,6 +27,22 @@ def test_create_and_update_outputs_enforce_route_operations() -> None:
         UpdateNoteOutput.model_validate({"kind": "proposal", "answer": None, "citations": [], "proposal": {"operation": "update_note", "target_id": None, "name": None, "content": None, "tag_ids": [], "preview": "p", "reason": "r", "patches": [{"section": "A", "operation": "unknown", "content": ""}]}})
 
 
+def test_route_outputs_accept_minimal_prompt_contracts() -> None:
+    create = parse_route_output(
+        route=AssistantRoute.CREATE_NOTE,
+        raw_text='{"kind":"proposal","proposal":{"operation":"create_note","name":"Plan","content":"# Plan","preview":"Create plan","reason":"Requested","source_refs":[]}}',
+    )
+    update = parse_route_output(
+        route=AssistantRoute.UPDATE_NOTE,
+        raw_text='{"kind":"proposal","proposal":{"operation":"update_note","target_id":"note-1","preview":"Update plan","reason":"Requested","source_refs":[],"patches":[{"section":"Plan","operation":"replace","content":"Revised"}]}}',
+    )
+
+    assert create.answer is None
+    assert create.citations == []
+    assert update.answer is None
+    assert update.citations == []
+
+
 def test_retrieval_filters_have_only_approved_values() -> None:
     value = RetrievalFilterOutput.model_validate({"document_title": None, "section_topic": "Topic", "has_equation": False, "has_table": True, "retrieval_path": "strict_metadata"})
     assert value.retrieval_path == "strict_metadata"

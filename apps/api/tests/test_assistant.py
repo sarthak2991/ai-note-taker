@@ -2234,9 +2234,9 @@ async def test_groq_adapter_uses_chat_completion_json_and_falls_back_to_another_
         assert payload["response_format"] == {"type": "json_object"}
         assert payload["max_completion_tokens"] == 2_048
         assert "valid JSON object" in payload["messages"][0]["content"]
-        assert '"proposal": {' in payload["messages"][0]["content"]
-        assert '"operation": "create_note"' in payload["messages"][0]["content"]
-        assert "Do not add keys such as note, title, or body" in payload["messages"][0]["content"]
+        assert '"kind": "answer"' in payload["messages"][0]["content"]
+        assert '"proposal": {' not in payload["messages"][0]["content"]
+        assert '"operation": "create_note"' not in payload["messages"][0]["content"]
         calls.append(payload["model"])
         if payload["model"] == "first-model":
             return httpx.Response(429, json={"error": {"message": "limited"}})
@@ -2322,10 +2322,18 @@ def test_assistant_system_prompt_is_route_specific(
 
     assert prompt == expected_prompt
     assert required_text in prompt
-    assert "Return exactly one valid JSON object" in prompt
-    assert '"kind": "answer"' in prompt
-    assert '"kind": "proposal"' in prompt
-    assert '"proposal": {' in prompt
+    assert "Return exactly one valid JSON object with only these keys" in prompt
+    if route in {
+        AssistantRoute.GENERAL_ANSWER,
+        AssistantRoute.ANSWER_FROM_NOTES,
+        AssistantRoute.COMBINED_ANSWER,
+    }:
+        assert '"kind": "answer"' in prompt
+        assert '"kind": "proposal"' not in prompt
+    else:
+        assert '"kind": "proposal"' in prompt
+        assert '"kind": "answer"' not in prompt
+        assert '"proposal": {' in prompt
 
 
 @pytest.mark.anyio
@@ -2338,11 +2346,13 @@ async def test_groq_create_prompt_requires_markdown_note_content() -> None:
             in payload["messages"][0]["content"]
         )
         assert (
-            "with one clear # title, meaningful ## headings"
+            "use one clear # title and meaningful ## headings"
             in payload["messages"][0]["content"]
         )
         assert '"name": "note name"' in payload["messages"][0]["content"]
         assert '"content": "Markdown note content"' in payload["messages"][0]["content"]
+        assert '"answer": null' not in payload["messages"][0]["content"]
+        assert '"patches"' not in payload["messages"][0]["content"]
         return httpx.Response(
             200,
             json={

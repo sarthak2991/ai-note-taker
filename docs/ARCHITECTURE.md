@@ -214,9 +214,10 @@ ai-note-taker/
   It executes approved operations with revision checks. Stale,
   section-patch-only updates are rebased only when every targeted section is unchanged;
   full-document or overlapping updates require a fresh proposal.
-  Every non-general assistant request keeps its immutable route contract first, then places
-  deterministically resolved workspace rules above the current user request in the per-request
-  system policy. Create-specific default authoring guidance is supplied only when a create action
+  Every non-general assistant request keeps its immutable safety, grounding, approval, and output
+  contract. For note creation and updates, the current user request controls authoring scope,
+  format, tone, and detail; deterministically resolved workspace rules act as preferences and
+  defaults when they do not conflict. Create-specific default authoring guidance is supplied only when a create action
   has neither a user request nor any workspace rule or default-create instruction, rather than
   competing with a supplied instruction;
   sources and conversation remain explicitly untrusted user-message reference data.
@@ -241,7 +242,8 @@ ai-note-taker/
   route-specific structured-output strategy, and retains provider finish metadata for audit diagnosis;
   it declares explicit vision capability while the existing dispatcher continues to own model selection, quota, and
   fallback. Every
-  assistant request includes literal answer and proposal JSON templates, while rule, topic, and
+  assistant request includes one minimal, route-specific answer, create, or update JSON template,
+  omitting irrelevant null fields and unrelated operation shapes, while rule, topic, and
   chunk-card calls each include their own exact output structure. It
   filters by encrypted per-user credentials and required capabilities, chooses the smallest
   context/quota capacity that fits, and falls back after bounded provider/model failures. Failed models
@@ -473,7 +475,7 @@ flowchart TD
     LQ -->|serialized token pack: configured/provider context and quota capacity; 4,096-token draft reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
-    AK --> PP[Prompt policy: route contract, workspace rules, then request; empty/unruled create gets default guidance]
+    AK --> PP[Prompt policy: immutable safety and route contract; current create/update request; non-conflicting workspace preferences; empty/unruled create gets default guidance]
     PP --> LCX[LangChain best-fit dispatcher with route schema enforcement]
     LCX -->|capability-eligible model| PX[Selected provider/model]
     PX --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
