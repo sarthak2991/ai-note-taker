@@ -246,7 +246,8 @@ ai-note-taker/
   omitting irrelevant null fields and unrelated operation shapes, while rule, topic, and
   chunk-card calls each include their own exact output structure. It
   filters by encrypted per-user credentials and required capabilities, chooses the smallest
-  context/quota capacity that fits, and falls back after bounded provider/model failures. Failed models
+  model-specific context/quota capacity that fits, and falls back after bounded provider/model failures. Exact
+  context windows are configured by `provider:model`, with conservative provider defaults for unlisted models. Failed models
   receive an in-memory 20-second-per-failure cooldown, capped at 60 seconds. Before each synchronous
   personal-key request, the API uses a PostgreSQL ledger keyed by provider and a server-HMAC
   credential fingerprint to reserve minute/day token and request quota, reconcile actual token usage, and preserve provider-level
@@ -472,7 +473,7 @@ flowchart TD
     RA --> LQ
     RR --> LQ
     SF --> NM[No strict metadata match: suppress grounded create proposal]
-    LQ -->|serialized token pack: configured/provider context and quota capacity; 4,096-token draft reservation| AK
+    LQ -->|serialized token pack: configured model context and quota capacity; 4,096-token draft reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
     AK --> PP[Prompt policy: immutable safety and route contract; current create/update request; non-conflicting workspace preferences; empty/unruled create gets default guidance]

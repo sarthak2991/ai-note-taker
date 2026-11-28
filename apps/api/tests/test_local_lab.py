@@ -777,6 +777,7 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
         gemini_api_key="gemini-test-key",
         nvidia_nim_api_key="nvidia-test-key",
         openrouter_api_key="openrouter-test-key",
+        assistant_model_context_windows={"groq:openai/gpt-oss-20b": 8_192},
     )
     args = type("Args", (), {"provider": "groq"})()
 
@@ -792,6 +793,7 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
         *["openrouter"] * len(settings.openrouter_ingestion_models),
         *["gemini"] * len(settings.gemini_ingestion_models),
     ]
+    assert proposal_provider.providers[0].context_window_tokens == 8_192
 
 
 @pytest.mark.anyio

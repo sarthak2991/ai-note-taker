@@ -41,6 +41,31 @@ def test_api_provider_configuration_contains_only_langchain_adapters() -> None:
     assert all(isinstance(provider, LangChainGenerativeAiProvider) for provider in providers)
 
 
+def test_api_provider_configuration_uses_exact_model_context_windows() -> None:
+    settings = Settings(
+        _env_file=None,
+        groq_models=["small", "large"],
+        assistant_model_context_windows={
+            "groq:small": 8_192,
+            "groq:large": 131_072,
+        },
+    )
+
+    providers = _langchain_assistant_providers(settings)
+    groq_windows = {
+        provider.model: provider.context_window_tokens
+        for provider in providers
+        if provider.provider_name == "groq" and not provider.supports_vision
+    }
+
+    assert groq_windows == {"small": 8_192, "large": 131_072}
+
+
+def test_model_context_window_configuration_requires_provider_and_model() -> None:
+    with pytest.raises(ValueError, match="provider:model"):
+        Settings(_env_file=None, assistant_model_context_windows={"model": 8_192})
+
+
 def test_unsupported_openrouter_models_are_removed_from_defaults() -> None:
     settings = Settings(_env_file=None)
 

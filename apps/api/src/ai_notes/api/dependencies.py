@@ -159,7 +159,11 @@ def _langchain_assistant_providers(settings: object) -> list[LangChainGenerative
                 requests_per_minute=requests_per_minute,
                 tokens_per_day=tokens_per_day,
                 requests_per_day=requests_per_day,
-                context_window_tokens=context_window_tokens,
+                context_window_tokens=settings.assistant_context_window_for(  # type: ignore[attr-defined]
+                    provider=provider,
+                    model=model,
+                    default=context_window_tokens,
+                ),
             )
             for model in eligible_models
         )

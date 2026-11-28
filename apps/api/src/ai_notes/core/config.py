@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     groq_timeout_seconds: float = 120.0
     assistant_max_completion_tokens: int = Field(default=4_096, ge=128, le=16_384)
     assistant_vision_max_completion_tokens: int = Field(default=2_048, ge=128, le=16_384)
+    # Optional exact model windows used by the best-fit dispatcher. Keys use
+    # ``provider:model`` so the same model name can safely appear on multiple
+    # provider endpoints. Unlisted models retain their provider default.
+    assistant_model_context_windows: dict[str, int] = Field(default_factory=dict)
     groq_ingestion_models: list[str] = Field(
         default_factory=lambda: ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
     )
@@ -107,6 +111,27 @@ class Settings(BaseSettings):
                 "Unsupported OpenRouter models are not allowed: " + ", ".join(unsupported)
             )
         return models
+
+    @field_validator("assistant_model_context_windows")
+    @classmethod
+    def validate_assistant_model_context_windows(
+        cls, windows: dict[str, int]
+    ) -> dict[str, int]:
+        for identifier, tokens in windows.items():
+            provider, separator, model = identifier.partition(":")
+            if not separator or not provider.strip() or not model.strip():
+                raise ValueError(
+                    "Assistant model context-window keys must use 'provider:model'."
+                )
+            if tokens < 1_024:
+                raise ValueError("Assistant model context windows must be at least 1024 tokens.")
+        return windows
+
+    def assistant_context_window_for(
+        self, *, provider: str, model: str, default: int
+    ) -> int:
+        """Return the configured exact-model context window or a provider fallback."""
+        return self.assistant_model_context_windows.get(f"{provider}:{model}", default)
 
     openrouter_ingestion_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_ingestion_tokens_per_minute: int = Field(default=250_000, ge=1)

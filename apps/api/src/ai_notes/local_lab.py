@@ -2353,7 +2353,11 @@ def _lab_providers(
                         base_url=base_url,
                         timeout_seconds=settings.groq_timeout_seconds,
                         max_completion_tokens=settings.assistant_max_completion_tokens,
-                        context_window_tokens=context_tokens,
+                        context_window_tokens=settings.assistant_context_window_for(
+                            provider=provider_name,
+                            model=model,
+                            default=context_tokens,
+                        ),
                         tokens_per_minute=tokens_per_minute,
                     )
                 )
