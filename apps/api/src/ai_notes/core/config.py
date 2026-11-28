@@ -3,6 +3,13 @@ from functools import lru_cache
 from pydantic import BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+UNSUPPORTED_OPENROUTER_MODELS = frozenset(
+    {
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-lightning:free",
+    }
+)
+
 
 class GoogleOAuthClientSettings(BaseModel):
     """Public OAuth values for one client platform; secrets remain separate."""
@@ -88,10 +95,19 @@ class Settings(BaseSettings):
     openrouter_ingestion_models: list[str] = Field(
         default_factory=lambda: [
             "nvidia/nemotron-3.5-super-vl:free",
-            "nvidia/nemotron-3-ultra-550b-a55b:free",
-            "nvidia/nemotron-3.5-lightning:free",
         ]
     )
+
+    @field_validator("openrouter_ingestion_models")
+    @classmethod
+    def reject_unsupported_openrouter_models(cls, models: list[str]) -> list[str]:
+        unsupported = sorted(set(models) & UNSUPPORTED_OPENROUTER_MODELS)
+        if unsupported:
+            raise ValueError(
+                "Unsupported OpenRouter models are not allowed: " + ", ".join(unsupported)
+            )
+        return models
+
     openrouter_ingestion_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_ingestion_tokens_per_minute: int = Field(default=250_000, ge=1)
     openrouter_ingestion_requests_per_minute: int = Field(default=20, ge=1)

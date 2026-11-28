@@ -1,5 +1,7 @@
+import pytest
+
 from ai_notes.api.dependencies import _langchain_assistant_providers
-from ai_notes.core.config import Settings
+from ai_notes.core.config import UNSUPPORTED_OPENROUTER_MODELS, Settings
 from ai_notes.integrations.langchain_models import LangChainModelConfig, LangChainModelFactory
 from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
 
@@ -37,3 +39,34 @@ def test_api_provider_configuration_contains_only_langchain_adapters() -> None:
 
     assert providers
     assert all(isinstance(provider, LangChainGenerativeAiProvider) for provider in providers)
+
+
+def test_unsupported_openrouter_models_are_removed_from_defaults() -> None:
+    settings = Settings(_env_file=None)
+
+    assert not UNSUPPORTED_OPENROUTER_MODELS.intersection(settings.openrouter_ingestion_models)
+    assert settings.openrouter_ingestion_models == ["nvidia/nemotron-3.5-super-vl:free"]
+
+
+def test_unsupported_openrouter_models_are_rejected_from_configuration() -> None:
+    with pytest.raises(ValueError, match="Unsupported OpenRouter models"):
+        Settings(
+            _env_file=None,
+            openrouter_ingestion_models=["nvidia/nemotron-3.5-lightning:free"],
+        )
+
+
+def test_dispatcher_excludes_unsupported_openrouter_models_defensively() -> None:
+    settings = Settings(_env_file=None)
+    settings.openrouter_ingestion_models = [
+        "nvidia/nemotron-3.5-super-vl:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-lightning:free",
+    ]
+
+    providers = _langchain_assistant_providers(settings)
+    openrouter_models = {
+        provider.model for provider in providers if provider.provider_name == "openrouter"
+    }
+
+    assert openrouter_models == {"nvidia/nemotron-3.5-super-vl:free"}

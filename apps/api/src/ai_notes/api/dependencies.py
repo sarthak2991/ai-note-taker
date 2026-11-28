@@ -11,7 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_notes.core.config import get_settings
+from ai_notes.core.config import UNSUPPORTED_OPENROUTER_MODELS, get_settings
 from ai_notes.core.security import (
     InvalidSessionTokenError,
     SecurityConfigurationError,
@@ -143,6 +143,10 @@ def _langchain_assistant_providers(settings: object) -> list[LangChainGenerative
         tokens_per_day: int | None = None,
         requests_per_day: int | None = None,
     ) -> None:
+        eligible_models = [
+            model for model in models
+            if not (provider == "openrouter" and model in UNSUPPORTED_OPENROUTER_MODELS)
+        ]
         configs.extend(
             LangChainModelConfig(
                 provider=provider,
@@ -157,7 +161,7 @@ def _langchain_assistant_providers(settings: object) -> list[LangChainGenerative
                 requests_per_day=requests_per_day,
                 context_window_tokens=context_window_tokens,
             )
-            for model in models
+            for model in eligible_models
         )
 
     add_models(

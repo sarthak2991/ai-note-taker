@@ -783,7 +783,7 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
     card_provider, proposal_provider = _lab_providers(args, settings, tmp_path / "quota.json")
 
     assert isinstance(card_provider, SequentialChunkCardProvider)
-    assert len(card_provider.providers) == 9
+    assert len(card_provider.providers) == 7
     assert isinstance(card_provider.providers[-1].provider, GroqChunkCardProvider)
     assert isinstance(proposal_provider, BestFitGenerativeAiProvider)
     assert [provider.provider_name for provider in proposal_provider.providers] == [
@@ -928,7 +928,7 @@ def test_local_lab_packs_nvidia_and_openrouter_without_gemini(tmp_path: Path) ->
         for provider in card_provider.providers
         if getattr(provider, "target_input_tokens", None) is not None
     ]
-    assert targets == [45_000] * 6
+    assert targets == [45_000] * 4
 
 
 @pytest.mark.anyio

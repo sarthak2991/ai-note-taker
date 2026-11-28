@@ -32,6 +32,22 @@ The configured default models are:
 - assistant/create/update vision: `qwen/qwen3.8-27b` on Groq;
 - ingestion chunk cards: `openai/gpt-oss-20b`, then `openai/gpt-oss-120b` on Groq.
 
+### Structured-output compatibility audit — 2026-11-28
+
+The LangChain factory currently uses JSON mode plus local Pydantic validation. Provider-documentation
+review confirms this request shape for the configured Groq and NVIDIA NIM models. Gemini documents
+structured JSON through both its native API and OpenAI-compatible path, but each configured Gemini
+model still needs a live canary before production rollout. OpenRouter is endpoint-specific:
+`nvidia/nemotron-3.5-super-vl:free` advertises JSON Schema `response_format`, while
+`nvidia/nemotron-3-ultra-550b-a55b:free` and `nvidia/nemotron-3.5-lightning:free` explicitly do
+not support `response_format`; those two free variants have been removed from the defaults and
+dispatcher, and configuration validation rejects them if an override attempts to reintroduce them.
+
+This is documentation and mocked-contract verification, not live provider verification: no provider
+keys were configured in the workspace, so no external model calls were made. See the detailed
+[LangChain provider matrix](LANGCHAIN_MIGRATION_PLAN.md#documentation-and-local-contract-verification--2026-11-28)
+for the source links and remaining live-canary gates.
+
 ## Workflow Fit
 
 | Workflow | LLM role | Context/capacity concern | Recommended model class |
@@ -94,8 +110,8 @@ route, so it is unsuitable as the only provider for multi-user ingestion.
 | Free model ID | Context / max output | Rate limits for rough calculation | Workflow fit | Decision |
 | --- | --- | --- | --- | --- |
 | `nvidia/nemotron-3.5-super-vl:free` | 1,000,000 / 131,072 tokens. | 20 RPM; 50 RPD (or 1,000 RPD after qualifying credit purchase). | Multimodal documents/screenshots and long synthesis. | Best free OpenRouter candidate. |
-| `nvidia/nemotron-3-ultra-550b-a55b:free` | Verify active endpoint before use; model family advertises 1M context. | Same shared free quota. | Complex text synthesis. | Secondary quality fallback. |
-| `nvidia/nemotron-3.5-lightning:free` | Verify active endpoint before use. | Same shared free quota. | Fast text cards and summaries. | Development fallback. |
+| `nvidia/nemotron-3-ultra-550b-a55b:free` | Verify active endpoint before use; model family advertises 1M context. | Same shared free quota. | Complex text synthesis. | Removed: no `response_format` support. |
+| `nvidia/nemotron-3.5-lightning:free` | Verify active endpoint before use. | Same shared free quota. | Fast text cards and summaries. | Removed: no `response_format` support. |
 | `google/gemma-4-26b-a4b-it:free` | 262,144 / 32,768 tokens. | Same shared free quota. | General text/image tasks. | Lightweight fallback. |
 | `google/gemma-4-31b-it:free` | Verify active endpoint before use. | Same shared free quota. | General text/image tasks. | Alternative fallback. |
 | `openrouter/free` | Variable: router picks an eligible free model. | Same shared free quota. | Experiments only. | Do not use for deterministic approval proposals. |
