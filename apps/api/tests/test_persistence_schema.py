@@ -57,6 +57,7 @@ def test_schema_contains_app_records_without_drive_mirror_tables() -> None:
         "approval_requests",
     } <= table_names
     assert {"drive_files", "folders", "drive_sync_checkpoints"}.isdisjoint(table_names)
+    assert "ai_preferences" in {column.name for column in User.__table__.columns}
 
 
 def test_knowledge_scope_schema_keeps_only_policy_metadata() -> None:

@@ -24,6 +24,8 @@ from ai_notes.integrations.generative_ai import (
     GeneratedCitation,
     GeneratedProposal,
     GeneratedResult,
+    GenerativeAiConfigurationError,
+    NoEnabledEligibleModelError,
     GenerativeAiError,
     GenerativeAiProvider,
     GroundingSource,
@@ -42,6 +44,11 @@ from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.llm_audit import LlmAuditService
 from ai_notes.services.retrieval import RetrievalService, RetrievedChunk
 from ai_notes.services.retrieval_strategy import RetrievalStrategy, RetrievalStrategyRouter
+from ai_notes.services.user_ai_preferences import (
+    enabled_model_map,
+    is_model_enabled,
+    parse_user_ai_preferences,
+)
 from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
@@ -107,6 +114,7 @@ class _AuditedProvider:
     workspace: Workspace
     user: User
     run: AiRun
+    enabled_models: dict[str, frozenset[str]] | None = None
 
     @property
     def provider_name(self) -> str:
@@ -127,7 +135,18 @@ class _AuditedProvider:
     async def generate(self, **kwargs: object) -> GeneratedResult:
         try:
             kwargs["quota_session"] = self.session
+            if self.enabled_models is not None:
+                kwargs["enabled_models"] = self.enabled_models
             return await self.provider.generate(**kwargs)  # type: ignore[arg-type]
+        except GenerativeAiConfigurationError as error:
+            if self.enabled_models is not None:
+                logger.info(
+                    "User model preference rejected workspace_id=%s actor_email=%s reason=%s",
+                    self.workspace.id,
+                    self.user.email.strip().casefold(),
+                    str(error),
+                )
+            raise
         finally:
             attempts = getattr(self.provider, "last_attempts", ())
             if self.audit is not None and isinstance(attempts, list):
@@ -217,6 +236,46 @@ class AssistantService:
         self.create_evidence_batch_characters = create_evidence_batch_characters
         self.llm_audit = llm_audit
 
+    def supported_model_map(self) -> dict[str, set[str]]:
+        """Return the server allowlist without exposing provider credentials."""
+
+        providers = getattr(self.provider, "providers", (self.provider,))
+        result: dict[str, set[str]] = {}
+        for provider in providers:
+            name = str(getattr(provider, "provider_name", "")).strip().casefold()
+            model = str(getattr(provider, "model", "")).strip()
+            if name and model:
+                result.setdefault(name, set()).add(model)
+        return result
+
+    async def available_models(
+        self, session: AsyncSession, *, user: User
+    ) -> list[dict[str, object]]:
+        """Describe selectable models and whether this user has their key."""
+
+        providers = getattr(self.provider, "providers", (self.provider,))
+        configured: dict[str, bool] = {}
+        if self.credential_service is not None:
+            for provider_name in self.supported_model_map():
+                try:
+                    configured[provider_name] = (
+                        await self.credential_service.provider_key(
+                            session, user=user, provider=provider_name
+                        )
+                        is not None
+                    )
+                except ValueError:
+                    configured[provider_name] = False
+        return [
+            {
+                "provider": str(provider.provider_name),
+                "model": str(provider.model),
+                "supports_vision": bool(getattr(provider, "supports_vision", False)),
+                "configured": configured.get(str(provider.provider_name), False),
+            }
+            for provider in providers
+        ]
+
     async def submit(
         self,
         session: AsyncSession,
@@ -264,6 +323,8 @@ class AssistantService:
         ) and route != AssistantRoute.CREATE_NOTE:
             raise AssistantError("A destination can only be selected when creating a note.")
         active_provider = provider or self.provider
+        preferences = parse_user_ai_preferences(user.ai_preferences)
+        selected_models = enabled_model_map(preferences)
         if grounding_scope not in {"selected", "workspace"}:
             raise AssistantError("Grounding scope must be selected or workspace.")
         if grounding_scope == "workspace" and route not in READ_ROUTES:
@@ -299,6 +360,14 @@ class AssistantService:
                     raise AssistantError("Selected images exceed Groq's 20 MB request limit.")
                 images.append(ImageInput(mime_type=attachment.mime_type, data=image))
             active_provider = self.vision_provider
+            vision_provider_name = str(getattr(active_provider, "provider_name", ""))
+            vision_model = str(getattr(active_provider, "model", ""))
+            if not is_model_enabled(
+                selected_models, provider=vision_provider_name, model=vision_model
+            ):
+                raise NoEnabledEligibleModelError(
+                    "No enabled eligible model is configured for this request."
+                )
         if route == AssistantRoute.CREATE_NOTE and unique_source_note_ids:
             raise AssistantError(
                 "Notes cannot be used as create sources. Select indexed attachments instead."
@@ -463,6 +532,9 @@ class AssistantService:
             workspace=workspace,
             user=user,
             run=run,
+            enabled_models=(
+                selected_models or None if getattr(active_provider, "providers", None) else None
+            ),
         )
 
         try:

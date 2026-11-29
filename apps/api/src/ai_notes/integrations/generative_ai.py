@@ -48,6 +48,10 @@ class GenerativeAiConfigurationError(GenerativeAiError):
     pass
 
 
+class NoEnabledEligibleModelError(GenerativeAiConfigurationError):
+    code = "no_enabled_eligible_model"
+
+
 @dataclass(frozen=True)
 class GroundingSource:
     ref: str
@@ -404,6 +408,7 @@ class BestFitGenerativeAiProvider:
         self.last_response = None
         self.last_attempts = []
         quota_session = kwargs.pop("quota_session", None)
+        enabled_models = kwargs.pop("enabled_models", None)
         api_keys = kwargs.get("api_keys") or {}
         completion = int(
             kwargs.get("max_completion_tokens")
@@ -416,6 +421,12 @@ class BestFitGenerativeAiProvider:
         images = kwargs.get("images") or []
         candidates = []
         for index, provider in enumerate(self.providers):
+            if (
+                isinstance(enabled_models, dict)
+                and provider.provider_name in enabled_models
+                and provider.model not in enabled_models[provider.provider_name]
+            ):
+                continue
             if provider.provider_name not in api_keys and not provider.api_key:
                 continue
             if images and not provider.supports_vision:
@@ -426,6 +437,10 @@ class BestFitGenerativeAiProvider:
             if estimated_input <= capacity:
                 candidates.append((capacity, index, provider))
         if not candidates:
+            if isinstance(enabled_models, dict):
+                raise NoEnabledEligibleModelError(
+                    "No enabled eligible model is configured for this request."
+                )
             raise GenerativeAiConfigurationError("No configured provider can fit this request.")
         failures: list[str] = []
         for _, _, provider in sorted(candidates, key=lambda value: (value[0], value[1])):

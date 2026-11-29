@@ -20,6 +20,7 @@ from ai_kit.documents import (
     DocumentConversionUnavailableError,
     LlamaParseDocumentConverter,
     MarkdownDocumentConverter,
+    llamaparse_tier_from_extractor_version,
 )
 from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
 from sqlalchemy import and_, or_, select, update
@@ -55,7 +56,9 @@ from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 logger = logging.getLogger(__name__)
 
 ChunkCardServiceFactory = Callable[[AsyncSession, User, str], Awaitable[ChunkCardService | None]]
-DocumentConverterFactory = Callable[[AsyncSession, User, str], Awaitable[MarkdownDocumentConverter]]
+DocumentConverterFactory = Callable[
+    [AsyncSession, User, str, ExtractionJob], Awaitable[MarkdownDocumentConverter]
+]
 
 
 @dataclass(frozen=True)
@@ -188,7 +191,7 @@ class ExtractionWorker:
                     else None
                 )
                 document_converter = (
-                    await self.document_converter_factory(session, source.user, workspace_id)
+                    await self.document_converter_factory(session, source.user, workspace_id, job)
                     if self.document_converter_factory
                     else None
                 )
@@ -473,9 +476,10 @@ def build_worker(settings: Settings) -> ExtractionWorker:
         return ChunkCardService(provider=SequentialChunkCardProvider(providers))
 
     async def document_converter_for_user(
-        session: AsyncSession, user: User, workspace_id: str
+        session: AsyncSession, user: User, workspace_id: str, job: ExtractionJob
     ) -> MarkdownDocumentConverter:
         api_key = await credential_service.llama_parse_key(session, user=user)
+        ocr_tier = llamaparse_tier_from_extractor_version(job.extractor_version)
         if not api_key:
             logger.info(
                 "PDF conversion deferred workspace_id=%s actor_email=%s "
@@ -483,7 +487,11 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                 workspace_id,
                 user.email.strip().casefold(),
             )
-        return LlamaParseDocumentConverter(api_key=api_key, language=settings.llama_parse_language)
+        return LlamaParseDocumentConverter(
+            api_key=api_key,
+            language=settings.llama_parse_language,
+            tier=ocr_tier,
+        )
 
     return ExtractionWorker(
         sessions=session_factory,

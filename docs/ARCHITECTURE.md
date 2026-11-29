@@ -207,6 +207,9 @@ ai-note-taker/
   It loads selected Drive notes, resolves global/folder/note rules deterministically, and uses
   the best-fit configured provider with the requesting user's personal key to produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
+  `services/user_ai_preferences.py` validates one non-secret, versioned JSON
+  preference object per user: model allowlists and the LlamaParse Parse v2 OCR
+  tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge; it scores selected attachment revisions'
   semantic-cluster centroids against the request, then selects nearby
   `core`/`supporting` chunks. When attachments are selected, it deterministically uses strict
@@ -253,7 +256,7 @@ ai-note-taker/
   assistant request includes one minimal, route-specific answer, create, or update JSON template,
   omitting irrelevant null fields and unrelated operation shapes, while rule, topic, and
   chunk-card calls each include their own exact output structure. It
-  filters by encrypted per-user credentials and required capabilities, chooses the smallest
+  filters by encrypted per-user credentials, user-enabled model allowlists, and required capabilities, chooses the smallest
   model-specific context/quota capacity that fits, and falls back after bounded provider/model failures. Exact
   context windows are configured by `provider:model`, with conservative provider defaults for unlisted models. Failed models
   receive an in-memory 20-second-per-failure cooldown, capped at 60 seconds. Before each synchronous
@@ -437,7 +440,10 @@ flowchart TD
     W -->|database revision changed: rollback output, mark superseded, and exit| J
     RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
     RW -->|retain activity events 7 days| PG
-    W -->|source-owner key; v2 Fast tier PDF OCR and Markdown conversion| DL[LlamaParse]
+    API -->|read/write validated non-secret model and OCR preferences| UP[(User ai_preferences JSON)]
+    UP -->|request-scoped enabled-model filter| LCX
+    S -->|snapshot Parse v2 tier in extraction policy; explicit Re-index creates new policy job| J
+    W -->|source-owner key; snapshotted Parse v2 tier, default Fast| DL[LlamaParse]
     DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]

@@ -101,6 +101,22 @@ export type Rule = {
   version: number;
 };
 export type WorkspaceAiSettings = { default_create_instruction: string | null };
+export type OcrTier = 'fast' | 'cost_effective' | 'agentic' | 'agentic_plus';
+export type AiAvailableModel = {
+  provider: string;
+  model: string;
+  supports_vision: boolean;
+  configured: boolean;
+  enabled: boolean;
+};
+export type UserAiPreferences = {
+  schema_version: number;
+  revision: number;
+  llm: { enabled_models: Record<string, string[]> };
+  ocr: { tier: OcrTier };
+  available_models: AiAvailableModel[];
+};
+export type UserAiPreferencesInput = Omit<UserAiPreferences, 'available_models'>;
 
 export type UploadedFile = {
   drive_file_id: string;
@@ -865,6 +881,29 @@ export function updateWorkspaceAiSettings(
 ): Promise<WorkspaceAiSettings> {
   return requestJson<WorkspaceAiSettings>(
     '/api/v1/workspace/ai-settings',
+    authorizedJson('PUT', sessionToken, payload),
+    fetcher,
+  );
+}
+
+export function getUserAiPreferences(
+  sessionToken: string,
+  fetcher: Fetcher = fetch,
+): Promise<UserAiPreferences> {
+  return requestJson<UserAiPreferences>(
+    '/api/v1/assistant/user/ai-preferences',
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function updateUserAiPreferences(
+  sessionToken: string,
+  payload: UserAiPreferencesInput,
+  fetcher: Fetcher = fetch,
+): Promise<UserAiPreferences> {
+  return requestJson<UserAiPreferences>(
+    '/api/v1/assistant/user/ai-preferences',
     authorizedJson('PUT', sessionToken, payload),
     fetcher,
   );

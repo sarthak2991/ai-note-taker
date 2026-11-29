@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
     LLAMA_PARSE_EXTRACTOR_VERSION,
+    llamaparse_extractor_version,
     NATIVE_EXTRACTOR_VERSION,
     PDF_MIME_TYPES,
     TEXT_MIME_TYPES,
@@ -88,11 +89,12 @@ class IngestionService:
         source_revision_id: str,
         mime_type: str,
         extractor_version: str | None = None,
+        ocr_tier: str = "fast",
     ) -> ExtractionJob:
         if (note_version_id is None) == (attachment_id is None):
             raise ValueError("exactly_one_source_required")
         extractor_version = extractor_version or (
-            LLAMA_PARSE_EXTRACTOR_VERSION
+            llamaparse_extractor_version(ocr_tier)
             if mime_type in PDF_MIME_TYPES
             else NATIVE_EXTRACTOR_VERSION
         )
@@ -152,6 +154,7 @@ class IngestionService:
                     mime_type=job.mime_type,
                     filename=filename,
                     converter=converter,
+                    extractor_version=job.extractor_version,
                 )
             else:
                 raise DocumentConversionError("unsupported_mime_type")

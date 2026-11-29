@@ -10,6 +10,7 @@ import {
   getApiHealth,
   getGoogleOAuthPublicConfig,
   getWorkspaceAiSettings,
+  getUserAiPreferences,
   getLlamaParseCredentialStatus,
   getIngestionDocument,
   listIngestionDocuments,
@@ -25,6 +26,7 @@ import {
   importDriveFile,
   uploadFile,
   updateWorkspaceAiSettings,
+  updateUserAiPreferences,
   saveLlamaParseCredential,
   deleteLlamaParseCredential,
   deleteProviderCredential,
@@ -509,6 +511,31 @@ describe('API client', () => {
         method: 'PUT',
         body: JSON.stringify({ default_create_instruction: 'Create meeting notes.' }),
       }),
+    );
+  });
+
+  it('reads and updates personal model and OCR preferences', async () => {
+    const response = {
+      schema_version: 1,
+      revision: 1,
+      llm: { enabled_models: { groq: ['openai/gpt-oss-20b'] } },
+      ocr: { tier: 'fast' },
+      available_models: [],
+    };
+    const fetcher = vi.fn<Fetcher>()
+      .mockResolvedValueOnce(new Response(JSON.stringify(response), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(response), { status: 200 }));
+
+    await expect(getUserAiPreferences('app-session', fetcher)).resolves.toEqual(response);
+    await updateUserAiPreferences('app-session', {
+      schema_version: 1,
+      revision: 1,
+      llm: { enabled_models: { groq: ['openai/gpt-oss-20b'] } },
+      ocr: { tier: 'fast' },
+    }, fetcher);
+    expect(fetcher).toHaveBeenLastCalledWith(
+      'http://localhost:8000/api/v1/assistant/user/ai-preferences',
+      expect.objectContaining({ method: 'PUT' }),
     );
   });
 

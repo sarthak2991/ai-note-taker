@@ -11,11 +11,31 @@ TEXT_MIME_TYPES = {"text/markdown", "text/plain", "text/x-markdown"}
 GOOGLE_DOCUMENT_MIME_TYPE = "application/vnd.google-apps.document"
 NATIVE_EXTRACTOR_VERSION = "native-text-v1"
 LLAMA_PARSE_EXTRACTOR_VERSION = "llamaparse-markdown-v1"
+LLAMA_PARSE_TIERS = ("fast", "cost_effective", "agentic", "agentic_plus")
 MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
 PDF_MIME_TYPES = {"application/pdf"}
 CHUNK_TARGET_CHARACTERS = 1_280
 CHUNK_OVERLAP_CHARACTERS = 160
 _DOCUMENT_TAG_PATTERN = re.compile(r"</?(?:doc|document)\b[^>]*>", flags=re.IGNORECASE)
+
+
+def llamaparse_extractor_version(tier: str) -> str:
+    """Return the app policy identifier for a LlamaParse v2 Markdown extraction."""
+
+    if tier not in LLAMA_PARSE_TIERS:
+        raise ValueError(f"Unsupported LlamaParse tier: {tier}")
+    return f"llamaparse-v2-markdown-v1:tier={tier}"
+
+
+def llamaparse_tier_from_extractor_version(extractor_version: str) -> str:
+    """Read a snapshotted tier, retaining compatibility with pre-tier jobs."""
+
+    prefix = "llamaparse-v2-markdown-v1:tier="
+    if extractor_version.startswith(prefix):
+        tier = extractor_version.removeprefix(prefix)
+        if tier in LLAMA_PARSE_TIERS:
+            return tier
+    return "fast"
 
 
 @dataclass(frozen=True)
@@ -69,10 +89,18 @@ class LlamaParseDocumentConverter(MarkdownDocumentConverter):
         *,
         api_key: str | None,
         language: str = "en",
+        tier: str = "fast",
     ) -> None:
+        if tier not in LLAMA_PARSE_TIERS:
+            raise ValueError(f"Unsupported LlamaParse tier: {tier}")
         self._api_key = api_key
         self._language = language
+        self._tier = tier
         self._parser = None
+
+    @property
+    def tier(self) -> str:
+        return self._tier
 
     def _build_parser(self):
         """Build the LlamaParse v2 client lazily so API-only processes avoid its import."""
@@ -105,7 +133,7 @@ class LlamaParseDocumentConverter(MarkdownDocumentConverter):
                 source_path = Path(temporary_directory) / Path(name).name
                 source_path.write_bytes(raw)
                 result = parser.parsing.parse(
-                    tier="fast",
+                    tier=self._tier,
                     version="latest",
                     upload_file=source_path,
                     expand=["markdown"],
@@ -207,6 +235,7 @@ def extract_pdf_document(
     mime_type: str,
     filename: str,
     converter: MarkdownDocumentConverter,
+    extractor_version: str = LLAMA_PARSE_EXTRACTOR_VERSION,
 ) -> ExtractedDocument:
     if mime_type not in PDF_MIME_TYPES:
         raise DocumentConversionError("unsupported_mime_type")
@@ -214,7 +243,7 @@ def extract_pdf_document(
     parsed = extract_native_text(markdown.encode("utf-8"), mime_type="text/markdown")
     return ExtractedDocument(
         extractor_name="llamaparse",
-        extractor_version=LLAMA_PARSE_EXTRACTOR_VERSION,
+        extractor_version=extractor_version,
         text=parsed.text,
         sections=parsed.sections,
     )

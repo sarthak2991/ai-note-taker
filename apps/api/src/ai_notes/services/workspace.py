@@ -37,10 +37,15 @@ from ai_notes.services.ingestion import (
     supports_ingestion_mime_type,
 )
 from ai_notes.services.onboarding import OnboardingService
+from ai_notes.services.user_ai_preferences import DEFAULT_OCR_TIER, parse_user_ai_preferences
 
 logger = logging.getLogger(__name__)
 TEXT_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown", GOOGLE_DOCUMENT_MIME_TYPE}
 KNOWLEDGE_SCOPES = {"personal", "folder", "global"}
+
+
+def _user_ocr_tier(user: User) -> str:
+    return parse_user_ai_preferences(user.ai_preferences).ocr.tier or DEFAULT_OCR_TIER
 
 
 class WorkspaceContentError(RuntimeError):
@@ -177,6 +182,7 @@ class WorkspaceService:
             attachment_id=None,
             source_revision_id=version.drive_revision_id,
             mime_type=item.mime_type,
+            ocr_tier=_user_ocr_tier(user),
         )
         await session.commit()
         self._log("Note creation completed", workspace, user, note.id)
@@ -235,6 +241,7 @@ class WorkspaceService:
             attachment_id=attachment.id,
             source_revision_id=item.revision_id or item.id,
             mime_type=item.mime_type,
+            ocr_tier=_user_ocr_tier(user),
         )
         await session.commit()
         self._log("File upload completed", workspace, user, item.id)
@@ -298,6 +305,7 @@ class WorkspaceService:
                 attachment_id=attachment.id,
                 source_revision_id=self._item_revision(item, fallback=item.id),
                 mime_type=item.mime_type,
+                ocr_tier=_user_ocr_tier(user),
             )
         await session.commit()
         self._log("Drive file import queued", workspace, user, attachment.id)
@@ -592,6 +600,7 @@ class WorkspaceService:
                 attachment_id=None,
                 source_revision_id=version.drive_revision_id,
                 mime_type=item.mime_type,
+                ocr_tier=_user_ocr_tier(user),
             )
         note.updated_at = datetime.now(UTC)
         await session.commit()
@@ -740,6 +749,7 @@ class WorkspaceService:
                 attachment_id=None,
                 source_revision_id=version.drive_revision_id,
                 mime_type=item.mime_type,
+                ocr_tier=_user_ocr_tier(user),
             )
         for attachment, item in attachments_to_index:
             await self.ingestion.enqueue(
@@ -749,6 +759,7 @@ class WorkspaceService:
                 attachment_id=attachment.id,
                 source_revision_id=item.revision_id or item.id,
                 mime_type=item.mime_type,
+                ocr_tier=_user_ocr_tier(user),
             )
         await session.commit()
         self._log("Drive synchronization completed", workspace, user, root.drive_file_id)
@@ -871,6 +882,7 @@ class WorkspaceService:
             attachment_id=None,
             source_revision_id=version.drive_revision_id,
             mime_type=item.mime_type,
+            ocr_tier=_user_ocr_tier(user),
         )
         await self.ingestion.requeue(session, job=job)
         await session.commit()
@@ -905,6 +917,7 @@ class WorkspaceService:
             attachment_id=attachment.id,
             source_revision_id=self._item_revision(item, fallback=item.id),
             mime_type=item.mime_type,
+            ocr_tier=_user_ocr_tier(user),
         )
         await self.ingestion.requeue(session, job=job)
         await session.commit()

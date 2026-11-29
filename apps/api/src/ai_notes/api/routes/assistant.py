@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -12,6 +13,7 @@ from ai_notes.api.dependencies import (
 from ai_notes.integrations.generative_ai import (
     GenerativeAiConfigurationError,
     GenerativeAiError,
+    NoEnabledEligibleModelError,
 )
 from ai_notes.services.assistant import (
     AssistantConflictError,
@@ -20,8 +22,15 @@ from ai_notes.services.assistant import (
     AssistantUnavailableError,
     Citation,
 )
+from ai_notes.services.user_ai_preferences import (
+    UserAiPreferences,
+    canonicalize_user_ai_preferences,
+    enabled_model_map,
+    parse_user_ai_preferences,
+)
 
 router = APIRouter(tags=["assistant"])
+logger = logging.getLogger(__name__)
 
 
 class AssistantRequest(BaseModel):
@@ -111,6 +120,22 @@ class LlamaParseCredentialStatus(BaseModel):
     configured: bool
 
 
+class AvailableModelResponse(BaseModel):
+    provider: str
+    model: str
+    supports_vision: bool
+    configured: bool
+    enabled: bool
+
+
+class UserAiPreferencesResponse(BaseModel):
+    schema_version: int
+    revision: int
+    llm: dict[str, list[str]]
+    ocr: dict[str, str]
+    available_models: list[AvailableModelResponse]
+
+
 class ApprovalResponse(BaseModel):
     id: str
     status: str
@@ -153,6 +178,11 @@ def _raise_api_error(error: Exception) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
     if isinstance(error, AssistantConflictError):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error
+    if isinstance(error, NoEnabledEligibleModelError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": error.code, "message": str(error)},
+        ) from error
     if isinstance(error, AssistantUnavailableError | GenerativeAiConfigurationError):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)
@@ -170,6 +200,66 @@ def _record_provider_failure(request: Request, error: Exception) -> None:
         request.state.operational_message = (
             f"Assistant provider failed: {' '.join(str(error).split())[:180]}"
         )
+
+
+async def _user_ai_preferences_response(
+    *, session: DatabaseSession, auth: CurrentAuth, operations: AssistantOperations
+) -> UserAiPreferencesResponse:
+    preferences = parse_user_ai_preferences(auth.user.ai_preferences)
+    enabled = enabled_model_map(preferences)
+    models = [
+        AvailableModelResponse(
+            **item,
+            enabled=(item["provider"] not in enabled or item["model"] in enabled[item["provider"]]),
+        )
+        for item in await operations.available_models(session, user=auth.user)
+    ]
+    return UserAiPreferencesResponse(
+        schema_version=preferences.schema_version,
+        revision=preferences.revision,
+        llm=preferences.llm.model_dump(),
+        ocr=preferences.ocr.model_dump(),
+        available_models=models,
+    )
+
+
+@router.get("/user/ai-preferences", response_model=UserAiPreferencesResponse)
+async def get_user_ai_preferences(
+    auth: CurrentAuth, session: DatabaseSession, operations: AssistantOperations
+) -> UserAiPreferencesResponse:
+    return await _user_ai_preferences_response(session=session, auth=auth, operations=operations)
+
+
+@router.put("/user/ai-preferences", response_model=UserAiPreferencesResponse)
+async def update_user_ai_preferences(
+    payload: UserAiPreferences,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+) -> UserAiPreferencesResponse:
+    try:
+        current = parse_user_ai_preferences(auth.user.ai_preferences)
+        if payload.revision != current.revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="AI preferences changed in another session. Refresh and try again.",
+            )
+        preferences = canonicalize_user_ai_preferences(
+            payload, available_models=operations.supported_model_map()
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
+    auth.user.ai_preferences = preferences.model_copy(
+        update={"revision": preferences.revision + 1}
+    ).model_dump()
+    session.add(auth.user)
+    await session.commit()
+    logger.info(
+        "User AI preferences saved workspace_id=%s actor_email=%s",
+        auth.workspace.id,
+        auth.user.email.strip().casefold(),
+    )
+    return await _user_ai_preferences_response(session=session, auth=auth, operations=operations)
 
 
 @router.post("/requests", response_model=AssistantResponse)

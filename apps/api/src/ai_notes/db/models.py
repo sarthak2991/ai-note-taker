@@ -96,6 +96,9 @@ class User(Base):
     google_subject: Mapped[str] = mapped_column(String(255), unique=True)
     email: Mapped[str] = mapped_column(String(320), unique=True)
     display_name: Mapped[str | None] = mapped_column(String(255))
+    # Non-secret, user-owned execution preferences. Provider credentials remain
+    # encrypted in AiProviderCredential rows.
+    ai_preferences: Mapped[dict[str, object]] = mapped_column(JSON, default=dict, nullable=False)
     session_version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(

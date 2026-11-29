@@ -28,7 +28,7 @@ from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
 from ai_notes.services.chunk_cards import ChunkCardService, describe_chunk_cards
 from ai_notes.services.ingestion import (
-    LLAMA_PARSE_EXTRACTOR_VERSION,
+    llamaparse_extractor_version,
     DocumentConversionError,
     DocumentConversionUnavailableError,
     IngestionService,
@@ -183,6 +183,27 @@ def test_llamaparse_reuses_parser_and_returns_markdown(monkeypatch: pytest.Monke
     assert builds == 1
     assert len(parser.sources) == 2
     assert markdown == "# Converted\n\n$E=mc^2$"
+
+
+def test_llamaparse_passes_selected_tier_to_v2_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+
+    class Parser:
+        class Parsing:
+            def parse(self, **kwargs: object) -> SimpleNamespace:
+                calls.append(kwargs["tier"])
+                return SimpleNamespace(markdown_full="# Converted", markdown=None)
+
+        def __init__(self) -> None:
+            self.parsing = self.Parsing()
+
+    monkeypatch.setattr(LlamaParseDocumentConverter, "_build_parser", lambda _: Parser())
+    converter = LlamaParseDocumentConverter(api_key="test-key", tier="agentic")
+
+    converter.convert(raw=b"pdf", filename="source.pdf", mime_type="application/pdf")
+
+    assert converter.tier == "agentic"
+    assert calls == ["agentic"]
 
 
 class FakeWorkerOnboarding:
@@ -777,7 +798,8 @@ async def test_llamaparse_pdf_ingestion_persists_markdown_chunks(
         )
     )
 
-    assert job.extractor_version == LLAMA_PARSE_EXTRACTOR_VERSION
+    assert job.extractor_version == llamaparse_extractor_version("fast")
+    assert extraction.extractor_version == job.extractor_version
     assert job.status == extraction.status == "indexed"
     assert chunks[0].section_path == ["Invoice"]
     assert chunks[0].text == "Payment is due Friday."
