@@ -275,6 +275,39 @@ async def test_classify_rows_batches_and_validates_provider_metadata() -> None:
     assert len(provider.calls) == 2
 
 
+@pytest.mark.anyio
+async def test_classify_rows_allows_filters_on_semantic_routes() -> None:
+    row = _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER)
+    decision = _decision(
+        row["task_id"], route=CREATE_NOTE_ROUTER, pipeline=SEMANTIC_CLUSTER_PIPELINE
+    ).model_copy(update={"has_equation": True})
+
+    decisions = await classify_rows(
+        FakeRouterProvider([decision]), [row], lab=_lab(), batch_size=1
+    )
+
+    assert decisions[row["task_id"]].has_equation is True
+
+
+@pytest.mark.anyio
+async def test_classify_rows_falls_back_after_provider_error() -> None:
+    class FailingProvider:
+        async def generate(self, **_: object) -> GeneratedResult:
+            raise RuntimeError("provider unavailable")
+
+    rows = [
+        _row(QA_HYBRID_PIPELINE),
+        _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+    ]
+    decisions = await classify_rows(FailingProvider(), rows, lab=_lab(), batch_size=1)
+
+    assert set(decisions) == {row["task_id"] for row in rows}
+    assert all(
+        decisions[row["task_id"]].query_router_taken != row["query_router_used"]
+        for row in rows
+    )
+
+
 def test_validate_rows_rejects_unknown_chunks_and_nonempty_observed_fields() -> None:
     row = _row(QA_HYBRID_PIPELINE)
     with pytest.raises(ValueError, match="unknown_expected_chunk"):

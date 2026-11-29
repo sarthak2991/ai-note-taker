@@ -148,7 +148,8 @@ ai-note-taker/
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
   Its `evaluate` action runs the frozen retrieval/router CSV against an existing knowledge base
   and chunk catalog without ingestion or source reprocessing. It sends bounded, approval-gated
-  LLM router batches with available document-title context, validates their route/filter schema, then writes a separate metrics CSV
+  LLM router batches with available document-title context, accepts metadata filters on any retrieval
+  route, isolates provider/validation/retrieval failures per case, then writes a separate metrics CSV
   and optional debugger HTML.
   `evaluation/retrieval_evaluation.py` evaluates a frozen CSV against a previously
   generated local `knowledge-base.json` without source re-ingestion or LLM/provider calls. It routes
@@ -605,7 +606,7 @@ stateDiagram-v2
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
-    LocalEval --> LocalEvalOutput: CSV contains retrieved, missing, and extra chunk IDs
+    LocalEval --> LocalEvalOutput: CSV contains retrieved, missing, and extra chunk IDs; failures fall back per row
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalLab --> LocalPacking: record card candidates plus every Q&A/create/update/merge request's provider/model and content-free packing limits in .local/chunk_card_packing.json
     LocalApproval --> LocalResponse: retain every provider attempt with raw reply and validation judgment

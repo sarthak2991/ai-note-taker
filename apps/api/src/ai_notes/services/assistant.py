@@ -773,7 +773,7 @@ class AssistantService:
         api_key: str | None,
         api_keys: dict[str, str],
     ) -> dict[str, str | bool | None]:
-        """Route retrieval and extract only the strict-metadata constraints."""
+        """Route retrieval and extract the requested metadata constraints."""
         titles = tuple(
             dict.fromkeys(title.strip() for title in available_document_titles if title.strip())
         )

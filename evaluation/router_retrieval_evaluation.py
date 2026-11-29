@@ -178,15 +178,24 @@ def evaluate_rows(
         expected_router = _required(row, "query_router_used")
         decision = decisions.get(task_id)
         if decision is None:
-            raise ValueError(f"missing_llm_router_decision:{task_id}")
+            decision = _fallback_decision(row, reason="missing_decision")
         case_limit = retrieval_limit or max(DEFAULT_RETRIEVAL_LIMIT, len(expected))
-        retrieved = retrieve_for_pipeline(
-            lab,
-            query=query,
-            pipeline=pipeline,
-            retrieval_limit=case_limit,
-            strict_filters=decision,
-        )
+        try:
+            retrieved = retrieve_for_pipeline(
+                lab,
+                query=query,
+                pipeline=pipeline,
+                retrieval_limit=case_limit,
+                strict_filters=decision,
+            )
+        except Exception as error:
+            logger.warning(
+                "Router row retrieval failed scope=system operation_id=router_retrieval_evaluation "
+                "task_id=%s error_type=%s",
+                task_id,
+                type(error).__name__,
+            )
+            retrieved = []
         retrieved_ids = [chunk.id for chunk in retrieved]
         expected_set = set(expected)
         retrieved_set = set(retrieved_ids)
@@ -229,42 +238,71 @@ async def classify_rows(
     lab: LocalKnowledgeLab,
     batch_size: int,
 ) -> dict[str, EvaluationRouterDecisionOutput]:
-    """Classify frozen cases in bounded provider batches and validate exact metadata."""
+    """Classify cases while isolating provider and validation failures per row."""
     if batch_size < 1:
         raise ValueError("router_batch_size_must_be_positive")
     metadata = _available_metadata(lab)
     decisions: dict[str, EvaluationRouterDecisionOutput] = {}
     for start in range(0, len(rows), batch_size):
         batch = rows[start : start + batch_size]
-        result = await provider.generate(
-            prompt=json.dumps(
-                {
-                    "cases": [
-                        {"task_id": row["task_id"], "query": row["query"]}
-                        for row in batch
-                    ],
-                    "available_metadata": metadata,
-                },
-                ensure_ascii=False,
-            ),
-            route=AssistantRoute.EVALUATION_RETRIEVAL_ROUTER,
-            sources=[],
-            instructions=[],
-            safety_identifier="local-router-evaluation",
-            allow_general_knowledge=False,
-            max_completion_tokens=max(512, len(batch) * 180),
-        )
         try:
+            result = await provider.generate(
+                prompt=json.dumps(
+                    {
+                        "cases": [
+                            {"task_id": row["task_id"], "query": row["query"]}
+                            for row in batch
+                        ],
+                        "available_metadata": metadata,
+                    },
+                    ensure_ascii=False,
+                ),
+                route=AssistantRoute.EVALUATION_RETRIEVAL_ROUTER,
+                sources=[],
+                instructions=[],
+                safety_identifier="local-router-evaluation",
+                allow_general_knowledge=False,
+                max_completion_tokens=max(512, len(batch) * 180),
+            )
             output = EvaluationRouterBatchOutput.model_validate_json(result.answer or "")
-        except ValueError as error:
-            raise ValueError("invalid_llm_router_batch") from error
+        except Exception as error:
+            for row in batch:
+                decisions[row["task_id"]] = _fallback_decision(
+                    row, reason=type(error).__name__
+                )
+            logger.warning(
+                "Router batch fallback used scope=system operation_id=router_retrieval_evaluation "
+                "batch_start=%s batch_size=%s error_type=%s",
+                start,
+                len(batch),
+                type(error).__name__,
+            )
+            continue
         expected_ids = {row["task_id"] for row in batch}
-        returned_ids = {decision.task_id for decision in output.decisions}
-        if returned_ids != expected_ids or len(returned_ids) != len(output.decisions):
-            raise ValueError("llm_router_batch_task_ids_mismatch")
+        seen_ids: set[str] = set()
         for decision in output.decisions:
-            _validate_llm_metadata(decision, metadata, lab=lab)
+            if decision.task_id not in expected_ids or decision.task_id in seen_ids:
+                logger.warning(
+                    "Router decision ignored scope=system operation_id=router_retrieval_evaluation "
+                    "task_id=%s reason=unexpected_or_duplicate_task",
+                    decision.task_id,
+                )
+                continue
+            seen_ids.add(decision.task_id)
+            try:
+                _validate_llm_metadata(decision, metadata, lab=lab)
+            except Exception as error:
+                decisions[decision.task_id] = _fallback_decision(
+                    next(row for row in batch if row["task_id"] == decision.task_id),
+                    reason=type(error).__name__,
+                )
+                continue
             decisions[decision.task_id] = decision
+        for row in batch:
+            if row["task_id"] not in decisions:
+                decisions[row["task_id"]] = _fallback_decision(
+                    row, reason="missing_or_invalid_decision"
+                )
     logger.info(
         "Router batches classified scope=system operation_id=router_retrieval_evaluation "
         "case_count=%s batch_size=%s",
@@ -434,7 +472,13 @@ async def evaluate_dataset(
 
 def _available_metadata(lab: LocalKnowledgeLab) -> dict[str, list[str]]:
     """Return the document-title metadata exposed to the provider."""
-    titles = sorted({chunk.source_name for chunk in lab.chunks if chunk.source_name})
+    titles = sorted(
+        {
+            chunk.document_title or chunk.source_name
+            for chunk in lab.chunks
+            if chunk.document_title or chunk.source_name
+        }
+    )
     return {"document_titles": titles}
 
 
@@ -450,13 +494,32 @@ def _validate_llm_metadata(
             raise ValueError("llm_answer_route_requires_qa_hybrid")
     elif decision.retrieval_pipeline_taken == QA_HYBRID_PIPELINE:
         raise ValueError("llm_create_route_requires_create_pipeline")
-    if decision.retrieval_pipeline_taken != STRICT_METADATA_PIPELINE and (
-        decision.document_title
-        or decision.section_topic
-        or decision.has_equation
-        or decision.has_table
-    ):
-        raise ValueError("llm_non_strict_route_has_metadata_filters")
+
+
+def _fallback_decision(row: Mapping[str, str], *, reason: str) -> EvaluationRouterDecisionOutput:
+    """Return a visibly incorrect but usable decision after an isolated failure."""
+    expected_router = _required(row, "query_router_used")
+    fallback_router = (
+        CREATE_NOTE_ROUTER
+        if expected_router == ANSWER_FROM_NOTES_ROUTER
+        else ANSWER_FROM_NOTES_ROUTER
+    )
+    task_id = _required(row, "task_id")
+    logger.warning(
+        "Router decision fallback used scope=system operation_id=router_retrieval_evaluation "
+        "task_id=%s reason=%s",
+        task_id,
+        reason,
+    )
+    return EvaluationRouterDecisionOutput(
+        task_id=task_id,
+        query_router_taken=fallback_router,
+        retrieval_pipeline_taken=_required(row, "retrieval_pipeline_to_be_used"),
+        document_title=None,
+        section_topic=None,
+        has_equation=False,
+        has_table=False,
+    )
 
 
 def _catalog_chunk_ids(path: Path) -> set[str]:
