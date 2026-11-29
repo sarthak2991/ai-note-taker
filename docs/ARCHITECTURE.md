@@ -143,6 +143,10 @@ ai-note-taker/
   stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
+  Its `evaluate` action runs the frozen retrieval/router CSV against an existing knowledge base
+  and chunk catalog without ingestion or source reprocessing. It sends bounded, approval-gated
+  LLM router batches, validates their exact metadata filters, then writes a separate metrics CSV
+  and optional debugger HTML.
   `evaluation/retrieval_evaluation.py` evaluates a frozen CSV against a previously
   generated local `knowledge-base.json` without source re-ingestion or LLM/provider calls. It routes
   create-note evaluation cases through either a topic-aware experiment (prompt-only semantic cluster and chunk gates,
@@ -154,7 +158,11 @@ ai-note-taker/
   optional experiment-only cosine gates before or after rank fusion,
   then records retrieved, missing,
   and extra chunk IDs in CSV output. Its optional static HTML debugger embeds centroid and chunk
-  cosine scores for every evaluation prompt, with green expected-chunk and brown extra-chunk boundaries.
+  cosine scores for every evaluation prompt, with green retrieved-expected, red missing-expected,
+  and brown extra-chunk boundaries. `evaluation/router_retrieval_evaluation.py` validates the
+  frozen router dataset, runs `qa_hybrid`, `strict_metadata`, or `semantic_cluster` by row,
+  applies approval-gated LLM router batches and their validated strict filters, and records
+  retrieval precision/recall plus router accuracy without changing the gold CSV.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders experimental semantic clusters with their member chunk cards and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
@@ -437,9 +445,10 @@ flowchart TD
     LL -->|persist quota reservations and cooldowns| LQS[.local/llm_quota_state.json]
     LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report: cluster cards and timings]
     LR -->|knowledge-base.json| LL
-    LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval evaluator]
-    LE -->|create experiment: semantic, existing lexical/cosine, or 20/80 raw-cosine/normalized-BM25 and raw-cosine/Jaccard reranks with 0.55 hybrid filtering; Q&A: bounded hybrid RRF, optional pre/post-fusion cosine gate| ER[CSV: retrieved, missing, and extra chunk IDs]
+    LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval/router evaluator]
+    LE -->|create experiment: semantic, existing lexical/cosine, or 20/80 raw-cosine/normalized-BM25 and raw-cosine/Jaccard reranks with 0.55 hybrid filtering; Q&A: bounded hybrid RRF, optional pre/post-fusion cosine gate| ER[CSV: router/pipeline retrieval metrics]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive cluster debugger HTML]
+    LE -->|approval-gated LLM router batches| LA
     LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
     LL -->|record card candidates and every local LLM request's content-free packing| LCP[.local/chunk_card_packing.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]

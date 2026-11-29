@@ -2068,7 +2068,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run AI Notes ingestion locally without Drive or a DB."
     )
-    parser.add_argument("action", choices=("inspect", "create", "update"))
+    parser.add_argument("action", choices=("inspect", "create", "update", "evaluate"))
     parser.add_argument("sources", nargs="*", type=Path, help="Files or folders to ingest.")
     parser.add_argument(
         "--knowledge-base",
@@ -2103,6 +2103,37 @@ def _parser() -> argparse.ArgumentParser:
         help="Chunks embedded per local model call; use 8 for an 8 GB machine.",
     )
     parser.add_argument("--prompt")
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        help="Frozen retrieval/router CSV used by the evaluate action.",
+    )
+    parser.add_argument(
+        "--chunk-catalog",
+        type=Path,
+        help="Chunk CSV used to validate expected IDs for the evaluate action.",
+    )
+    parser.add_argument(
+        "--evaluation-output",
+        type=Path,
+        help="Separate CSV result path for the evaluate action.",
+    )
+    parser.add_argument(
+        "--debug-output",
+        type=Path,
+        help="Optional HTML debugger output for the evaluate action.",
+    )
+    parser.add_argument(
+        "--retrieval-limit",
+        type=int,
+        help="Override per-case chunks; defaults to max(8, expected chunk count).",
+    )
+    parser.add_argument(
+        "--router-batch-size",
+        type=int,
+        default=12,
+        help="Evaluation cases included in each LLM router request.",
+    )
     parser.add_argument(
         "--provider",
         choices=("groq",),
@@ -2148,6 +2179,45 @@ async def _main_async(args: argparse.Namespace) -> int:
         raise ValueError("local_embedding_batch_size_must_be_positive")
     if args.create_evidence_batch_characters < 1:
         raise ValueError("local_create_evidence_batch_characters_must_be_positive")
+    if args.action == "evaluate":
+        if not args.knowledge_base:
+            raise ValueError("local_evaluate_requires_knowledge_base")
+        if not args.dataset or not args.chunk_catalog or not args.evaluation_output:
+            raise ValueError("local_evaluate_requires_dataset_catalog_and_output")
+        if args.retrieval_limit is not None and args.retrieval_limit < 1:
+            raise ValueError("local_retrieval_limit_must_be_positive")
+        if args.router_batch_size < 1:
+            raise ValueError("local_router_batch_size_must_be_positive")
+        from evaluation.router_retrieval_evaluation import evaluate_dataset
+
+        settings = Settings(_env_file=args.env_file)
+        encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
+        _, router_provider = _lab_providers(args, settings)
+        approval_file = Path(".local/llm_api_content.json")
+        approved_router_provider = LocalApprovedGenerativeAiProvider(
+            router_provider,
+            approval_file,
+            api_keys=_configured_provider_keys(settings),
+        )
+        results = await evaluate_dataset(
+            dataset_path=args.dataset,
+            knowledge_base_path=args.knowledge_base,
+            chunk_catalog_path=args.chunk_catalog,
+            output_path=args.evaluation_output,
+            encoder=encoder,
+            provider=approved_router_provider,
+            retrieval_limit=args.retrieval_limit,
+            router_batch_size=args.router_batch_size,
+            debug_output_path=args.debug_output,
+        )
+        router_matches = sum(
+            row["query_router_accuracy"] == "1.000000" for row in results
+        )
+        print(
+            f"Wrote local retrieval/router evaluation: {args.evaluation_output} "
+            f"(router accuracy {router_matches}/{len(results)})"
+        )
+        return 0
     settings = Settings(_env_file=args.env_file)
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
     card_provider, proposal_provider = _lab_providers(args, settings)

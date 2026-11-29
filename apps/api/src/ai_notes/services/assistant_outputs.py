@@ -85,6 +85,32 @@ class RetrievalFilterOutput(BaseModel):
     retrieval_path: Literal["strict_metadata", "semantic_cluster"]
 
 
+class EvaluationRouterDecisionOutput(BaseModel):
+    """One provider-selected route and retrieval filter for a frozen evaluation case."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=80)
+    query_router_taken: Literal["answer_from_notes", "create_note"]
+    retrieval_pipeline_taken: Literal["qa_hybrid", "strict_metadata", "semantic_cluster"]
+    document_title: str | None = Field(default=None, max_length=500)
+    section_topic: str | None = Field(default=None, max_length=500)
+    has_equation: bool
+    has_table: bool
+
+
+class EvaluationRouterBatchOutput(BaseModel):
+    """Typed batch response used only by the local retrieval evaluation harness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["answer"]
+    answer: str | None = None
+    citations: list[CitationOutput] = Field(default_factory=list, max_length=1)
+    proposal: None = None
+    decisions: list[EvaluationRouterDecisionOutput] = Field(min_length=1, max_length=100)
+
+
 class RuleCombinationOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -114,7 +140,13 @@ class ChunkCardsOutput(BaseModel):
     cards: list[ChunkCardOutput] = Field(default_factory=list, max_length=500)
 
 
-RouteOutput = AnswerOutput | CreateNoteOutput | UpdateNoteOutput | RetrievalFilterOutput
+RouteOutput = (
+    AnswerOutput
+    | CreateNoteOutput
+    | UpdateNoteOutput
+    | RetrievalFilterOutput
+    | EvaluationRouterBatchOutput
+)
 
 
 def route_output_schema(route: AssistantRoute) -> type[BaseModel]:
@@ -127,6 +159,8 @@ def route_output_schema(route: AssistantRoute) -> type[BaseModel]:
         return AnswerOutput
     if route == AssistantRoute.CREATE_RETRIEVAL_FILTER:
         return RetrievalFilterOutput
+    if route == AssistantRoute.EVALUATION_RETRIEVAL_ROUTER:
+        return EvaluationRouterBatchOutput
     if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.MERGE_NOTE}:
         return CreateNoteOutput
     if route == AssistantRoute.UPDATE_NOTE:

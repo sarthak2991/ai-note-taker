@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from ai_notes.services.assistant_outputs import (
     AnswerOutput,
     CreateNoteOutput,
+    EvaluationRouterBatchOutput,
     RetrievalFilterOutput,
     UpdateNoteOutput,
     parse_route_output,
@@ -58,3 +59,18 @@ def test_create_retrieval_filter_route_parses_only_filter_json() -> None:
 
     assert isinstance(output, RetrievalFilterOutput)
     assert output.document_title == "Attention is all you need"
+
+
+def test_evaluation_router_batch_requires_typed_decisions() -> None:
+    output = parse_route_output(
+        route=AssistantRoute.EVALUATION_RETRIEVAL_ROUTER,
+        raw_text=(
+            '{"kind":"answer","answer":null,"citations":[],"proposal":null,'
+            '"decisions":[{"task_id":"Q1","query_router_taken":"create_note",'
+            '"retrieval_pipeline_taken":"strict_metadata","document_title":null,'
+            '"section_topic":null,"has_equation":true,"has_table":false}]}'
+        ),
+    )
+
+    assert isinstance(output, EvaluationRouterBatchOutput)
+    assert output.decisions[0].has_equation is True

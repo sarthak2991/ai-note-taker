@@ -17,7 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.services import assistant_prompts
-from ai_notes.services.assistant_outputs import parse_route_output
+from ai_notes.services.assistant_outputs import (
+    EvaluationRouterBatchOutput,
+    parse_route_output,
+)
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.provider_quota import ProviderQuotaService, ProviderQuotaUnavailableError
 
@@ -317,9 +320,14 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         total_tokens = metadata.get("total_tokens")
         if isinstance(total_tokens, int):
             self._quota_tokens_used += total_tokens
+        answer = (
+            output.model_dump_json()
+            if isinstance(output, EvaluationRouterBatchOutput)
+            else output.answer
+        )
         return GeneratedResult(
             kind=output.kind,
-            answer=output.answer,
+            answer=answer,
             citations=tuple(
                 GeneratedCitation(value.source_ref, name=value.name, url=value.url)
                 for value in output.citations

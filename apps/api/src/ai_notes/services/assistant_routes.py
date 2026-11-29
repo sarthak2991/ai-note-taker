@@ -9,6 +9,7 @@ class AssistantRoute(StrEnum):
     COMBINED_ANSWER = "combined_answer"
     CREATE_NOTE = "create_note"
     CREATE_RETRIEVAL_FILTER = "create_retrieval_filter"
+    EVALUATION_RETRIEVAL_ROUTER = "evaluation_retrieval_router"
     MERGE_NOTE = "merge_note"
     UPDATE_NOTE = "update_note"
     TRASH_NOTE = "trash_note"

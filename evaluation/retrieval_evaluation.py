@@ -13,7 +13,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 for source_root in (
@@ -764,32 +764,42 @@ def build_debug_cases(
     hybrid_post_rerank_cosine_threshold: float
     | None = HYBRID_COSINE_THRESHOLD_DISABLED,
     topic_semantic_rerank_threshold: float = EXPERIMENT_TOPIC_SEMANTIC_RERANK_THRESHOLD,
+    retrieved_overrides: Mapping[str, list[LocalChunk]] | None = None,
+    algorithm_overrides: Mapping[str, str] | None = None,
 ) -> list[dict[str, object]]:
     """Precompute cluster and chunk similarity diagnostics for the static debug UI."""
     chunks_by_id = {chunk.id: chunk for chunk in lab.chunks}
     cases: list[dict[str, object]] = []
     for row in rows:
-        prompt = _required(row, "prompt")
+        prompt = row.get("prompt", row.get("query", "")).strip()
+        if not prompt:
+            raise ValueError(f"missing_prompt:{row.get('task_id', '')}")
         expected = _expected_chunk_ids(row)
-        algorithm, retrieved = retrieve_for_intent(
-            lab,
-            prompt=prompt,
-            prompt_intent=_required(row, "prompt_intent"),
-            retrieval_limit=retrieval_limit,
-            topics=_topics(row),
-            create_mode=create_mode,
-            cluster_similarity_threshold=cluster_similarity_threshold,
-            chunk_similarity_threshold=chunk_similarity_threshold,
-            hybrid_cosine_threshold=hybrid_cosine_threshold,
-            hybrid_post_rerank_cosine_threshold=hybrid_post_rerank_cosine_threshold,
-            topic_semantic_rerank_threshold=topic_semantic_rerank_threshold,
-        )
+        task_id = row.get("task_id", "Untitled")
+        if retrieved_overrides is not None and task_id in retrieved_overrides:
+            retrieved = retrieved_overrides[task_id]
+            algorithm = (algorithm_overrides or {}).get(task_id, "dataset_pipeline")
+        else:
+            algorithm, retrieved = retrieve_for_intent(
+                lab,
+                prompt=prompt,
+                prompt_intent=_required(row, "prompt_intent"),
+                retrieval_limit=retrieval_limit,
+                topics=_topics(row),
+                create_mode=create_mode,
+                cluster_similarity_threshold=cluster_similarity_threshold,
+                chunk_similarity_threshold=chunk_similarity_threshold,
+                hybrid_cosine_threshold=hybrid_cosine_threshold,
+                hybrid_post_rerank_cosine_threshold=hybrid_post_rerank_cosine_threshold,
+                topic_semantic_rerank_threshold=topic_semantic_rerank_threshold,
+            )
         try:
             query_vector = tuple(lab.encoder.encode(prompt))
         except Exception:  # noqa: BLE001 - debug output should survive an unavailable local encoder.
             query_vector = ()
         expected_ids, retrieved_ids = set(expected), {chunk.id for chunk in retrieved}
         clusters = []
+        rendered_chunk_ids: set[str] = set()
         for cluster in sorted(
             lab.clusters,
             key=lambda value: _cosine(
@@ -810,10 +820,7 @@ def build_debug_cases(
                     if chunk_id in chunks_by_id
                 ),
             )
-            selected_cluster = algorithm in {
-                "topic_semantic_cluster_hybrid",
-                "production_cluster_semantic_065_070",
-            } and any(
+            selected_cluster = any(
                 chunk.id in retrieved_ids
                 for chunk_id in cluster.chunk_ids
                 if (chunk := chunks_by_id.get(chunk_id)) is not None
@@ -823,6 +830,7 @@ def build_debug_cases(
                 chunk = chunks_by_id.get(chunk_id)
                 if chunk is None:
                     continue
+                rendered_chunk_ids.add(chunk.id)
                 similarity = _cosine(query_vector, tuple(chunk.vector))
                 chunks.append(
                     {
@@ -838,6 +846,7 @@ def build_debug_cases(
                         ),
                         "expected": chunk.id in expected_ids,
                         "retrieved": chunk.id in retrieved_ids,
+                        "missing": chunk.id in expected_ids and chunk.id not in retrieved_ids,
                         "extra": chunk.id in retrieved_ids
                         and chunk.id not in expected_ids,
                     }
@@ -851,11 +860,68 @@ def build_debug_cases(
                     "chunks": chunks,
                 }
             )
+        missing_ids = [chunk_id for chunk_id in expected if chunk_id not in rendered_chunk_ids]
+        if missing_ids:
+            clusters.append(
+                {
+                    "id": f"{task_id}:missing",
+                    "label": "Missing expected chunks",
+                    "centroid_similarity": -1.0,
+                    "selected": False,
+                    "chunks": [
+                        {
+                            "id": chunk_id,
+                            "section": (
+                                " > ".join(chunks_by_id[chunk_id].section_path)
+                                if chunk_id in chunks_by_id
+                                else "Missing from knowledge base"
+                            ),
+                            "description": (
+                                chunks_by_id[chunk_id].description
+                                if chunk_id in chunks_by_id
+                                else "Expected chunk is not present in the loaded corpus."
+                            ),
+                            "importance": (
+                                chunks_by_id[chunk_id].importance
+                                if chunk_id in chunks_by_id
+                                else "unknown"
+                            ),
+                            "similarity": (
+                                round(
+                                    _cosine(
+                                        query_vector,
+                                        tuple(chunks_by_id[chunk_id].vector),
+                                    ),
+                                    4,
+                                )
+                                if chunk_id in chunks_by_id
+                                else -1.0
+                            ),
+                            "selected": False,
+                            "expected": True,
+                            "retrieved": False,
+                            "missing": True,
+                            "extra": False,
+                        }
+                        for chunk_id in missing_ids
+                    ],
+                }
+            )
+        if not clusters:
+            clusters.append(
+                {
+                    "id": f"{task_id}:empty",
+                    "label": "No indexed clusters",
+                    "centroid_similarity": -1.0,
+                    "selected": False,
+                    "chunks": [],
+                }
+            )
         cases.append(
             {
-                "task_id": row.get("task_id", "Untitled"),
+                "task_id": task_id,
                 "prompt": prompt,
-                "intent": row["prompt_intent"],
+                "intent": row.get("prompt_intent", row.get("query_router_used", "unknown")),
                 "algorithm": algorithm,
                 "expected_count": len(expected),
                 "retrieved_count": len(retrieved),
@@ -907,19 +973,19 @@ select{width:100%;padding:.75rem;background:#0c1320;color:#fff;border:1px solid 
 .layout{display:grid;grid-template-columns:minmax(290px,35%) 1fr;gap:1rem}.panel{background:#172238;border:1px solid #31405e;border-radius:.7rem;padding:1rem;min-width:0}
 .cluster{width:100%;text-align:left;background:#101725;color:#e9eef8;border:1px solid #31405e;border-radius:.45rem;padding:.7rem;margin:.45rem 0;cursor:pointer;font:inherit}
 .cluster:hover,.cluster.active{border-color:#75a7ff;background:#1c3156}.cluster.selected{border-left:4px solid #6ea8fe}.score{float:right;font-variant-numeric:tabular-nums;color:#9cb1d4}
-.chunk{border:1px solid #31405e;border-radius:.45rem;padding:.8rem;margin:.55rem 0;background:#101725}.chunk.expected{border:2px solid #3fb950}.chunk.extra{border:2px solid #b77b23}
+.chunk{border:1px solid #31405e;border-radius:.45rem;padding:.8rem;margin:.55rem 0;background:#101725}.chunk.expected{border:2px solid #3fb950}.chunk.missing{border:2px solid #f85149}.chunk.extra{border:2px solid #b77b23}
 .meta{display:flex;gap:.5rem;flex-wrap:wrap;font-size:.82rem;color:#b6c2d9;margin:.35rem 0}.tag{background:#263956;border-radius:.25rem;padding:.15rem .35rem}
-.notice{background:#263956;border-radius:.45rem;padding:.7rem;color:#d7e4fa}.legend{display:flex;gap:1rem;flex-wrap:wrap;font-size:.9rem}.legend span{padding:.2rem .45rem;border-radius:.25rem}.expected-key{border:2px solid #3fb950}.extra-key{border:2px solid #b77b23}
+.notice{background:#263956;border-radius:.45rem;padding:.7rem;color:#d7e4fa}.legend{display:flex;gap:1rem;flex-wrap:wrap;font-size:.9rem}.legend span{padding:.2rem .45rem;border-radius:.25rem}.expected-key{border:2px solid #3fb950}.missing-key{border:2px solid #f85149}.extra-key{border:2px solid #b77b23}
 @media(max-width:800px){.layout{grid-template-columns:1fr}}</style></head><body>
-<header><h1>Retrieval cluster debugger</h1><p>Select a golden-dataset prompt, inspect centroid similarity, then click a cluster to inspect its chunks. Green borders are expected chunks; brown borders are retrieved extras.</p></header>
-<main><label for="prompt">Evaluation prompt</label><select id="prompt"></select><section id="summary" class="summary"></section><div class="legend"><span class="expected-key">Expected</span><span class="extra-key">Retrieved extra</span></div><div class="layout"><section class="panel"><h2>Clusters</h2><div id="clusters"></div></section><section class="panel"><h2 id="chunk-title">Chunks</h2><div id="chunks"></div></section></div></main>
+<header><h1>Retrieval cluster debugger</h1><p>Select a golden-dataset prompt, inspect centroid similarity, then click a cluster to inspect its chunks. Green marks retrieved expected chunks, red marks missing expected chunks, and brown marks retrieved extras.</p></header>
+<main><label for="prompt">Evaluation prompt</label><select id="prompt"></select><section id="summary" class="summary"></section><div class="legend"><span class="expected-key">Expected and retrieved</span><span class="missing-key">Expected but missing</span><span class="extra-key">Retrieved extra</span></div><div class="layout"><section class="panel"><h2>Clusters</h2><div id="clusters"></div></section><section class="panel"><h2 id="chunk-title">Chunks</h2><div id="chunks"></div></section></div></main>
 <script>const cases="""
         + payload
         + """;
 const select=document.querySelector('#prompt'),summary=document.querySelector('#summary'),clusters=document.querySelector('#clusters'),chunks=document.querySelector('#chunks'),title=document.querySelector('#chunk-title');let current,active=0;
 const text=(tag,value,klass='')=>{const node=document.createElement(tag);node.textContent=value;if(klass)node.className=klass;return node};
 for(const item of cases){const option=text('option',`${item.task_id} · ${item.prompt}`);option.value=item.task_id;select.append(option)}
-function renderChunks(cluster){title.textContent=`Chunks · ${cluster.label}`;chunks.replaceChildren();for(const chunk of cluster.chunks){const card=text('article','','chunk');if(chunk.expected)card.classList.add('expected');else if(chunk.extra)card.classList.add('extra');card.append(text('strong',chunk.id));const meta=text('div','meta');for(const value of [`similarity ${chunk.similarity.toFixed(4)}`,chunk.importance,chunk.section,chunk.selected?'passes chunk threshold':'below chunk threshold',chunk.retrieved?'retrieved':'not retrieved'])meta.append(text('span',value,'tag'));card.append(meta,text('div',chunk.description||'No chunk description'));chunks.append(card)}}
+function renderChunks(cluster){title.textContent=`Chunks · ${cluster.label}`;chunks.replaceChildren();for(const chunk of cluster.chunks){const card=text('article','','chunk');if(chunk.missing)card.classList.add('missing');else if(chunk.expected&&chunk.retrieved)card.classList.add('expected');else if(chunk.extra)card.classList.add('extra');card.setAttribute('aria-label',chunk.missing?'Missing expected chunk':chunk.expected&&chunk.retrieved?'Expected chunk retrieved':chunk.extra?'Retrieved extra chunk':'Chunk');card.append(text('strong',chunk.id));const meta=text('div','meta');for(const value of [`similarity ${chunk.similarity.toFixed(4)}`,chunk.importance,chunk.section,chunk.selected?'passes chunk threshold':'below chunk threshold',chunk.missing?'missing expected chunk':chunk.retrieved?'retrieved':'not retrieved'])meta.append(text('span',value,'tag'));card.append(meta,text('div',chunk.description||'No chunk description'));chunks.append(card)}}
 function render(){current=cases.find(item=>item.task_id===select.value)||cases[0];active=0;summary.replaceChildren();for(const value of [`${current.intent} · ${current.algorithm}`,`expected ${current.expected_retrieved_count}/${current.expected_count}`,`retrieved ${current.retrieved_count}`,`extras ${current.extra_count}`,`thresholds: centroid ${current.cluster_threshold}, chunk ${current.chunk_threshold}`])summary.append(text('span',value,'pill'));clusters.replaceChildren();if(current.intent!=='create_note')clusters.append(text('p','Cluster scores are shown for inspection; this prompt uses hybrid retrieval.','notice'));current.clusters.forEach((cluster,index)=>{const button=text('button',cluster.label,'cluster');if(cluster.selected)button.classList.add('selected');if(index===active)button.classList.add('active');button.append(text('span',cluster.centroid_similarity.toFixed(4),'score'));button.onclick=()=>{active=index;for(const entry of clusters.querySelectorAll('.cluster'))entry.classList.remove('active');button.classList.add('active');renderChunks(cluster)};clusters.append(button)});renderChunks(current.clusters[active])}
 select.onchange=render;render();</script></body></html>"""
     )
