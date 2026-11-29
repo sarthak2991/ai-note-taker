@@ -202,7 +202,6 @@ def _langchain_assistant_providers(settings: object) -> list[LangChainGenerative
     add_models(
         "gemini", settings.gemini_ingestion_models, "https://generativelanguage.googleapis.com/v1beta/openai",  # type: ignore[attr-defined]
         max_completion_tokens=settings.assistant_max_completion_tokens,  # type: ignore[attr-defined]
-        context_window_tokens=1_000_000,
         tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,  # type: ignore[attr-defined]
         requests_per_minute=settings.gemini_ingestion_requests_per_minute,  # type: ignore[attr-defined]
         requests_per_day=settings.gemini_ingestion_requests_per_day,  # type: ignore[attr-defined]

@@ -61,6 +61,26 @@ def test_api_provider_configuration_uses_exact_model_context_windows() -> None:
     assert groq_windows == {"small": 8_192, "large": 131_072}
 
 
+def test_gemini_context_windows_use_exact_model_configuration() -> None:
+    settings = Settings(
+        _env_file=None,
+        gemini_ingestion_models=["gemini-a", "gemini-b"],
+        assistant_model_context_windows={
+            "gemini:gemini-a": 1_048_576,
+            "gemini:gemini-b": 65_536,
+        },
+    )
+
+    providers = _langchain_assistant_providers(settings)
+    gemini_windows = {
+        provider.model: provider.context_window_tokens
+        for provider in providers
+        if provider.provider_name == "gemini"
+    }
+
+    assert gemini_windows == {"gemini-a": 1_048_576, "gemini-b": 65_536}
+
+
 def test_model_context_window_configuration_requires_provider_and_model() -> None:
     with pytest.raises(ValueError, match="provider:model"):
         Settings(_env_file=None, assistant_model_context_windows={"model": 8_192})
