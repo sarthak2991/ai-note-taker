@@ -77,7 +77,8 @@ ai-note-taker/
   enter the derived knowledge index through citation-aware chunks and local embeddings. For
   imported documents, the background worker also creates section cards using the smallest eligible
   capacity among the source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, and Groq credentials.
-  Card metadata stores the extensionless source filename as document title and the chunk heading path as section topic;
+  Card metadata stores the extensionless source filename plus the first root heading as document title (when present)
+  and the chunk heading path as section topic;
   description embeddings prefix that heading metadata before the generated description. It packs
   larger-provider batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
@@ -445,7 +446,7 @@ flowchart TD
     UP -->|request-scoped enabled-model filter| LCX
     S -->|snapshot Parse v2 tier in extraction policy; explicit Re-index creates new policy job| J
     W -->|source-owner key; snapshotted Parse v2 tier, default Fast| DL[LlamaParse]
-    DL -->|remove doc tags/layout whitespace; chunk, embed, and describe| PG
+    DL -->|remove doc tags/layout whitespace; chunk, embed, and title cards as filename + root heading| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]

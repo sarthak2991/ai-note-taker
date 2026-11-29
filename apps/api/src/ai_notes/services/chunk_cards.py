@@ -215,7 +215,18 @@ class ChunkCardService:
         self, session: AsyncSession, *, chunks: list[ContentChunk], document_title: str
     ) -> None:
         pending = []
-        normalized_document_title = Path(document_title).stem
+        filename_title = Path(document_title).stem
+        root_heading = next(
+            (
+                chunk.section_path[0].strip()
+                for chunk in chunks
+                if chunk.section_path and chunk.section_path[0].strip()
+            ),
+            None,
+        )
+        normalized_document_title = (
+            f"{filename_title} — {root_heading}" if root_heading else filename_title
+        )
         model_revisions = tuple(getattr(self.provider, "models", (self.provider.model,)))
         for chunk in chunks:
             exists = await session.scalar(

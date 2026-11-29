@@ -216,7 +216,7 @@ checksum and model revision. The model receives a retrieval representation,
 not bare chunk text:
 
 ```text
-Title: <Drive filename>
+Title: <extensionless Drive filename> — <first root heading, when present>
 Section: <heading path>
 Content: <chunk text>
 ```

@@ -673,7 +673,7 @@ async def test_chunk_cards_keep_only_each_chunk_section_path(
     assert all("document_outline" not in chunk for chunk in batch)
     assert [chunk["heading"] for chunk in batch] == ["Plan", "Plan > Risks", "Plan > Delivery"]
     cards = list(await db_session.scalars(select(ChunkCard)))
-    assert {card.document_title for card in cards} == {"outline"}
+    assert {card.document_title for card in cards} == {"outline — Plan"}
     assert {card.section_topic for card in cards} == {"Plan", "Plan > Risks", "Plan > Delivery"}
 
 
