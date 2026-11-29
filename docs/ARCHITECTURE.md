@@ -168,7 +168,8 @@ ai-note-taker/
   applies approval-gated LLM router batches or replays validated decisions from the local response
   JSON/transcript, and records
   retrieval precision/recall, the actual `retrieval_pipeline_taken`, plus router accuracy without
-  changing the gold CSV.
+  changing the gold CSV. Its strict-metadata and semantic-cluster evaluation paths use the
+  production cross-encoder reranker and configured create-evidence retention fraction.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders experimental semantic clusters with their member chunk cards and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
@@ -607,7 +608,7 @@ stateDiagram-v2
     LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
-    LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus retrieved and missing chunk IDs; failures fall back per row
+    LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus reranked, retention-limited retrieved and missing chunk IDs; failures fall back per row
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalLab --> LocalPacking: record card candidates plus every Q&A/create/update/merge request's provider/model and content-free packing limits in .local/chunk_card_packing.json
     LocalApproval --> LocalResponse: retain every provider attempt with raw reply and validation judgment

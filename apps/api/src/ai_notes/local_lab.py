@@ -2243,12 +2243,13 @@ async def _main_async(args: argparse.Namespace) -> int:
         from evaluation.router_retrieval_evaluation import evaluate_dataset
 
         encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
+        settings = Settings(_env_file=args.env_file)
+        reranker = CrossEncoderChunkReranker(settings.create_cross_encoder_model_path)
         if args.router_response_file:
             from evaluation.router_retrieval_evaluation import load_replay_router_provider
 
             approved_router_provider = load_replay_router_provider(args.router_response_file)
         else:
-            settings = Settings(_env_file=args.env_file)
             _, router_provider = _lab_providers(args, settings)
             approval_file = Path(".local/llm_api_content.json")
             approved_router_provider = LocalApprovedGenerativeAiProvider(
@@ -2266,6 +2267,8 @@ async def _main_async(args: argparse.Namespace) -> int:
             retrieval_limit=args.retrieval_limit,
             router_batch_size=args.router_batch_size,
             debug_output_path=args.debug_output,
+            reranker=reranker,
+            rerank_retention_fraction=settings.create_rerank_retention_fraction,
         )
         router_matches = sum(
             row["query_router_accuracy"] == "1.000000" for row in results

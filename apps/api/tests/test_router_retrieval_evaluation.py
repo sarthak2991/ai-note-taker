@@ -253,6 +253,48 @@ def test_evaluate_rows_uses_and_records_actual_pipeline_when_it_differs_from_gol
     assert result["retrieval_pipeline_taken"] == SEMANTIC_CLUSTER_PIPELINE
 
 
+def test_evaluate_rows_passes_production_reranker_and_retention_to_both_create_pipelines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[tuple[str, object, float]] = []
+
+    def retrieve(*args: object, **kwargs: object) -> list[LocalChunk]:
+        observed.append(
+            (
+                str(kwargs["pipeline"]),
+                kwargs["reranker"],
+                float(kwargs["rerank_retention_fraction"]),
+            )
+        )
+        return []
+
+    rows = [
+        _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+    ]
+    decisions = {
+        row["task_id"]: _decision(
+            row["task_id"], route=CREATE_NOTE_ROUTER, pipeline=row["retrieval_pipeline_to_be_used"]
+        )
+        for row in rows
+    }
+    reranker = object()
+    monkeypatch.setattr(runner, "retrieve_for_pipeline", retrieve)
+
+    evaluate_rows(
+        _lab(),
+        rows,
+        decisions=decisions,
+        reranker=reranker,  # type: ignore[arg-type]
+        rerank_retention_fraction=0.15,
+    )
+
+    assert observed == [
+        (STRICT_METADATA_PIPELINE, reranker, 0.15),
+        (SEMANTIC_CLUSTER_PIPELINE, reranker, 0.15),
+    ]
+
+
 def test_omitted_limit_expands_for_all_expected_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
     row = _row(QA_HYBRID_PIPELINE)
     expected = [f"chunk-{index}" for index in range(38)]

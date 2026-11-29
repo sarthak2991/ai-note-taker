@@ -21,7 +21,7 @@ for source_root in (
 
 from ai_kit.embeddings import EmbeddingEncoder
 from ai_notes.integrations.generative_ai import GeneratedResult, GenerativeAiProvider
-from ai_notes.local_lab import LocalChunk, LocalKnowledgeLab
+from ai_notes.local_lab import ChunkReranker, LocalChunk, LocalKnowledgeLab
 from ai_notes.services.assistant_outputs import (
     EvaluationRouterBatchOutput,
     EvaluationRouterDecisionOutput,
@@ -83,6 +83,8 @@ def retrieve_for_pipeline(
     pipeline: str,
     retrieval_limit: int,
     strict_filters: EvaluationRouterDecisionOutput | None = None,
+    reranker: ChunkReranker | None = None,
+    rerank_retention_fraction: float = 0.15,
 ) -> list[LocalChunk]:
     """Run exactly one named local retrieval pipeline against the frozen index."""
     if retrieval_limit < 1:
@@ -94,6 +96,8 @@ def retrieve_for_pipeline(
             query,
             cluster_similarity_threshold=0.65,
             chunk_similarity_threshold=0.70,
+            reranker=reranker,
+            rerank_retention_fraction=rerank_retention_fraction,
         )[:retrieval_limit]
     if pipeline == STRICT_METADATA_PIPELINE:
         if strict_filters is None:
@@ -105,6 +109,8 @@ def retrieve_for_pipeline(
             section_topic=strict_filters.section_topic,
             has_equation=strict_filters.has_equation,
             has_table=strict_filters.has_table,
+            reranker=reranker,
+            rerank_retention_fraction=rerank_retention_fraction,
         )[:retrieval_limit]
     raise ValueError(f"unsupported_retrieval_pipeline:{pipeline}")
 
@@ -166,10 +172,14 @@ def evaluate_rows(
     *,
     decisions: Mapping[str, EvaluationRouterDecisionOutput],
     retrieval_limit: int | None = None,
+    reranker: ChunkReranker | None = None,
+    rerank_retention_fraction: float = 0.15,
 ) -> list[dict[str, str]]:
     """Evaluate provider-routed queries with each decision's actual pipeline."""
     if retrieval_limit is not None and retrieval_limit < 1:
         raise ValueError("retrieval_limit_must_be_positive")
+    if not 0 < rerank_retention_fraction <= 1:
+        raise ValueError("rerank_retention_fraction_must_be_between_zero_and_one")
     results: list[dict[str, str]] = []
     for row in rows:
         task_id = _required(row, "task_id")
@@ -188,6 +198,8 @@ def evaluate_rows(
                 pipeline=pipeline,
                 retrieval_limit=case_limit,
                 strict_filters=decision,
+                reranker=reranker,
+                rerank_retention_fraction=rerank_retention_fraction,
             )
         except Exception as error:
             logger.warning(
@@ -403,6 +415,8 @@ async def evaluate_dataset(
     retrieval_limit: int | None = None,
     router_batch_size: int = 12,
     debug_output_path: Path | None = None,
+    reranker: ChunkReranker | None = None,
+    rerank_retention_fraction: float = 0.15,
 ) -> list[dict[str, str]]:
     """Load, validate, evaluate, and atomically write the router dataset."""
     if dataset_path.resolve() == output_path.resolve():
@@ -437,6 +451,8 @@ async def evaluate_dataset(
         rows,
         decisions=decisions,
         retrieval_limit=retrieval_limit,
+        reranker=reranker,
+        rerank_retention_fraction=rerank_retention_fraction,
     )
     _write_results(output_path, results, fieldnames)
     if debug_output_path is not None:
