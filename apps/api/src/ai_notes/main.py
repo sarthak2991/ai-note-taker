@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -84,7 +85,15 @@ def create_app() -> FastAPI:
         request_id = request.headers.get("x-request-id") or str(uuid4())
         request.state.request_id = request_id
         started_at = perf_counter()
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # ExceptionMiddleware normally handles endpoint failures inside this
+            # middleware. Keep a fallback here so the operational event is still
+            # persisted when an exception escapes that boundary.
+            response = await public_unhandled_exception_handler(request, error)
         response.headers["x-request-id"] = request_id
         status_code = response.status_code
         level = "ERROR" if status_code >= 500 else "WARNING" if status_code >= 400 else "INFO"

@@ -1,5 +1,6 @@
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -148,3 +149,30 @@ async def test_queued_operation_is_claimed_and_emits_terminal_status(
         assert [event.status for event in events] == ["queued", "running", "completed"]
         assert await session.get(DeploymentOperation, queued.id) is not None
     await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_docker_event_stream_emits_safe_error_on_database_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingSession:
+        async def __aenter__(self) -> "FailingSession":
+            raise OperationalError("SELECT", {}, RuntimeError("database unavailable"))
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+    class Request:
+        headers = {"x-request-id": "stream-request"}
+
+        async def is_disconnected(self) -> bool:
+            return False
+
+    monkeypatch.setattr(docker_operations, "session_factory", lambda: FailingSession())
+    response = await docker_operations.stream_docker_operation_events("operation", None, Request())
+    chunks = [chunk async for chunk in response.body_iterator]
+
+    assert len(chunks) == 1
+    assert "event: error" in chunks[0]
+    assert '"code": "stream_unavailable"' in chunks[0]
+    assert '"request_id": "stream-request"' in chunks[0]

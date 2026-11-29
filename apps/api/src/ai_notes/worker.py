@@ -12,6 +12,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
@@ -105,9 +106,27 @@ class ExtractionWorker:
     async def run_forever(self) -> None:
         """Run until cancelled, using polling so no broker is required."""
         logger.info("Ingestion worker started scope=system operation_id=worker")
+        consecutive_failures = 0
         while not self._stopping:
-            processed = await self.run_once()
-            if not processed:
+            try:
+                processed = await self.run_once()
+                consecutive_failures = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                consecutive_failures += 1
+                delay = min(30.0, 2 ** min(consecutive_failures - 1, 5))
+                operation_id = str(uuid4())
+                logger.exception(
+                    "Ingestion worker loop failed scope=system operation_id=%s "
+                    "error_type=%s retry_seconds=%s",
+                    operation_id,
+                    type(error).__name__,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            if not processed and not self._stopping:
                 await asyncio.sleep(self.poll_seconds)
 
     def stop(self) -> None:
@@ -160,14 +179,15 @@ class ExtractionWorker:
             job = await session.get(ExtractionJob, job_id)
             if job is None or job.status != "extracting":
                 return
-            source = await self._source(session, job)
-            if source is None:
-                await self._fail_permanently(session, job, "source_not_found", actor_email=None)
-                return
-            actor_email = source.user.email.strip().casefold()
             workspace_id = job.workspace_id
             log_job_id = job.id
+            actor_email: str | None = None
             try:
+                source = await self._source(session, job)
+                if source is None:
+                    await self._fail_permanently(session, job, "source_not_found", actor_email=None)
+                    return
+                actor_email = source.user.email.strip().casefold()
                 await self._ensure_database_revision(session, job, stage="preflight")
                 if await self._skip_if_already_indexed(session, job, actor_email=actor_email):
                     return
@@ -246,10 +266,10 @@ class ExtractionWorker:
                 logger.exception(
                     "Extraction job unexpected failure workspace_id=%s actor_email=%s job_id=%s",
                     job.workspace_id,
-                    actor_email,
+                    actor_email or "unknown",
                     job.id,
                 )
-                await self._retry(session, job, "worker_unexpected_error", actor_email)
+                await self._retry(session, job, "worker_unexpected_error", actor_email or "unknown")
 
     async def _source(self, session: AsyncSession, job: ExtractionJob) -> _JobSource | None:
         if job.note_version_id:

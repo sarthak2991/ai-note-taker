@@ -378,7 +378,10 @@ Create-note evidence batches use the smaller of the configured request target an
 chat adapter's context-window/per-minute-token capacity, preserving a 4,096-token draft
 reservation and a 512-token safety margin; multiple draft batches are merged into one cited
 proposal through an internal `merge_note` prompt that retains the original draft content and
-returns only its original chunk refs as citations.
+returns only its original chunk refs as citations. The ingestion worker keeps its polling
+process alive across database/session failures with correlated system logging and capped
+backoff, while the Docker-operation SSE stream emits a safe error event before closing when
+its event query cannot be completed.
 
 ```mermaid
 flowchart TD
@@ -398,6 +401,7 @@ flowchart TD
     PG --> II[Restricted paginated ingestion inspector]
     II -->|metadata and bounded chunk previews| M
     API --> DO[Allowlisted deployment queue and SSE status]
+    DO -->|database failure: safe SSE error event and deliberate close| M
     DO -->|token-protected claim/update| DC[VM deployment controller]
     DC -->|configured build or recreate only| DH[Docker host]
     API --> AUTH[Google OAuth service]
@@ -448,6 +452,7 @@ flowchart TD
     W -->|backend OAuth token and one source fetch| D
     D -->|current source bytes and revision| W
     W -->|database revision changed: rollback output, mark superseded, and exit| J
+    W -->|poll/session failure: correlated log, capped backoff, and next poll| WB[Worker recovery loop]
     RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
     RW -->|retain activity events 7 days| PG
     API -->|read/write validated non-secret model and OCR preferences| UP[(User ai_preferences JSON)]

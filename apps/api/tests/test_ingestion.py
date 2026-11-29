@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ from ai_notes.services.ingestion import (
 )
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
 from ai_notes.worker import ExtractionWorker
+import ai_notes.worker as worker_module
 
 
 @pytest.fixture
@@ -375,6 +377,99 @@ async def test_worker_retries_transient_drive_failure(db_session: AsyncSession) 
     assert job.status == "failed_retryable"
     assert job.error_code == "drive_unavailable"
     assert job.attempt_count == 1
+
+
+@pytest.mark.anyio
+async def test_worker_loop_survives_poll_failure_and_applies_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    class LoopWorker(ExtractionWorker):
+        async def run_once(self) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("database unavailable")
+            self.stop()
+            return False
+
+    worker = LoopWorker(
+        sessions=None,  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=object(),  # type: ignore[arg-type]
+    )
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(worker_module.asyncio, "sleep", fake_sleep)
+    await worker.run_forever()
+
+    assert calls == 2
+    assert sleeps == [1]
+
+
+@pytest.mark.anyio
+async def test_worker_loop_does_not_swallow_cancellation() -> None:
+    class CancelledWorker(ExtractionWorker):
+        async def run_once(self) -> bool:
+            raise asyncio.CancelledError
+
+    worker = CancelledWorker(
+        sessions=None,  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=object(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run_forever()
+
+
+@pytest.mark.anyio
+async def test_worker_source_lookup_failure_is_retried_without_escaping() -> None:
+    job = SimpleNamespace(
+        id="job-1",
+        workspace_id="workspace-1",
+        status="extracting",
+        attempt_count=1,
+        available_at=None,
+        claimed_at=datetime.now(UTC),
+        completed_at=None,
+        error_code=None,
+    )
+
+    class Session:
+        async def __aenter__(self) -> "Session":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, model: object, _: str) -> object | None:
+            return job if model is ExtractionJob else None
+
+        async def commit(self) -> None:
+            return None
+
+    class SourceFailingWorker(ExtractionWorker):
+        async def _source(self, session: object, job: object) -> None:
+            raise RuntimeError("database unavailable")
+
+    worker = SourceFailingWorker(
+        sessions=lambda: Session(),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=object(),  # type: ignore[arg-type]
+    )
+
+    await worker._process(job.id)
+
+    assert job.status == "failed_retryable"
+    assert job.error_code == "worker_unexpected_error"
 
 
 @pytest.mark.anyio

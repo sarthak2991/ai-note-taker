@@ -6,11 +6,13 @@ import logging
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from ai_notes.api.dependencies import DatabaseSession, DeploymentController, DockerOperator
 from ai_notes.core.config import get_settings
@@ -169,26 +171,55 @@ async def stream_docker_operation_events(
     async def events() -> AsyncIterator[str]:
         last_created: datetime | None = None
         last_id = ""
+        correlation_id = request.headers.get("x-request-id") or str(uuid4())
         while not await request.is_disconnected():
-            async with session_factory() as session:
-                statement = select(DeploymentOperationEvent).where(
-                    DeploymentOperationEvent.operation_id == operation_id
+            try:
+                async with session_factory() as session:
+                    statement = select(DeploymentOperationEvent).where(
+                        DeploymentOperationEvent.operation_id == operation_id
+                    )
+                    if last_created is not None:
+                        statement = statement.where(
+                            (DeploymentOperationEvent.created_at > last_created)
+                            | (
+                                (DeploymentOperationEvent.created_at == last_created)
+                                & (DeploymentOperationEvent.id > last_id)
+                            )
+                        )
+                    rows = (
+                        await session.scalars(
+                            statement.order_by(
+                                DeploymentOperationEvent.created_at, DeploymentOperationEvent.id
+                            )
+                        )
+                    ).all()
+            except asyncio.CancelledError:
+                raise
+            except SQLAlchemyError as error:
+                logger.exception(
+                    "Deployment event stream failed scope=system operation_id=%s error_type=%s",
+                    correlation_id,
+                    type(error).__name__,
                 )
-                if last_created is not None:
-                    statement = statement.where(
-                        (DeploymentOperationEvent.created_at > last_created)
-                        | (
-                            (DeploymentOperationEvent.created_at == last_created)
-                            & (DeploymentOperationEvent.id > last_id)
-                        )
-                    )
-                rows = (
-                    await session.scalars(
-                        statement.order_by(
-                            DeploymentOperationEvent.created_at, DeploymentOperationEvent.id
-                        )
-                    )
-                ).all()
+                yield (
+                    "event: error\n"
+                    "data: "
+                    f"{json.dumps({'code': 'stream_unavailable', 'request_id': correlation_id})}\n\n"
+                )
+                return
+            except Exception as error:
+                logger.exception(
+                    "Deployment event stream unexpected failure scope=system operation_id=%s "
+                    "error_type=%s",
+                    correlation_id,
+                    type(error).__name__,
+                )
+                yield (
+                    "event: error\n"
+                    "data: "
+                    f"{json.dumps({'code': 'stream_unavailable', 'request_id': correlation_id})}\n\n"
+                )
+                return
             for event in rows:
                 last_created, last_id = event.created_at, event.id
                 data = json.dumps({"status": event.status, "message": event.message})

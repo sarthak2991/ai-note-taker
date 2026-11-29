@@ -15,6 +15,16 @@ class GoogleOAuthError(RuntimeError):
     pass
 
 
+def _json_object(response: httpx.Response, *, operation: str) -> dict[str, object]:
+    try:
+        payload = response.json()
+    except (ValueError, TypeError) as error:
+        raise GoogleOAuthError(f"Google returned malformed {operation} data.") from error
+    if not isinstance(payload, dict):
+        raise GoogleOAuthError(f"Google returned malformed {operation} data.")
+    return payload
+
+
 @dataclass(frozen=True)
 class GoogleTokens:
     access_token: str
@@ -57,7 +67,7 @@ class GoogleOAuthGateway:
             raise GoogleOAuthError("Google token service is unavailable.") from error
         if response.status_code != 200:
             raise GoogleOAuthError("Google rejected the authorization code exchange.")
-        return self._parse_tokens(response.json())
+        return self._parse_tokens(_json_object(response, operation="token"))
 
     async def refresh(
         self, *, refresh_token: str, client_id: str, client_secret: str | None = None
@@ -76,7 +86,7 @@ class GoogleOAuthGateway:
             raise GoogleOAuthError("Google token service is unavailable.") from error
         if response.status_code != 200:
             raise GoogleOAuthError("Google rejected the refresh token.")
-        tokens = self._parse_tokens(response.json())
+        tokens = self._parse_tokens(_json_object(response, operation="refresh token"))
         return GoogleTokens(
             access_token=tokens.access_token,
             refresh_token=refresh_token,

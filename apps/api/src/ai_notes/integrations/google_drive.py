@@ -21,6 +21,44 @@ class GoogleDriveError(RuntimeError):
     pass
 
 
+def _json_object(response: httpx.Response, *, operation: str) -> dict[str, object]:
+    """Decode a Drive response without leaking parser errors across the adapter boundary."""
+    try:
+        payload = response.json()
+    except (ValueError, TypeError) as error:
+        raise GoogleDriveError(f"Google Drive returned malformed {operation} data.") from error
+    if not isinstance(payload, dict):
+        raise GoogleDriveError(f"Google Drive returned malformed {operation} data.")
+    return payload
+
+
+def _object_list(
+    payload: dict[str, object], *, key: str, operation: str
+) -> list[dict[str, object]]:
+    values = payload.get(key, [])
+    if not isinstance(values, list) or any(not isinstance(value, dict) for value in values):
+        raise GoogleDriveError(f"Google Drive returned malformed {operation} data.")
+    return values
+
+
+def _timestamp(value: object, *, operation: str) -> datetime:
+    if not isinstance(value, str):
+        raise GoogleDriveError(f"Google Drive returned malformed {operation} data.")
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise GoogleDriveError(f"Google Drive returned malformed {operation} data.") from error
+
+
+def _milliseconds_timestamp(value: object, *, operation: str) -> datetime:
+    if not isinstance(value, (int, str)) or isinstance(value, bool):
+        raise GoogleDriveError(f"Google Drive returned malformed {operation} data.")
+    try:
+        return datetime.fromtimestamp(int(value) / 1000, tz=UTC)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise GoogleDriveError(f"Google Drive returned malformed {operation} data.") from error
+
+
 @dataclass(frozen=True)
 class DriveFolder:
     id: str
@@ -63,24 +101,38 @@ class DriveChangeWatch:
 
 
 def _item_from_json(item: dict[str, object]) -> DriveItem:
-    modified = item.get("modifiedTime")
-    return DriveItem(
-        id=str(item["id"]),
-        name=str(item["name"]),
-        mime_type=str(item.get("mimeType") or "application/octet-stream"),
-        parent_ids=tuple(str(value) for value in item.get("parents", []) or []),
-        trashed=bool(item.get("trashed", False)),
-        modified_at=(
-            datetime.fromisoformat(str(modified).replace("Z", "+00:00")) if modified else None
-        ),
-        # Google Workspace editor files do not always expose headRevisionId, but their
-        # monotonically increasing Drive version is sufficient for a stale-write check.
-        revision_id=(
-            str(item["headRevisionId"])
-            if item.get("headRevisionId")
-            else (str(item["version"]) if item.get("version") else None)
-        ),
-    )
+    try:
+        modified = item.get("modifiedTime")
+        return DriveItem(
+            id=str(item["id"]),
+            name=str(item["name"]),
+            mime_type=str(item.get("mimeType") or "application/octet-stream"),
+            parent_ids=tuple(str(value) for value in item.get("parents", []) or []),
+            trashed=bool(item.get("trashed", False)),
+            modified_at=_timestamp(modified, operation="file") if modified else None,
+            # Google Workspace editor files do not always expose headRevisionId, but their
+            # monotonically increasing Drive version is sufficient for a stale-write check.
+            revision_id=(
+                str(item["headRevisionId"])
+                if item.get("headRevisionId")
+                else (str(item["version"]) if item.get("version") else None)
+            ),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise GoogleDriveError("Google Drive returned a malformed file.") from error
+
+
+def _folder_from_json(item: dict[str, object]) -> DriveFolder:
+    try:
+        return DriveFolder(
+            id=str(item["id"]),
+            name=str(item["name"]),
+            app_properties={
+                str(key): str(value) for key, value in (item.get("appProperties") or {}).items()
+            },
+        )
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise GoogleDriveError("Google Drive returned a malformed folder.") from error
 
 
 def _markdown_for_google_docs(content: str) -> tuple[str, list[tuple[int, int, str]]]:
@@ -203,24 +255,18 @@ class GoogleDriveGateway:
                 "pageSize": 100,
             },
         )
-        files = response.json().get("files", [])
-        return [
-            DriveFolder(
-                id=str(item["id"]),
-                name=str(item["name"]),
-                app_properties={
-                    str(key): str(value) for key, value in (item.get("appProperties") or {}).items()
-                },
-            )
-            for item in files
-            if item.get("id") and item.get("name")
-        ]
+        files = _object_list(
+            _json_object(response, operation="folder list"),
+            key="files",
+            operation="folder list",
+        )
+        return [_folder_from_json(item) for item in files]
 
     async def get_start_change_token(self, access_token: str) -> str:
         response = await self._request(
             "GET", f"{DRIVE_CHANGES_ENDPOINT}/startPageToken", access_token
         )
-        token = response.json().get("startPageToken")
+        token = _json_object(response, operation="change token").get("startPageToken")
         if not token:
             raise GoogleDriveError("Google Drive did not return a change token.")
         return str(token)
@@ -248,7 +294,7 @@ class GoogleDriveGateway:
             },
             params={"pageToken": page_token},
         )
-        payload = response.json()
+        payload = _json_object(response, operation="watch")
         resource_id = payload.get("resourceId")
         if not resource_id:
             raise GoogleDriveError("Google Drive did not return a watch resource.")
@@ -257,7 +303,7 @@ class GoogleDriveGateway:
             channel_id=str(payload.get("id") or channel_id),
             resource_id=str(resource_id),
             expiration_at=(
-                datetime.fromtimestamp(int(str(expiration)) / 1000, tz=UTC) if expiration else None
+                _milliseconds_timestamp(expiration, operation="watch") if expiration else None
             ),
         )
 
@@ -284,14 +330,8 @@ class GoogleDriveGateway:
                 "appProperties": {"ai_notes_type": "root", "schema_version": "1"},
             },
         )
-        item = response.json()
-        return DriveFolder(
-            id=str(item["id"]),
-            name=str(item["name"]),
-            app_properties={
-                str(key): str(value) for key, value in item.get("appProperties", {}).items()
-            },
-        )
+        item = _json_object(response, operation="folder creation")
+        return _folder_from_json(item)
 
     async def list_children(
         self, access_token: str, parent_id: str, *, include_trashed: bool = False
@@ -311,7 +351,9 @@ class GoogleDriveGateway:
                 "pageSize": 1000,
             },
         )
-        return [_item_from_json(item) for item in response.json().get("files", [])]
+        payload = _json_object(response, operation="file list")
+        files = _object_list(payload, key="files", operation="file list")
+        return [_item_from_json(item) for item in files]
 
     async def get_item(self, access_token: str, file_id: str) -> DriveItem:
         response = await self._request(
@@ -320,7 +362,7 @@ class GoogleDriveGateway:
             access_token,
             params={"fields": ITEM_FIELDS},
         )
-        return _item_from_json(response.json())
+        return _item_from_json(_json_object(response, operation="file metadata"))
 
     async def download(self, access_token: str, file_id: str) -> bytes:
         response = await self._request(
@@ -340,18 +382,18 @@ class GoogleDriveGateway:
             params={"fields": "revisions(id,modifiedTime)", "pageSize": 1000},
         )
         revisions: list[DriveRevision] = []
-        for value in response.json().get("revisions", []):
-            if not isinstance(value, dict) or not value.get("id"):
-                continue
+        revisions_payload = _json_object(response, operation="revision list")
+        raw_revisions = _object_list(
+            revisions_payload, key="revisions", operation="revision list"
+        )
+        for value in raw_revisions:
+            if not value.get("id"):
+                raise GoogleDriveError("Google Drive returned malformed revision list data.")
             modified = value.get("modifiedTime")
             revisions.append(
                 DriveRevision(
                     id=str(value["id"]),
-                    modified_at=(
-                        datetime.fromisoformat(str(modified).replace("Z", "+00:00"))
-                        if modified
-                        else None
-                    ),
+                    modified_at=_timestamp(modified, operation="revision") if modified else None,
                 )
             )
         return sorted(
@@ -406,7 +448,7 @@ class GoogleDriveGateway:
                 "file": (name, content, mime_type),
             },
         )
-        return _item_from_json(response.json())
+        return _item_from_json(_json_object(response, operation="file creation"))
 
     async def create_google_document(
         self, access_token: str, *, parent_id: str, name: str, content: str
@@ -423,19 +465,19 @@ class GoogleDriveGateway:
                 "parents": [parent_id],
             },
         )
-        item = _item_from_json(response.json())
+        item = _item_from_json(_json_object(response, operation="document creation"))
         return await self.update_google_document(access_token, item.id, content=content)
 
     async def get_google_document_markdown(self, access_token: str, file_id: str) -> str:
         response = await self._request("GET", f"{GOOGLE_DOCS_ENDPOINT}/{file_id}", access_token)
-        return _markdown_from_google_docs(response.json())
+        return _markdown_from_google_docs(_json_object(response, operation="document export"))
 
     async def update_google_document(
         self, access_token: str, file_id: str, *, content: str
     ) -> DriveItem:
         """Replace editable document text and apply native heading styles atomically per phase."""
         document = await self._request("GET", f"{GOOGLE_DOCS_ENDPOINT}/{file_id}", access_token)
-        body = document.json().get("body", {})
+        body = _json_object(document, operation="document metadata").get("body", {})
         elements = body.get("content", []) if isinstance(body, dict) else []
         end_index = max(
             (
@@ -493,7 +535,7 @@ class GoogleDriveGateway:
             content=content,
             headers={"Content-Type": mime_type},
         )
-        return _item_from_json(response.json())
+        return _item_from_json(_json_object(response, operation="content update"))
 
     async def update_metadata(
         self,
@@ -522,7 +564,7 @@ class GoogleDriveGateway:
             params=params,
             json=body,
         )
-        return _item_from_json(response.json())
+        return _item_from_json(_json_object(response, operation="metadata update"))
 
     async def create_folder(
         self, access_token: str, *, parent_id: str, name: str
@@ -534,4 +576,4 @@ class GoogleDriveGateway:
             params={"fields": ITEM_FIELDS},
             json={"name": name, "mimeType": FOLDER_MIME_TYPE, "parents": [parent_id]},
         )
-        return _item_from_json(response.json())
+        return _item_from_json(_json_object(response, operation="folder creation"))

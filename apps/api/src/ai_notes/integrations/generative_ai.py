@@ -490,17 +490,71 @@ class BestFitGenerativeAiProvider:
             except GenerativeAiError as error:
                 self._record_attempt(provider, error)
                 if reservation is not None:
-                    await self.quota_service.fail(quota_session, reservation=reservation)
+                    persisted = await self._fail_reservation(
+                        quota_session, reservation=reservation, provider_name=provider.provider_name
+                    )
+                    if not persisted:
+                        raise GenerativeAiError(
+                            "Provider quota accounting is unavailable."
+                        ) from error
                 failures.append(provider.provider_name)
                 logger.info(
                     "Best-fit fallback recorded scope=system operation_id=best_fit_generation "
                     "provider=%s",
                     provider.provider_name,
                 )
+            except (httpx.HTTPError, OSError, TimeoutError) as error:
+                self._record_attempt(provider, error)
+                if reservation is not None:
+                    persisted = await self._fail_reservation(
+                        quota_session, reservation=reservation, provider_name=provider.provider_name
+                    )
+                    if not persisted:
+                        raise GenerativeAiError(
+                            "Provider quota accounting is unavailable."
+                        ) from error
+                failures.append(provider.provider_name)
+                logger.info(
+                    "Best-fit transport fallback recorded scope=system "
+                    "operation_id=best_fit_generation provider=%s error_type=%s",
+                    provider.provider_name,
+                    type(error).__name__,
+                )
             except Exception as error:
+                # Preserve audit visibility for control-flow and programming
+                # errors, but never mistake them for provider failures.
                 self._record_attempt(provider, error)
                 raise
         raise GenerativeAiError("All eligible assistant providers failed.")
+
+    async def _fail_reservation(
+        self,
+        quota_session: AsyncSession | None,
+        *,
+        reservation: object,
+        provider_name: str,
+    ) -> bool:
+        if self.quota_service is None or not isinstance(quota_session, AsyncSession):
+            return True
+        try:
+            await self.quota_service.fail(quota_session, reservation=reservation)
+            return True
+        except Exception as error:
+            try:
+                await quota_session.rollback()
+            except Exception:
+                logger.exception(
+                    "Provider quota rollback failed scope=system "
+                    "operation_id=best_fit_generation provider=%s",
+                    provider_name,
+                )
+            logger.exception(
+                "Provider quota failure update failed scope=system "
+                "operation_id=best_fit_generation provider=%s error_type=%s",
+                provider_name,
+                type(error).__name__,
+            )
+            return False
 
     def _record_attempt(
         self, provider: Any, error: Exception | None = None

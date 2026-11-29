@@ -53,7 +53,11 @@ from ai_notes.services.assistant import (
 )
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
-from ai_notes.services.provider_quota import ProviderQuotaService, ProviderQuotaUnavailableError
+from ai_notes.services.provider_quota import (
+    ProviderQuotaService,
+    ProviderQuotaUnavailableError,
+    QuotaReservation,
+)
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
 
@@ -2117,6 +2121,103 @@ async def test_best_fit_dispatcher_uses_smallest_eligible_provider_and_falls_bac
     assert calls == ["small", "large"]
     assert result.metadata["selected_provider"] == "large"
     assert result.metadata["fallback_count"] == 1
+
+
+@pytest.mark.anyio
+async def test_best_fit_dispatcher_falls_back_on_transport_failure() -> None:
+    calls: list[str] = []
+
+    class Candidate:
+        api_key = None
+        supports_vision = False
+        model = "model"
+
+        def __init__(self, name: str, fail: bool = False) -> None:
+            self.provider_name, self.fail = name, fail
+
+        def create_input_token_capacity(self, **_: object) -> int:
+            return 50_000
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            calls.append(self.provider_name)
+            if self.fail:
+                raise ConnectionError("provider connection reset")
+            return GeneratedResult(kind="answer", answer="ok", metadata={"model": self.model})
+
+    dispatcher = BestFitGenerativeAiProvider(
+        [Candidate("first", fail=True), Candidate("second")],  # type: ignore[list-item]
+    )
+    result = await dispatcher.generate(
+        prompt="short",
+        route=AssistantRoute.GENERAL_ANSWER,
+        sources=[],
+        instructions=[],
+        safety_identifier="test",
+        api_keys={"first": "key", "second": "key"},
+    )
+
+    assert calls == ["first", "second"]
+    assert result.answer == "ok"
+    assert result.metadata["fallback_count"] == 1
+
+
+@pytest.mark.anyio
+async def test_best_fit_dispatcher_stops_when_quota_failure_cannot_persist(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    rollbacks = 0
+
+    class Candidate:
+        api_key = None
+        supports_vision = False
+        model = "model"
+        tokens_per_minute = None
+        requests_per_minute = None
+        tokens_per_day = None
+        requests_per_day = None
+
+        def __init__(self, name: str) -> None:
+            self.provider_name = name
+
+        def create_input_token_capacity(self, **_: object) -> int:
+            return 50_000
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            calls.append(self.provider_name)
+            raise GenerativeAiError("provider unavailable")
+
+    class FailingQuota:
+        async def reserve(self, *_: object, **__: object) -> QuotaReservation:
+            return QuotaReservation(ledger_id="ledger", reserved_tokens=1)
+
+        async def fail(self, *_: object, **__: object) -> None:
+            raise RuntimeError("quota database unavailable")
+
+    async def record_rollback() -> None:
+        nonlocal rollbacks
+        rollbacks += 1
+
+    monkeypatch.setattr(db_session, "rollback", record_rollback)
+    dispatcher = BestFitGenerativeAiProvider(
+        [Candidate("first"), Candidate("second")],  # type: ignore[list-item]
+        quota_service=FailingQuota(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GenerativeAiError, match="quota accounting"):
+        await dispatcher.generate(
+            prompt="short",
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier="test",
+            api_keys={"first": "key", "second": "key"},
+            quota_session=db_session,
+        )
+
+    assert calls == ["first"]
+    assert rollbacks == 1
 
 
 @pytest.mark.anyio
