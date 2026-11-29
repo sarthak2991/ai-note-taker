@@ -131,9 +131,11 @@ or write a note; otherwise choose `answer_from_notes`. Choose retrieval_pipeline
 `qa_hybrid` for answer_from_notes; for create_note choose `strict_metadata` only for an explicitly
 bounded document, section, equation, or table request, otherwise choose `semantic_cluster`.
 
-For strict_metadata, set document_title and section_topic only to exact values supplied in AVAILABLE
-METADATA. Set has_equation or has_table true only when the query asks for that content. For other
-pipelines, set both text filters to null and both Boolean filters to false.
+AVAILABLE METADATA is reference context, not an allowlist. For strict_metadata, set document_title
+only when the query explicitly names a document; preserve the query's spelling even if that title
+is not listed in AVAILABLE METADATA. Set section_topic only when the query explicitly names or
+unambiguously describes a section. Set has_equation or has_table true only when the query asks for
+that content. For other pipelines, set both text filters to null and both Boolean filters to false.
 
 Return exactly one JSON object with no Markdown or explanation:
 {

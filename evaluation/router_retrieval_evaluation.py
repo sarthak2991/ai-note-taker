@@ -433,16 +433,9 @@ async def evaluate_dataset(
 
 
 def _available_metadata(lab: LocalKnowledgeLab) -> dict[str, list[str]]:
-    """Return the exact metadata values that the provider may select."""
+    """Return the document-title metadata exposed to the provider."""
     titles = sorted({chunk.source_name for chunk in lab.chunks if chunk.source_name})
-    topics = sorted(
-        {
-            " > ".join(chunk.section_path)
-            for chunk in lab.chunks
-            if chunk.section_path
-        }
-    )
-    return {"document_titles": titles, "section_topics": topics}
+    return {"document_titles": titles}
 
 
 def _validate_llm_metadata(
@@ -451,22 +444,12 @@ def _validate_llm_metadata(
     *,
     lab: LocalKnowledgeLab,
 ) -> None:
-    """Reject provider filters that are not exact values from the loaded corpus."""
+    """Validate route/filter combinations without treating titles as an allowlist."""
     if decision.query_router_taken == ANSWER_FROM_NOTES_ROUTER:
         if decision.retrieval_pipeline_taken != QA_HYBRID_PIPELINE:
             raise ValueError("llm_answer_route_requires_qa_hybrid")
     elif decision.retrieval_pipeline_taken == QA_HYBRID_PIPELINE:
         raise ValueError("llm_create_route_requires_create_pipeline")
-    if decision.document_title and decision.document_title not in metadata["document_titles"]:
-        raise ValueError("llm_router_unknown_document_title")
-    if decision.section_topic and decision.section_topic not in metadata["section_topics"]:
-        raise ValueError("llm_router_unknown_section_topic")
-    if decision.document_title and decision.section_topic and not any(
-        chunk.source_name == decision.document_title
-        and " > ".join(chunk.section_path) == decision.section_topic
-        for chunk in lab.chunks
-    ):
-        raise ValueError("llm_router_section_topic_not_in_document")
     if decision.retrieval_pipeline_taken != STRICT_METADATA_PIPELINE and (
         decision.document_title
         or decision.section_topic

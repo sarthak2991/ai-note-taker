@@ -146,7 +146,7 @@ ai-note-taker/
   Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
   Its `evaluate` action runs the frozen retrieval/router CSV against an existing knowledge base
   and chunk catalog without ingestion or source reprocessing. It sends bounded, approval-gated
-  LLM router batches, validates their exact metadata filters, then writes a separate metrics CSV
+  LLM router batches with available document-title context, validates their route/filter schema, then writes a separate metrics CSV
   and optional debugger HTML.
   `evaluation/retrieval_evaluation.py` evaluates a frozen CSV against a previously
   generated local `knowledge-base.json` without source re-ingestion or LLM/provider calls. It routes
