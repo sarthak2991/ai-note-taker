@@ -170,6 +170,11 @@ used multiple router batches:
 Replay validates the saved router decisions against the loaded metadata and never modifies the
 golden dataset.
 
+The replay transcript only replaces the router LLM call for `evaluate`; it does not replay note
+proposal generation or ingestion card calls for `create`/`inspect`. The replayed route is written
+to the result CSV as `retrieval_pipeline_taken`, alongside the expected
+`retrieval_pipeline_to_be_used` column.
+
 For a create-note ordering experiment, use `--create-mode production_cluster_semantic_lexical_rerank`.
 It preserves the semantic gates and reranks eligible chunks with 60% meaningful prompt-term overlap
 and 40% cosine normalized over the chunk gate.

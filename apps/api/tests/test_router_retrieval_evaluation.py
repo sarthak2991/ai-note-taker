@@ -232,6 +232,25 @@ def test_evaluate_rows_runs_all_three_pipelines_and_records_accuracy() -> None:
     ]
     assert all(row["precision"] == "1.000000" for row in results)
     assert all(row["query_router_accuracy"] == "1.000000" for row in results)
+    assert [row["retrieval_pipeline_taken"] for row in results] == [
+        QA_HYBRID_PIPELINE,
+        STRICT_METADATA_PIPELINE,
+        SEMANTIC_CLUSTER_PIPELINE,
+    ]
+
+
+def test_evaluate_rows_uses_and_records_actual_pipeline_when_it_differs_from_gold() -> None:
+    row = _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER)
+    decision = _decision(
+        row["task_id"],
+        route=CREATE_NOTE_ROUTER,
+        pipeline=SEMANTIC_CLUSTER_PIPELINE,
+    )
+
+    result = evaluate_rows(_lab(), [row], decisions={row["task_id"]: decision})[0]
+
+    assert result["retrieval_pipeline_to_be_used"] == STRICT_METADATA_PIPELINE
+    assert result["retrieval_pipeline_taken"] == SEMANTIC_CLUSTER_PIPELINE
 
 
 def test_omitted_limit_expands_for_all_expected_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -388,6 +407,11 @@ async def test_evaluate_dataset_writes_ordered_separate_results(
         encoder=FakeEmbeddingEncoder(),
         provider=provider,
     )
+    with output.open(encoding="utf-8", newline="") as handle:
+        result_reader = csv.DictReader(handle)
+        result_rows = list(result_reader)
+    assert "retrieval_pipeline_taken" in (result_reader.fieldnames or [])
+    assert result_rows[1]["retrieval_pipeline_taken"] == SEMANTIC_CLUSTER_PIPELINE
 
     with output.open(encoding="utf-8", newline="") as handle:
         assert [row["task_id"] for row in csv.DictReader(handle)] == ["case-1", "case-2"]

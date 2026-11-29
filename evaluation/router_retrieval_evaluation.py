@@ -71,6 +71,7 @@ OBSERVED_FIELDS = (
     "precision",
     "recall",
     "query_router_taken",
+    "retrieval_pipeline_taken",
     "query_router_accuracy",
 )
 
@@ -166,7 +167,7 @@ def evaluate_rows(
     decisions: Mapping[str, EvaluationRouterDecisionOutput],
     retrieval_limit: int | None = None,
 ) -> list[dict[str, str]]:
-    """Evaluate provider-routed queries with each row's declared retrieval pipeline."""
+    """Evaluate provider-routed queries with each decision's actual pipeline."""
     if retrieval_limit is not None and retrieval_limit < 1:
         raise ValueError("retrieval_limit_must_be_positive")
     results: list[dict[str, str]] = []
@@ -174,11 +175,11 @@ def evaluate_rows(
         task_id = _required(row, "task_id")
         query = _required(row, "query")
         expected = _json_chunk_ids(row, "expected_chunks")
-        pipeline = _required(row, "retrieval_pipeline_to_be_used")
         expected_router = _required(row, "query_router_used")
         decision = decisions.get(task_id)
         if decision is None:
             decision = _fallback_decision(row, reason="missing_decision")
+        pipeline = decision.retrieval_pipeline_taken
         case_limit = retrieval_limit or max(DEFAULT_RETRIEVAL_LIMIT, len(expected))
         try:
             retrieved = retrieve_for_pipeline(
@@ -217,6 +218,7 @@ def evaluate_rows(
                 "precision": f"{precision:.6f}",
                 "recall": f"{recall:.6f}",
                 "query_router_taken": decision.query_router_taken,
+                "retrieval_pipeline_taken": pipeline,
                 "query_router_accuracy": "1.000000"
                 if decision.query_router_taken == expected_router
                 else "0.000000",
@@ -410,6 +412,7 @@ async def evaluate_dataset(
         _validate_headers(reader.fieldnames)
         rows = validate_rows(list(reader), known_chunk_ids=_catalog_chunk_ids(chunk_catalog_path))
         fieldnames = list(reader.fieldnames or DATASET_FIELDS)
+        fieldnames.extend(field for field in OBSERVED_FIELDS if field not in fieldnames)
     lab = LocalKnowledgeLab.load_knowledge_base(
         knowledge_base_path,
         encoder=encoder,
@@ -456,7 +459,7 @@ async def evaluate_dataset(
             for row in results
         }
         pipeline_overrides = {
-            row["task_id"]: row["retrieval_pipeline_to_be_used"] for row in results
+            row["task_id"]: row["retrieval_pipeline_taken"] for row in results
         }
         write_debug_report(
             debug_output_path,
