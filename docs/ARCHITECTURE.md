@@ -135,7 +135,10 @@ ai-note-taker/
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its local chunk metadata
   now mirrors production card metadata: `document_title` is the extensionless filename plus the
   first root heading when present, and `section_topic` is the complete heading path. Its optional `--skip-cards`
-  mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
+  mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence.
+  Local inspect/create can select the production-compatible policy (default), the fixed
+  AgglomerativeClustering cosine experiment, or the normalized-embedding sklearn HDBSCAN leaf
+  experiment with `--cluster-algorithm`; HDBSCAN noise is retained as singleton local clusters;
   it can write approval-style
   best-fit multi-provider note proposals to local Markdown only after explicit apply. It injects
   configured local provider keys only into each approved in-memory request, so keys never enter
@@ -605,7 +608,7 @@ stateDiagram-v2
     LocalRouter --> LocalStrict: strict_metadata exactly filters local card metadata, then applies the production 0.8 gate or direct non-boilerplate fallback
     LocalRouter --> LocalCreate: semantic_cluster applies production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
     LocalStrict --> LocalCreate
-    LocalLab --> LocalClusters: --skip-cards assigns heading labels/supporting importance, then clusters embeddings
+    LocalLab --> LocalClusters: --cluster-algorithm selects production, Agglomerative cosine, or normalized HDBSCAN; --skip-cards assigns heading labels/supporting importance
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
     LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus reranked, retention-limited retrieved and missing chunk IDs; failures fall back per row

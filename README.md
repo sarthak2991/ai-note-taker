@@ -77,6 +77,22 @@ revision-scoped create-evidence workflow used by production against files on dis
   --embedding-batch-size 8 --output-dir .local/lab-output
 ```
 
+The local lab keeps the production-compatible clustering policy by default. To run the
+clustering experiment, choose either requested sklearn algorithm while creating the report:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab inspect ./samples \
+  --skip-cards --cluster-algorithm agglomerative --output-dir .local/agglomerative
+
+.venv/bin/python -m ai_notes.local_lab inspect ./samples \
+  --skip-cards --cluster-algorithm hdbscan --output-dir .local/hdbscan
+```
+
+`agglomerative` uses average-linkage cosine distance with a 0.30 distance threshold.
+`hdbscan` normalizes embeddings first and uses the requested Euclidean leaf-selection
+settings. HDBSCAN noise points remain available as singleton clusters in the local report.
+Pass the same `--cluster-algorithm` when creating from an existing `knowledge-base.json`.
+
 This writes `report.html`, Excel-openable `cards.csv`, `chunks.csv`, and
 `timings.csv`, plus `knowledge-base.json` for reuse without re-running extraction,
 chunk embeddings, card generation, or revision-scoped cluster construction. The

@@ -36,6 +36,8 @@ from ai_kit.documents import (
 )
 from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
 from pydantic import ValidationError
+from sklearn.cluster import AgglomerativeClustering, HDBSCAN
+from sklearn.preprocessing import normalize
 
 from ai_notes.core.config import Settings
 from ai_notes.core.logging import configure_logging
@@ -64,6 +66,7 @@ from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 KNOWLEDGE_BASE_FORMAT_VERSION = 4
 OCR_CACHE_FORMAT_VERSION = 1
 GROQ_CARD_CACHE_FORMAT_VERSION = 3
+LOCAL_CLUSTER_ALGORITHMS = ("production", "agglomerative", "hdbscan")
 logger = logging.getLogger(__name__)
 
 
@@ -935,9 +938,13 @@ class LocalKnowledgeLab:
     ocr_cache_dir: Path | None = None
     groq_card_cache_dir: Path | None = None
     skip_cards: bool = False
+    cluster_algorithm: str = "production"
     chunks: list[LocalChunk] = field(default_factory=list)
     clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        _validate_cluster_algorithm(self.cluster_algorithm)
 
     async def ingest(self, paths: Iterable[Path]) -> None:
         """Extract, chunk, embed, and describe local files without durable state."""
@@ -1069,10 +1076,13 @@ class LocalKnowledgeLab:
                 chunk.coverage_roles = ()
                 chunk.has_equation = False
                 chunk.has_table = False
-            self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
+            self.clusters = _build_local_clusters(
+                self.chunks, encoder=self.encoder, algorithm=self.cluster_algorithm
+            )
             logger.info(
                 "Local card generation skipped scope=system operation_id=local_lab "
-                "chunk_count=%s cluster_count=%s",
+                "algorithm=%s chunk_count=%s cluster_count=%s",
+                self.cluster_algorithm,
                 len(self.chunks),
                 len(self.clusters),
             )
@@ -1101,10 +1111,13 @@ class LocalKnowledgeLab:
             chunk.coverage_roles = card.coverage_roles
             chunk.has_equation = card.has_equation
             chunk.has_table = card.has_table
-        self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
+        self.clusters = _build_local_clusters(
+            self.chunks, encoder=self.encoder, algorithm=self.cluster_algorithm
+        )
         logger.info(
             "Local card generation complete scope=system operation_id=local_lab "
-            "chunk_count=%s cluster_count=%s elapsed_seconds=%.3f",
+            "algorithm=%s chunk_count=%s cluster_count=%s elapsed_seconds=%.3f",
+            self.cluster_algorithm,
             len(self.chunks),
             len(self.clusters),
             time.perf_counter() - describe_started,
@@ -1133,13 +1146,22 @@ class LocalKnowledgeLab:
 
     @classmethod
     def load_knowledge_base(
-        cls, path: Path, *, encoder: EmbeddingEncoder, card_provider: ChunkCardProvider
+        cls,
+        path: Path,
+        *,
+        encoder: EmbeddingEncoder,
+        card_provider: ChunkCardProvider,
+        cluster_algorithm: str | None = None,
     ) -> LocalKnowledgeLab:
         """Load an inspect-generated index without reprocessing its source files."""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if payload["format_version"] not in {2, 3, KNOWLEDGE_BASE_FORMAT_VERSION}:
                 raise ValueError("unsupported_local_knowledge_base_format")
+            selected_cluster_algorithm = cluster_algorithm or str(
+                payload.get("cluster_algorithm", "production")
+            )
+            _validate_cluster_algorithm(selected_cluster_algorithm)
             chunks = [
                 LocalChunk(**_local_chunk_payload(chunk))
                 for chunk in payload["chunks"]
@@ -1147,6 +1169,7 @@ class LocalKnowledgeLab:
             return cls(
                 encoder=encoder,
                 card_provider=card_provider,
+                cluster_algorithm=selected_cluster_algorithm,
                 chunks=chunks,
                 clusters=[
                     LocalCluster(
@@ -1165,7 +1188,9 @@ class LocalKnowledgeLab:
 
     def rebuild_clusters(self) -> None:
         """Rebuild stored clusters with the current local clustering policy."""
-        self.clusters = _build_local_clusters(self.chunks, encoder=self.encoder)
+        self.clusters = _build_local_clusters(
+            self.chunks, encoder=self.encoder, algorithm=self.cluster_algorithm
+        )
 
     def write_knowledge_base(self, path: Path) -> None:
         """Persist reusable chunks and clusters without rewriting source material."""
@@ -1174,6 +1199,7 @@ class LocalKnowledgeLab:
             json.dumps(
                 {
                     "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
+                    "cluster_algorithm": self.cluster_algorithm,
                     "chunks": [asdict(chunk) for chunk in self.chunks],
                     "clusters": [asdict(cluster) for cluster in self.clusters],
                 },
@@ -1281,7 +1307,9 @@ class LocalKnowledgeLab:
         # Re-cluster explicit source selections so unrelated source clusters cannot
         # affect their relevance scores.
         clusters = (
-            _build_local_clusters(candidates, encoder=self.encoder)
+            _build_local_clusters(
+                candidates, encoder=self.encoder, algorithm=self.cluster_algorithm
+            )
             if selected_paths
             else self.clusters
         )
@@ -1586,7 +1614,9 @@ pre{white-space:pre-wrap;font:13px ui-monospace;margin:0}
 table{border-collapse:collapse;background:white;margin:1rem 0}
 th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         summary = (
-            f"{len(self.chunks)} heading-aware chunk cards across {len(self.clusters)} semantic clusters. "
+            f"{len(self.chunks)} heading-aware chunk cards across "
+            f"{len(self.clusters)} semantic clusters. "
+            f"Clustering algorithm: {self.cluster_algorithm}. "
             "CSV files in this folder open in Excel. Timings begin after embedding-model loading."
         )
         timing_rows = "".join(
@@ -1824,7 +1854,24 @@ def _grounding_source(chunk: LocalChunk) -> GroundingSource:
     )
 
 
+def _validate_cluster_algorithm(algorithm: str) -> None:
+    if algorithm not in LOCAL_CLUSTER_ALGORITHMS:
+        choices = ", ".join(LOCAL_CLUSTER_ALGORITHMS)
+        raise ValueError(f"local_cluster_algorithm_must_be_one_of:{choices}")
+
+
 def _build_local_clusters(
+    chunks: list[LocalChunk], *, encoder: EmbeddingEncoder, algorithm: str = "production"
+) -> list[LocalCluster]:
+    """Build revision-scoped local clusters with the selected algorithm."""
+    _validate_cluster_algorithm(algorithm)
+    if algorithm in {"agglomerative", "hdbscan"}:
+        return _build_experimental_local_clusters(chunks, algorithm=algorithm)
+
+    return _build_production_local_clusters(chunks, encoder=encoder)
+
+
+def _build_production_local_clusters(
     chunks: list[LocalChunk], *, encoder: EmbeddingEncoder
 ) -> list[LocalCluster]:
     """Reproduce the production revision-scoped clustering policy in memory."""
@@ -1886,6 +1933,87 @@ def _build_local_clusters(
                 )
             )
     return clusters
+
+
+def _build_experimental_local_clusters(
+    chunks: list[LocalChunk], *, algorithm: str
+) -> list[LocalCluster]:
+    """Build clusters from content embeddings using an experiment algorithm."""
+    grouped: dict[str, list[LocalChunk]] = {}
+    for chunk in chunks:
+        grouped.setdefault(chunk.source_revision, []).append(chunk)
+    clusters: list[LocalCluster] = []
+    importance = {"core": 3, "supporting": 2, "boilerplate": 1}
+    for source_revision, source_chunks in grouped.items():
+        vectors = [list(chunk.vector) for chunk in source_chunks]
+        model_vectors, labels = _experimental_cluster_labels(vectors, algorithm=algorithm)
+        grouped_indices: dict[object, list[int]] = {}
+        for index, label in enumerate(labels):
+            # HDBSCAN labels -1 as noise. Keep every noise point as a singleton
+            # cluster so local retrieval never drops an otherwise valid chunk.
+            key: object = ("noise", index) if label == -1 else int(label)
+            grouped_indices.setdefault(key, []).append(index)
+        ordered_groups = sorted(grouped_indices.values(), key=lambda indices: indices[0])
+        for index, member_indices in enumerate(ordered_groups):
+            group = [source_chunks[member_index] for member_index in member_indices]
+            centroid = [
+                sum(model_vectors[member_index][dimension] for member_index in member_indices)
+                / len(member_indices)
+                for dimension in range(len(model_vectors[0]))
+            ]
+            representative = max(
+                group,
+                key=lambda chunk: (
+                    importance.get(chunk.importance, 0),
+                    _cosine(tuple(chunk.vector), tuple(centroid)),
+                    -chunk.ordinal,
+                ),
+            )
+            clusters.append(
+                LocalCluster(
+                    id=f"{source_revision}:cluster:{index}",
+                    source_revision=source_revision,
+                    label=representative.description,
+                    centroid=tuple(centroid),
+                    chunk_ids=tuple(chunk.id for chunk in group),
+                )
+            )
+    logger.info(
+        "Local experimental clustering complete scope=system operation_id=local_lab "
+        "algorithm=%s chunk_count=%s cluster_count=%s",
+        algorithm,
+        len(chunks),
+        len(clusters),
+    )
+    return clusters
+
+
+def _experimental_cluster_labels(
+    vectors: list[list[float]], *, algorithm: str
+) -> tuple[list[list[float]], list[int]]:
+    """Run the requested sklearn experiment with its fixed research parameters."""
+    if len(vectors) == 1:
+        return vectors, [0]
+    if algorithm == "agglomerative":
+        labels = AgglomerativeClustering(
+            n_clusters=None,
+            metric="cosine",
+            linkage="average",
+            distance_threshold=0.30,
+            compute_full_tree=True,
+            compute_distances=True,
+        ).fit_predict(vectors)
+        return vectors, [int(label) for label in labels]
+    if algorithm == "hdbscan":
+        normalized_vectors = normalize(vectors, copy=True).tolist()
+        labels = HDBSCAN(
+            min_cluster_size=3,
+            min_samples=2,
+            metric="euclidean",
+            cluster_selection_method="leaf",
+        ).fit_predict(normalized_vectors)
+        return normalized_vectors, [int(label) for label in labels]
+    raise ValueError(f"unsupported_experimental_cluster_algorithm:{algorithm}")
 
 
 def _sort_chunks(chunks: list[LocalChunk]) -> list[LocalChunk]:
@@ -2133,7 +2261,19 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-cards",
         action="store_true",
-        help="Cluster local embeddings without LLM cards; headings label clusters and chunks are supporting.",
+        help=(
+            "Cluster local embeddings without LLM cards; headings label clusters and chunks "
+            "are supporting."
+        ),
+    )
+    parser.add_argument(
+        "--cluster-algorithm",
+        choices=LOCAL_CLUSTER_ALGORITHMS,
+        default="production",
+        help=(
+            "Cluster policy for local reports and retrieval: production preserves the current "
+            "hybrid policy; agglomerative and hdbscan run the fixed experiments."
+        ),
     )
     parser.add_argument(
         "--embedding-model",
@@ -2303,7 +2443,9 @@ async def _main_async(args: argparse.Namespace) -> int:
             args.knowledge_base,
             encoder=encoder,
             card_provider=card_provider,
+            cluster_algorithm=args.cluster_algorithm,
         )
+        lab.rebuild_clusters()
         print(f"Loaded local knowledge base: {args.knowledge_base}")
     else:
         lab = LocalKnowledgeLab(
@@ -2321,6 +2463,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             ocr_cache_dir=args.ocr_cache_dir or args.output_dir / "ocr-cache",
             groq_card_cache_dir=(args.groq_card_cache_dir or args.output_dir / "groq-card-cache"),
             skip_cards=args.skip_cards,
+            cluster_algorithm=args.cluster_algorithm,
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)

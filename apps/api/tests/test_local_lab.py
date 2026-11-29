@@ -24,6 +24,7 @@ from ai_notes.local_lab import (
     LocalChunk,
     LocalLlmApprovalRequired,
     LocalRetryingGenerativeAiProvider,
+    _build_local_clusters,
     _configured_provider_keys,
     _lab_providers,
     _parser,
@@ -288,6 +289,83 @@ async def test_local_lab_can_cluster_without_generating_cards(tmp_path: Path) ->
     assert lab.chunks[0].description == "Alpha"
     assert lab.chunks[0].importance == "supporting"
     assert lab.context("Alpha") == lab.chunks
+
+
+def _experiment_chunks(vectors: list[list[float]]) -> list[LocalChunk]:
+    return [
+        LocalChunk(
+            id=f"chunk-{index}",
+            source_path="source.md",
+            source_name="source",
+            source_revision="revision",
+            ordinal=index,
+            text=f"Chunk {index}",
+            section_path=(f"Section {index}",),
+            line_start=None,
+            line_end=None,
+            page_start=None,
+            page_end=None,
+            vector=vector,
+            description=f"Description {index}",
+            importance="core",
+            coverage_roles=(),
+        )
+        for index, vector in enumerate(vectors)
+    ]
+
+
+def test_local_lab_parser_selects_experimental_cluster_algorithm() -> None:
+    args = _parser().parse_args(["inspect", "--cluster-algorithm", "hdbscan"])
+
+    assert args.cluster_algorithm == "hdbscan"
+
+
+def test_local_lab_agglomerative_experiment_uses_cosine_distance_groups() -> None:
+    chunks = _experiment_chunks(
+        [[1.0, 0.0], [0.98, 0.2], [0.0, 1.0], [0.1, 0.995]]
+    )
+
+    clusters = _build_local_clusters(
+        chunks, encoder=FakeEmbeddingEncoder(), algorithm="agglomerative"
+    )
+
+    assert [cluster.chunk_ids for cluster in clusters] == [
+        ("chunk-0", "chunk-1"),
+        ("chunk-2", "chunk-3"),
+    ]
+
+
+def test_local_lab_hdbscan_experiment_uses_fixed_parameters_and_keeps_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeHdbscan:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        def fit_predict(self, vectors: list[list[float]]) -> list[int]:
+            captured["vectors"] = vectors
+            return [0, 0, -1]
+
+    monkeypatch.setattr("ai_notes.local_lab.HDBSCAN", FakeHdbscan)
+    chunks = _experiment_chunks([[3.0, 4.0], [6.0, 8.0], [1.0, 0.0]])
+
+    clusters = _build_local_clusters(
+        chunks, encoder=FakeEmbeddingEncoder(), algorithm="hdbscan"
+    )
+
+    assert captured == {
+        "min_cluster_size": 3,
+        "min_samples": 2,
+        "metric": "euclidean",
+        "cluster_selection_method": "leaf",
+        "vectors": [[0.6, 0.8], [0.6, 0.8], [1.0, 0.0]],
+    }
+    assert [cluster.chunk_ids for cluster in clusters] == [
+        ("chunk-0", "chunk-1"),
+        ("chunk-2",),
+    ]
 
 
 @pytest.mark.anyio
