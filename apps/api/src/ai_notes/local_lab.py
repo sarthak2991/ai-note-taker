@@ -2135,6 +2135,14 @@ def _parser() -> argparse.ArgumentParser:
         help="Evaluation cases included in each LLM router request.",
     )
     parser.add_argument(
+        "--router-response-file",
+        type=Path,
+        help=(
+            "Replay router decisions from a saved llm_api_response.json or "
+            "llm_api_transcript.jsonl without calling a provider."
+        ),
+    )
+    parser.add_argument(
         "--provider",
         choices=("groq",),
         default="groq",
@@ -2190,15 +2198,20 @@ async def _main_async(args: argparse.Namespace) -> int:
             raise ValueError("local_router_batch_size_must_be_positive")
         from evaluation.router_retrieval_evaluation import evaluate_dataset
 
-        settings = Settings(_env_file=args.env_file)
         encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
-        _, router_provider = _lab_providers(args, settings)
-        approval_file = Path(".local/llm_api_content.json")
-        approved_router_provider = LocalApprovedGenerativeAiProvider(
-            router_provider,
-            approval_file,
-            api_keys=_configured_provider_keys(settings),
-        )
+        if args.router_response_file:
+            from evaluation.router_retrieval_evaluation import load_replay_router_provider
+
+            approved_router_provider = load_replay_router_provider(args.router_response_file)
+        else:
+            settings = Settings(_env_file=args.env_file)
+            _, router_provider = _lab_providers(args, settings)
+            approval_file = Path(".local/llm_api_content.json")
+            approved_router_provider = LocalApprovedGenerativeAiProvider(
+                router_provider,
+                approval_file,
+                api_keys=_configured_provider_keys(settings),
+            )
         results = await evaluate_dataset(
             dataset_path=args.dataset,
             knowledge_base_path=args.knowledge_base,

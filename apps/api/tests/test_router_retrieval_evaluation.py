@@ -19,6 +19,7 @@ from evaluation.router_retrieval_evaluation import (
     classify_rows,
     evaluate_dataset,
     evaluate_rows,
+    load_replay_router_provider,
     validate_rows,
 )
 
@@ -150,6 +151,62 @@ def test_local_lab_parser_exposes_dataset_evaluation_action() -> None:
     assert args.action == "evaluate"
     assert args.dataset == Path("gold.csv")
     assert args.router_batch_size == 4
+
+
+@pytest.mark.anyio
+async def test_replay_router_provider_uses_saved_response_without_calling_provider(
+    tmp_path: Path,
+) -> None:
+    decision = _decision("case-1")
+    response_file = tmp_path / "llm_api_response.json"
+    response_file.write_text(
+        json.dumps(
+            {
+                "response": {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"decisions": [decision.model_dump()]}
+                                )
+                            }
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    provider = load_replay_router_provider(response_file)
+    result = await provider.generate(
+        prompt=json.dumps({"cases": [{"task_id": "case-1", "query": "query"}]}),
+    )
+
+    assert result.answer is not None
+    assert json.loads(result.answer)["decisions"][0]["task_id"] == "case-1"
+
+
+def test_replay_router_provider_reads_all_transcript_responses(tmp_path: Path) -> None:
+    transcript = tmp_path / "llm_api_transcript.jsonl"
+    records = []
+    for task_id in ("case-1", "case-2"):
+        decision = _decision(task_id)
+        records.append(
+            json.dumps(
+                {
+                    "event": "response",
+                    "response": {
+                        "answer": json.dumps({"decisions": [decision.model_dump()]})
+                    },
+                }
+            )
+        )
+    transcript.write_text("\n".join(records) + "\n", encoding="utf-8")
+
+    provider = load_replay_router_provider(transcript)
+
+    assert set(provider.decisions) == {"case-1", "case-2"}
 
 
 def test_evaluate_rows_runs_all_three_pipelines_and_records_accuracy() -> None:

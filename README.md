@@ -142,6 +142,22 @@ cosine similarity before hybrid ranking, or
 after ranking. It does not make an LLM or provider call. Omit `--output` only when you
 intentionally want to add the result columns to the input CSV in place.
 
+To replay saved LLM router decisions instead of making provider calls, pass either the latest
+response JSON or the complete transcript JSONL. The transcript is preferred when the evaluation
+used multiple router batches:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab evaluate \
+  --knowledge-base .local/lab-output/knowledge-base.json \
+  --dataset evaluation/retrieval_router_dataset.csv \
+  --chunk-catalog evaluation/chunks.csv \
+  --evaluation-output .local/retrieval_router_replayed.csv \
+  --router-response-file .local/llm_api_transcript.jsonl
+```
+
+Replay validates the saved router decisions against the loaded metadata and never modifies the
+golden dataset.
+
 For a create-note ordering experiment, use `--create-mode production_cluster_semantic_lexical_rerank`.
 It preserves the semantic gates and reranks eligible chunks with 60% meaningful prompt-term overlap
 and 40% cosine normalized over the chunk gate.

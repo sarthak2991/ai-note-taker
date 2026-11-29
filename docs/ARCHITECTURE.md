@@ -161,7 +161,8 @@ ai-note-taker/
   cosine scores for every evaluation prompt, with green retrieved-expected, red missing-expected,
   and brown extra-chunk boundaries. `evaluation/router_retrieval_evaluation.py` validates the
   frozen router dataset, runs `qa_hybrid`, `strict_metadata`, or `semantic_cluster` by row,
-  applies approval-gated LLM router batches and their validated strict filters, and records
+  applies approval-gated LLM router batches or replays validated decisions from the local response
+  JSON/transcript, and records
   retrieval precision/recall plus router accuracy without changing the gold CSV.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders experimental semantic clusters with their member chunk cards and includes
@@ -455,6 +456,7 @@ flowchart TD
     LE -->|create experiment: semantic, existing lexical/cosine, or 20/80 raw-cosine/normalized-BM25 and raw-cosine/Jaccard reranks with 0.55 hybrid filtering; Q&A: bounded hybrid RRF, optional pre/post-fusion cosine gate| ER[CSV: router/pipeline retrieval metrics]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive cluster debugger HTML]
     LE -->|approval-gated LLM router batches| LA
+    LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
     LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
     LL -->|record card candidates and every local LLM request's content-free packing| LCP[.local/chunk_card_packing.json]
     LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]

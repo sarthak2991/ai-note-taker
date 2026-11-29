@@ -20,7 +20,7 @@ for source_root in (
         sys.path.insert(0, str(source_root))
 
 from ai_kit.embeddings import EmbeddingEncoder
-from ai_notes.integrations.generative_ai import GenerativeAiProvider
+from ai_notes.integrations.generative_ai import GeneratedResult, GenerativeAiProvider
 from ai_notes.local_lab import LocalChunk, LocalKnowledgeLab
 from ai_notes.services.assistant_outputs import (
     EvaluationRouterBatchOutput,
@@ -272,6 +272,84 @@ async def classify_rows(
         batch_size,
     )
     return decisions
+
+
+class ReplayRouterProvider:
+    """Replay router decisions captured in a local response artifact."""
+
+    provider_name = "replay"
+    model = "saved-response"
+
+    def __init__(self, decisions: Mapping[str, EvaluationRouterDecisionOutput]) -> None:
+        self.decisions = dict(decisions)
+
+    async def generate(self, **kwargs: Any) -> GeneratedResult:
+        try:
+            request = json.loads(str(kwargs["prompt"]))
+            task_ids = [str(case["task_id"]) for case in request["cases"]]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("invalid_router_replay_request") from error
+        missing = [task_id for task_id in task_ids if task_id not in self.decisions]
+        if missing:
+            raise ValueError(f"router_replay_missing_task_ids:{','.join(missing)}")
+        output = EvaluationRouterBatchOutput(
+            kind="answer",
+            answer=None,
+            citations=[],
+            proposal=None,
+            decisions=[self.decisions[task_id] for task_id in task_ids],
+        )
+        return GeneratedResult(kind="answer", answer=output.model_dump_json())
+
+
+def load_replay_router_provider(path: Path) -> ReplayRouterProvider:
+    """Load router decisions from a response JSON or transcript JSONL artifact."""
+    if path.suffix == ".jsonl":
+        records = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    else:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        records = payload if isinstance(payload, list) else [payload]
+
+    decisions: dict[str, EvaluationRouterDecisionOutput] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("invalid_router_replay_artifact")
+        response = record.get("response", record)
+        answer = _replay_response_answer(response)
+        if answer is None:
+            continue
+        try:
+            output = EvaluationRouterBatchOutput.model_validate_json(answer)
+        except ValueError as error:
+            raise ValueError("invalid_router_replay_response") from error
+        for decision in output.decisions:
+            if decision.task_id in decisions:
+                raise ValueError(f"duplicate_router_replay_task_id:{decision.task_id}")
+            decisions[decision.task_id] = decision
+    if not decisions:
+        raise ValueError("router_replay_artifact_has_no_decisions")
+    return ReplayRouterProvider(decisions)
+
+
+def _replay_response_answer(response: Any) -> str | None:
+    """Extract structured answer text from raw OpenAI-compatible response data."""
+    if not isinstance(response, dict):
+        return None
+    answer = response.get("answer")
+    if isinstance(answer, str):
+        return answer
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    return content if isinstance(content, str) else None
 
 
 async def evaluate_dataset(
