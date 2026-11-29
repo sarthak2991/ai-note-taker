@@ -12,6 +12,8 @@ and file lifecycle, deterministic organization, grounded Groq responses, and
 approval-gated AI changes are implemented. Native text plus local PDF text and
 formula extraction, attachment grounding, and opt-in workspace-wide grounded search are
 available. See [`docs/PLANNING.md`](docs/PLANNING.md) for remaining milestones.
+The implemented file map, runtime boundaries, and state-flow diagrams are in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Prerequisites
 
@@ -53,6 +55,16 @@ for seven days, and can be run locally with:
 ```bash
 .venv/bin/python -m ai_notes.retention_worker
 ```
+
+The API, application services, persistence layer, and external adapters remain
+separate: FastAPI validates requests, services own workspace and assistant
+orchestration, PostgreSQL/SQLite stores app records and encrypted credentials,
+and Google Drive remains canonical for user-visible files and metadata. The API
+stores stable Drive references rather than mirroring Drive content locally.
+Ingestion runs in a separate ML/document worker, while retention runs in a
+low-privilege worker with no Drive or OAuth access. See the
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) repository map for the file-level
+ownership of these boundaries.
 
 ## Local ingestion and note-action lab
 
@@ -264,7 +276,9 @@ can answer questions, produce summaries, and identify tasks or deadlines. AI cha
 only after approval; Drive revision checks reject stale proposals. The API key
 must never be placed in an Expo environment variable.
 
-Groq generates assistant answers and new-note proposals. Native notes retain canonical chunks
+Configured personal AI providers generate assistant answers and new-note proposals
+through route-specific structured contracts for Q&A, create, update, and merge
+operations. Native notes retain canonical chunks
 and embeddings for direct retrieval; they do not receive generated cards or clusters. Indexed
 PDF attachments form the derived knowledge index used by `/create`: the API scores their
 semantic clusters against the request and sends the matching canonical PDF chunks to Groq.
@@ -273,9 +287,12 @@ such PDF chunks are covered. The API packs selected evidence into bounded Groq d
 them into one cited approval proposal when necessary. For `/update`, the API sends
 the deterministic global, folder, and note rule order directly to Groq, which
 generates cited section-patch proposals, including upload enrichment.
-Users save their own Groq and LlamaParse keys in the authenticated workspace;
-they are encrypted at rest. Groq keys are required for that user's assistant
-requests and LlamaParse keys are required for that user's PDF extraction.
+Users save their own provider and LlamaParse keys in the authenticated workspace;
+they are encrypted at rest and never returned by the preferences API. The
+workspace AI preferences screen exposes supported model toggles and the OCR tier;
+model filtering is request-scoped, so it does not mutate the server's provider
+configuration. A configured credential is still required for each provider used
+by that user's assistant or ingestion request.
 The application-neutral document extraction/chunking, OpenAI-compatible
 transport, bounded model fallback, configuration objects, and local embedding
 encoder live in the independently installable `packages/ai_kit`
@@ -286,25 +303,26 @@ SQLite is the local-development default. Set `AI_NOTES_DATABASE_URL` to an
 `postgresql+asyncpg://...` URL and `AI_NOTES_AUTO_CREATE_SCHEMA=false` outside
 local development, then apply Alembic migrations during deployment.
 
-## Internal Docker operations
+## MCP and approvals
 
-The signed-in app includes a Docker operations panel only for email addresses in
-`AI_NOTES_DOCKER_OPERATOR_EMAILS`. It queues fixed image-build or service-recreate
-actions for services in `AI_NOTES_DOCKER_ALLOWED_SERVICES`; it never accepts a shell
-command, image tag, Compose path, or arbitrary service name from the client. The UI
-receives authenticated server-sent status events rather than polling.
+The optional Streamable HTTP MCP adapter exposes authenticated, notes-only
+`ask_knowledge` and proposal-only `add_to_notes` tools. It requires the
+canonical MCP host, Auth0 or a personal access token, and server-side mapping
+from the verified identity to an existing AI Notes workspace. Add-to-Notes
+content is stored in an encrypted, expiring session; it never writes to Drive
+directly.
 
-The public API must **not** receive Docker CLI or daemon-socket access. Install
-`deploy/ai-notes-deployment-controller.sh` and its systemd unit on the VM as the
-dedicated `ai-notes-controller` user (a member of the `docker` group). Copy the
-script to `/usr/local/bin/ai-notes-deployment-controller`, install the unit at
-`/etc/systemd/system/ai-notes-deployment-controller.service`, and create
-`/etc/ai-notes/deployment-controller.env` (mode `600`) with
-`AI_NOTES_CONTROLLER_API_URL=https://api.example.com` and the same
-`AI_NOTES_DEPLOYMENT_CONTROLLER_TOKEN` configured in `.env.production`. Then run
-`sudo systemctl daemon-reload && sudo systemctl enable --now ai-notes-deployment-controller`.
-The controller accepts only the API's fixed claim/update protocol; a newer queued
-operation terminates the controller's current Compose child and supersedes it.
+Hosts review grouped proposals through the MCP App resource or the CSRF-protected
+browser fallback. A single-use confirmation token binds the reviewed and
+selected approval IDs before the existing approval service performs writes.
+Stale conflicts return a safe replayable result instead of being retried
+automatically. Use [`docs/MCP_VM_TESTING.md`](docs/MCP_VM_TESTING.md) for the
+deployment and read-only MCP smoke-test procedure.
+
+All AI changes, including bulk note updates, remain approval-gated. Users can
+edit or reject individual proposals, and interrupted approval groups can be
+dismissed and resubmitted safely after a refresh. The application never logs
+note bodies, file contents, tokens, credentials, or provider payloads.
 
 PDF uploads are converted to Markdown with LlamaParse before entering the normal
 chunking and retrieval pipeline. Image sources are rejected. The `document` extra
