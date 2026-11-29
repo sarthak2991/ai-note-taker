@@ -195,7 +195,52 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
     assert [chunk.description for chunk in loaded.chunks] == [
         chunk.description for chunk in lab.chunks
     ]
+    assert {chunk.document_title for chunk in loaded.chunks} == {
+        "alpha — Alpha",
+        "beta — Beta",
+    }
+    assert {chunk.section_topic for chunk in loaded.chunks} == {"Alpha", "Beta"}
     assert [chunk.source_name for chunk in loaded.context("Alpha")] == ["alpha"]
+
+
+def test_local_lab_backfills_production_metadata_for_legacy_indexes(tmp_path: Path) -> None:
+    knowledge_base = tmp_path / "legacy-knowledge-base.json"
+    knowledge_base.write_text(
+        json.dumps(
+            {
+                "format_version": 2,
+                "chunks": [
+                    {
+                        "id": "legacy",
+                        "source_path": "/tmp/report.md",
+                        "source_revision": "revision",
+                        "ordinal": 0,
+                        "text": "Report text",
+                        "section_path": ["Executive Summary", "Results"],
+                        "line_start": 1,
+                        "line_end": 2,
+                        "page_start": None,
+                        "page_end": None,
+                        "vector": [1.0, 0.0],
+                        "description": "Report card",
+                        "importance": "core",
+                        "coverage_roles": [],
+                    }
+                ],
+                "clusters": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = LocalKnowledgeLab.load_knowledge_base(
+        knowledge_base,
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=FakeChunkCardProvider(),
+    )
+
+    assert loaded.chunks[0].document_title == "report — Executive Summary"
+    assert loaded.chunks[0].section_topic == "Executive Summary > Results"
 
 
 @pytest.mark.anyio
@@ -678,7 +723,7 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
             return GeneratedResult(
                 kind="answer",
                 answer=(
-                    '{"document_title":"alpha","section_topic":"Alpha",'
+                    '{"document_title":"alpha — Alpha","section_topic":"Alpha",'
                     '"has_equation":false,"has_table":false,'
                     '"retrieval_path":"strict_metadata"}'
                 ),
@@ -691,7 +736,7 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
     evidence = await lab.create_context("Create an alpha note", provider=provider)
 
     assert provider.router_calls == 1
-    assert '"alpha", "beta"' in provider.router_prompt
+    assert '"alpha — Alpha", "beta — Beta"' in provider.router_prompt
     assert [chunk.source_name for chunk in evidence] == ["alpha"]
 
 

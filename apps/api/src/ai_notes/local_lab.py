@@ -86,6 +86,10 @@ class LocalChunk:
     coverage_roles: tuple[str, ...]
     has_equation: bool = False
     has_table: bool = False
+    # Keep local indexes aligned with production ChunkCard metadata. Empty
+    # values remain supported for hand-built chunks in older tests/indexes.
+    document_title: str = ""
+    section_topic: str = ""
 
 
 @dataclass(frozen=True)
@@ -1014,6 +1018,16 @@ class LocalKnowledgeLab:
             )
             if len(vectors) != len(parts):
                 raise ValueError(f"embedding_count_mismatch:{path.name}")
+            root_heading = next(
+                (
+                    heading.strip()
+                    for part in parts
+                    for heading in part.path
+                    if heading.strip()
+                ),
+                None,
+            )
+            document_title = f"{path.stem} — {root_heading}" if root_heading else path.stem
             for ordinal, (part, encoded_vector) in enumerate(zip(parts, vectors, strict=True)):
                 vector = list(encoded_vector)
                 if not vector:
@@ -1035,6 +1049,8 @@ class LocalKnowledgeLab:
                         description="",
                         importance="",
                         coverage_roles=(),
+                        document_title=document_title,
+                        section_topic=" > ".join(part.path or (document_title,)),
                     )
                 )
             self._record_timing(path, "total", source_started)
@@ -1125,16 +1141,7 @@ class LocalKnowledgeLab:
             if payload["format_version"] not in {2, 3, KNOWLEDGE_BASE_FORMAT_VERSION}:
                 raise ValueError("unsupported_local_knowledge_base_format")
             chunks = [
-                LocalChunk(
-                    **{
-                        **chunk,
-                        "source_name": Path(str(chunk["source_path"])).stem,
-                        "section_path": tuple(chunk["section_path"]),
-                        "coverage_roles": tuple(chunk["coverage_roles"]),
-                        "has_equation": bool(chunk.get("has_equation", False)),
-                        "has_table": bool(chunk.get("has_table", False)),
-                    }
-                )
+                LocalChunk(**_local_chunk_payload(chunk))
                 for chunk in payload["chunks"]
             ]
             return cls(
@@ -1321,7 +1328,8 @@ class LocalKnowledgeLab:
             provider=provider,
             prompt=prompt,
             available_document_titles=(
-                chunk.source_name for chunk in self._source_scoped_chunks(source_paths)
+                chunk.document_title or chunk.source_name
+                for chunk in self._source_scoped_chunks(source_paths)
             ),
             safety_identifier="local-lab",
             api_key=None,
@@ -1380,8 +1388,20 @@ class LocalKnowledgeLab:
         filtered = [
             chunk
             for chunk in candidates
-            if (not title or _normalize_local_metadata(chunk.source_name) == title)
-            and (not topic or _normalize_local_metadata(" > ".join(chunk.section_path)) == topic)
+            if (
+                not title
+                or _normalize_local_metadata(
+                    chunk.document_title or chunk.source_name
+                )
+                == title
+            )
+            and (
+                not topic
+                or _normalize_local_metadata(
+                    chunk.section_topic or " > ".join(chunk.section_path)
+                )
+                == topic
+            )
             and chunk.has_equation is has_equation
             and chunk.has_table is has_table
         ]
@@ -1870,6 +1890,30 @@ def _build_local_clusters(
 
 def _sort_chunks(chunks: list[LocalChunk]) -> list[LocalChunk]:
     return sorted(chunks, key=lambda chunk: (chunk.source_revision, chunk.ordinal))
+
+
+def _local_chunk_payload(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Normalize current and legacy local-index chunks to production metadata."""
+    source_path = str(chunk["source_path"])
+    source_name = Path(source_path).stem
+    section_path = tuple(chunk["section_path"])
+    root_heading = next((heading.strip() for heading in section_path if heading.strip()), None)
+    document_title = chunk.get("document_title") or (
+        f"{source_name} — {root_heading}" if root_heading else source_name
+    )
+    section_topic = chunk.get("section_topic") or " > ".join(
+        section_path or (document_title,)
+    )
+    return {
+        **chunk,
+        "source_name": source_name,
+        "section_path": section_path,
+        "coverage_roles": tuple(chunk.get("coverage_roles", ())),
+        "has_equation": bool(chunk.get("has_equation", False)),
+        "has_table": bool(chunk.get("has_table", False)),
+        "document_title": document_title,
+        "section_topic": section_topic,
+    }
 
 
 def _normalize_local_metadata(value: str | None) -> str:

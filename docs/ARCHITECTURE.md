@@ -132,7 +132,9 @@ ai-note-taker/
   command-line harness. It reuses production extraction, chunking, embedding, the sequential
   Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
   that survive restarts, dynamically packed input-plus-output card payloads, router-selected strict metadata or revision-scoped cluster retrieval, optional create-source-path filtering, bounded create-draft merging,
-  and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its optional `--skip-cards`
+  and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its local chunk metadata
+  now mirrors production card metadata: `document_title` is the extensionless filename plus the
+  first root heading when present, and `section_topic` is the complete heading path. Its optional `--skip-cards`
   mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
   it can write approval-style
   best-fit multi-provider note proposals to local Markdown only after explicit apply. It injects
@@ -596,7 +598,7 @@ stateDiagram-v2
     AskAI --> ProviderKeys: configure one or more encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
-    LocalLab[Local lab] --> LocalRouter: /create supplies in-scope extensionless document titles and asks retrieval router for strict_metadata or semantic_cluster
+    LocalLab[Local lab] --> LocalRouter: /create supplies production-compatible document titles (filename + root heading) and section topics, then asks retrieval router for strict_metadata or semantic_cluster
     LocalRouter --> LocalStrict: strict_metadata exactly filters local card metadata, then applies the production 0.8 gate or direct non-boilerplate fallback
     LocalRouter --> LocalCreate: semantic_cluster applies production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
     LocalStrict --> LocalCreate
