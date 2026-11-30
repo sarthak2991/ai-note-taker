@@ -28,7 +28,8 @@ Return valid JSON only, following this schema:
       "has_equation": false,
       "has_table": false,
       "importance": "core",
-      "coverage_roles": ["definition"]
+      "coverage_roles": ["definition"],
+      "topics": ["topic one"]
     }
   ]
 }
@@ -69,6 +70,12 @@ Choose 1–4 distinct roles from:
 - **conclusion:** States a result, finding, implication, or takeaway.
 
 Assign only roles directly supported by the chunk. Do not force additional roles.
+
+### Topics
+
+- Extract up to 5 short, distinct topics or answerable questions directly supported by the chunk.
+- Use specific noun phrases, not generic labels such as "overview" or "details".
+- Return an empty list only when no useful topic can be established.
 
 ### Output constraints
 
@@ -114,6 +121,7 @@ class _Card(BaseModel):
     has_table: bool = False
     importance: str = Field(pattern="^(core|supporting|boilerplate)$")
     coverage_roles: list[str] = Field(default_factory=list, max_length=4)
+    topics: list[str] = Field(default_factory=list, max_length=5)
 
 
 class _Cards(BaseModel):
@@ -321,6 +329,7 @@ def _request_payload(
                     "required": [
                         "chunk_id", "description", "has_equation", "has_table", "importance",
                         "coverage_roles",
+                        "topics",
                     ],
                     "properties": {
                         "chunk_id": {"type": "string"},
@@ -335,6 +344,11 @@ def _request_payload(
                             "type": "array",
                             "maxItems": 4,
                             "items": {"type": "string"},
+                        },
+                        "topics": {
+                            "type": "array",
+                            "maxItems": 5,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 160},
                         },
                     },
                 },

@@ -75,6 +75,7 @@ class ChunkCardData:
     description: str
     importance: str
     coverage_roles: tuple[str, ...]
+    topics: tuple[str, ...] = ()
     has_equation: bool = False
     has_table: bool = False
     model_revision: str | None = None
@@ -165,6 +166,7 @@ async def _describe_batch(
             str(card["description"]),
             str(card["importance"]),
             tuple(str(role) for role in card["coverage_roles"]),
+            tuple(str(topic) for topic in card.get("topics", [])[:5]),
             bool(card.get("has_equation", False)),
             bool(card.get("has_table", False)),
             str(card.get("_model")) if card.get("_model") else None,
@@ -227,6 +229,9 @@ class ChunkCardService:
         normalized_document_title = (
             f"{filename_title} — {root_heading}" if root_heading else filename_title
         )
+        document_title_candidates = list(
+            dict.fromkeys(value for value in (filename_title, root_heading) if value)
+        )
         model_revisions = tuple(getattr(self.provider, "models", (self.provider.model,)))
         for chunk in chunks:
             exists = await session.scalar(
@@ -262,11 +267,13 @@ class ChunkCardService:
                     input_checksum=chunk.content_checksum,
                     description=card.description,
                     document_title=normalized_document_title,
+                    document_title_candidates=document_title_candidates,
                     section_topic=" > ".join(chunk.section_path or [normalized_document_title]),
                     has_equation=card.has_equation,
                     has_table=card.has_table,
                     importance=card.importance,
                     coverage_roles=list(card.coverage_roles),
+                    topics=list(card.topics),
                 )
             )
 
@@ -283,6 +290,7 @@ class CardContextBuilder:
         chunk_similarity_threshold: float = 0.70,
         reranker: ChunkReranker | None = None,
         rerank_retention_fraction: float = 1.0,
+        topic_reranker_threshold: float = 0.0,
     ) -> None:
         if not 0 < rerank_retention_fraction <= 1:
             raise ValueError("rerank_retention_fraction_must_be_between_zero_and_one")
@@ -292,6 +300,119 @@ class CardContextBuilder:
         self.chunk_similarity_threshold = chunk_similarity_threshold
         self.reranker = reranker
         self.rerank_retention_fraction = rerank_retention_fraction
+        self.topic_reranker_threshold = topic_reranker_threshold
+
+    async def build_broad_document_context(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        attachment_revisions: dict[str, str],
+        instruction: str,
+        query_vector: tuple[float, ...],
+        topics: list[str] | None = None,
+    ) -> CardContext | None:
+        """Select broad-document evidence with a soft generated-metadata lexical filter."""
+        rows = await self._rows(session, workspace_id, {}, attachment_revisions)
+        candidates = [
+            CardSelectionCandidate(
+                section_path=tuple(row[0].section_path or ()), description=row[1].description,
+                importance=row[1].importance, ordinal=row[0].ordinal, source_order=row[5], value=row,
+            )
+            for row in rows if row[1].importance != "boilerplate"
+        ]
+        topic_query = " ".join(topic.strip() for topic in (topics or ()) if topic.strip())
+        if topic_query and candidates:
+            metadata_text = [
+                " ".join(
+                    (
+                        *(candidate.value[1].topics or ()),
+                        candidate.value[1].section_topic or "",
+                        candidate.value[1].document_title or "",
+                    )
+                )
+                for candidate in candidates
+            ]
+            metadata_scores = _bm25_scores(topic_query, metadata_text)
+            matched = [
+                candidate
+                for candidate, score in zip(candidates, metadata_scores, strict=True)
+                if score > 0
+            ]
+            if matched:
+                candidates = matched
+        selected = await self._rerank_and_limit(candidates, instruction)
+        return self._context_from_selected(selected)
+
+    async def build_topic_hybrid_context(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        attachment_revisions: dict[str, str],
+        instruction: str,
+        topics: list[str],
+        query_vector: tuple[float, ...],
+    ) -> CardContext | None:
+        """Fuse top-20 generated-topic lexical and semantic candidates for the experiment."""
+        rows = await self._rows(session, workspace_id, {}, attachment_revisions)
+        candidates = [
+            CardSelectionCandidate(
+                section_path=tuple(row[0].section_path or ()), description=row[1].description,
+                importance=row[1].importance, ordinal=row[0].ordinal, source_order=row[5], value=row,
+            )
+            for row in rows if row[1].importance != "boilerplate"
+        ]
+        query = " ".join(topic.strip() for topic in topics if topic.strip()) or instruction
+        lexical_scores = _bm25_scores(
+            query, [" ".join(candidate.value[1].topics) for candidate in candidates]
+        )
+        lexical = sorted(
+            ((score, index) for index, score in enumerate(lexical_scores) if score > 0), reverse=True
+        )[:20]
+        semantic = sorted(
+            (
+                (self._cosine(query_vector, tuple(candidate.value[1].description_vector_data or ())), index)
+                for index, candidate in enumerate(candidates)
+            ), reverse=True,
+        )[:20]
+        ranks: dict[int, float] = {}
+        for ranked in (lexical, semantic):
+            for rank, (_, index) in enumerate(ranked, start=1):
+                ranks[index] = ranks.get(index, 0.0) + 1 / (60 + rank)
+        fused = [candidates[index] for index in sorted(ranks, key=ranks.__getitem__, reverse=True)]
+        selected = await self._rerank_topic_candidates(fused, instruction)
+        return self._context_from_selected(selected)
+
+    def _context_from_selected(self, selected: list[CardSelectionCandidate]) -> CardContext:
+        return CardContext(
+            tuple(dict.fromkeys(row.value[1].section_topic or "Untitled" for row in selected)),
+            tuple(
+                (chunk, note_id, attachment_id, source_type, revision_id, card.description)
+                for chunk, card, note_id, attachment_id, source_type, revision_id in (
+                    row.value for row in selected
+                )
+            ),
+        )
+
+    async def _rerank_topic_candidates(
+        self, candidates: list[CardSelectionCandidate], instruction: str
+    ) -> list[CardSelectionCandidate]:
+        if not candidates:
+            return []
+        ordered = candidates
+        if self.reranker is not None:
+            scores = await asyncio.to_thread(
+                self.reranker.score, instruction, [candidate.value[0].text for candidate in ordered]
+            )
+            if len(scores) != len(ordered):
+                raise RuntimeError("create_cross_encoder_score_count_mismatch")
+            ordered = [
+                candidate for score, candidate in sorted(
+                    zip(scores, ordered, strict=True), key=lambda value: value[0], reverse=True
+                ) if score >= self.topic_reranker_threshold
+            ]
+        return ordered[:10]
 
     async def build(
         self,
@@ -341,7 +462,7 @@ class CardContextBuilder:
         title, topic = _normalize_metadata(document_title), _normalize_metadata(section_topic)
         filtered_rows = [
             row for row in rows
-            if (not title or _normalize_metadata(row[1].document_title) == title)
+            if (not title or _document_title_matches(row[1], title))
             and (not topic or _normalize_metadata(row[1].section_topic) == topic)
             and row[1].has_equation is has_equation
             and row[1].has_table is has_table
@@ -573,6 +694,16 @@ class CardContextBuilder:
 
 def _normalize_metadata(value: str | None) -> str:
     return " ".join((value or "").casefold().split())
+
+
+def _document_title_matches(card: ChunkCard, normalized_query: str) -> bool:
+    """Match either generated title candidate, including legacy combined values."""
+    candidates = list(getattr(card, "document_title_candidates", None) or ())
+    if not candidates:
+        # Existing cards predate the candidate list and store `filename — heading`.
+        candidates = re.split(r"\s+[—–-]\s+", card.document_title or "")
+    candidates.append(card.document_title or "")
+    return any(_normalize_metadata(candidate) == normalized_query for candidate in candidates)
 
 
 def _bm25_scores(query: str, texts: list[str]) -> list[float]:

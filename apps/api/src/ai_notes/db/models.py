@@ -522,6 +522,7 @@ class ChunkCard(Base):
     input_checksum: Mapped[str] = mapped_column(String(128))
     description: Mapped[str] = mapped_column(Text)
     document_title: Mapped[str] = mapped_column(String(400), default="")
+    document_title_candidates: Mapped[list[str]] = mapped_column(JSON, default=list)
     section_topic: Mapped[str] = mapped_column(String(400), default="")
     has_equation: Mapped[bool] = mapped_column(default=False)
     has_table: Mapped[bool] = mapped_column(default=False)
@@ -531,6 +532,7 @@ class ChunkCard(Base):
     description_vector_data: Mapped[list[float] | None] = mapped_column(JSON)
     importance: Mapped[str] = mapped_column(String(20))
     coverage_roles: Mapped[list[str]] = mapped_column(JSON, default=list)
+    topics: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
