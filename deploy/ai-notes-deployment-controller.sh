@@ -19,7 +19,7 @@ finish() {
 
 while true; do
   operation="$(api --request POST "${AI_NOTES_CONTROLLER_API_URL}/api/v1/internal/docker/controller/claim" || true)"
-  if [[ -z "${operation}" || "${operation}" == "null" ]]; then sleep 1; continue; fi
+  if [[ -z "${operation}" || "${operation}" == "null" ]]; then sleep 300; continue; fi
   operation_id="$(printf '%s' "${operation}" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
   service="$(printf '%s' "${operation}" | sed -n 's/.*"service":"\([^"]*\)".*/\1/p')"
   action="$(printf '%s' "${operation}" | sed -n 's/.*"action":"\([^"]*\)".*/\1/p')"
