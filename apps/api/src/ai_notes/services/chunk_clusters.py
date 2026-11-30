@@ -26,7 +26,7 @@ def _cosine(left: list[float], right: list[float]) -> float:
 
 
 class ChunkClusterService:
-    threshold = 0.72
+    default_threshold = 0.72
     importance = {"core": 3, "supporting": 2, "boilerplate": 1}
     content_weight = 0.65
     description_weight = 0.30
@@ -38,10 +38,14 @@ class ChunkClusterService:
         description_encoder: EmbeddingEncoder,
         description_embedding_model_name: str,
         description_embedding_model_revision: str,
+        similarity_threshold: float = default_threshold,
     ) -> None:
+        if not -1 <= similarity_threshold <= 1:
+            raise ValueError("cluster_similarity_threshold_out_of_range")
         self.description_encoder = description_encoder
         self.description_embedding_model_name = description_embedding_model_name
         self.description_embedding_model_revision = description_embedding_model_revision
+        self.threshold = similarity_threshold
 
     async def rebuild(
         self, session: AsyncSession, *, extraction_id: str, workspace_id: str

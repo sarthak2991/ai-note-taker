@@ -519,6 +519,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
         ingestion=IngestionService(
             embeddings=embeddings,
             document_converter=None,
+            cluster_similarity_threshold=settings.content_cluster_similarity_threshold,
         ),
         chunk_card_service_factory=chunk_cards_for_user,
         document_converter_factory=document_converter_for_user,

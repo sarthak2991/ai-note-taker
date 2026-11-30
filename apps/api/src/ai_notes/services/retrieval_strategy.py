@@ -60,7 +60,7 @@ class RetrievalStrategyRouter:
     def from_filter_output(value: RetrievalFilterOutput) -> RetrievalDecision:
         strategy = (
             RetrievalStrategy.BROAD_DOCUMENT
-            if value.retrieval_path == "broad_document"
+            if value.retrieval_path in {"broad_document", "semantic_cluster"}
             else RetrievalStrategy.TOPIC_HYBRID
         )
         return RetrievalDecision(

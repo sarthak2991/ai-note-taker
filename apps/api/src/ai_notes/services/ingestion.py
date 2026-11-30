@@ -74,10 +74,12 @@ class IngestionService:
         embeddings: ChunkEmbeddingService | None = None,
         chunk_cards: ChunkCardService | None = None,
         document_converter: MarkdownDocumentConverter | None = None,
+        cluster_similarity_threshold: float = 0.72,
     ) -> None:
         self.embeddings = embeddings
         self.chunk_cards = chunk_cards
         self.document_converter = document_converter
+        self.cluster_similarity_threshold = cluster_similarity_threshold
 
     async def enqueue(
         self,
@@ -248,6 +250,7 @@ class IngestionService:
                 description_encoder=self.embeddings.encoder,
                 description_embedding_model_name=self.embeddings.model_name,
                 description_embedding_model_revision=self.embeddings.model_revision,
+                similarity_threshold=self.cluster_similarity_threshold,
             ).rebuild(
                 session, extraction_id=extraction.id, workspace_id=job.workspace_id
             )
