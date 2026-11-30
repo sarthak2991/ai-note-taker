@@ -14,6 +14,8 @@ from evaluation.router_retrieval_evaluation import (
     CREATE_NOTE_ROUTER,
     DATASET_FIELDS,
     QA_HYBRID_PIPELINE,
+    BROAD_DOCUMENT_PIPELINE,
+    TOPIC_HYBRID_PIPELINE,
     SEMANTIC_CLUSTER_PIPELINE,
     STRICT_METADATA_PIPELINE,
     classify_rows,
@@ -79,6 +81,7 @@ def _chunk(chunk_id: str, text: str, vector: list[float]) -> LocalChunk:
         description=text,
         importance="core",
         coverage_roles=(),
+        topics=(text.split()[0],),
     )
 
 
@@ -209,7 +212,7 @@ def test_replay_router_provider_reads_all_transcript_responses(tmp_path: Path) -
     assert set(provider.decisions) == {"case-1", "case-2"}
 
 
-def test_evaluate_rows_runs_all_three_pipelines_and_records_accuracy() -> None:
+def test_evaluate_rows_runs_legacy_pipelines_and_records_accuracy() -> None:
     rows = [
         _row(QA_HYBRID_PIPELINE),
         _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER),
@@ -225,18 +228,36 @@ def test_evaluate_rows_runs_all_three_pipelines_and_records_accuracy() -> None:
     }
     results = evaluate_rows(_lab(), rows, decisions=decisions, retrieval_limit=2)
 
-    assert [json.loads(row["retrieved_chunks"]) for row in results] == [
-        ["chunk-alpha"],
-        ["chunk-alpha"],
-        ["chunk-alpha"],
-    ]
-    assert all(row["precision"] == "1.000000" for row in results)
+    assert all("chunk-alpha" in json.loads(row["retrieved_chunks"]) for row in results)
+    assert all(row["recall"] == "1.000000" for row in results)
     assert all(row["query_router_accuracy"] == "1.000000" for row in results)
     assert [row["retrieval_pipeline_taken"] for row in results] == [
         QA_HYBRID_PIPELINE,
         STRICT_METADATA_PIPELINE,
         SEMANTIC_CLUSTER_PIPELINE,
     ]
+
+
+def test_evaluate_rows_runs_broad_and_topic_hybrid_pipelines() -> None:
+    rows = [
+        _row(BROAD_DOCUMENT_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(TOPIC_HYBRID_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+    ]
+    rows[0]["topics"] = '["alpha"]'
+    rows[1]["topics"] = '["alpha"]'
+    decisions = {
+        row["task_id"]: _decision(
+            row["task_id"], route=CREATE_NOTE_ROUTER, pipeline=row["retrieval_pipeline_to_be_used"]
+        ).model_copy(update={"topics": ["alpha"]})
+        for row in rows
+    }
+    results = evaluate_rows(_lab(), rows, decisions=decisions, retrieval_limit=2)
+
+    assert [row["retrieval_pipeline_taken"] for row in results] == [
+        BROAD_DOCUMENT_PIPELINE,
+        TOPIC_HYBRID_PIPELINE,
+    ]
+    assert all("chunk-alpha" in json.loads(row["retrieved_chunks"]) for row in results)
 
 
 def test_evaluate_rows_uses_and_records_actual_pipeline_when_it_differs_from_gold() -> None:

@@ -320,6 +320,29 @@ def test_local_lab_parser_selects_experimental_cluster_algorithm() -> None:
     assert args.cluster_algorithm == "hdbscan"
 
 
+def test_local_lab_parser_accepts_cluster_similarity_threshold() -> None:
+    args = _parser().parse_args(
+        ["inspect", "--cluster-similarity-threshold", "0.85"]
+    )
+
+    assert args.cluster_similarity_threshold == 0.85
+
+
+def test_local_lab_production_threshold_controls_cluster_membership() -> None:
+    chunks = _experiment_chunks([[1.0, 0.0], [0.7, 0.71414284]])
+
+    clusters = _build_local_clusters(
+        chunks,
+        encoder=FakeEmbeddingEncoder(),
+        similarity_threshold=0.85,
+    )
+
+    assert [cluster.chunk_ids for cluster in clusters] == [
+        ("chunk-0",),
+        ("chunk-1",),
+    ]
+
+
 def test_local_lab_agglomerative_experiment_uses_cosine_distance_groups() -> None:
     chunks = _experiment_chunks(
         [[1.0, 0.0], [0.98, 0.2], [0.0, 1.0], [0.1, 0.995]]
@@ -814,7 +837,7 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
     evidence = await lab.create_context("Create an alpha note", provider=provider)
 
     assert provider.router_calls == 1
-    assert '"alpha — Alpha", "beta — Beta"' in provider.router_prompt
+    assert "AVAILABLE DOCUMENT TITLES" not in provider.router_prompt
     assert [chunk.source_name for chunk in evidence] == ["alpha"]
 
 

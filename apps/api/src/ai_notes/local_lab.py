@@ -87,6 +87,7 @@ class LocalChunk:
     description: str
     importance: str
     coverage_roles: tuple[str, ...]
+    topics: tuple[str, ...] = ()
     has_equation: bool = False
     has_table: bool = False
     # Keep local indexes aligned with production ChunkCard metadata. Empty
@@ -939,12 +940,15 @@ class LocalKnowledgeLab:
     groq_card_cache_dir: Path | None = None
     skip_cards: bool = False
     cluster_algorithm: str = "production"
+    cluster_similarity_threshold: float = 0.72
     chunks: list[LocalChunk] = field(default_factory=list)
     clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         _validate_cluster_algorithm(self.cluster_algorithm)
+        if not -1 <= self.cluster_similarity_threshold <= 1:
+            raise ValueError("cluster_similarity_threshold_out_of_range")
 
     async def ingest(self, paths: Iterable[Path]) -> None:
         """Extract, chunk, embed, and describe local files without durable state."""
@@ -1077,7 +1081,10 @@ class LocalKnowledgeLab:
                 chunk.has_equation = False
                 chunk.has_table = False
             self.clusters = _build_local_clusters(
-                self.chunks, encoder=self.encoder, algorithm=self.cluster_algorithm
+                self.chunks,
+                encoder=self.encoder,
+                algorithm=self.cluster_algorithm,
+                similarity_threshold=self.cluster_similarity_threshold,
             )
             logger.info(
                 "Local card generation skipped scope=system operation_id=local_lab "
@@ -1109,10 +1116,14 @@ class LocalKnowledgeLab:
             chunk.description = card.description
             chunk.importance = card.importance
             chunk.coverage_roles = card.coverage_roles
+            chunk.topics = card.topics
             chunk.has_equation = card.has_equation
             chunk.has_table = card.has_table
         self.clusters = _build_local_clusters(
-            self.chunks, encoder=self.encoder, algorithm=self.cluster_algorithm
+            self.chunks,
+            encoder=self.encoder,
+            algorithm=self.cluster_algorithm,
+            similarity_threshold=self.cluster_similarity_threshold,
         )
         logger.info(
             "Local card generation complete scope=system operation_id=local_lab "
@@ -1152,6 +1163,7 @@ class LocalKnowledgeLab:
         encoder: EmbeddingEncoder,
         card_provider: ChunkCardProvider,
         cluster_algorithm: str | None = None,
+        cluster_similarity_threshold: float | None = None,
     ) -> LocalKnowledgeLab:
         """Load an inspect-generated index without reprocessing its source files."""
         try:
@@ -1160,6 +1172,11 @@ class LocalKnowledgeLab:
                 raise ValueError("unsupported_local_knowledge_base_format")
             selected_cluster_algorithm = cluster_algorithm or str(
                 payload.get("cluster_algorithm", "production")
+            )
+            selected_cluster_similarity_threshold = (
+                cluster_similarity_threshold
+                if cluster_similarity_threshold is not None
+                else float(payload.get("cluster_similarity_threshold", 0.72))
             )
             _validate_cluster_algorithm(selected_cluster_algorithm)
             chunks = [
@@ -1170,6 +1187,7 @@ class LocalKnowledgeLab:
                 encoder=encoder,
                 card_provider=card_provider,
                 cluster_algorithm=selected_cluster_algorithm,
+                cluster_similarity_threshold=selected_cluster_similarity_threshold,
                 chunks=chunks,
                 clusters=[
                     LocalCluster(
@@ -1181,7 +1199,11 @@ class LocalKnowledgeLab:
                     )
                     for cluster in payload.get("clusters", [])
                 ]
-                or _build_local_clusters(chunks, encoder=encoder),
+                or _build_local_clusters(
+                    chunks,
+                    encoder=encoder,
+                    similarity_threshold=selected_cluster_similarity_threshold,
+                ),
             )
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise ValueError("invalid_local_knowledge_base") from error
@@ -1189,7 +1211,10 @@ class LocalKnowledgeLab:
     def rebuild_clusters(self) -> None:
         """Rebuild stored clusters with the current local clustering policy."""
         self.clusters = _build_local_clusters(
-            self.chunks, encoder=self.encoder, algorithm=self.cluster_algorithm
+            self.chunks,
+            encoder=self.encoder,
+            algorithm=self.cluster_algorithm,
+            similarity_threshold=self.cluster_similarity_threshold,
         )
 
     def write_knowledge_base(self, path: Path) -> None:
@@ -1200,6 +1225,7 @@ class LocalKnowledgeLab:
                 {
                     "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
                     "cluster_algorithm": self.cluster_algorithm,
+                    "cluster_similarity_threshold": self.cluster_similarity_threshold,
                     "chunks": [asdict(chunk) for chunk in self.chunks],
                     "clusters": [asdict(cluster) for cluster in self.clusters],
                 },
@@ -1545,6 +1571,7 @@ class LocalKnowledgeLab:
                     "description": chunk.description,
                     "importance": chunk.importance,
                     "coverage_roles": ", ".join(chunk.coverage_roles),
+                    "topics": json.dumps(list(chunk.topics), ensure_ascii=False),
                     "text": chunk.text,
                 }
                 for chunk in self.chunks
@@ -1560,6 +1587,7 @@ class LocalKnowledgeLab:
                 "description",
                 "importance",
                 "coverage_roles",
+                "topics",
                 "text",
             ],
         )
@@ -1861,18 +1889,26 @@ def _validate_cluster_algorithm(algorithm: str) -> None:
 
 
 def _build_local_clusters(
-    chunks: list[LocalChunk], *, encoder: EmbeddingEncoder, algorithm: str = "production"
+    chunks: list[LocalChunk],
+    *,
+    encoder: EmbeddingEncoder,
+    algorithm: str = "production",
+    similarity_threshold: float = 0.72,
 ) -> list[LocalCluster]:
     """Build revision-scoped local clusters with the selected algorithm."""
     _validate_cluster_algorithm(algorithm)
+    if not -1 <= similarity_threshold <= 1:
+        raise ValueError("cluster_similarity_threshold_out_of_range")
     if algorithm in {"agglomerative", "hdbscan"}:
         return _build_experimental_local_clusters(chunks, algorithm=algorithm)
 
-    return _build_production_local_clusters(chunks, encoder=encoder)
+    return _build_production_local_clusters(
+        chunks, encoder=encoder, similarity_threshold=similarity_threshold
+    )
 
 
 def _build_production_local_clusters(
-    chunks: list[LocalChunk], *, encoder: EmbeddingEncoder
+    chunks: list[LocalChunk], *, encoder: EmbeddingEncoder, similarity_threshold: float = 0.72
 ) -> list[LocalCluster]:
     """Reproduce the production revision-scoped clustering policy in memory."""
     grouped: dict[str, list[LocalChunk]] = {}
@@ -1904,7 +1940,7 @@ def _build_production_local_clusters(
                 )
                 if score > best_score:
                     best_index, best_score = index, score
-            if best_score >= 0.72:
+            if best_score >= similarity_threshold:
                 groups[best_index].append(chunk)
                 count = len(groups[best_index])
                 centroids[best_index] = [
@@ -2037,6 +2073,7 @@ def _local_chunk_payload(chunk: dict[str, Any]) -> dict[str, Any]:
         "source_name": source_name,
         "section_path": section_path,
         "coverage_roles": tuple(chunk.get("coverage_roles", ())),
+        "topics": tuple(chunk.get("topics", ())),
         "has_equation": bool(chunk.get("has_equation", False)),
         "has_table": bool(chunk.get("has_table", False)),
         "document_title": document_title,
@@ -2047,6 +2084,7 @@ def _local_chunk_payload(chunk: dict[str, Any]) -> dict[str, Any]:
 def _normalize_local_metadata(value: str | None) -> str:
     """Normalize local card metadata using production's exact-match semantics."""
     return " ".join((value or "").casefold().split())
+
 
 
 def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
@@ -2276,6 +2314,12 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--cluster-similarity-threshold",
+        type=float,
+        default=0.72,
+        help="Minimum hybrid similarity for the default production clustering policy.",
+    )
+    parser.add_argument(
         "--embedding-model",
         type=Path,
         default=Path(".local/models/huggingface/BAAI-bge-small-en-v1.5"),
@@ -2409,6 +2453,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             debug_output_path=args.debug_output,
             reranker=reranker,
             rerank_retention_fraction=settings.create_rerank_retention_fraction,
+            topic_reranker_threshold=settings.create_topic_reranker_threshold,
         )
         router_matches = sum(
             row["query_router_accuracy"] == "1.000000" for row in results
@@ -2444,6 +2489,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             encoder=encoder,
             card_provider=card_provider,
             cluster_algorithm=args.cluster_algorithm,
+            cluster_similarity_threshold=args.cluster_similarity_threshold,
         )
         lab.rebuild_clusters()
         print(f"Loaded local knowledge base: {args.knowledge_base}")
@@ -2464,6 +2510,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             groq_card_cache_dir=(args.groq_card_cache_dir or args.output_dir / "groq-card-cache"),
             skip_cards=args.skip_cards,
             cluster_algorithm=args.cluster_algorithm,
+            cluster_similarity_threshold=args.cluster_similarity_threshold,
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)

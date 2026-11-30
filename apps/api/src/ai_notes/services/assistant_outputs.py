@@ -82,7 +82,9 @@ class RetrievalFilterOutput(BaseModel):
     section_topic: str | None = Field(default=None, max_length=500)
     has_equation: bool
     has_table: bool
-    retrieval_path: Literal["broad_document", "topic_hybrid"]
+    retrieval_path: Literal[
+        "broad_document", "topic_hybrid", "strict_metadata", "semantic_cluster"
+    ]
     topics: list[str] = Field(default_factory=list, max_length=5)
 
 

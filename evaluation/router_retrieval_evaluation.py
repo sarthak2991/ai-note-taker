@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
+import re
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping
@@ -39,8 +41,16 @@ logger = logging.getLogger(__name__)
 QA_HYBRID_PIPELINE = "qa_hybrid"
 STRICT_METADATA_PIPELINE = "strict_metadata"
 SEMANTIC_CLUSTER_PIPELINE = "semantic_cluster"
+BROAD_DOCUMENT_PIPELINE = "broad_document"
+TOPIC_HYBRID_PIPELINE = "topic_hybrid"
 RETRIEVAL_PIPELINES = frozenset(
-    {QA_HYBRID_PIPELINE, STRICT_METADATA_PIPELINE, SEMANTIC_CLUSTER_PIPELINE}
+    {
+        QA_HYBRID_PIPELINE,
+        STRICT_METADATA_PIPELINE,
+        SEMANTIC_CLUSTER_PIPELINE,
+        BROAD_DOCUMENT_PIPELINE,
+        TOPIC_HYBRID_PIPELINE,
+    }
 )
 ANSWER_FROM_NOTES_ROUTER = "answer_from_notes"
 CREATE_NOTE_ROUTER = "create_note"
@@ -50,6 +60,7 @@ DEFAULT_RETRIEVAL_LIMIT = 8
 DATASET_FIELDS = (
     "task_id",
     "query",
+    "topics",
     "retrieval_pipeline_to_be_used",
     "query_router_used",
     "expected_chunks",
@@ -85,6 +96,7 @@ def retrieve_for_pipeline(
     strict_filters: EvaluationRouterDecisionOutput | None = None,
     reranker: ChunkReranker | None = None,
     rerank_retention_fraction: float = 0.15,
+    topic_reranker_threshold: float = 0.0,
 ) -> list[LocalChunk]:
     """Run exactly one named local retrieval pipeline against the frozen index."""
     if retrieval_limit < 1:
@@ -99,6 +111,24 @@ def retrieve_for_pipeline(
             reranker=reranker,
             rerank_retention_fraction=rerank_retention_fraction,
         )[:retrieval_limit]
+    if pipeline == BROAD_DOCUMENT_PIPELINE:
+        return _broad_document_candidates(
+            lab,
+            query=query,
+            topics=tuple(strict_filters.topics) if strict_filters else (),
+            retrieval_limit=retrieval_limit,
+            reranker=reranker,
+            rerank_retention_fraction=rerank_retention_fraction,
+        )
+    if pipeline == TOPIC_HYBRID_PIPELINE:
+        return _topic_hybrid_candidates(
+            lab,
+            query=query,
+            topics=tuple(strict_filters.topics) if strict_filters else (),
+            retrieval_limit=min(10, retrieval_limit),
+            reranker=reranker,
+            reranker_threshold=topic_reranker_threshold,
+        )
     if pipeline == STRICT_METADATA_PIPELINE:
         if strict_filters is None:
             raise ValueError("strict_metadata_requires_llm_filters")
@@ -174,6 +204,7 @@ def evaluate_rows(
     retrieval_limit: int | None = None,
     reranker: ChunkReranker | None = None,
     rerank_retention_fraction: float = 0.15,
+    topic_reranker_threshold: float = 0.0,
 ) -> list[dict[str, str]]:
     """Evaluate provider-routed queries with each decision's actual pipeline."""
     if retrieval_limit is not None and retrieval_limit < 1:
@@ -189,6 +220,9 @@ def evaluate_rows(
         decision = decisions.get(task_id)
         if decision is None:
             decision = _fallback_decision(row, reason="missing_decision")
+        dataset_topics = _row_topics(row)
+        if dataset_topics and not decision.topics:
+            decision = decision.model_copy(update={"topics": dataset_topics})
         pipeline = decision.retrieval_pipeline_taken
         case_limit = retrieval_limit or max(DEFAULT_RETRIEVAL_LIMIT, len(expected))
         try:
@@ -200,6 +234,7 @@ def evaluate_rows(
                 strict_filters=decision,
                 reranker=reranker,
                 rerank_retention_fraction=rerank_retention_fraction,
+                topic_reranker_threshold=topic_reranker_threshold,
             )
         except Exception as error:
             logger.warning(
@@ -375,7 +410,16 @@ def load_replay_router_provider(path: Path) -> ReplayRouterProvider:
         if answer is None:
             continue
         try:
-            output = EvaluationRouterBatchOutput.model_validate_json(answer)
+                payload = json.loads(answer)
+                if isinstance(payload, dict) and "kind" not in payload:
+                    payload = {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        **payload,
+                    }
+                output = EvaluationRouterBatchOutput.model_validate(payload)
         except ValueError as error:
             raise ValueError("invalid_router_replay_response") from error
         for decision in output.decisions:
@@ -417,6 +461,7 @@ async def evaluate_dataset(
     debug_output_path: Path | None = None,
     reranker: ChunkReranker | None = None,
     rerank_retention_fraction: float = 0.15,
+    topic_reranker_threshold: float = 0.0,
 ) -> list[dict[str, str]]:
     """Load, validate, evaluate, and atomically write the router dataset."""
     if dataset_path.resolve() == output_path.resolve():
@@ -453,6 +498,7 @@ async def evaluate_dataset(
         retrieval_limit=retrieval_limit,
         reranker=reranker,
         rerank_retention_fraction=rerank_retention_fraction,
+        topic_reranker_threshold=topic_reranker_threshold,
     )
     _write_results(output_path, results, fieldnames)
     if debug_output_path is not None:
@@ -501,6 +547,122 @@ def _available_metadata(lab: LocalKnowledgeLab) -> dict[str, list[str]]:
     return {"document_titles": titles}
 
 
+def _broad_document_candidates(
+    lab: LocalKnowledgeLab,
+    *,
+    query: str,
+    topics: tuple[str, ...],
+    retrieval_limit: int,
+    reranker: ChunkReranker | None,
+    rerank_retention_fraction: float,
+) -> list[LocalChunk]:
+    candidates = [chunk for chunk in lab.chunks if chunk.importance != "boilerplate"]
+    query_text = " ".join(topic for topic in topics if topic.strip())
+    if query_text:
+        metadata = [
+            " ".join((*chunk.topics, chunk.section_topic, chunk.document_title, chunk.source_name))
+            for chunk in candidates
+        ]
+        scores = _bm25_scores(query_text, metadata)
+        matched = [chunk for chunk, score in zip(candidates, scores, strict=True) if score > 0]
+        if matched:
+            candidates = matched
+    selected = _rerank_local(
+        candidates,
+        query=query,
+        reranker=reranker,
+        retention_fraction=rerank_retention_fraction,
+    )
+    return selected[:retrieval_limit]
+
+
+def _topic_hybrid_candidates(
+    lab: LocalKnowledgeLab,
+    *,
+    query: str,
+    topics: tuple[str, ...],
+    retrieval_limit: int,
+    reranker: ChunkReranker | None,
+    reranker_threshold: float,
+) -> list[LocalChunk]:
+    candidates = [chunk for chunk in lab.chunks if chunk.importance != "boilerplate"]
+    topic_query = " ".join(topic for topic in topics if topic.strip()) or query
+    lexical_scores = _bm25_scores(
+        topic_query,
+        [" ".join(chunk.topics or chunk.section_path) for chunk in candidates],
+    )
+    lexical = sorted(
+        ((score, index) for index, score in enumerate(lexical_scores) if score > 0),
+        reverse=True,
+    )[:20]
+    query_vector = tuple(lab.encoder.encode(query))
+    semantic = sorted(
+        ((
+            _cosine(query_vector, tuple(chunk.vector)),
+            index,
+        ) for index, chunk in enumerate(candidates)),
+        reverse=True,
+    )[:20]
+    ranks: dict[int, float] = {}
+    for ranked in (lexical, semantic):
+        for rank, (_, index) in enumerate(ranked, start=1):
+            ranks[index] = ranks.get(index, 0.0) + 1 / (60 + rank)
+    fused = [candidates[index] for index in sorted(ranks, key=ranks.__getitem__, reverse=True)]
+    if reranker is not None and fused:
+        scored = list(zip(reranker.score(query, [chunk.text for chunk in fused]), fused, strict=True))
+        fused = [
+            chunk
+            for score, chunk in sorted(scored, key=lambda pair: pair[0], reverse=True)
+            if score >= reranker_threshold
+        ]
+    return fused[:retrieval_limit]
+
+
+def _rerank_local(
+    candidates: list[LocalChunk],
+    *,
+    query: str,
+    reranker: ChunkReranker | None,
+    retention_fraction: float,
+) -> list[LocalChunk]:
+    if reranker is None or not candidates:
+        return candidates
+    scores = reranker.score(query, [chunk.text for chunk in candidates])
+    ordered = [
+        chunk
+        for _, chunk in sorted(zip(scores, candidates, strict=True), key=lambda pair: pair[0], reverse=True)
+    ]
+    return ordered[: math.ceil(len(ordered) * retention_fraction)]
+
+
+def _bm25_scores(query: str, texts: list[str]) -> list[float]:
+    terms = re.findall(r"[\w]+", query.casefold())
+    documents = [re.findall(r"[\w]+", text.casefold()) for text in texts]
+    if not terms or not documents:
+        return [0.0] * len(texts)
+    average_length = sum(len(document) for document in documents) / len(documents) or 1.0
+    scores: list[float] = []
+    for document in documents:
+        score = 0.0
+        for term in set(terms):
+            frequency = document.count(term)
+            document_frequency = sum(term in candidate for candidate in documents)
+            inverse_frequency = math.log(1 + (len(documents) - document_frequency + 0.5) / (document_frequency + 0.5))
+            denominator = frequency + 1.2 * (1 - 0.75 + 0.75 * len(document) / average_length)
+            score += inverse_frequency * frequency * 2.2 / denominator if denominator else 0.0
+        scores.append(score)
+    return scores
+
+
+def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
+    if not left or len(left) != len(right):
+        return -1.0
+    denominator = math.sqrt(sum(value * value for value in left)) * math.sqrt(
+        sum(value * value for value in right)
+    )
+    return sum(a * b for a, b in zip(left, right, strict=True)) / denominator if denominator else -1.0
+
+
 def _validate_llm_metadata(
     decision: EvaluationRouterDecisionOutput,
     metadata: dict[str, list[str]],
@@ -538,7 +700,21 @@ def _fallback_decision(row: Mapping[str, str], *, reason: str) -> EvaluationRout
         section_topic=None,
         has_equation=False,
         has_table=False,
+        topics=_row_topics(row),
     )
+
+
+def _row_topics(row: Mapping[str, str]) -> list[str]:
+    raw = row.get("topics", "").strip()
+    if not raw:
+        return []
+    try:
+        values = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"invalid_topics:{row.get('task_id', '')}") from error
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        raise ValueError(f"invalid_topics:{row.get('task_id', '')}")
+    return [value.strip() for value in values if value.strip()][:5]
 
 
 def _catalog_chunk_ids(path: Path) -> set[str]:

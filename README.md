@@ -91,6 +91,8 @@ clustering experiment, choose either requested sklearn algorithm while creating 
 `agglomerative` uses average-linkage cosine distance with a 0.30 distance threshold.
 `hdbscan` normalizes embeddings first and uses the requested Euclidean leaf-selection
 settings. HDBSCAN noise points remain available as singleton clusters in the local report.
+The default `production` policy uses a hybrid similarity threshold of `0.72`; override it
+with `--cluster-similarity-threshold 0.85` when rebuilding a report or knowledge base.
 Pass the same `--cluster-algorithm` when creating from an existing `knowledge-base.json`.
 
 This writes `report.html`, Excel-openable `cards.csv`, `chunks.csv`, and
@@ -185,6 +187,26 @@ used multiple router batches:
 
 Replay validates the saved router decisions against the loaded metadata and never modifies the
 golden dataset.
+
+The router evaluator now accepts `broad_document` and `topic_hybrid` create routes. The frozen
+dataset's `topics` column supplies up to five topic/section labels for deterministic replay when a
+saved router response does not include them. `broad_document` applies a soft metadata lexical
+filter; `topic_hybrid` fuses top-20 topic-lexical and top-20 semantic candidates with RRF before
+reranking and retaining at most ten chunks.
+
+Run the updated dataset against an inspected knowledge base with:
+
+```bash
+PYTHONPATH=. .venv/bin/python -m ai_notes.local_lab evaluate \
+  --knowledge-base .local/lab-output/knowledge-base.json \
+  --dataset evaluation/retrieval_router_dataset.csv \
+  --chunk-catalog evaluation/chunks.csv \
+  --evaluation-output .local/retrieval-router-v2.csv \
+  --router-response-file .local/llm_api_transcript.jsonl
+```
+
+Rebuild the knowledge base after enabling topic card generation so its chunks contain persisted
+`topics`; older indexes fall back to heading labels for local evaluation compatibility.
 
 The replay transcript only replaces the router LLM call for `evaluate`; it does not replay note
 proposal generation or ingestion card calls for `create`/`inspect`. The replayed route is written

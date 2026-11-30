@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
@@ -772,10 +773,11 @@ class AssistantService:
         *,
         provider: GenerativeAiProvider,
         prompt: str,
+        available_document_titles: Iterable[str] = (),
         safety_identifier: str,
         api_key: str | None,
         api_keys: dict[str, str],
-    ) -> dict[str, str | bool | None]:
+    ) -> dict[str, str | bool | list[str] | None]:
         """Route retrieval and extract the requested metadata constraints."""
         result = await provider.generate(
             prompt=prompt,
