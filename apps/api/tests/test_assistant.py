@@ -344,6 +344,110 @@ async def test_card_context_strict_selection_matches_all_generated_metadata() ->
 
 
 @pytest.mark.anyio
+async def test_card_context_strict_selection_matches_document_title_candidates() -> None:
+    chunk = ContentChunk(
+        id="candidate-title", workspace_id="workspace", content_extraction_id="extraction", ordinal=1,
+        text="Evidence", section_path=["Plan"], page_start=None, page_end=None, line_start=None,
+        line_end=None, character_start=0, character_end=8, content_checksum="checksum-title",
+        search_text="Plan evidence",
+    )
+    builder = CardContextBuilder(provider_name="groq", model="test")
+
+    async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, None, str, str, str]]:
+        return [(
+            chunk,
+            ChunkCard(
+                description="Plan evidence", document_title="outline — Plan",
+                document_title_candidates=["outline", "Plan"], section_topic="Plan",
+                has_equation=False, has_table=False, description_vector_data=[1.0, 0.0],
+                importance="core", coverage_roles=[],
+            ),
+            None, "attachment", "attachment", "revision",
+        )]
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build_strict_selected_context(
+        None, workspace_id="workspace", attachment_revisions={"attachment": "revision"},
+        document_title="plan", section_topic=None, has_equation=False, has_table=False,
+        instruction="plan evidence", query_vector=(1.0, 0.0),
+    )
+
+    assert context is not None
+    assert [item[0].id for item in context.chunks] == ["candidate-title"]
+
+
+@pytest.mark.anyio
+async def test_card_context_topic_hybrid_fuses_topics_and_semantics_then_limits_to_ten() -> None:
+    class Reranker:
+        def score(self, _: str, chunks: list[str]) -> list[float]:
+            return [1.0 if "keep" in chunk else -1.0 for chunk in chunks]
+
+    def row(index: int, *, keep: bool) -> tuple[ContentChunk, ChunkCard, None, str, str, str]:
+        chunk = ContentChunk(
+            id=f"chunk-{index}", workspace_id="workspace", content_extraction_id="extraction",
+            ordinal=index, text=f"{'keep' if keep else 'drop'} evidence {index}",
+            section_path=[f"Section {index}"], page_start=None, page_end=None, line_start=None,
+            line_end=None, character_start=0, character_end=10, content_checksum=f"sum-{index}",
+            search_text="evidence",
+        )
+        card = ChunkCard(
+            description=f"topic evidence {index}", section_topic=f"Section {index}",
+            topics=["relativity"], description_vector_data=[1.0, 0.0] if keep else [0.0, 1.0], importance="core",
+            coverage_roles=[],
+        )
+        return chunk, card, None, "attachment", "attachment", "revision"
+
+    builder = CardContextBuilder(
+        provider_name="groq", model="test", reranker=Reranker(), topic_reranker_threshold=0.0
+    )
+
+    async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, None, str, str, str]]:
+        return [row(index, keep=index < 12) for index in range(25)]
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build_topic_hybrid_context(
+        None, workspace_id="workspace", attachment_revisions={"attachment": "revision"},
+        instruction="explain relativity", topics=["relativity"], query_vector=(1.0, 0.0),
+    )
+
+    assert context is not None
+    assert len(context.chunks) == 10
+    assert all("keep" in item[0].text for item in context.chunks)
+
+
+@pytest.mark.anyio
+async def test_card_context_broad_document_uses_topics_as_metadata_lexical_filter() -> None:
+    def row(chunk_id: str, topic: str) -> tuple[ContentChunk, ChunkCard, None, str, str, str]:
+        chunk = ContentChunk(
+            id=chunk_id, workspace_id="workspace", content_extraction_id="extraction", ordinal=1,
+            text=f"{topic} evidence", section_path=[topic], page_start=None, page_end=None,
+            line_start=None, line_end=None, character_start=0, character_end=10,
+            content_checksum=f"sum-{chunk_id}", search_text=f"{topic} evidence",
+        )
+        card = ChunkCard(
+            description=f"{topic} evidence", document_title="outline — Plan",
+            document_title_candidates=["outline", "Plan"], section_topic=topic,
+            topics=[topic], description_vector_data=[1.0, 0.0], importance="core",
+            coverage_roles=[],
+        )
+        return chunk, card, None, "attachment", "attachment", "revision"
+
+    builder = CardContextBuilder(provider_name="groq", model="test")
+
+    async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, None, str, str, str]]:
+        return [row("matching", "retrieval"), row("other", "cooking")]
+
+    builder._rows = rows  # type: ignore[method-assign]
+    context = await builder.build_broad_document_context(
+        None, workspace_id="workspace", attachment_revisions={"attachment": "revision"},
+        instruction="Create a broad note", topics=["retrieval"], query_vector=(),
+    )
+
+    assert context is not None
+    assert [item[0].id for item in context.chunks] == ["matching"]
+
+
+@pytest.mark.anyio
 async def test_card_context_strict_fallback_excludes_boilerplate_without_reranking() -> None:
     def chunk(chunk_id: str, ordinal: int) -> ContentChunk:
         return ContentChunk(
@@ -406,7 +510,7 @@ async def test_card_context_strict_fallback_excludes_boilerplate_without_reranki
 
 
 @pytest.mark.anyio
-async def test_create_retrieval_router_accepts_only_its_strict_filter_shape() -> None:
+async def test_create_retrieval_router_extracts_topics_without_title_context() -> None:
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
@@ -416,24 +520,24 @@ async def test_create_retrieval_router_accepts_only_its_strict_filter_shape() ->
             kind="answer",
             answer=(
                 '{"document_title":"Physics Primer","section_topic":"Relativity",'
-                '"has_equation":true,"has_table":false,"retrieval_path":"strict_metadata"}'
+                '"has_equation":true,"has_table":false,"retrieval_path":"topic_hybrid",'
+                '"topics":["relativity equation"]}'
             ),
         )
     )
 
     filters = await service._create_retrieval_filters(
-        provider=provider, prompt="Use the relativity equation.",
-        available_document_titles=("Physics Primer", "Other Notes"), safety_identifier="safe",
+        provider=provider, prompt="Use the relativity equation.", safety_identifier="safe",
         api_key=None, api_keys={},
     )
 
     assert filters == {
         "document_title": "Physics Primer", "section_topic": "Relativity",
         "has_equation": True, "has_table": False,
-        "retrieval_path": "strict_metadata",
+        "retrieval_path": "topic_hybrid", "topics": ["relativity equation"],
     }
     assert provider.calls[0]["max_completion_tokens"] == 160
-    assert '"Physics Primer", "Other Notes"' in str(provider.calls[0]["prompt"])
+    assert "AVAILABLE DOCUMENT TITLES" not in str(provider.calls[0]["prompt"])
 
 
 @pytest.mark.anyio

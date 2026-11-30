@@ -12,7 +12,8 @@ def test_router_normalizes_existing_filter_paths_without_a_model_call() -> None:
             "section_topic": " Scope ",
             "has_equation": False,
             "has_table": True,
-            "retrieval_path": "strict_metadata",
+            "retrieval_path": "topic_hybrid",
+            "topics": ["Scope"],
         }
     )
     qa = RetrievalStrategyRouter.from_untrusted_output(
@@ -21,19 +22,20 @@ def test_router_normalizes_existing_filter_paths_without_a_model_call() -> None:
             "section_topic": None,
             "has_equation": False,
             "has_table": False,
-            "retrieval_path": "semantic_cluster",
+            "retrieval_path": "broad_document",
+            "topics": [],
         }
     )
 
-    assert strict.strategy is RetrievalStrategy.STRICT_METADATA
+    assert strict.strategy is RetrievalStrategy.TOPIC_HYBRID
     assert strict.constraints.as_card_filters()["document_title"] == "Plan"
-    assert qa.strategy is RetrievalStrategy.QA_HYBRID
+    assert qa.strategy is RetrievalStrategy.BROAD_DOCUMENT
 
 
 def test_router_rejects_unknown_or_incomplete_metadata() -> None:
     with pytest.raises(ValueError, match="invalid_retrieval_strategy"):
         RetrievalStrategyRouter.from_untrusted_output(
-            {"retrieval_path": "strict_metadata", "unexpected": "value"}
+            {"retrieval_path": "topic_hybrid", "topics": [], "unexpected": "value"}
         )
 
 

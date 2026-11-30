@@ -109,7 +109,7 @@ async def test_gateway_parses_dedicated_create_retrieval_filters() -> None:
             return self
 
         async def ainvoke(self, _: object) -> dict[str, object]:
-            value = {"document_title": "Attention is all you need", "section_topic": None, "has_equation": False, "has_table": False, "retrieval_path": "strict_metadata"}
+            value = {"document_title": "Attention is all you need", "section_topic": None, "has_equation": False, "has_table": False, "retrieval_path": "broad_document", "topics": []}
             return {"raw": Response(json.dumps(value), {}), "parsed": self.schema.model_validate(value), "parsing_error": None}  # type: ignore[attr-defined]
 
     class FilterFactory:
@@ -135,7 +135,8 @@ async def test_gateway_parses_dedicated_create_retrieval_filters() -> None:
         "section_topic": None,
         "has_equation": False,
         "has_table": False,
-        "retrieval_path": "strict_metadata",
+        "retrieval_path": "broad_document",
+        "topics": [],
     }
     assert provider.last_request is not None
     assert provider.last_request["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER

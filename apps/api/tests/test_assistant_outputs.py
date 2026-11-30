@@ -45,8 +45,8 @@ def test_route_outputs_accept_minimal_prompt_contracts() -> None:
 
 
 def test_retrieval_filters_have_only_approved_values() -> None:
-    value = RetrievalFilterOutput.model_validate({"document_title": None, "section_topic": "Topic", "has_equation": False, "has_table": True, "retrieval_path": "strict_metadata"})
-    assert value.retrieval_path == "strict_metadata"
+    value = RetrievalFilterOutput.model_validate({"document_title": None, "section_topic": "Topic", "has_equation": False, "has_table": True, "retrieval_path": "topic_hybrid", "topics": ["Topic"]})
+    assert value.retrieval_path == "topic_hybrid"
     with pytest.raises(ValidationError):
         RetrievalFilterOutput.model_validate({"document_title": None, "section_topic": None, "has_equation": False, "has_table": False, "retrieval_path": "all_documents"})
 
@@ -54,7 +54,7 @@ def test_retrieval_filters_have_only_approved_values() -> None:
 def test_create_retrieval_filter_route_parses_only_filter_json() -> None:
     output = parse_route_output(
         route=AssistantRoute.CREATE_RETRIEVAL_FILTER,
-        raw_text='{"document_title":"Attention is all you need","section_topic":null,"has_equation":false,"has_table":false,"retrieval_path":"strict_metadata"}',
+        raw_text='{"document_title":"Attention is all you need","section_topic":null,"has_equation":false,"has_table":false,"retrieval_path":"broad_document","topics":["attention"]}',
     )
 
     assert isinstance(output, RetrievalFilterOutput)

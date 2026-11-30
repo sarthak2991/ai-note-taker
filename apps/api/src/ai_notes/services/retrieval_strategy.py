@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 class RetrievalStrategy(StrEnum):
     """The only evidence paths available to application callers."""
 
+    BROAD_DOCUMENT = "broad_document"
+    TOPIC_HYBRID = "topic_hybrid"
     STRICT_METADATA = "strict_metadata"
     QA_HYBRID = "qa_hybrid"
 
@@ -43,6 +45,7 @@ class MetadataConstraints:
 class RetrievalDecision:
     strategy: RetrievalStrategy
     constraints: MetadataConstraints
+    topics: tuple[str, ...] = ()
 
 
 class RetrievalStrategyRouter:
@@ -56,9 +59,9 @@ class RetrievalStrategyRouter:
     @staticmethod
     def from_filter_output(value: RetrievalFilterOutput) -> RetrievalDecision:
         strategy = (
-            RetrievalStrategy.STRICT_METADATA
-            if value.retrieval_path == "strict_metadata"
-            else RetrievalStrategy.QA_HYBRID
+            RetrievalStrategy.BROAD_DOCUMENT
+            if value.retrieval_path == "broad_document"
+            else RetrievalStrategy.TOPIC_HYBRID
         )
         return RetrievalDecision(
             strategy=strategy,
@@ -68,6 +71,7 @@ class RetrievalStrategyRouter:
                 has_equation=value.has_equation,
                 has_table=value.has_table,
             ),
+            topics=tuple(topic.strip() for topic in value.topics if topic.strip()),
         )
 
     @classmethod

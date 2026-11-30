@@ -83,7 +83,8 @@ ai-note-taker/
   larger-provider batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
   configured, it indexes locally without cards or clusters. Cluster assignment combines chunk-content
-  embeddings, persisted semantic card-description embeddings, and heading affinity. No shared server credential is used.
+  embeddings, persisted semantic card-description embeddings, and heading affinity. The hybrid
+  cluster similarity threshold is configurable and defaults to 0.72. No shared server credential is used.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, validates the source revision
   from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
@@ -135,7 +136,8 @@ ai-note-taker/
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its local chunk metadata
   now mirrors production card metadata: `document_title` is the extensionless filename plus the
   first root heading when present, and `section_topic` is the complete heading path. Its optional `--skip-cards`
-  mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence.
+  mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
+  the default policy accepts a configurable hybrid similarity threshold (0.72 by default).
   Local inspect/create can select the production-compatible policy (default), the fixed
   AgglomerativeClustering cosine experiment, or the normalized-embedding sklearn HDBSCAN leaf
   experiment with `--cluster-algorithm`; HDBSCAN noise is retained as singleton local clusters;
@@ -220,12 +222,14 @@ ai-note-taker/
   `services/user_ai_preferences.py` validates one non-secret, versioned JSON
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
-  `/create` requires indexed supported attachment knowledge; it scores selected attachment revisions'
-  semantic-cluster centroids against the request, then selects nearby
-  `core`/`supporting` chunks. When attachments are selected, it deterministically uses strict
-  card metadata filtering (document title, section topic, equation flag, and table flag), then a
-  30/70 BM25/semantic hybrid rank with a 0.8 threshold and cross-encoder reranking; if the gate
-  retains none, it excludes `boilerplate` cards and forwards the remaining strict-filtered chunks without reranking.
+  `/create` requires indexed supported attachment knowledge. Its router receives only the request:
+  all requests extract up to five topics or section names. Broad-document retrieval uses those
+  values as a soft lexical filter over card topics, section topics, and document-title candidates.
+  The experimental topic path takes the top 20 generated-card-topic lexical matches and
+  top 20 semantic matches, merges them with reciprocal-rank fusion, cross-encoder thresholding,
+  and sends at most 10 chunks. The former semantic-cluster selector remains available in code but
+  is not wired into this create flow. Chunk cards persist up to five answerable topics each and
+  separate filename/root-heading document-title candidates for strict metadata matching.
   If no evidence qualifies, it suppresses the create proposal
   rather than sending unrelated evidence. Evidence is packed from the serialized create request into
   token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
@@ -490,17 +494,16 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC{Selected attachments?}
-    TC -->|yes| CR[LLM recommends strict metadata or semantic cluster; selected attachment overrides to strict]
-    CR --> SF[Deterministic metadata filter]
-    SF --> HR[30/70 BM25/semantic hybrid; threshold 0.8]
-    HR -->|no threshold matches| RA[Exclude boilerplate; preserve filtered chunks]
-    HR -->|threshold matches| RR[Rerank threshold-filtered chunks]
-    TC -->|no| SQ[Semantic cluster query]
+    TC -->|yes| CR[Create router: broad document or topic/section]
+    CR --> BD[Broad-document card evidence]
+    CR --> TH[Extract ≤5 topics; lexical topics top 20 + semantic top 20]
+    TH --> RRF[Reciprocal-rank fusion]
+    RRF --> RR[Cross-encoder threshold; max 10 chunks]
+    TC -->|no| SQ[Normal create source path]
     DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
     GC -->|quota unavailable| J
-    GC --> SC[Revision-scoped content + card-description semantic clusters]
-    SQ --> LQ[Matching clusters: nearby core/supporting chunks]
-    SQ --> NM[No matching cluster: suppress grounded create proposal]
+    GC --> SC[Revision-scoped content + card-description semantic clusters; configurable threshold]
+    SQ --> LQ[Selected grounded chunks]
     RA --> LQ
     RR --> LQ
     SF --> NM[No strict metadata match: suppress grounded create proposal]
@@ -595,14 +598,11 @@ stateDiagram-v2
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
-    ActionSelection --> TopicSelect: /create scores selected attachment clusters against its instruction
-    TopicSelect --> CrossEncoder: no selected attachment uses semantic cluster and chunk cosine gates
-    TopicSelect --> StrictRank: selected attachment applies strict metadata filtering and 30/70 BM25/semantic ranking
-    StrictRank --> CrossEncoder: score >= 0.8; rerank retained evidence
-    StrictRank --> StrictFallback: no score >= 0.8; exclude boilerplate and preserve remaining evidence
-    StrictFallback --> RuleCombine: direct token-bounded evidence batches
-    TopicSelect --> Library: no matching cluster; suppress grounded create proposal
-    CrossEncoder --> RuleCombine: local MS MARCO cross-encoder reranks evidence, then retains the ceiling-rounded top 15 percent
+    ActionSelection --> TopicSelect: /create router selects broad document or topic/section evidence
+    TopicSelect --> CrossEncoder: broad document card evidence
+    TopicSelect --> StrictRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
+    StrictRank --> CrossEncoder: RRF fusion, cross-encoder threshold, maximum 10 chunks
+    CrossEncoder --> RuleCombine: token-bounded evidence batches
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation

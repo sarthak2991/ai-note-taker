@@ -82,7 +82,8 @@ class RetrievalFilterOutput(BaseModel):
     section_topic: str | None = Field(default=None, max_length=500)
     has_equation: bool
     has_table: bool
-    retrieval_path: Literal["strict_metadata", "semantic_cluster"]
+    retrieval_path: Literal["broad_document", "topic_hybrid"]
+    topics: list[str] = Field(default_factory=list, max_length=5)
 
 
 class EvaluationRouterDecisionOutput(BaseModel):
@@ -92,11 +93,14 @@ class EvaluationRouterDecisionOutput(BaseModel):
 
     task_id: str = Field(min_length=1, max_length=80)
     query_router_taken: Literal["answer_from_notes", "create_note"]
-    retrieval_pipeline_taken: Literal["qa_hybrid", "strict_metadata", "semantic_cluster"]
+    retrieval_pipeline_taken: Literal[
+        "qa_hybrid", "strict_metadata", "semantic_cluster", "broad_document", "topic_hybrid"
+    ]
     document_title: str | None = Field(default=None, max_length=500)
     section_topic: str | None = Field(default=None, max_length=500)
     has_equation: bool
     has_table: bool
+    topics: list[str] = Field(default_factory=list, max_length=5)
 
 
 class EvaluationRouterBatchOutput(BaseModel):
@@ -132,6 +136,7 @@ class ChunkCardOutput(BaseModel):
     has_table: bool = False
     importance: str = Field(pattern="^(core|supporting|boilerplate)$")
     coverage_roles: list[str] = Field(default_factory=list, max_length=4)
+    topics: list[str] = Field(default_factory=list, max_length=5)
 
 
 class ChunkCardsOutput(BaseModel):

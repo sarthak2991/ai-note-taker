@@ -2,10 +2,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from sqlalchemy import select, update
@@ -633,27 +631,33 @@ class AssistantService:
                     filters = await self._create_retrieval_filters(
                         provider=active_provider,
                         prompt=prompt,
-                        available_document_titles=(Path(source.name).stem for source in sources),
                         safety_identifier=safety_identifier,
                         api_key=provider_api_key,
                         api_keys=provider_api_keys,
                     )
-                    suggested_path = filters.pop("retrieval_path")
-                    strict_context = await self.card_context_builder.build_strict_selected_context(
-                        session,
-                        workspace_id=workspace.id,
-                        attachment_revisions={
+                    selected_path = filters.pop("retrieval_path")
+                    topics = filters.pop("topics")
+                    context_arguments = {
+                        "workspace_id": workspace.id,
+                        "attachment_revisions": {
                             source.attachment_id: source.revision_id
                             for source in sources
                             if source.attachment_id and source.revision_id
                         },
-                        instruction=prompt,
-                        query_vector=(
+                        "instruction": prompt,
+                        "query_vector": (
                             self.retrieval_service.encode_query(prompt)
-                            if self.retrieval_service
-                            else ()
+                            if self.retrieval_service else ()
                         ),
-                        **filters,
+                    }
+                    strict_context = (
+                        await self.card_context_builder.build_topic_hybrid_context(
+                            session, topics=topics, **context_arguments
+                        )
+                        if selected_path == RetrievalStrategy.TOPIC_HYBRID.value
+                        else await self.card_context_builder.build_broad_document_context(
+                            session, topics=topics, **context_arguments
+                        )
                     )
                     if strict_context is None or not strict_context.chunks:
                         raise AssistantError(
@@ -663,7 +667,7 @@ class AssistantService:
                     RetrievalStrategyRouter.log_candidate_count(
                         workspace_id=workspace.id,
                         actor_email=user.email,
-                        strategy=RetrievalStrategy.STRICT_METADATA,
+                        strategy=RetrievalStrategy(selected_path),
                         candidate_count=len(strict_context.chunks),
                     )
                     source_metadata = {
@@ -692,14 +696,14 @@ class AssistantService:
                         ) in strict_context.chunks
                         if attachment_id
                     ]
-                    self._log("Selected strict create retrieval", workspace, user, run.id)
+                    self._log("Selected create retrieval evidence", workspace, user, run.id)
                     logger.info(
                         "Create retrieval route resolved workspace_id=%s actor_email=%s "
-                        "item_id=%s selected_path=strict_metadata suggested_path=%s",
+                        "item_id=%s selected_path=%s",
                         workspace.id,
                         user.email.strip().casefold(),
                         run.id,
-                        suggested_path,
+                        selected_path,
                     )
                 generated = await self._generate_create_proposal(
                     provider=active_provider,
@@ -768,23 +772,13 @@ class AssistantService:
         *,
         provider: GenerativeAiProvider,
         prompt: str,
-        available_document_titles: Iterable[str] = (),
         safety_identifier: str,
         api_key: str | None,
         api_keys: dict[str, str],
     ) -> dict[str, str | bool | None]:
         """Route retrieval and extract the requested metadata constraints."""
-        titles = tuple(
-            dict.fromkeys(title.strip() for title in available_document_titles if title.strip())
-        )
-        router_prompt = prompt
-        if titles:
-            router_prompt += (
-                "\n\nAVAILABLE DOCUMENT TITLES (metadata; copy exactly when applicable):\n"
-                + json.dumps(titles, ensure_ascii=False)
-            )
         result = await provider.generate(
-            prompt=router_prompt,
+            prompt=prompt,
             route=AssistantRoute.CREATE_RETRIEVAL_FILTER,
             sources=[],
             instructions=[],
@@ -800,7 +794,11 @@ class AssistantService:
             )
         except (json.JSONDecodeError, ValueError) as error:
             raise AssistantError("Create retrieval router returned invalid filters.") from error
-        return {**decision.constraints.as_card_filters(), "retrieval_path": decision.strategy.value}
+        return {
+            **decision.constraints.as_card_filters(),
+            "retrieval_path": decision.strategy.value,
+            "topics": list(decision.topics),
+        }
 
     async def _generate_create_proposal(
         self,
