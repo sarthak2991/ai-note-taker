@@ -35,8 +35,7 @@ from ai_notes.services.assistant_outputs import EvaluationRouterDecisionOutput
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 from evaluation.router_retrieval_evaluation import (
-    _available_metadata,
-    _validate_llm_metadata,
+    _validate_llm_decision,
 )
 
 
@@ -92,51 +91,7 @@ def _semantic_router_result() -> GeneratedResult:
     )
 
 
-def test_local_evaluation_router_exposes_document_titles_only() -> None:
-    lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
-    lab.chunks = [
-        LocalChunk(
-            id="one",
-            source_path="1607.06450v1.pdf",
-            source_name="1607.06450v1",
-            source_revision="revision",
-            ordinal=1,
-            text="one",
-            section_path=("Introduction",),
-            line_start=None,
-            line_end=None,
-            page_start=None,
-            page_end=None,
-            vector=[1.0, 0.0],
-            description="one",
-            importance="core",
-            coverage_roles=(),
-        ),
-        LocalChunk(
-            id="two",
-            source_path="1706.03762v7.pdf",
-            source_name="1706.03762v7",
-            source_revision="revision",
-            ordinal=1,
-            text="two",
-            section_path=("Architecture",),
-            line_start=None,
-            line_end=None,
-            page_start=None,
-            page_end=None,
-            vector=[0.0, 1.0],
-            description="two",
-            importance="core",
-            coverage_roles=(),
-        ),
-    ]
-
-    assert _available_metadata(lab) == {
-        "document_titles": ["1607.06450v1", "1706.03762v7"]
-    }
-
-
-def test_local_evaluation_router_allows_explicit_unlisted_document_title() -> None:
+def test_local_evaluation_router_validates_routes_without_metadata_allowlist() -> None:
     decision = EvaluationRouterDecisionOutput(
         task_id="Q001",
         query_router_taken="create_note",
@@ -147,11 +102,7 @@ def test_local_evaluation_router_allows_explicit_unlisted_document_title() -> No
         has_table=False,
     )
 
-    _validate_llm_metadata(
-        decision,
-        {"document_titles": ["1607.06450v1", "1706.03762v7"]},
-        lab=object(),  # type: ignore[arg-type]
-    )
+    _validate_llm_decision(decision)
 
 
 @pytest.mark.anyio

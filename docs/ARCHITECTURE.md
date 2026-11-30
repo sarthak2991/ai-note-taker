@@ -132,7 +132,7 @@ ai-note-taker/
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
   command-line harness. It reuses production extraction, chunking, embedding, the sequential
   Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
-  that survive restarts, dynamically packed input-plus-output card payloads, router-selected strict metadata or revision-scoped cluster retrieval, optional create-source-path filtering, bounded create-draft merging,
+  that survive restarts, dynamically packed input-plus-output card payloads, router-selected retrieval without exposing index metadata to the router, optional create-source-path filtering, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its local chunk metadata
   now mirrors production card metadata: `document_title` is the extensionless filename plus the
   first root heading when present, and `section_topic` is the complete heading path. Its optional `--skip-cards`

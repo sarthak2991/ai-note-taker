@@ -284,13 +284,11 @@ async def classify_rows(
     provider: GenerativeAiProvider,
     rows: list[dict[str, str]],
     *,
-    lab: LocalKnowledgeLab,
     batch_size: int,
 ) -> dict[str, EvaluationRouterDecisionOutput]:
     """Classify cases while isolating provider and validation failures per row."""
     if batch_size < 1:
         raise ValueError("router_batch_size_must_be_positive")
-    metadata = _available_metadata(lab)
     decisions: dict[str, EvaluationRouterDecisionOutput] = {}
     for start in range(0, len(rows), batch_size):
         batch = rows[start : start + batch_size]
@@ -302,7 +300,6 @@ async def classify_rows(
                             {"task_id": row["task_id"], "query": row["query"]}
                             for row in batch
                         ],
-                        "available_metadata": metadata,
                     },
                     ensure_ascii=False,
                 ),
@@ -339,7 +336,7 @@ async def classify_rows(
                 continue
             seen_ids.add(decision.task_id)
             try:
-                _validate_llm_metadata(decision, metadata, lab=lab)
+                _validate_llm_decision(decision)
             except Exception as error:
                 decisions[decision.task_id] = _fallback_decision(
                     next(row for row in batch if row["task_id"] == decision.task_id),
@@ -488,7 +485,6 @@ async def evaluate_dataset(
     decisions = await classify_rows(
         provider,
         rows,
-        lab=lab,
         batch_size=router_batch_size,
     )
     results = evaluate_rows(
@@ -533,18 +529,6 @@ async def evaluate_dataset(
             ),
         )
     return results
-
-
-def _available_metadata(lab: LocalKnowledgeLab) -> dict[str, list[str]]:
-    """Return the document-title metadata exposed to the provider."""
-    titles = sorted(
-        {
-            chunk.document_title or chunk.source_name
-            for chunk in lab.chunks
-            if chunk.document_title or chunk.source_name
-        }
-    )
-    return {"document_titles": titles}
 
 
 def _broad_document_candidates(
@@ -663,13 +647,8 @@ def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
     return sum(a * b for a, b in zip(left, right, strict=True)) / denominator if denominator else -1.0
 
 
-def _validate_llm_metadata(
-    decision: EvaluationRouterDecisionOutput,
-    metadata: dict[str, list[str]],
-    *,
-    lab: LocalKnowledgeLab,
-) -> None:
-    """Validate route/filter combinations without treating titles as an allowlist."""
+def _validate_llm_decision(decision: EvaluationRouterDecisionOutput) -> None:
+    """Validate route/filter combinations without exposing index metadata."""
     if decision.query_router_taken == ANSWER_FROM_NOTES_ROUTER:
         if decision.retrieval_pipeline_taken != QA_HYBRID_PIPELINE:
             raise ValueError("llm_answer_route_requires_qa_hybrid")

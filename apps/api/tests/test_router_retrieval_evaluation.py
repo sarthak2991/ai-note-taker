@@ -48,7 +48,9 @@ class FakeRouterProvider:
     async def generate(self, **kwargs: object) -> GeneratedResult:
         self.calls.append(kwargs)
         assert kwargs["route"] == AssistantRoute.EVALUATION_RETRIEVAL_ROUTER
-        case_ids = {case["task_id"] for case in json.loads(str(kwargs["prompt"]))["cases"]}
+        prompt_payload = json.loads(str(kwargs["prompt"]))
+        assert set(prompt_payload) == {"cases"}
+        case_ids = {case["task_id"] for case in prompt_payload["cases"]}
         decisions = [decision for decision in self.decisions if decision.task_id in case_ids]
         return GeneratedResult(
             kind="answer",
@@ -336,7 +338,7 @@ def test_omitted_limit_expands_for_all_expected_chunks(monkeypatch: pytest.Monke
 
 
 @pytest.mark.anyio
-async def test_classify_rows_batches_and_validates_provider_metadata() -> None:
+async def test_classify_rows_batches_without_available_metadata() -> None:
     rows = [
         _row(QA_HYBRID_PIPELINE),
         _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER),
@@ -351,7 +353,7 @@ async def test_classify_rows_batches_and_validates_provider_metadata() -> None:
             ),
         ]
     )
-    decisions = await classify_rows(provider, rows, lab=_lab(), batch_size=1)
+    decisions = await classify_rows(provider, rows, batch_size=1)
 
     assert set(decisions) == {row["task_id"] for row in rows}
     assert len(provider.calls) == 2
@@ -365,7 +367,7 @@ async def test_classify_rows_allows_filters_on_semantic_routes() -> None:
     ).model_copy(update={"has_equation": True})
 
     decisions = await classify_rows(
-        FakeRouterProvider([decision]), [row], lab=_lab(), batch_size=1
+        FakeRouterProvider([decision]), [row], batch_size=1
     )
 
     assert decisions[row["task_id"]].has_equation is True
@@ -381,7 +383,7 @@ async def test_classify_rows_falls_back_after_provider_error() -> None:
         _row(QA_HYBRID_PIPELINE),
         _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER),
     ]
-    decisions = await classify_rows(FailingProvider(), rows, lab=_lab(), batch_size=1)
+    decisions = await classify_rows(FailingProvider(), rows, batch_size=1)
 
     assert set(decisions) == {row["task_id"] for row in rows}
     assert all(
