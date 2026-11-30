@@ -84,6 +84,9 @@ def get_retrieval_service() -> RetrievalService | None:
             encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
+            reranker=CrossEncoderChunkReranker(settings.create_cross_encoder_model_path),
+            reranker_card_provider="groq",
+            reranker_card_models=tuple(settings.groq_models),
         )
     except (FileNotFoundError, RuntimeError):
         return None

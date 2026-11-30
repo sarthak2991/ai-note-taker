@@ -173,9 +173,10 @@ ai-note-taker/
   applies approval-gated LLM router batches or replays validated decisions from the local response
   JSON/transcript, and records
   retrieval precision/recall, the actual `retrieval_pipeline_taken`, plus router accuracy without
-  changing the gold CSV. Its strict-metadata and semantic-cluster evaluation paths use the
-  production cross-encoder reranker and configured create-evidence retention fraction; broad-document
-  retrieval reranks all metadata-matched non-boilerplate candidates without that fraction cap.
+  changing the gold CSV. Its QA-hybrid, strict-metadata, and semantic-cluster evaluation paths use
+  the production cross-encoder reranker where configured; QA reranks its RRF top-8 candidates with
+  card metadata and a knee-gap cutoff. Broad-document retrieval reranks all metadata-matched
+  non-boilerplate candidates without the create-evidence retention fraction cap.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders experimental semantic clusters with their member chunk cards and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
@@ -593,6 +594,8 @@ stateDiagram-v2
     AssistantPending --> CombinedAnswer: synthesize cited notes with clearly labeled general context
     AssistantPending --> AssistantError: API failure shown beside the request
     AssistantError --> AskAI: user corrects configuration or retries
+    AssistantPending --> QARerank: qa_hybrid RRF top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
+    QARerank --> Answer: retain reranked evidence and citations
     Answer --> AddToNote: select candidate note targets
     GeneralAnswer --> AddToNote
     CombinedAnswer --> AddToNote

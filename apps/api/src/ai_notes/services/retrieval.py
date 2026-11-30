@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ai_kit.embeddings import EmbeddingEncoder
@@ -13,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
     Attachment,
+    ChunkCard,
     ContentChunk,
     ContentEmbedding,
     ContentExtraction,
@@ -20,6 +23,7 @@ from ai_notes.db.models import (
     Note,
     NoteVersion,
 )
+from ai_notes.services.chunk_cards import ChunkReranker
 
 logger = logging.getLogger(__name__)
 RRF_K = 60
@@ -136,10 +140,22 @@ class ChunkEmbeddingService:
 class RetrievalService:
     """SQLite-safe hybrid search over selected or workspace-current indexed revisions."""
 
-    def __init__(self, *, encoder: EmbeddingEncoder, model_name: str, model_revision: str) -> None:
+    def __init__(
+        self,
+        *,
+        encoder: EmbeddingEncoder,
+        model_name: str,
+        model_revision: str,
+        reranker: ChunkReranker | None = None,
+        reranker_card_provider: str = "groq",
+        reranker_card_models: tuple[str, ...] = (),
+    ) -> None:
         self.encoder = encoder
         self.model_name = model_name
         self.model_revision = model_revision
+        self.reranker = reranker
+        self.reranker_card_provider = reranker_card_provider
+        self.reranker_card_models = reranker_card_models
 
     def encode_query(self, prompt: str) -> tuple[float, ...]:
         """Return the local semantic query vector without making retrieval mandatory."""
@@ -158,6 +174,7 @@ class RetrievalService:
         revisions_by_attachment_id: dict[str, str] | None = None,
         limit: int = 8,
         post_rrf_cosine_threshold: float | None = None,
+        rerank: bool = False,
     ) -> list[RetrievedChunk]:
         revisions_by_attachment_id = revisions_by_attachment_id or {}
         if not revisions_by_note_id and not revisions_by_attachment_id:
@@ -214,6 +231,7 @@ class RetrievalService:
             prompt=prompt,
             limit=limit,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
+            rerank=rerank,
         )
 
     async def retrieve_workspace(
@@ -228,6 +246,7 @@ class RetrievalService:
         scope_folder_id: str | None = None,
         note_only: bool = False,
         post_rrf_cosine_threshold: float | None = None,
+        rerank: bool = False,
     ) -> list[RetrievedChunk]:
         """Return locally current, non-trashed indexed sources across one workspace.
 
@@ -360,6 +379,7 @@ class RetrievalService:
             prompt=prompt,
             limit=limit,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
+            rerank=rerank,
         )
         return results
 
@@ -371,6 +391,7 @@ class RetrievalService:
         prompt: str,
         limit: int,
         post_rrf_cosine_threshold: float | None = None,
+        rerank: bool = False,
     ) -> list[RetrievedChunk]:
         lexical_ids = await self._postgres_lexical_ids(session, rows=rows, prompt=prompt)
         if lexical_ids is None:
@@ -446,7 +467,43 @@ class RetrievalService:
                     line_end=chunk.line_end,
                 )
             )
-        return result
+        if not rerank or self.reranker is None or not result:
+            return result
+        cards = await self._reranker_cards(session, [chunk.chunk_id for chunk in result])
+        reranked = await asyncio.to_thread(
+            _rerank_qa_candidates,
+            result,
+            cards,
+            prompt,
+            self.reranker,
+        )
+        logger.info(
+            "QA reranking applied scope=system operation_id=retrieval_rerank "
+            "candidate_count=%s retained_count=%s",
+            len(result),
+            len(reranked),
+        )
+        return reranked
+
+    async def _reranker_cards(
+        self, session: AsyncSession, chunk_ids: list[str]
+    ) -> dict[str, ChunkCard]:
+        if not chunk_ids or not self.reranker_card_models:
+            return {}
+        cards = await session.scalars(
+            select(ChunkCard).where(
+                ChunkCard.content_chunk_id.in_(chunk_ids),
+                ChunkCard.model_name == self.reranker_card_provider,
+                ChunkCard.model_revision.in_(self.reranker_card_models),
+            )
+        )
+        model_order = {model: index for index, model in enumerate(self.reranker_card_models)}
+        selected: dict[str, ChunkCard] = {}
+        for card in cards:
+            current = selected.get(card.content_chunk_id)
+            if current is None or model_order[card.model_revision] < model_order[current.model_revision]:
+                selected[card.content_chunk_id] = card
+        return selected
 
     @staticmethod
     async def _postgres_lexical_ids(
@@ -482,3 +539,36 @@ class RetrievalService:
         return (
             sum(a * b for a, b in zip(left, right, strict=True)) / magnitude if magnitude else -1.0
         )
+
+
+def _reranker_text(chunk: RetrievedChunk, card: ChunkCard | None) -> str:
+    """Give the QA cross-encoder card metadata plus chunk evidence."""
+    heading = (card.section_topic if card else "") or " > ".join(chunk.section_path)
+    topics = ", ".join(card.topics or ()) if card else ""
+    description = card.description if card else ""
+    return (
+        f"Heading: {heading}\n"
+        f"Topics: {topics}\n"
+        f"Description: {description}\n"
+        f"Chunk: {chunk.text}"
+    )
+
+
+def _rerank_qa_candidates(
+    candidates: list[RetrievedChunk],
+    cards: Mapping[str, ChunkCard],
+    prompt: str,
+    reranker: ChunkReranker,
+) -> list[RetrievedChunk]:
+    texts = [_reranker_text(chunk, cards.get(chunk.chunk_id)) for chunk in candidates]
+    scores = reranker.score(prompt, texts)
+    if len(scores) != len(candidates):
+        raise RuntimeError("qa_cross_encoder_score_count_mismatch")
+    scored = sorted(zip(scores, candidates, strict=True), key=lambda value: value[0], reverse=True)
+    if len(scored) < 2:
+        return [candidate for _, candidate in scored]
+    gaps = [scored[index][0] - scored[index + 1][0] for index in range(len(scored) - 1)]
+    knee_index = max(range(len(gaps)), key=gaps.__getitem__)
+    if gaps[knee_index] <= 0:
+        return [candidate for _, candidate in scored]
+    return [candidate for _, candidate in scored[: knee_index + 1]]

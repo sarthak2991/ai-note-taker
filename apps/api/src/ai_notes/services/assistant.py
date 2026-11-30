@@ -1879,6 +1879,7 @@ class AssistantService:
                 post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(
                     route, effective_strategy
                 ),
+                rerank=effective_strategy == RetrievalStrategy.QA_HYBRID,
             )
             if route == AssistantRoute.ANSWER_FROM_NOTES:
                 RetrievalStrategyRouter.log_candidate_count(
@@ -2054,6 +2055,10 @@ class AssistantService:
                 post_rrf_cosine_threshold=self._qa_post_rrf_cosine_threshold(
                     route, effective_strategy
                 ),
+                rerank=(
+                    route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}
+                    and effective_strategy == RetrievalStrategy.QA_HYBRID
+                ),
             )
             if route == AssistantRoute.ANSWER_FROM_NOTES:
                 RetrievalStrategyRouter.log_candidate_count(
@@ -2137,6 +2142,7 @@ class AssistantService:
         workspace: Workspace,
         prompt: str,
         post_rrf_cosine_threshold: float | None = None,
+        rerank: bool = False,
     ) -> list[GroundingSource]:
         if self.retrieval_service is None:
             raise AssistantUnavailableError("Workspace grounding is unavailable on this server.")
@@ -2147,6 +2153,7 @@ class AssistantService:
             limit=self.retrieval_limit,
             viewer_user_id=user.id,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
+            rerank=rerank,
         )
         sources: list[GroundingSource] = []
         note_cache: dict[str, NoteView] = {}
