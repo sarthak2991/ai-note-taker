@@ -467,7 +467,7 @@ keeps quota accounting, error handling, and citation integrity visible.
 
 ### Create rollout gate
 
-- strict-filter and no-evidence behavior remains unchanged;
+- broad-document filtering and no-evidence behavior remains unchanged;
 - source coverage and factual consistency meet evaluation thresholds;
 - unknown citation/reference rate remains zero;
 - one-batch calls do not accidentally invoke merge;

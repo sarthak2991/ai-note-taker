@@ -106,7 +106,6 @@ function Detail({ document, chunkOffset, detailBusy, onPrevious, onNext }: { doc
       <Text style={styles.preview}>{chunk.text_preview || 'No text'}</Text>
       <Text style={styles.meta}>{chunk.embedding ? `embedding: ${chunk.embedding.status}, ${display(chunk.embedding.vector_dimensions)} dimensions, ${chunk.embedding.model_name}@${chunk.embedding.model_revision}` : 'embedding: not persisted'}</Text>
       {chunk.embedding?.error_code ? <Text style={styles.error}>embedding error: {chunk.embedding.error_code}</Text> : null}
-      {chunk.topic_clusters.length ? <Text style={styles.meta}>clusters: {chunk.topic_clusters.join(', ')}</Text> : null}
     </View>)}
     {!detailBusy && document.chunk_count > 0 ? <Pager offset={chunkOffset} itemCount={document.chunks.length} onPrevious={onPrevious} onNext={onNext} /> : null}
   </View>;

@@ -67,7 +67,7 @@ def test_evaluation_router_batch_requires_typed_decisions() -> None:
         raw_text=(
             '{"kind":"answer","answer":null,"citations":[],"proposal":null,'
             '"decisions":[{"task_id":"Q1","query_router_taken":"create_note",'
-            '"retrieval_pipeline_taken":"strict_metadata","document_title":null,'
+            '"retrieval_pipeline_taken":"broad_document","document_title":null,'
             '"section_topic":null,"has_equation":true,"has_table":false}]}'
         ),
     )

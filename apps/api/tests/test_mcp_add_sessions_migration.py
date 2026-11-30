@@ -107,3 +107,57 @@ def test_mcp_personal_token_migration_upgrades_and_downgrades(tmp_path, monkeypa
         for name, disabled in logger_states.items():
             logging.getLogger(name).disabled = disabled
         get_settings.cache_clear()
+
+
+def test_chunk_cluster_removal_migration_upgrades_and_downgrades(tmp_path, monkeypatch) -> None:
+    """Remove obsolete derived grouping tables while preserving a reversible migration."""
+    database_path = tmp_path / "chunk-cluster-removal.sqlite"
+    sync_url = f"sqlite:///{database_path}"
+    async_url = f"sqlite+aiosqlite:///{database_path}"
+    engine = create_engine(sync_url)
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE chunk_clusters (id VARCHAR(36) PRIMARY KEY)"))
+        connection.execute(
+            text("CREATE INDEX ix_chunk_clusters_extraction ON chunk_clusters (id)")
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE chunk_cluster_members "
+                "(id VARCHAR(36) PRIMARY KEY, chunk_cluster_id VARCHAR(36))"
+            )
+        )
+        connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        connection.execute(
+            text("INSERT INTO alembic_version (version_num) VALUES ('20261130_0030')")
+        )
+    engine.dispose()
+
+    monkeypatch.setenv("AI_NOTES_DATABASE_URL", async_url)
+    get_settings.cache_clear()
+    logger_states = {
+        name: value.disabled
+        for name, value in logging.Logger.manager.loggerDict.items()
+        if isinstance(value, logging.Logger)
+    }
+    try:
+        command.upgrade(_alembic_config(), "20261130_0031")
+        upgraded = create_engine(sync_url)
+        try:
+            tables = set(inspect(upgraded).get_table_names())
+            assert "chunk_clusters" not in tables
+            assert "chunk_cluster_members" not in tables
+        finally:
+            upgraded.dispose()
+
+        command.downgrade(_alembic_config(), "20261130_0030")
+        downgraded = create_engine(sync_url)
+        try:
+            tables = set(inspect(downgraded).get_table_names())
+            assert {"chunk_clusters", "chunk_cluster_members"} <= tables
+        finally:
+            downgraded.dispose()
+    finally:
+        for name, disabled in logger_states.items():
+            logging.getLogger(name).disabled = disabled
+        get_settings.cache_clear()

@@ -17,10 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_notes.db.models import (
     Attachment,
     ChunkCard,
-    ChunkCluster,
-    ChunkClusterMember,
     ContentChunk,
-    ContentEmbedding,
     ContentExtraction,
 )
 
@@ -279,15 +276,13 @@ class ChunkCardService:
 
 
 class CardContextBuilder:
-    """Select cited create-note evidence from revision-scoped semantic clusters."""
+    """Select cited create-note evidence from revision-scoped chunk cards."""
 
     def __init__(
         self,
         *,
         provider_name: str,
         model: str | tuple[str, ...],
-        cluster_similarity_threshold: float = 0.65,
-        chunk_similarity_threshold: float = 0.70,
         reranker: ChunkReranker | None = None,
         rerank_retention_fraction: float = 1.0,
         topic_reranker_max_ratio: float = 0.7,
@@ -296,8 +291,6 @@ class CardContextBuilder:
             raise ValueError("rerank_retention_fraction_must_be_between_zero_and_one")
         self.provider_name = provider_name
         self.models = (model,) if isinstance(model, str) else model
-        self.cluster_similarity_threshold = cluster_similarity_threshold
-        self.chunk_similarity_threshold = chunk_similarity_threshold
         self.reranker = reranker
         self.rerank_retention_fraction = rerank_retention_fraction
         self.topic_reranker_max_ratio = topic_reranker_max_ratio
@@ -378,6 +371,7 @@ class CardContextBuilder:
             (
                 (self._cosine(query_vector, tuple(candidate.value[1].description_vector_data or ())), index)
                 for index, candidate in enumerate(candidates)
+                if candidate.value[1].description_vector_data
             ), reverse=True,
         )[:20]
         ranks: dict[int, float] = {}
@@ -417,200 +411,6 @@ class CardContextBuilder:
                 max_ratio=self.topic_reranker_max_ratio,
             )
         return ordered
-
-    async def build(
-        self,
-        session: AsyncSession,
-        *,
-        workspace_id: str,
-        instruction: str,
-        note_revisions: dict[str, str],
-        attachment_revisions: dict[str, str],
-        query_vector: tuple[float, ...] = (),
-    ) -> CardContext | None:
-        rows = await self._rows(session, workspace_id, note_revisions, attachment_revisions)
-        if not rows:
-            return None
-        selected, cluster_labels = await self._select_cluster_evidence(
-            session, rows=rows, query_vector=query_vector, instruction=instruction
-        )
-        selected_rows = [candidate.value for candidate in selected]
-        labels = cluster_labels or tuple(
-            dict.fromkeys(" > ".join(row[0].section_path or ("Untitled",)) for row in selected_rows)
-        )
-        return CardContext(
-            labels,
-            tuple(
-                (chunk, note_id, attachment_id, source_type, revision_id, card.description)
-                for chunk, card, note_id, attachment_id, source_type, revision_id in selected_rows
-            ),
-        )
-
-    async def build_strict_selected_context(
-        self,
-        session: AsyncSession,
-        *,
-        workspace_id: str,
-        attachment_revisions: dict[str, str],
-        instruction: str,
-        query_vector: tuple[float, ...],
-        document_title: str | None,
-        section_topic: str | None,
-        has_equation: bool,
-        has_table: bool,
-    ) -> CardContext | None:
-        """Return selected-document evidence with exact generated-metadata matches."""
-        rows = await self._rows(session, workspace_id, {}, attachment_revisions)
-        if not rows:
-            return None
-        title, topic = _normalize_metadata(document_title), _normalize_metadata(section_topic)
-        filtered_rows = [
-            row for row in rows
-            if (not title or _document_title_matches(row[1], title))
-            and (not topic or _normalize_metadata(row[1].section_topic) == topic)
-            and row[1].has_equation is has_equation
-            and row[1].has_table is has_table
-        ]
-        candidates = [
-            CardSelectionCandidate(
-                section_path=tuple(row[0].section_path or ()),
-                description=row[1].description,
-                importance=row[1].importance,
-                ordinal=row[0].ordinal,
-                source_order=row[5],
-                value=row,
-            )
-            for row in filtered_rows
-        ]
-        selected = await self._select_strict_hybrid_evidence(
-            candidates, instruction=instruction, query_vector=query_vector
-        )
-        return CardContext(
-            tuple(dict.fromkeys(row.value[1].section_topic or "Untitled" for row in selected)),
-            tuple(
-                (chunk, note_id, attachment_id, source_type, revision_id, card.description)
-                for chunk, card, note_id, attachment_id, source_type, revision_id in (
-                    row.value for row in selected
-                )
-            ),
-        )
-
-    async def _select_strict_hybrid_evidence(
-        self,
-        candidates: list[CardSelectionCandidate],
-        *,
-        instruction: str,
-        query_vector: tuple[float, ...],
-    ) -> list[CardSelectionCandidate]:
-        """Use 30% normalized BM25 and 70% semantic similarity before reranking."""
-        if not candidates:
-            return []
-        lexical_scores = _bm25_scores(instruction, [candidate.value[0].text for candidate in candidates])
-        semantic_scores = [
-            max(0.0, self._cosine(query_vector, tuple(candidate.value[1].description_vector_data or ())))
-            for candidate in candidates
-        ]
-        maximum_lexical = max(lexical_scores, default=0.0)
-        hybrid = [
-            0.3 * (lexical / maximum_lexical if maximum_lexical else 0.0) + 0.7 * semantic
-            for lexical, semantic in zip(lexical_scores, semantic_scores, strict=True)
-        ]
-        threshold_filtered = [
-            candidate
-            for candidate, score in zip(candidates, hybrid, strict=True)
-            if score >= 0.8
-        ]
-        if threshold_filtered:
-            return await self._rerank_and_limit(threshold_filtered, instruction)
-        # A broad request can leave no high-confidence match.  Preserve all substantive,
-        # metadata-matched evidence for the token-bounded proposal batches rather than
-        # letting a text-only reranker promote incidental boilerplate or references.
-        fallback = [
-            candidate
-            for candidate in candidates
-            if candidate.value[1].importance != "boilerplate"
-        ]
-        logger.info(
-            "Strict fallback excluded boilerplate scope=system operation=create_retrieval "
-            "candidate_count=%s retained_count=%s",
-            len(candidates),
-            len(fallback),
-        )
-        return sorted(
-            fallback,
-            key=lambda candidate: (candidate.source_order, candidate.ordinal),
-        )
-
-    async def _select_cluster_evidence(
-        self, session: AsyncSession, *, rows, query_vector, instruction: str
-    ):
-        """Use relevant clusters; retain complete core/supporting coverage if none match."""
-        candidates = [
-            CardSelectionCandidate(
-                section_path=tuple(row[0].section_path or ()),
-                description=row[1].description,
-                importance=row[1].importance,
-                ordinal=row[0].ordinal,
-                source_order=row[5],
-                value=row,
-            )
-            for row in rows
-            if row[1].importance in {"core", "supporting"}
-        ]
-        if not candidates:
-            return [], ()
-        # Do not create an ungrounded proposal when semantic retrieval is unavailable.
-        if not query_vector:
-            return [], ()
-        chunk_ids = [candidate.value[0].id for candidate in candidates]
-        memberships = list(
-            await session.execute(
-                select(ChunkCluster, ChunkClusterMember, ContentEmbedding)
-                .join(ChunkClusterMember, ChunkClusterMember.chunk_cluster_id == ChunkCluster.id)
-                .outerjoin(
-                    ContentEmbedding,
-                    (ContentEmbedding.content_chunk_id == ChunkClusterMember.content_chunk_id)
-                    & (ContentEmbedding.status == "indexed"),
-                )
-                .where(ChunkClusterMember.content_chunk_id.in_(chunk_ids))
-            )
-        )
-        cluster_scores: dict[str, float] = {}
-        cluster_labels: dict[str, str] = {}
-        chunk_scores: dict[str, float] = {}
-        chunk_clusters: dict[str, str] = {}
-        for cluster, member, embedding in memberships:
-            cluster_score = self._cosine(query_vector, tuple(cluster.centroid_vector or ()))
-            cluster_scores[cluster.id] = cluster_score
-            cluster_labels[cluster.id] = cluster.label
-            if embedding and embedding.vector_data:
-                chunk_scores[member.content_chunk_id] = max(
-                    chunk_scores.get(member.content_chunk_id, -1.0),
-                    self._cosine(query_vector, tuple(embedding.vector_data)),
-                )
-            chunk_clusters[member.content_chunk_id] = cluster.id
-        selected_cluster_ids = {
-            cluster_id
-            for cluster_id, score in cluster_scores.items()
-            if score >= self.cluster_similarity_threshold
-        }
-        if not selected_cluster_ids:
-            return [], ()
-        selected = [
-            candidate
-            for candidate in candidates
-            if chunk_clusters.get(candidate.value[0].id) in selected_cluster_ids
-            and chunk_scores.get(candidate.value[0].id, -1.0) >= self.chunk_similarity_threshold
-        ]
-        # A relevant cluster with no individually close core/supporting chunks is not evidence.
-        labels = tuple(sorted(cluster_labels[value] for value in selected_cluster_ids))
-        return (
-            await self._rerank_and_limit(
-                selected,
-                instruction,
-            ),
-            labels,
-        )
 
     async def _rerank_and_limit(
         self,
@@ -672,7 +472,7 @@ class CardContextBuilder:
             ChunkCard.model_revision.in_(self.models),
         ]
         result = []
-        # Notes deliberately have no generated cards or clusters. Their raw
+        # Notes deliberately have no generated cards. Their raw
         # chunks remain first-class retrieval and creation evidence.
         if attachment_revisions:
             rows = await session.execute(
@@ -699,20 +499,6 @@ class CardContextBuilder:
                 for chunk, card, attachment, extraction in rows
             )
         return result
-
-
-def _normalize_metadata(value: str | None) -> str:
-    return " ".join((value or "").casefold().split())
-
-
-def _document_title_matches(card: ChunkCard, normalized_query: str) -> bool:
-    """Match either generated title candidate, including legacy combined values."""
-    candidates = list(getattr(card, "document_title_candidates", None) or ())
-    if not candidates:
-        # Existing cards predate the candidate list and store `filename — heading`.
-        candidates = re.split(r"\s+[—–-]\s+", card.document_title or "")
-    candidates.append(card.document_title or "")
-    return any(_normalize_metadata(candidate) == normalized_query for candidate in candidates)
 
 
 def _reranker_text(candidate: CardSelectionCandidate) -> str:

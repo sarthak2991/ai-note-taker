@@ -19,7 +19,6 @@ class RetrievalStrategy(StrEnum):
 
     BROAD_DOCUMENT = "broad_document"
     TOPIC_HYBRID = "topic_hybrid"
-    STRICT_METADATA = "strict_metadata"
     QA_HYBRID = "qa_hybrid"
 
 
@@ -59,9 +58,9 @@ class RetrievalStrategyRouter:
     @staticmethod
     def from_filter_output(value: RetrievalFilterOutput) -> RetrievalDecision:
         strategy = (
-            RetrievalStrategy.BROAD_DOCUMENT
-            if value.retrieval_path in {"broad_document", "semantic_cluster"}
-            else RetrievalStrategy.TOPIC_HYBRID
+            RetrievalStrategy.TOPIC_HYBRID
+            if value.retrieval_path == "topic_hybrid"
+            else RetrievalStrategy.BROAD_DOCUMENT
         )
         return RetrievalDecision(
             strategy=strategy,

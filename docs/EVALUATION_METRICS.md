@@ -5,7 +5,7 @@
 ```mermaid
 flowchart TD
     A[Purpose and principles] --> B[Real-time ingestion failure graph]
-    B --> C[Cluster evaluation and human review]
+    B --> C[Topic-aware retrieval evaluation and human review]
     C --> D[Note creation and update evaluation]
     D --> E[Retrieval and search evaluation]
     E --> F[Real-time feedback and governance]
@@ -16,7 +16,7 @@ flowchart TD
 
 - Purpose and principles — line 25
 - Real-time ingestion failure graph — line 48
-- Cluster evaluation and human review — line 104
+- Topic-aware retrieval evaluation and human review — line 104
 - Note creation and update evaluation — line 137
 - Retrieval and search evaluation — line 169
 - Real-time feedback and governance — line 190
@@ -26,11 +26,11 @@ flowchart TD
 
 This specification defines how the product measures quality from source ingestion
 through retrieval and AI-assisted note changes. An `indexed` job means the
-pipeline completed; it is not, by itself, evidence that extracted text, clusters,
+pipeline completed; it is not, by itself, evidence that extracted text,
 retrieval, or a proposed edit is correct.
 
 All measurements are partitionable by time window, MIME type, source size/page
-band, extractor version, embedding model/revision, clusterer version, and
+band, extractor version, embedding model/revision, ranking version, and
 workspace. Workspace views must enforce existing permissions. Telemetry must not
 store source text, full embeddings, prompts, or credentials merely for analysis.
 Every household/workspace-scoped event includes the normalized actor email and
@@ -41,7 +41,7 @@ The evaluation hierarchy is:
 
 1. **Operational health:** can the pipeline finish safely and promptly?
 2. **Content fidelity:** is the derived text and its citations usable?
-3. **Semantic organization:** do clusters group genuinely related evidence?
+3. **Semantic retrieval:** does topic-aware ranking surface related evidence?
 4. **Retrieval:** does search return the relevant evidence near the top?
 5. **Note actions:** are suggestions, scopes, and resulting edits useful and safe?
 
@@ -60,7 +60,7 @@ flowchart LR
     D --> E[Normalized]
     E --> F[Chunks persisted]
     F --> G[Embeddings persisted]
-    G --> H[Cluster assigned]
+    G --> H[Cards and topics stored]
     H --> I[Indexed]
     B --> R[Retry scheduled]
     C --> R
@@ -92,7 +92,7 @@ For every node and edge, chart these live measures:
 - embedding completeness: `indexed embeddings / persisted chunks`.
 
 Break down all alerting and dashboards by MIME type, size/page band, source
-provider, error code, and extractor/model/clusterer version. Alerts should be
+provider, error code, and extractor/model/ranking version. Alerts should be
 based on a sustained error-rate, latency, or backlog deviation from a rolling
 baseline—not an isolated document failure. A graph edge with a sudden drop or a
 new error-code concentration identifies the stage to investigate.
@@ -101,35 +101,30 @@ The existing operational endpoint supplies job-status aggregates. The failure
 graph requires additive per-stage transition telemetry and time-series storage;
 it must not change job semantics or expose source contents.
 
-## Cluster Evaluation and Human Review
+## Topic-Aware Retrieval Evaluation and Human Review
 
-Today, cluster assignment is an online workspace-local centroid approach: a
-chunk joins the nearest compatible cluster when cosine similarity meets the
-configured threshold; otherwise it creates a cluster. The threshold is already
-configurable through `topic_cluster_similarity_threshold`. Cluster membership is
-derived evidence, never a substitute for source chunks or citations.
+Today, topic-aware retrieval ranks canonical chunks with semantic and persisted
+topic/card signals. Topic metadata is derived evidence, never a substitute for
+source chunks or citations.
 
-The clustering algorithm may change, but it must be versioned and evaluated
-before it affects note creation. Record, per assignment:
+The ranking implementation may change, but it must be versioned and evaluated
+before it affects note creation. Record, per retrieval:
 
-- `clusterer_name`, `clusterer_version`, embedding `model_name` and
-  `model_revision`, and configured parameters such as similarity threshold;
-- source revision, chunk ID, selected cluster ID, similarity/assignment score,
-  and whether a new cluster was created; and
+- embedding `model_name`, `model_revision`, and configured ranking parameters;
+- source revision, chunk ID, topic signals, and similarity/ranking scores; and
 - the candidate algorithm or experiment ID when running a shadow evaluation.
 
-Use human-in-the-loop review on a stratified sample: new clusters, borderline
-similarities, large clusters, clusters selected for note creation, changed
-algorithms, and low-feedback clusters. Reviewers see bounded citation-aware
+Use human-in-the-loop review on a stratified sample: borderline similarities,
+topic-heavy queries, changed algorithms, and low-feedback queries. Reviewers see bounded citation-aware
 chunk previews and label:
 
-- whether sampled members belong together (pairwise related/not-related);
-- whether the label represents the members (clear/misleading); and
-- whether the cluster is too broad, too fragmented, or contains a sensitive
-  cross-topic merge.
+- whether the selected chunks answer the query (supported/not-supported);
+- whether topic signals improve ranking (helpful/misleading); and
+- whether the result is too broad, too narrow, or contains a sensitive
+  cross-topic retrieval.
 
-Calculate sample-weighted cluster precision (related sampled pairs / reviewed
-pairs), cluster purity, label adequacy, and reviewer agreement. Compare a
+Calculate sample-weighted evidence relevance, topic-signal usefulness, and
+reviewer agreement. Compare a
 candidate algorithm against the current one on the same frozen sample and run it
 in shadow mode before rollout. A candidate needs an agreed improvement or no
 material regression in quality, plus no operational regression, before promotion.
@@ -142,7 +137,7 @@ provenance for evaluation and audit without retaining unnecessary user content:
 - request/operation ID, workspace ID, normalized actor email, feature entry
   point (`create`, `update`, or `add_to_notes`), and timestamp;
 - selected source IDs and immutable source revision IDs;
-- clusters shortlisted and selected, their ranks/scores, and the cited chunk IDs
+- candidate chunks shortlisted and selected, their ranks/scores, and the cited chunk IDs
   ultimately provided as evidence;
 - suggested target note(s), suggested edit scope (for example, whole note or
   section path), scope-selection rationale code, and the LLM/model/prompt
@@ -157,7 +152,7 @@ Evaluate three linked questions with human review and user outcomes:
 
 | Question | Primary metric | Supporting measures |
 | --- | --- | --- |
-| Were the selected clusters/evidence appropriate? | evidence relevance rate | citation correctness, cluster-selection agreement |
+| Were the selected candidates/evidence appropriate? | evidence relevance rate | citation correctness, candidate-selection agreement |
 | Was the suggested edit scope right? | scope agreement rate | over-broad and under-broad scope rates |
 | Was the note action useful and safe? | approval-to-execution rate | rejection, user-edit, conflict, undo/correction, and no-op rates |
 
@@ -190,8 +185,8 @@ ranking, or permission filtering require a before/after evaluation on this set.
 ## Real-Time Feedback and Governance
 
 Capture opt-in, low-friction feedback beside search results and assistant
-responses: helpful/not helpful, wrong source, missing source, bad citation, bad
-cluster, scope too broad/narrow, and edit accepted/rejected/modified. Link it to
+responses: helpful/not helpful, wrong source, missing source, bad citation,
+scope too broad/narrow, and edit accepted/rejected/modified. Link it to
 an opaque request/result/proposal ID, rank position, component versions, and the
 user’s action—never to raw source text by default.
 
@@ -208,8 +203,8 @@ Publish one scorecard per deployed configuration with these sections:
    latency, retry rate, and embedding completeness.
 2. Extraction fidelity: sampled citation validity, non-empty coverage, and OCR
    review error rate where applicable.
-3. Clustering: reviewed precision/purity, label adequacy, reviewer agreement,
-   and selection outcomes.
+3. Topic-aware retrieval: evidence relevance, topic-signal usefulness,
+   reviewer agreement, and selection outcomes.
 4. Retrieval: Recall@k, Precision@k, MRR@k, citation validity, latency, and
    real-time feedback.
 5. Note actions: evidence relevance, scope agreement, approval/execution,

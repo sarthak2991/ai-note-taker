@@ -24,7 +24,6 @@ from ai_notes.local_lab import (
     LocalChunk,
     LocalLlmApprovalRequired,
     LocalRetryingGenerativeAiProvider,
-    _build_local_clusters,
     _configured_provider_keys,
     _lab_providers,
     _parser,
@@ -81,12 +80,12 @@ class FakeChunkCardProvider:
         ]
 
 
-def _semantic_router_result() -> GeneratedResult:
+def _topic_router_result() -> GeneratedResult:
     return GeneratedResult(
         kind="answer",
         answer=(
             '{"document_title":null,"section_topic":null,"has_equation":false,'
-            '"has_table":false,"retrieval_path":"semantic_cluster"}'
+            '"has_table":false,"retrieval_path":"topic_hybrid"}'
         ),
     )
 
@@ -95,7 +94,7 @@ def test_local_evaluation_router_validates_routes_without_metadata_allowlist() -
     decision = EvaluationRouterDecisionOutput(
         task_id="Q001",
         query_router_taken="create_note",
-        retrieval_pipeline_taken="strict_metadata",
+        retrieval_pipeline_taken="broad_document",
         document_title="unlisted-paper",
         section_topic="Results",
         has_equation=False,
@@ -128,9 +127,8 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
     assert "description" in chunks_report
     assert not (report_dir / "cards.csv").exists()
     html_report = (report_dir / "report.html").read_text(encoding="utf-8")
-    assert "Local knowledge clusters" in html_report
-    assert f"{len(lab.chunks)} heading-aware chunk cards across {len(lab.clusters)} semantic clusters" in html_report
-    assert all(cluster.id in html_report for cluster in lab.clusters)
+    assert "Local knowledge index" in html_report
+    assert f"{len(lab.chunks)} heading-aware chunk cards" in html_report
     assert "Alpha knowledge." in html_report
     assert "Alpha knowledge." in (report_dir / "chunks.csv").read_text(encoding="utf-8")
     timings = (report_dir / "timings.csv").read_text(encoding="utf-8")
@@ -152,7 +150,7 @@ async def test_local_lab_writes_heading_aware_card_report_without_database(tmp_p
         "beta — Beta",
     }
     assert {chunk.section_topic for chunk in loaded.chunks} == {"Alpha", "Beta"}
-    assert [chunk.source_name for chunk in loaded.context("Alpha")] == ["alpha"]
+    assert [chunk.source_name for chunk in loaded.context("Alpha")][0] == "alpha"
 
 
 def test_local_lab_backfills_production_metadata_for_legacy_indexes(tmp_path: Path) -> None:
@@ -179,7 +177,6 @@ def test_local_lab_backfills_production_metadata_for_legacy_indexes(tmp_path: Pa
                         "coverage_roles": [],
                     }
                 ],
-                "clusters": [],
             }
         ),
         encoding="utf-8",
@@ -225,7 +222,7 @@ async def test_local_lab_emits_live_privacy_safe_ingestion_progress(
 
 
 @pytest.mark.anyio
-async def test_local_lab_can_cluster_without_generating_cards(tmp_path: Path) -> None:
+async def test_local_lab_can_skip_card_generation(tmp_path: Path) -> None:
     source = tmp_path / "alpha.md"
     source.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
     cards = FakeChunkCardProvider()
@@ -236,110 +233,9 @@ async def test_local_lab_can_cluster_without_generating_cards(tmp_path: Path) ->
     await lab.ingest([source])
 
     assert cards.batches == []
-    assert lab.clusters
     assert lab.chunks[0].description == "Alpha"
     assert lab.chunks[0].importance == "supporting"
     assert lab.context("Alpha") == lab.chunks
-
-
-def _experiment_chunks(vectors: list[list[float]]) -> list[LocalChunk]:
-    return [
-        LocalChunk(
-            id=f"chunk-{index}",
-            source_path="source.md",
-            source_name="source",
-            source_revision="revision",
-            ordinal=index,
-            text=f"Chunk {index}",
-            section_path=(f"Section {index}",),
-            line_start=None,
-            line_end=None,
-            page_start=None,
-            page_end=None,
-            vector=vector,
-            description=f"Description {index}",
-            importance="core",
-            coverage_roles=(),
-        )
-        for index, vector in enumerate(vectors)
-    ]
-
-
-def test_local_lab_parser_selects_experimental_cluster_algorithm() -> None:
-    args = _parser().parse_args(["inspect", "--cluster-algorithm", "hdbscan"])
-
-    assert args.cluster_algorithm == "hdbscan"
-
-
-def test_local_lab_parser_accepts_cluster_similarity_threshold() -> None:
-    args = _parser().parse_args(
-        ["inspect", "--cluster-similarity-threshold", "0.85"]
-    )
-
-    assert args.cluster_similarity_threshold == 0.85
-
-
-def test_local_lab_production_threshold_controls_cluster_membership() -> None:
-    chunks = _experiment_chunks([[1.0, 0.0], [0.7, 0.71414284]])
-
-    clusters = _build_local_clusters(
-        chunks,
-        encoder=FakeEmbeddingEncoder(),
-        similarity_threshold=0.85,
-    )
-
-    assert [cluster.chunk_ids for cluster in clusters] == [
-        ("chunk-0",),
-        ("chunk-1",),
-    ]
-
-
-def test_local_lab_agglomerative_experiment_uses_cosine_distance_groups() -> None:
-    chunks = _experiment_chunks(
-        [[1.0, 0.0], [0.98, 0.2], [0.0, 1.0], [0.1, 0.995]]
-    )
-
-    clusters = _build_local_clusters(
-        chunks, encoder=FakeEmbeddingEncoder(), algorithm="agglomerative"
-    )
-
-    assert [cluster.chunk_ids for cluster in clusters] == [
-        ("chunk-0", "chunk-1"),
-        ("chunk-2", "chunk-3"),
-    ]
-
-
-def test_local_lab_hdbscan_experiment_uses_fixed_parameters_and_keeps_noise(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    class FakeHdbscan:
-        def __init__(self, **kwargs: object) -> None:
-            captured.update(kwargs)
-
-        def fit_predict(self, vectors: list[list[float]]) -> list[int]:
-            captured["vectors"] = vectors
-            return [0, 0, -1]
-
-    monkeypatch.setattr("ai_notes.local_lab.HDBSCAN", FakeHdbscan)
-    chunks = _experiment_chunks([[3.0, 4.0], [6.0, 8.0], [1.0, 0.0]])
-
-    clusters = _build_local_clusters(
-        chunks, encoder=FakeEmbeddingEncoder(), algorithm="hdbscan"
-    )
-
-    assert captured == {
-        "min_cluster_size": 3,
-        "min_samples": 2,
-        "metric": "euclidean",
-        "cluster_selection_method": "leaf",
-        "vectors": [[0.6, 0.8], [0.6, 0.8], [1.0, 0.0]],
-    }
-    assert [cluster.chunk_ids for cluster in clusters] == [
-        ("chunk-0", "chunk-1"),
-        ("chunk-2",),
-    ]
 
 
 @pytest.mark.anyio
@@ -533,7 +429,7 @@ async def test_local_lab_retries_invalid_proposal_validation(
 
         async def generate(self, **values: object) -> GeneratedResult:
             if values["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
-                return _semantic_router_result()
+                return _topic_router_result()
             self.attempts += 1
             sources = values["sources"]
             assert isinstance(sources, list) and sources
@@ -645,7 +541,7 @@ async def test_local_lab_creates_and_updates_only_local_markdown(
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
             if kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
-                return _semantic_router_result()
+                return _topic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
             evidence_ref = sources[0].ref
@@ -719,7 +615,7 @@ async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_
     class FakeProvider(FakeChunkCardProvider):
         async def generate(self, **kwargs: object) -> GeneratedResult:
             if kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
-                return _semantic_router_result()
+                return _topic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
             assert [source.name for source in sources] == ["beta"]
@@ -754,7 +650,7 @@ async def test_local_lab_create_can_limit_evidence_to_selected_source_paths(tmp_
 
 
 @pytest.mark.anyio
-async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_filters(
+async def test_local_lab_create_context_routes_to_current_hybrid_path(
     tmp_path: Path,
 ) -> None:
     alpha = tmp_path / "alpha.md"
@@ -762,7 +658,7 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
     alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
     beta.write_text("# Beta\n\nBeta knowledge.", encoding="utf-8")
 
-    class StrictRouterProvider(FakeChunkCardProvider):
+    class RouterProvider(FakeChunkCardProvider):
         def __init__(self) -> None:
             super().__init__()
             self.router_calls = 0
@@ -777,49 +673,64 @@ async def test_local_lab_create_context_routes_strict_metadata_to_exact_local_fi
                 answer=(
                     '{"document_title":"alpha — Alpha","section_topic":"Alpha",'
                     '"has_equation":false,"has_table":false,'
-                    '"retrieval_path":"strict_metadata"}'
+                    '"retrieval_path":"broad_document"}'
                 ),
             )
 
     lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
     await lab.ingest([alpha, beta])
-    provider = StrictRouterProvider()
+    provider = RouterProvider()
 
     evidence = await lab.create_context("Create an alpha note", provider=provider)
 
     assert provider.router_calls == 1
     assert "AVAILABLE DOCUMENT TITLES" not in provider.router_prompt
-    assert [chunk.source_name for chunk in evidence] == ["alpha"]
+    assert [chunk.source_name for chunk in evidence][0] == "alpha"
 
 
-def test_local_lab_strict_fallback_excludes_boilerplate_without_reranking() -> None:
-    class FailingReranker:
-        def score(self, *_: object) -> list[float]:
-            raise AssertionError("strict fallback must not rerank")
-
-    def chunk(chunk_id: str, ordinal: int, importance: str) -> LocalChunk:
-        return LocalChunk(
-            id=chunk_id, source_path=f"{chunk_id}.md", source_name="paper",
-            source_revision="revision", ordinal=ordinal, text=f"Evidence {chunk_id}",
-            section_path=("Overview",), line_start=None, line_end=None, page_start=None,
-            page_end=None, vector=[0.0, 1.0], description="General overview",
-            importance=importance, coverage_roles=(),
-        )
-
+@pytest.mark.anyio
+async def test_local_lab_create_context_executes_selected_retrieval_path(tmp_path: Path) -> None:
+    alpha = tmp_path / "alpha.md"
+    beta = tmp_path / "beta.md"
+    alpha.write_text("# Alpha\n\nAlpha knowledge.", encoding="utf-8")
+    beta.write_text("# Alpha\n\nAlpha supporting knowledge.", encoding="utf-8")
     lab = LocalKnowledgeLab(encoder=FakeEmbeddingEncoder(), card_provider=FakeChunkCardProvider())
-    lab.chunks = [
-        chunk("boilerplate", 1, "boilerplate"),
-        chunk("later", 3, "supporting"),
-        chunk("first", 2, "core"),
-    ]
+    await lab.ingest([alpha, beta])
 
-    evidence = lab.strict_metadata_context(
-        "Interview briefing", source_paths=None, document_title="paper", section_topic=None,
-        has_equation=False, has_table=False, reranker=FailingReranker(),
-        rerank_retention_fraction=0.15,
+    class RouterProvider(FakeChunkCardProvider):
+        def __init__(self, retrieval_path: str) -> None:
+            super().__init__()
+            self.retrieval_path = retrieval_path
+
+        async def generate(self, **kwargs: object) -> GeneratedResult:
+            return GeneratedResult(
+                kind="answer",
+                answer=(
+                    '{"document_title":null,"section_topic":null,'
+                    '"has_equation":false,"has_table":false,'
+                    f'"retrieval_path":"{self.retrieval_path}"}}'
+                ),
+            )
+
+    class FakeReranker:
+        def score(self, prompt: str, chunks: list[str]) -> list[float]:
+            return [0.1, 0.9]
+
+    broad = await lab.create_context(
+        "Create an alpha brief",
+        provider=RouterProvider("broad_document"),
+        reranker=FakeReranker(),
+        rerank_retention_fraction=0.5,
+    )
+    topic = await lab.create_context(
+        "Create an alpha brief",
+        provider=RouterProvider("topic_hybrid"),
+        reranker=FakeReranker(),
+        rerank_retention_fraction=0.5,
     )
 
-    assert [chunk.id for chunk in evidence] == ["first", "later"]
+    assert [chunk.source_name for chunk in broad] == ["beta", "alpha"]
+    assert [chunk.source_name for chunk in topic] == ["beta"]
 
 
 def test_local_lab_rejects_unindexed_selected_source_paths(tmp_path: Path) -> None:
@@ -892,7 +803,7 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
 
         async def generate(self, **kwargs: object) -> GeneratedResult:
             if kwargs["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
-                return _semantic_router_result()
+                return _topic_router_result()
             sources = kwargs["sources"]
             assert isinstance(sources, list)
             refs = [source.ref for source in sources]

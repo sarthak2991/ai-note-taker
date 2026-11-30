@@ -50,9 +50,7 @@ async def test_knowledge_service_uses_notes_only_and_returns_origin_marker() -> 
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "strategy", [RetrievalStrategy.QA_HYBRID, RetrievalStrategy.STRICT_METADATA]
-)
+@pytest.mark.parametrize("strategy", [RetrievalStrategy.QA_HYBRID, RetrievalStrategy.TOPIC_HYBRID])
 async def test_knowledge_service_forwards_requested_retrieval_strategy(
     strategy: RetrievalStrategy,
 ) -> None:
@@ -92,7 +90,7 @@ async def test_knowledge_service_never_returns_uncited_or_unselected_evidence() 
         workspace=workspace,
         question="What was decided?",
         note_ids=["note-1"],
-        retrieval_strategy=RetrievalStrategy.STRICT_METADATA,
+        retrieval_strategy=RetrievalStrategy.TOPIC_HYBRID,
     )  # type: ignore[arg-type]
 
     assert result.status == "no_evidence"

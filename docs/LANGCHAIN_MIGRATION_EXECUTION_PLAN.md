@@ -296,7 +296,7 @@ Documentation/baseline artifacts only: `docs: record LangChain migration baselin
   - `.venv/bin/ruff check apps/api/src apps/api/tests packages/ai_kit/src`
   - `.venv/bin/pytest apps/api/tests/test_assistant.py -q`
   - `.venv/bin/python evaluation/retrieval_evaluation.py --help`
-  - `.venv/bin/python evaluation/retrieval_evaluation.py --dataset evaluation/retrieval_golden_dataset_20.csv --knowledge-base .local/v4-document-section-description-embeddings/knowledge-base.json --output .local/langchain-migration-baseline/retrieval_golden_dataset_20_results.csv --hybrid-cosine-threshold 0.70 --debug-output .local/langchain-migration-baseline/retrieval_cluster_debugger.html`
+  - `.venv/bin/python evaluation/retrieval_evaluation.py --dataset evaluation/retrieval_golden_dataset_20.csv --knowledge-base .local/v4-document-section-description-embeddings/knowledge-base.json --output .local/langchain-migration-baseline/retrieval_golden_dataset_20_results.csv --hybrid-cosine-threshold 0.70 --debug-output .local/langchain-migration-baseline/retrieval_debugger.html`
 - Results:
   - Assistant regression: `61 passed` in `1.33s` (command wall time `1.87s`).
   - Retrieval-evaluation CLI help passed. The first evaluation attempt incorrectly combined mutually
@@ -799,7 +799,7 @@ evidence retrieval or approval behavior.
 ### Tasks
 
 1. Migrate the allowlisted retrieval-filter output.
-2. Keep `CardContextBuilder` and strict retrieval unchanged.
+2. Keep `CardContextBuilder` and broad-document retrieval unchanged.
 3. Migrate one-batch create proposal output.
 4. Migrate sequential multi-batch drafts.
 5. Migrate merge and preserve original-ref rewriting.

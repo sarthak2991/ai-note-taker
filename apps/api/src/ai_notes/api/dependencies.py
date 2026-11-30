@@ -71,7 +71,6 @@ def get_workspace_service() -> WorkspaceService:
         onboarding=get_onboarding_service(),
         ingestion=IngestionService(
             embeddings=embeddings,
-            cluster_similarity_threshold=settings.content_cluster_similarity_threshold,
         ),
     )
 
@@ -234,8 +233,6 @@ def get_assistant_service() -> AssistantService:
         card_context_builder=CardContextBuilder(
             provider_name="groq",
             model=settings.groq_models,
-            cluster_similarity_threshold=settings.create_cluster_similarity_threshold,
-            chunk_similarity_threshold=settings.create_chunk_similarity_threshold,
             reranker=CrossEncoderChunkReranker(settings.create_cross_encoder_model_path),
             rerank_retention_fraction=settings.create_rerank_retention_fraction,
             topic_reranker_max_ratio=settings.create_topic_reranker_max_ratio,

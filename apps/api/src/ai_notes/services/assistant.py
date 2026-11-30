@@ -425,66 +425,6 @@ class AssistantService:
         )
         if additional_sources:
             sources.extend(additional_sources)
-        topic_labels: tuple[str, ...] = ()
-        if (
-            route == AssistantRoute.CREATE_NOTE
-            and self.card_context_builder
-            and not unique_attachment_ids
-        ):
-            topic_context = await self.card_context_builder.build(
-                session,
-                workspace_id=workspace.id,
-                instruction=prompt,
-                note_revisions={
-                    source.note_id: source.revision_id
-                    for source in sources
-                    if source.note_id and source.revision_id
-                },
-                attachment_revisions={
-                    source.attachment_id: source.revision_id
-                    for source in sources
-                    if source.attachment_id and source.revision_id
-                },
-                query_vector=(
-                    self.retrieval_service.encode_query(prompt) if self.retrieval_service else ()
-                ),
-            )
-            if topic_context is not None and not topic_context.chunks:
-                raise AssistantError(
-                    "No indexed evidence matched the create-note request. "
-                    "Refine the request or select different sources."
-                )
-            if topic_context:
-                source_metadata = {
-                    (source.note_id or source.attachment_id): source
-                    for source in sources
-                    if source.note_id or source.attachment_id
-                }
-                sources = [
-                    GroundingSource(
-                        ref=f"chunk-{chunk.id}",
-                        note_id=note_id,
-                        attachment_id=attachment_id,
-                        source_type=source_type,
-                        drive_file_id=source_metadata[note_id or attachment_id].drive_file_id,
-                        name=source_metadata[note_id or attachment_id].name,
-                        revision_id=revision_id,
-                        content=f"Relevance card: {description}\n\nEvidence:\n{chunk.text}",
-                        section_path=tuple(chunk.section_path or ()),
-                        line_start=chunk.line_start,
-                        line_end=chunk.line_end,
-                    )
-                    for (
-                        chunk,
-                        note_id,
-                        attachment_id,
-                        source_type,
-                        revision_id,
-                        description,
-                    ) in topic_context.chunks
-                    if note_id or attachment_id
-                ]
-                topic_labels = topic_context.labels
         rules = (
             await self._rules(
                 session, workspace=workspace, note_ids=unique_note_ids, operation=route.value
@@ -543,15 +483,6 @@ class AssistantService:
                 and not workspace_default_create_instruction
                 and not instructions
             )
-            if topic_labels:
-                instructions = [
-                    *instructions,
-                    "Organize the note around these selected topics: " + ", ".join(topic_labels),
-                    (
-                        "Use only supplied cited source chunks for factual claims; "
-                        "state conflicts or gaps explicitly."
-                    ),
-                ]
             if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
                 run.input_references = [
                     *references,
@@ -651,7 +582,7 @@ class AssistantService:
                             if self.retrieval_service else ()
                         ),
                     }
-                    strict_context = (
+                    selected_context = (
                         await self.card_context_builder.build_topic_hybrid_context(
                             session, topics=topics, **context_arguments
                         )
@@ -660,7 +591,7 @@ class AssistantService:
                             session, topics=topics, **context_arguments
                         )
                     )
-                    if strict_context is None or not strict_context.chunks:
+                    if selected_context is None or not selected_context.chunks:
                         raise AssistantError(
                             "No indexed evidence matched the selected-document retrieval filters. "
                             "Refine the request or select different sources."
@@ -669,7 +600,7 @@ class AssistantService:
                         workspace_id=workspace.id,
                         actor_email=user.email,
                         strategy=RetrievalStrategy(selected_path),
-                        candidate_count=len(strict_context.chunks),
+                        candidate_count=len(selected_context.chunks),
                     )
                     source_metadata = {
                         source.attachment_id: source for source in sources if source.attachment_id
@@ -694,7 +625,7 @@ class AssistantService:
                             source_type,
                             revision_id,
                             description,
-                        ) in strict_context.chunks
+                        ) in selected_context.chunks
                         if attachment_id
                     ]
                     self._log("Selected create retrieval evidence", workspace, user, run.id)

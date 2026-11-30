@@ -24,9 +24,9 @@ flowchart TD
 Implemented in `evaluation/retrieval_router_dataset.csv` and
 `evaluation/router_retrieval_evaluation.py`. The runner uses the existing
 `evaluation/knowledge-base-semantic-description-v4.json` and `evaluation/chunks.csv`.
-Do not ingest sources, regenerate chunks, or rebuild clusters. Approval-gated LLM router batches
+Do not ingest sources or regenerate chunks. Approval-gated LLM router batches
 are the sole provider calls. The three expected retrieval pipelines are `qa_hybrid`,
-`strict_metadata`, and `semantic_cluster`; the two expected top-level query-router
+`broad_document`, and `topic_hybrid`; the two expected top-level query-router
 outcomes are `answer_from_notes` and `create_note`.
 
 Treat expected columns as immutable gold labels during a run. Populate the observed
@@ -46,8 +46,8 @@ retrieved extra, then neutral.
 
 The explanatory text and accessible labels make color non-exclusive. Focused tests verify
 the missing state and that a missing expected chunk remains
-visible even when its cluster was not selected. If the current report only renders
-known clusters, include a small synthetic “Missing expected chunks” group rather than
+visible even when it was not selected. If the current report only renders
+known candidates, include a small synthetic “Missing expected chunks” group rather than
 silently omitting orphaned gold IDs.
 
 ## Local-Lab Dataset Runner
@@ -59,7 +59,7 @@ and router labels before running any case.
 
 For each row, send a provider-backed top-level router batch, record `query_router_taken`, and validate
 the returned exact title/topic/equation/table metadata before dispatching to the declared retrieval
-pipeline using the frozen knowledge base. Strict-metadata retrieval receives those provider-returned
+pipeline using the frozen knowledge base. Broad-document retrieval receives those provider-returned
 filters. Keep router measurement
 and retrieval measurement separate: a router miss remains visible even when the forced
 pipeline retrieves the right chunks. The result CSV is the forced-pipeline diagnostic
@@ -73,7 +73,7 @@ counts, without query or chunk contents.
 
 Added `apps/api/tests/test_router_retrieval_evaluation.py` with tests for schema validation, all three pipeline dispatches, provider route labels,
 precision/recall calculations, dynamic retrieval limits, unknown chunk IDs,
-atomic output, deterministic row ordering, provider-batch validation, and strict-filter use.
+atomic output, deterministic row ordering, provider-batch validation, and broad-document use.
 The tests use a tiny in-memory frozen knowledge base and fake provider responses; they never
 download models or call an external provider.
 

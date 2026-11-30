@@ -32,7 +32,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob, Note, NoteVersion
 from ai_notes.services.chunk_cards import ChunkCardService
-from ai_notes.services.chunk_clusters import ChunkClusterService
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
 __all__ = [
@@ -74,12 +73,10 @@ class IngestionService:
         embeddings: ChunkEmbeddingService | None = None,
         chunk_cards: ChunkCardService | None = None,
         document_converter: MarkdownDocumentConverter | None = None,
-        cluster_similarity_threshold: float = 0.72,
     ) -> None:
         self.embeddings = embeddings
         self.chunk_cards = chunk_cards
         self.document_converter = document_converter
-        self.cluster_similarity_threshold = cluster_similarity_threshold
 
     async def enqueue(
         self,
@@ -240,20 +237,11 @@ class IngestionService:
         if self.embeddings:
             await self.embeddings.index(session, chunks=chunks)
         derived_knowledge = await self._uses_derived_knowledge(session, job=job)
-        # App-created notes are mutable output artifacts. All imported supported
-        # documents and attachments enter the cards-and-clusters knowledge index.
+        # App-created notes are mutable output artifacts. Imported supported
+        # documents and attachments receive reusable retrieval cards.
         active_chunk_cards = chunk_cards or self.chunk_cards
         if derived_knowledge and active_chunk_cards:
             await active_chunk_cards.describe(session, chunks=chunks, document_title=filename)
-        if derived_knowledge and self.embeddings and active_chunk_cards:
-            await ChunkClusterService(
-                description_encoder=self.embeddings.encoder,
-                description_embedding_model_name=self.embeddings.model_name,
-                description_embedding_model_revision=self.embeddings.model_revision,
-                similarity_threshold=self.cluster_similarity_threshold,
-            ).rebuild(
-                session, extraction_id=extraction.id, workspace_id=job.workspace_id
-            )
         now = datetime.now(UTC)
         extraction.status, extraction.completed_at = "indexed", now
         job.status, job.completed_at, job.error_code = "indexed", now, None

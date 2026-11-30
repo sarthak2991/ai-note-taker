@@ -5,8 +5,8 @@ import pytest
 from ai_notes.services.retrieval_strategy import RetrievalStrategy, RetrievalStrategyRouter
 
 
-def test_router_normalizes_existing_filter_paths_without_a_model_call() -> None:
-    strict = RetrievalStrategyRouter.from_untrusted_output(
+def test_router_normalizes_filter_paths_without_a_model_call() -> None:
+    topic = RetrievalStrategyRouter.from_untrusted_output(
         {
             "document_title": " Plan ",
             "section_topic": " Scope ",
@@ -27,8 +27,8 @@ def test_router_normalizes_existing_filter_paths_without_a_model_call() -> None:
         }
     )
 
-    assert strict.strategy is RetrievalStrategy.TOPIC_HYBRID
-    assert strict.constraints.as_card_filters()["document_title"] == "Plan"
+    assert topic.strategy is RetrievalStrategy.TOPIC_HYBRID
+    assert topic.constraints.as_card_filters()["document_title"] == "Plan"
     assert qa.strategy is RetrievalStrategy.BROAD_DOCUMENT
 
 

@@ -82,9 +82,7 @@ ai-note-taker/
   description embeddings prefix that heading metadata before the generated description. It packs
   larger-provider batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
-  configured, it indexes locally without cards or clusters. Cluster assignment combines chunk-content
-  embeddings, persisted semantic card-description embeddings, and heading affinity. The hybrid
-  cluster similarity threshold is configurable and defaults to 0.72. No shared server credential is used.
+  configured, it indexes locally without generated cards. No shared server credential is used.
   `worker.py` is the separately
   deployed polling worker: it claims jobs with a lease, validates the source revision
   from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
@@ -96,7 +94,7 @@ ai-note-taker/
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with a post-RRF cosine gate for note-grounded Q&A and a SQLite-safe lexical fallback
   for lightweight development and tests. `services/retrieval_strategy.py` validates
-  retrieval metadata constraints and selects strict-metadata or Q&A-hybrid paths without
+  retrieval metadata constraints and selects broad-document, topic-hybrid, or Q&A-hybrid paths without
   duplicating retrieval, authorization, revision, or ranking behavior.
 - `apps/api/src/ai_notes/services/mcp_knowledge.py` is an internal, transport-neutral
   notes-only answer boundary. It invokes the existing assistant/provider path and returns a
@@ -136,11 +134,8 @@ ai-note-taker/
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its local chunk metadata
   now mirrors production card metadata: `document_title` is the extensionless filename plus the
   first root heading when present, and `section_topic` is the complete heading path. Its optional `--skip-cards`
-  mode clusters local embeddings without LLM card calls, using heading labels and supporting evidence;
-  the default policy accepts a configurable hybrid similarity threshold (0.72 by default).
-  Local inspect/create can select the production-compatible policy (default), the fixed
-  AgglomerativeClustering cosine experiment, or the normalized-embedding sklearn HDBSCAN leaf
-  experiment with `--cluster-algorithm`; HDBSCAN noise is retained as singleton local clusters;
+  mode uses heading labels and supporting evidence without LLM card calls; the default policy
+  uses topic-aware hybrid ranking;
   it can write approval-style
   best-fit multi-provider note proposals to local Markdown only after explicit apply. It injects
   configured local provider keys only into each approved in-memory request, so keys never enter
@@ -158,29 +153,26 @@ ai-note-taker/
   and optional debugger HTML.
   `evaluation/retrieval_evaluation.py` evaluates a frozen CSV against a previously
   generated local `knowledge-base.json` without source re-ingestion or LLM/provider calls. It routes
-  create-note evaluation cases through either a topic-aware experiment (prompt-only semantic cluster and chunk gates,
-  then weighted semantic/topic-description lexical ranking), a production-style semantic selector with configurable gates,
-  or a weighted prompt lexical-overlap/cosine rerank (using normalized or raw cosine) of that selector's eligible create-note evidence,
-  optionally augmenting the rerank query with labels of the selected semantic clusters;
-  an additional experiment can filter those eligible chunks by semantic similarity to the selected-topic query;
+  create-note evaluation cases through the topic-aware hybrid ranker, which combines semantic ranking
+  with persisted topic and card metadata;
   Q&A/search cases use the production-equivalent bounded hybrid ranker, with
   optional experiment-only cosine gates before or after rank fusion,
   then records retrieved, missing,
-  and extra chunk IDs in CSV output. Its optional static HTML debugger embeds centroid and chunk
+  and extra chunk IDs in CSV output. Its optional static HTML debugger embeds candidate and chunk
   cosine scores for every evaluation prompt, with green retrieved-expected, red missing-expected,
   and brown extra-chunk boundaries. `evaluation/router_retrieval_evaluation.py` validates the
-  frozen router dataset, runs `qa_hybrid`, `strict_metadata`, or `semantic_cluster` by row,
+  frozen router dataset, runs `qa_hybrid`, `broad_document`, or `topic_hybrid` by row,
   applies approval-gated LLM router batches or replays validated decisions from the local response
   JSON/transcript, and records
   retrieval precision/recall, the actual `retrieval_pipeline_taken`, plus router accuracy without
-  changing the gold CSV. Its QA-hybrid, strict-metadata, and semantic-cluster evaluation paths use
+  changing the gold CSV. Its QA-hybrid, broad-document, and topic-hybrid evaluation paths use
   the production cross-encoder reranker where configured; QA reranks its RRF top-8 candidates with
   card metadata and a knee-gap cutoff. Broad-document retrieval reranks all metadata-matched
   non-boilerplate candidates without the create-evidence retention fraction cap.
   It reuses one LlamaParse client across its sequential PDF sources, and its
-  report renders experimental semantic clusters with their member chunk cards and includes
+  report renders ranked candidate chunks and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
-  index containing its chunks, vectors, and clusters.
+  index containing its chunks and vectors.
   Successful PDF OCR results are persisted immediately as a content-addressed local
   cache, so later embedding or card-generation failures can retry without another OCR call.
   Successful chunk cards are likewise cached individually by content and model input rather
@@ -229,9 +221,8 @@ ai-note-taker/
   values as a soft lexical filter over card topics, section topics, and document-title candidates.
   The experimental topic path takes the top 20 generated-card-topic lexical matches and
   top 20 semantic matches, merges them with reciprocal-rank fusion, cross-encoder thresholding,
-  and sends at most 10 chunks. The former semantic-cluster selector remains available in code but
-  is not wired into this create flow. Chunk cards persist up to five answerable topics each and
-  separate filename/root-heading document-title candidates for strict metadata matching.
+  and sends at most 10 chunks. Chunk cards persist up to five answerable topics each and
+  separate filename/root-heading document-title candidates for topic-aware ranking.
   If no evidence qualifies, it suppresses the create proposal
   rather than sending unrelated evidence. Evidence is packed from the serialized create request into
   token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
@@ -472,11 +463,11 @@ flowchart TD
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]
     LL -->|persist quota reservations and cooldowns| LQS[.local/llm_quota_state.json]
-    LL -->|extract, chunk, embed, generate cards and revision clusters| LR[Local HTML/CSV report: cluster cards and timings]
+    LL -->|extract, chunk, embed, generate cards| LR[Local HTML/CSV report: chunk cards and timings]
     LR -->|knowledge-base.json| LL
     LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval/router evaluator]
-    LE -->|create experiment: semantic, existing lexical/cosine, or 20/80 raw-cosine/normalized-BM25 and raw-cosine/Jaccard reranks with 0.55 hybrid filtering; Q&A: bounded hybrid RRF, optional pre/post-fusion cosine gate| ER[CSV: router/pipeline retrieval metrics]
-    LE -->|optional --debug-output with precomputed scores| ED[Local interactive cluster debugger HTML]
+    LE -->|create: topic hybrid; Q&A: bounded hybrid RRF with optional pre/post-fusion cosine gate| ER[CSV: router/pipeline retrieval metrics]
+    LE -->|optional --debug-output with precomputed scores| ED[Local interactive retrieval debugger HTML]
     LE -->|approval-gated LLM router batches| LA
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
     LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
@@ -506,11 +497,9 @@ flowchart TD
     TC -->|no| SQ[Normal create source path]
     DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
     GC -->|quota unavailable| J
-    GC --> SC[Revision-scoped content + card-description semantic clusters; configurable threshold]
     SQ --> LQ[Selected grounded chunks]
     RA --> LQ
     RR --> LQ
-    SF --> NM[No strict metadata match: suppress grounded create proposal]
     LQ -->|serialized token pack: configured model context and quota capacity; 4,096-token draft reservation| AK
     M --> WS[Workspace default create instruction]
     WS --> Q
@@ -582,8 +571,8 @@ stateDiagram-v2
     Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
     Extract --> Library: current revision already indexed; skip duplicate work
     Chunks --> Retention: newer revision indexed, then 24-hour grace period
-    Retention --> Chunks: delete stale derived extraction, chunks, embeddings, cards, and clusters
-    Chunks --> GC: imported supported document; generate cards and semantic clusters
+    Retention --> Chunks: delete stale derived extraction, chunks, embeddings, and cards
+    Chunks --> GC: imported supported document; generate retrieval cards
     Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
@@ -607,8 +596,8 @@ stateDiagram-v2
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create router selects broad document or topic/section evidence
     TopicSelect --> CrossEncoder: broad document metadata filter and full rerank
-    TopicSelect --> StrictRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
-    StrictRank --> CrossEncoder: RRF fusion, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
+    TopicSelect --> TopicRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
+    TopicRank --> CrossEncoder: RRF fusion, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
     CrossEncoder --> RuleCombine: token-bounded evidence batches
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
@@ -616,11 +605,11 @@ stateDiagram-v2
     AskAI --> ProviderKeys: configure one or more encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
-    LocalLab[Local lab] --> LocalRouter: /create supplies production-compatible document titles (filename + root heading) and section topics, then asks retrieval router for strict_metadata or semantic_cluster
-    LocalRouter --> LocalStrict: strict_metadata exactly filters local card metadata, then applies the production 0.8 gate or direct non-boilerplate fallback
-    LocalRouter --> LocalCreate: semantic_cluster applies production semantic gates, cross-encoder reranking, 15 percent retention, and bounded draft merge
-    LocalStrict --> LocalCreate
-    LocalLab --> LocalClusters: --cluster-algorithm selects production, Agglomerative cosine, or normalized HDBSCAN; --skip-cards assigns heading labels/supporting importance
+    LocalLab[Local lab] --> LocalRouter: /create supplies production-compatible document titles (filename + root heading) and section topics, then asks retrieval router for broad_document or topic_hybrid
+    LocalRouter --> LocalBroad: broad_document ranks metadata-matched local cards
+    LocalRouter --> LocalCreate: topic_hybrid combines semantic ranking with topic/card metadata and bounded draft merge
+    LocalBroad --> LocalCreate
+    LocalLab --> LocalCards: --skip-cards uses heading metadata and supporting importance
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
     LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus route-specific reranked and missing chunk IDs; broad and topic-hybrid keep all filtered reranked candidates while other create paths may retain a configured fraction
@@ -636,7 +625,7 @@ stateDiagram-v2
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
     Decision --> BatchByNote: group decision claims selected and unchecked IDs atomically
     BatchByNote --> Rejected: confirmed unchecked proposals become rejected
-    BatchByNote --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards/clusters
+    BatchByNote --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards
     Approval --> ApprovalConflict: stale full-document or overlapping section change
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel

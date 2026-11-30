@@ -198,10 +198,10 @@ and no runtime route is exposed.
 
 Deliverables:
 
-1. Extract typed metadata constraints and `strict_metadata`/`qa_hybrid` selection.
+1. Extract typed metadata constraints and `broad_document`/`qa_hybrid` selection.
 2. Compose existing retrieval, permission, revision, BM25, semantic, and reranking behavior without
    duplication.
-3. Preserve create-note strict retrieval and current web assistant behavior.
+3. Preserve create-note broad-document retrieval and current web assistant behavior.
 4. Add privacy-safe strategy/candidate-count logging.
 
 Verification: strategy parser/router tests and create-note, retrieval, and assistant regressions.
@@ -243,8 +243,8 @@ Warnings/failures: Initial retrieval-evaluation invocation lacked repository PYT
   PYTHONPATH=. passed. No code failure remained.
 Architecture/diagram impact: Architecture file map updated; existing state-flow diagram remains accurate.
 Staged files: Pending final staging.
-Exit gate evidence: Typed strict_metadata/qa_hybrid selection reuses current retrieval paths;
-  strict create retrieval keeps its existing card-context flow and web assistant regressions pass.
+Exit gate evidence: Typed broad_document/qa_hybrid selection reuses current retrieval paths;
+  broad-document create retrieval keeps its existing card-context flow and web assistant regressions pass.
 Next allowed increment: 2
 
 Increment: 2
@@ -254,7 +254,7 @@ Files changed: services/assistant.py; services/mcp_knowledge.py; tests/test_mcp_
   docs/MCP_EXECUTION_PLAN.md
 Commands run: focused MCP knowledge tests; LangChain/assistant/retrieval regressions; ruff check;
   local embedding smoke.
-Focused test results: Requested strict_metadata and qa_hybrid strategies reach the existing
+Focused test results: Requested broad_document and qa_hybrid strategies reach the existing
   notes-answer retrieval boundary; uncited or inaccessible evidence returns deterministic no_evidence.
 Regression results: 101 focused MCP, session, Add-to-Notes, LangChain, assistant, and retrieval
   tests passed.

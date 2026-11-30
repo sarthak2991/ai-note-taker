@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from ai_notes.integrations.generative_ai import GeneratedResult
-from ai_notes.local_lab import LocalChunk, LocalCluster, LocalKnowledgeLab, _parser
+from ai_notes.local_lab import LocalChunk, LocalKnowledgeLab, _parser
 from ai_notes.services.assistant_outputs import EvaluationRouterDecisionOutput
 from ai_notes.services.assistant_routes import AssistantRoute
 from evaluation import router_retrieval_evaluation as runner
@@ -16,8 +16,6 @@ from evaluation.router_retrieval_evaluation import (
     QA_HYBRID_PIPELINE,
     BROAD_DOCUMENT_PIPELINE,
     TOPIC_HYBRID_PIPELINE,
-    SEMANTIC_CLUSTER_PIPELINE,
-    STRICT_METADATA_PIPELINE,
     classify_rows,
     evaluate_dataset,
     evaluate_rows,
@@ -94,10 +92,6 @@ def _lab() -> LocalKnowledgeLab:
         encoder=FakeEmbeddingEncoder(),
         card_provider=None,  # type: ignore[arg-type]
         chunks=[alpha, beta],
-        clusters=[
-            LocalCluster("alpha-cluster", "revision-1", "alpha", (1.0, 0.0), (alpha.id,)),
-            LocalCluster("beta-cluster", "revision-1", "beta", (0.0, 1.0), (beta.id,)),
-        ],
     )
 
 
@@ -130,7 +124,7 @@ def _decision(
         task_id=task_id,
         query_router_taken=route,
         retrieval_pipeline_taken=pipeline,
-        document_title="source" if pipeline == STRICT_METADATA_PIPELINE else None,
+        document_title="source" if pipeline == BROAD_DOCUMENT_PIPELINE else None,
         section_topic=None,
         has_equation=False,
         has_table=False,
@@ -217,8 +211,8 @@ def test_replay_router_provider_reads_all_transcript_responses(tmp_path: Path) -
 def test_evaluate_rows_runs_legacy_pipelines_and_records_accuracy() -> None:
     rows = [
         _row(QA_HYBRID_PIPELINE),
-        _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER),
-        _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(BROAD_DOCUMENT_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(TOPIC_HYBRID_PIPELINE, router_name=CREATE_NOTE_ROUTER),
     ]
     decisions = {
         row["task_id"]: _decision(
@@ -235,8 +229,8 @@ def test_evaluate_rows_runs_legacy_pipelines_and_records_accuracy() -> None:
     assert all(row["query_router_accuracy"] == "1.000000" for row in results)
     assert [row["retrieval_pipeline_taken"] for row in results] == [
         QA_HYBRID_PIPELINE,
-        STRICT_METADATA_PIPELINE,
-        SEMANTIC_CLUSTER_PIPELINE,
+        BROAD_DOCUMENT_PIPELINE,
+        TOPIC_HYBRID_PIPELINE,
     ]
 
 
@@ -263,17 +257,17 @@ def test_evaluate_rows_runs_broad_and_topic_hybrid_pipelines() -> None:
 
 
 def test_evaluate_rows_uses_and_records_actual_pipeline_when_it_differs_from_gold() -> None:
-    row = _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER)
+    row = _row(BROAD_DOCUMENT_PIPELINE, router_name=CREATE_NOTE_ROUTER)
     decision = _decision(
         row["task_id"],
         route=CREATE_NOTE_ROUTER,
-        pipeline=SEMANTIC_CLUSTER_PIPELINE,
+        pipeline=TOPIC_HYBRID_PIPELINE,
     )
 
     result = evaluate_rows(_lab(), [row], decisions={row["task_id"]: decision})[0]
 
-    assert result["retrieval_pipeline_to_be_used"] == STRICT_METADATA_PIPELINE
-    assert result["retrieval_pipeline_taken"] == SEMANTIC_CLUSTER_PIPELINE
+    assert result["retrieval_pipeline_to_be_used"] == BROAD_DOCUMENT_PIPELINE
+    assert result["retrieval_pipeline_taken"] == TOPIC_HYBRID_PIPELINE
 
 
 def test_evaluate_rows_passes_production_reranker_and_retention_to_create_pipelines(
@@ -292,8 +286,8 @@ def test_evaluate_rows_passes_production_reranker_and_retention_to_create_pipeli
         return []
 
     rows = [
-        _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER),
-        _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(BROAD_DOCUMENT_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(TOPIC_HYBRID_PIPELINE, router_name=CREATE_NOTE_ROUTER),
     ]
     decisions = {
         row["task_id"]: _decision(
@@ -313,8 +307,8 @@ def test_evaluate_rows_passes_production_reranker_and_retention_to_create_pipeli
     )
 
     assert observed == [
-        (STRICT_METADATA_PIPELINE, reranker, 0.15),
-        (SEMANTIC_CLUSTER_PIPELINE, reranker, 0.15),
+        (BROAD_DOCUMENT_PIPELINE, reranker, 0.15),
+        (TOPIC_HYBRID_PIPELINE, reranker, 0.15),
     ]
 
 
@@ -329,7 +323,6 @@ def test_broad_document_candidates_do_not_apply_retention_fraction(
         encoder=FakeEmbeddingEncoder(),
         card_provider=None,  # type: ignore[arg-type]
         chunks=chunks,
-        clusters=[],
     )
     monkeypatch.setattr(
         runner,
@@ -358,7 +351,6 @@ def test_topic_hybrid_candidates_apply_relative_max_filter_without_cap(
         encoder=FakeEmbeddingEncoder(),
         card_provider=None,  # type: ignore[arg-type]
         chunks=chunks,
-        clusters=[],
     )
     monkeypatch.setattr(
         runner,
@@ -401,7 +393,7 @@ def test_omitted_limit_expands_for_all_expected_chunks(monkeypatch: pytest.Monke
 async def test_classify_rows_batches_without_available_metadata() -> None:
     rows = [
         _row(QA_HYBRID_PIPELINE),
-        _row(STRICT_METADATA_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(BROAD_DOCUMENT_PIPELINE, router_name=CREATE_NOTE_ROUTER),
     ]
     provider = FakeRouterProvider(
         [
@@ -409,7 +401,7 @@ async def test_classify_rows_batches_without_available_metadata() -> None:
             _decision(
                 rows[1]["task_id"],
                 route=CREATE_NOTE_ROUTER,
-                pipeline=STRICT_METADATA_PIPELINE,
+                pipeline=BROAD_DOCUMENT_PIPELINE,
             ),
         ]
     )
@@ -421,9 +413,9 @@ async def test_classify_rows_batches_without_available_metadata() -> None:
 
 @pytest.mark.anyio
 async def test_classify_rows_allows_filters_on_semantic_routes() -> None:
-    row = _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER)
+    row = _row(TOPIC_HYBRID_PIPELINE, router_name=CREATE_NOTE_ROUTER)
     decision = _decision(
-        row["task_id"], route=CREATE_NOTE_ROUTER, pipeline=SEMANTIC_CLUSTER_PIPELINE
+        row["task_id"], route=CREATE_NOTE_ROUTER, pipeline=TOPIC_HYBRID_PIPELINE
     ).model_copy(update={"has_equation": True})
 
     decisions = await classify_rows(
@@ -441,7 +433,7 @@ async def test_classify_rows_falls_back_after_provider_error() -> None:
 
     rows = [
         _row(QA_HYBRID_PIPELINE),
-        _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(TOPIC_HYBRID_PIPELINE, router_name=CREATE_NOTE_ROUTER),
     ]
     decisions = await classify_rows(FailingProvider(), rows, batch_size=1)
 
@@ -483,8 +475,8 @@ def test_debugger_marks_missing_expected_chunks_red_and_keeps_them_visible(
     report = tmp_path / "debugger.html"
     write_debug_report(report, cases)
     contents = report.read_text(encoding="utf-8")
-    assert ".chunk.missing{border:2px solid #f85149}" in contents
-    assert "Missing expected chunks" in contents
+    assert ".missing{border:2px solid #f85149}" in contents
+    assert "Expected chunk is not present in the loaded corpus." in contents
 
 
 @pytest.mark.anyio
@@ -496,7 +488,7 @@ async def test_evaluate_dataset_writes_ordered_separate_results(
     output = tmp_path / "results.csv"
     rows = [
         _row(QA_HYBRID_PIPELINE),
-        _row(SEMANTIC_CLUSTER_PIPELINE, router_name=CREATE_NOTE_ROUTER),
+        _row(TOPIC_HYBRID_PIPELINE, router_name=CREATE_NOTE_ROUTER),
     ]
     for index, row in enumerate(rows, start=1):
         row["task_id"] = f"case-{index}"
@@ -519,7 +511,7 @@ async def test_evaluate_dataset_writes_ordered_separate_results(
             _decision(
                 "case-2",
                 route=CREATE_NOTE_ROUTER,
-                pipeline=SEMANTIC_CLUSTER_PIPELINE,
+                pipeline=TOPIC_HYBRID_PIPELINE,
             ),
         ]
     )
@@ -536,7 +528,7 @@ async def test_evaluate_dataset_writes_ordered_separate_results(
         result_reader = csv.DictReader(handle)
         result_rows = list(result_reader)
     assert "retrieval_pipeline_taken" in (result_reader.fieldnames or [])
-    assert result_rows[1]["retrieval_pipeline_taken"] == SEMANTIC_CLUSTER_PIPELINE
+    assert result_rows[1]["retrieval_pipeline_taken"] == TOPIC_HYBRID_PIPELINE
 
     with output.open(encoding="utf-8", newline="") as handle:
         assert [row["task_id"] for row in csv.DictReader(handle)] == ["case-1", "case-2"]

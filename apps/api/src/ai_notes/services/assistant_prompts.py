@@ -133,12 +133,12 @@ or write a note; otherwise choose `answer_from_notes`. Choose retrieval_pipeline
 request and `topic_hybrid` for a topic or section-focused request. Always extract up to five
 concise topics or section names in `topics`, regardless of path.
 
-AVAILABLE METADATA is reference context, not an allowlist. For strict_metadata, set document_title
-only when the query explicitly names a document; preserve the query's spelling even if that title
-is not listed in AVAILABLE METADATA. Set section_topic only when the query explicitly names or
-unambiguously describes a section. Set has_equation or has_table true only when the query asks for
-that content. Metadata filters are independent of retrieval_pipeline_taken and may be returned
-whenever the query supplies them.
+AVAILABLE METADATA is reference context, not an allowlist. Set document_title only when the query
+explicitly names a document; preserve the query's spelling even if that title is not listed in
+AVAILABLE METADATA. Set section_topic only when the query explicitly names or unambiguously
+describes a section. Set has_equation or has_table true only when the query asks for that content.
+Metadata fields are independent of retrieval_pipeline_taken and may be returned whenever the query
+supplies them.
 
 Return exactly one JSON object with no Markdown or explanation:
 {

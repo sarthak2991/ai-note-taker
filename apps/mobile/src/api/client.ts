@@ -265,7 +265,6 @@ export type IngestionChunk = {
     model_revision: string;
     vector_dimensions: number | null;
   } | null;
-  topic_clusters: string[];
 };
 export type IngestionDocumentDetail = IngestionDocument & {
   chunk_count: number;

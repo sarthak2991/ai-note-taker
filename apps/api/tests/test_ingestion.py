@@ -14,8 +14,6 @@ from ai_notes.db.models import (
     Attachment,
     Base,
     ChunkCard,
-    ChunkCluster,
-    ChunkClusterMember,
     ContentChunk,
     ContentEmbedding,
     ContentExtraction,
@@ -590,7 +588,7 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
 
 
 @pytest.mark.anyio
-async def test_synced_note_builds_cards_and_clusters(db_session: AsyncSession) -> None:
+async def test_synced_note_builds_cards_without_derived_grouping(db_session: AsyncSession) -> None:
     user = User(google_subject="synced-user", email="synced@example.com")
     workspace = Workspace(name="Synced")
     db_session.add_all((user, workspace))
@@ -631,15 +629,9 @@ async def test_synced_note_builds_cards_and_clusters(db_session: AsyncSession) -
     assert chunk is not None
     card = await db_session.scalar(select(ChunkCard).where(ChunkCard.content_chunk_id == chunk.id))
     assert card is not None
-    assert card.description_vector_data == [
-        1.0,
-        float(len(f"This chunk belongs to: Imported plan\n\n{card.description}")),
-    ]
-    assert card.description_embedding_model_name == "test-model"
-    assert card.description_embedding_model_revision == "test-v1"
-    assert await db_session.scalar(
-        select(ChunkCluster).where(ChunkCluster.content_extraction_id == extraction.id)
-    )
+    assert card.description_vector_data is None
+    assert card.description_embedding_model_name is None
+    assert card.description_embedding_model_revision is None
 
 
 class SemanticDescriptionEncoder:
@@ -672,7 +664,9 @@ class SemanticDescriptionProvider:
 
 
 @pytest.mark.anyio
-async def test_cluster_service_uses_semantic_card_descriptions(db_session: AsyncSession) -> None:
+async def test_chunk_cards_store_semantic_descriptions_without_derived_grouping(
+    db_session: AsyncSession,
+) -> None:
     user = User(google_subject="semantic-card-user", email="semantic-card@example.com")
     workspace = Workspace(name="Semantic cards")
     db_session.add_all((user, workspace))
@@ -710,22 +704,17 @@ async def test_cluster_service_uses_semantic_card_descriptions(db_session: Async
         raw=b"# First\n\nFirst evidence.\n\n# Second\n\nSecond evidence.",
     )
 
-    clusters = list(
+    cards = list(
         await db_session.scalars(
-            select(ChunkCluster).where(ChunkCluster.content_extraction_id == extraction.id)
-        )
-    )
-    assert len(clusters) == 1
-    assert clusters[0].member_count == 2
-    assert len(
-        list(
-            await db_session.scalars(
-                select(ChunkClusterMember).where(
-                    ChunkClusterMember.chunk_cluster_id == clusters[0].id
-                )
+            select(ChunkCard).join(ContentChunk).where(
+                ContentChunk.content_extraction_id == extraction.id
             )
         )
-    ) == 2
+    )
+    assert [card.description for card in cards] == [
+        "Automobiles need motors.",
+        "Vehicles use engines.",
+    ]
 
 
 @pytest.mark.anyio

@@ -30,24 +30,16 @@ from ai_notes.services.assistant_outputs import (
 )
 from ai_notes.services.assistant_routes import AssistantRoute
 
-from evaluation.retrieval_evaluation import (
-    _hybrid_candidates,
-    build_debug_cases,
-    write_debug_report,
-)
+from evaluation.retrieval_evaluation import build_debug_cases, write_debug_report
 
 logger = logging.getLogger(__name__)
 
 QA_HYBRID_PIPELINE = "qa_hybrid"
-STRICT_METADATA_PIPELINE = "strict_metadata"
-SEMANTIC_CLUSTER_PIPELINE = "semantic_cluster"
 BROAD_DOCUMENT_PIPELINE = "broad_document"
 TOPIC_HYBRID_PIPELINE = "topic_hybrid"
 RETRIEVAL_PIPELINES = frozenset(
     {
         QA_HYBRID_PIPELINE,
-        STRICT_METADATA_PIPELINE,
-        SEMANTIC_CLUSTER_PIPELINE,
         BROAD_DOCUMENT_PIPELINE,
         TOPIC_HYBRID_PIPELINE,
     }
@@ -93,7 +85,7 @@ def retrieve_for_pipeline(
     query: str,
     pipeline: str,
     retrieval_limit: int,
-    strict_filters: EvaluationRouterDecisionOutput | None = None,
+    route_filters: EvaluationRouterDecisionOutput | None = None,
     reranker: ChunkReranker | None = None,
     rerank_retention_fraction: float = 0.15,
     topic_reranker_max_ratio: float = 0.7,
@@ -102,20 +94,22 @@ def retrieve_for_pipeline(
     if retrieval_limit < 1:
         raise ValueError("retrieval_limit_must_be_positive")
     if pipeline == QA_HYBRID_PIPELINE:
-        return _hybrid_candidates(lab, prompt=query, limit=retrieval_limit)
-    if pipeline == SEMANTIC_CLUSTER_PIPELINE:
-        return lab.context(
-            query,
-            cluster_similarity_threshold=0.65,
-            chunk_similarity_threshold=0.70,
-            reranker=reranker,
-            rerank_retention_fraction=rerank_retention_fraction,
-        )[:retrieval_limit]
+        candidates = [
+            (chunk.id, chunk.text, tuple(chunk.vector), chunk) for chunk in lab.chunks
+        ]
+        from ai_notes.services.retrieval import rank_local_hybrid_candidates
+
+        return rank_local_hybrid_candidates(
+            candidates,
+            prompt=query,
+            encoder=lab.encoder,
+            limit=retrieval_limit,
+        )
     if pipeline == BROAD_DOCUMENT_PIPELINE:
         return _broad_document_candidates(
             lab,
             query=query,
-            topics=tuple(strict_filters.topics) if strict_filters else (),
+            topics=tuple(route_filters.topics) if route_filters else (),
             retrieval_limit=retrieval_limit,
             reranker=reranker,
             rerank_retention_fraction=rerank_retention_fraction,
@@ -124,24 +118,11 @@ def retrieve_for_pipeline(
         return _topic_hybrid_candidates(
             lab,
             query=query,
-            topics=tuple(strict_filters.topics) if strict_filters else (),
+            topics=tuple(route_filters.topics) if route_filters else (),
             retrieval_limit=10,
             reranker=reranker,
             reranker_max_ratio=topic_reranker_max_ratio,
         )
-    if pipeline == STRICT_METADATA_PIPELINE:
-        if strict_filters is None:
-            raise ValueError("strict_metadata_requires_llm_filters")
-        return lab.strict_metadata_context(
-            query,
-            source_paths=None,
-            document_title=strict_filters.document_title,
-            section_topic=strict_filters.section_topic,
-            has_equation=strict_filters.has_equation,
-            has_table=strict_filters.has_table,
-            reranker=reranker,
-            rerank_retention_fraction=rerank_retention_fraction,
-        )[:retrieval_limit]
     raise ValueError(f"unsupported_retrieval_pipeline:{pipeline}")
 
 
@@ -231,7 +212,7 @@ def evaluate_rows(
                 query=query,
                 pipeline=pipeline,
                 retrieval_limit=case_limit,
-                strict_filters=decision,
+                route_filters=decision,
                 reranker=reranker,
                 rerank_retention_fraction=rerank_retention_fraction,
                 topic_reranker_max_ratio=topic_reranker_max_ratio,

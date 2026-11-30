@@ -77,29 +77,18 @@ revision-scoped create-evidence workflow used by production against files on dis
   --embedding-batch-size 8 --output-dir .local/lab-output
 ```
 
-The local lab keeps the production-compatible clustering policy by default. To run the
-clustering experiment, choose either requested sklearn algorithm while creating the report:
+The local lab keeps the production-compatible topic-aware retrieval policy by default. To create
+a lightweight report without card calls, use:
 
 ```bash
 .venv/bin/python -m ai_notes.local_lab inspect ./samples \
-  --skip-cards --cluster-algorithm agglomerative --output-dir .local/agglomerative
-
-.venv/bin/python -m ai_notes.local_lab inspect ./samples \
-  --skip-cards --cluster-algorithm hdbscan --output-dir .local/hdbscan
+  --skip-cards --output-dir .local/skip-cards
 ```
-
-`agglomerative` uses average-linkage cosine distance with a 0.30 distance threshold.
-`hdbscan` normalizes embeddings first and uses the requested Euclidean leaf-selection
-settings. HDBSCAN noise points remain available as singleton clusters in the local report.
-The default `production` policy uses a hybrid similarity threshold of `0.72`; override it
-with `--cluster-similarity-threshold 0.85` when rebuilding a report or knowledge base.
-Pass the same `--cluster-algorithm` when creating from an existing `knowledge-base.json`.
 
 This writes `report.html`, Excel-openable `cards.csv`, `chunks.csv`, and
 `timings.csv`, plus `knowledge-base.json` for reuse without re-running extraction,
-chunk embeddings, card generation, or revision-scoped cluster construction. The
-knowledge base contains extracted source chunks, vectors, card summaries, and
-clusters, so keep it local like the source material.
+chunk embeddings, or card generation. The knowledge base contains extracted source
+chunks, vectors, and card summaries, so keep it local like the source material.
 PDF OCR results are saved immediately in `<output-dir>/ocr-cache` after a successful
 LlamaParse conversion. A rerun with the same PDF bytes reuses that local derived-text
 cache if a later embedding or card-generation stage failed, avoiding another paid OCR
@@ -116,10 +105,9 @@ a time before later calls run.
 runtime; it batches only chunk embeddings and leaves PDF conversion sequential.
 The lab reads `AI_NOTES_GROQ_API_KEY` and the production Groq model settings
 from `.env.production` by default (use `--env-file` to select another file).
-Create mirrors production's PDF-style cluster thresholds: it retains only
-`core`/`supporting` chunks from relevant clusters (or all of those chunks when no
-cluster qualifies), batches oversized evidence, and merges its drafts into one
-cited proposal. Update indexes the selected local Markdown note in memory and
+Create uses topic-hybrid retrieval over `core`/`supporting` chunks, batches oversized
+evidence, and merges its drafts into one cited proposal. Update indexes the selected
+local Markdown note in memory and
 uses production's SQLite lexical/cosine reciprocal-rank retrieval before sending
 matching Markdown sections to the model. It never creates Drive files, queues
 jobs, enforces workspace permissions/rules, records approvals, or writes
@@ -164,8 +152,8 @@ but skips reading sources, LlamaParse conversion, chunking, and source embedding
 ```
 
 To evaluate a frozen retrieval golden set with that same local index, run the local-only
-evaluator. `create_note` rows use the production-equivalent v3 canonical-chunk-vector cluster and
-chunk thresholds; `q/a` rows use the normal bounded hybrid ranker. Pass
+evaluator. `create_note` rows use `topic_hybrid`; `q/a` rows use `broad_document`.
+Pass
 `--hybrid-cosine-threshold 0.70` to experiment with filtering chunks below that
 cosine similarity before hybrid ranking, or
 `--hybrid-post-rerank-cosine-threshold 0.70` to filter the normal top results
@@ -213,20 +201,9 @@ proposal generation or ingestion card calls for `create`/`inspect`. The replayed
 to the result CSV as `retrieval_pipeline_taken`, alongside the expected
 `retrieval_pipeline_to_be_used` column.
 
-For a create-note ordering experiment, use `--create-mode production_cluster_semantic_lexical_rerank`.
-It preserves the semantic gates and reranks eligible chunks with 60% meaningful prompt-term overlap
-and 40% cosine normalized over the chunk gate.
-Use `--create-mode production_cluster_semantic_raw_cosine_lexical_rerank` to instead rank
-the same eligible chunks with 60% raw cosine and 40% prompt lexical overlap.
-Use `--create-mode production_cluster_semantic_raw_cosine_80_lexical_20_rerank` to test
-80% raw cosine and 20% prompt lexical overlap without filtering the eligible evidence set.
-Use `--create-mode production_cluster_semantic_raw_cosine_rerank` for the semantic-ranking baseline:
-it sorts the eligible evidence only by descending raw cosine.
-Use `--create-mode production_cluster_semantic_topic_lexical_rerank` to augment that lexical query
-with labels from the selected semantic clusters rather than using evaluation-only golden topics.
-Use `--create-mode production_cluster_semantic_topic_semantic_rerank` to retain only selected chunks
-whose cosine similarity to the selected-topic query meets `--topic-semantic-rerank-threshold`
-(for example, `0.70`), independently of the initial chunk eligibility threshold.
+For a create-note ordering experiment, use the `topic_hybrid` retrieval path.
+It combines semantic ranking with persisted topic and card metadata while retaining canonical chunks
+as the only evidence source.
 
 ```bash
 .venv/bin/python evaluation/retrieval_evaluation.py \
@@ -234,11 +211,11 @@ whose cosine similarity to the selected-topic query meets `--topic-semantic-rera
   --knowledge-base .local/lab-output/knowledge-base.json \
   --output .local/retrieval_golden_dataset_20_results.csv \
   --hybrid-cosine-threshold 0.70 \
-  --debug-output .local/retrieval_cluster_debugger.html
+  --debug-output .local/retrieval_debugger.html
 ```
 
-Open the generated debugger HTML locally to choose an evaluation prompt, compare every cluster's
-centroid similarity, and inspect each cluster's chunk similarity. Expected chunks have green
+Open the generated debugger HTML locally to choose an evaluation prompt, compare candidate
+similarity, and inspect each candidate chunk. Expected chunks have green
 borders; retrieved chunks not expected by the golden set have brown borders.
 
 Without `--apply`, create/update writes only `.local/lab-output/note_proposal.json`
@@ -306,8 +283,6 @@ Configure the server-side Groq integration in `apps/api/.env`:
 AI_NOTES_GROQ_API_KEY=your-groq-api-key
 AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
 AI_NOTES_ASSISTANT_MODEL_CONTEXT_WINDOWS={"groq:openai/gpt-oss-20b":131072}
-AI_NOTES_CREATE_CLUSTER_SIMILARITY_THRESHOLD=0.65
-AI_NOTES_CREATE_CHUNK_SIMILARITY_THRESHOLD=0.70
 AI_NOTES_QA_POST_RRF_COSINE_THRESHOLD=0.70
 AI_NOTES_CREATE_EVIDENCE_BATCH_CHARACTERS=40000
 ```
@@ -322,11 +297,11 @@ must never be placed in an Expo environment variable.
 Configured personal AI providers generate assistant answers and new-note proposals
 through route-specific structured contracts for Q&A, create, update, and merge
 operations. Native notes retain canonical chunks
-and embeddings for direct retrieval; they do not receive generated cards or clusters. Indexed
-PDF attachments form the derived knowledge index used by `/create`: the API scores their
-semantic clusters against the request and sends the matching canonical PDF chunks to Groq.
-Matching clusters contribute only nearby `core` and `supporting` chunks; when none match, all
-such PDF chunks are covered. The API packs selected evidence into bounded Groq drafts and merges
+and embeddings for direct retrieval; they do not receive generated cards. Indexed PDF
+attachments form the derived knowledge index used by `/create`: the API ranks topic-aware
+candidates against the request and sends matching canonical PDF chunks to Groq. Topic-aware
+ranking contributes only nearby `core` and `supporting` chunks; when no topic signal matches,
+all such PDF chunks are covered. The API packs selected evidence into bounded Groq drafts and merges
 them into one cited approval proposal when necessary. For `/update`, the API sends
 the deterministic global, folder, and note rule order directly to Groq, which
 generates cited section-patch proposals, including upload enrichment.

@@ -68,7 +68,7 @@ through `BestFitGenerativeAiProvider`; MCP handlers never instantiate chat model
   the default cross-host flow, plus optional one-time-displayed personal access tokens for
   Claude/Cursor manual-header setup.
 - `ask_knowledge` for grounded answers from notes and indexed supported documents.
-- An internal retrieval-strategy router that chooses strict metadata retrieval or normal Q&A
+- An internal retrieval-strategy router that chooses broad-document retrieval or normal Q&A
   retrieval without changing the requested operation.
 - `add_to_notes` for accepting host-resolved context, choosing multiple destination notes,
   and generating independently reviewable section proposals.
@@ -232,7 +232,7 @@ flowchart TD
     MA -->|authorized request| AK
     H -->|private workspace question| AK[ask_knowledge]
     AK --> KR{Retrieval strategy router}
-    KR -->|document, section, table, equation constraints| SM[Strict metadata plus hybrid rerank]
+    KR -->|document, section, table, equation constraints| SM[Broad document plus hybrid rerank]
     KR -->|ordinary semantic question| QA[Normal Q&A hybrid retrieval]
     SM --> AG[AssistantService grounded-answer contract]
     QA --> AG
@@ -316,7 +316,7 @@ Structured output:
       "excerpt": "Bounded evidence excerpt"
     }
   ],
-  "retrieval_strategy": "strict_metadata"
+  "retrieval_strategy": "broad_document"
 }
 ```
 
@@ -441,7 +441,7 @@ Tool annotations:
 
 ### Decision
 
-`ask_knowledge` may route between the strict metadata retrieval path currently used during
+`ask_knowledge` may route between the broad document retrieval path currently used during
 create-note evidence selection and the normal Q&A retrieval path. It must route retrieval only,
 not route the request into `CREATE_NOTE` or any proposal operation.
 
@@ -450,8 +450,8 @@ Refactor the create-specific router into a reusable typed retrieval-strategy com
 ```text
 question
   -> extract explicit document/section/table/equation constraints
-  -> strict constraints present?
-       yes: strict metadata filter -> hybrid rank -> cross-encoder rerank
+  -> explicit constraints present?
+       yes: broad document filter -> hybrid rank -> cross-encoder rerank
        no:  permission-scoped Q&A hybrid retrieval -> post-RRF cosine gate
   -> Drive-backed access and current-revision verification
   -> grounded Q&A generation
@@ -460,7 +460,7 @@ question
 
 ### Strategy selection
 
-Choose `strict_metadata` when the question explicitly identifies one or more of:
+Choose `broad_document` when the question explicitly identifies one or more of:
 
 - a document title;
 - a heading or bounded section topic;
@@ -480,7 +480,7 @@ unrelated section filter; the router still extracts only constraints grounded in
 - Preserve the existing create-note behavior and regression tests for the web application.
 - Do not duplicate BM25, semantic ranking, cross-encoder, permission, or revision-check logic.
 - Record the chosen strategy, candidate counts, and final evidence counts without logging content.
-- If strict filtering produces no qualifying evidence, optionally fall back to authorized Q&A
+- If broad-document filtering produces no qualifying evidence, optionally fall back to authorized Q&A
   retrieval only when doing so does not violate an explicit document/section constraint.
 - If no grounded evidence remains, return a clear no-evidence response instead of general knowledge.
 
@@ -651,11 +651,11 @@ stateDiagram-v2
     MCPAuthorize --> AuthFailed: token or scope rejected
 
     ToolReady --> AskKnowledge: host calls ask_knowledge
-    AskKnowledge --> StrictRetrieval: explicit metadata constraints
+    AskKnowledge --> BroadRetrieval: explicit metadata constraints
     AskKnowledge --> QARetrieval: ordinary grounded question
-    StrictRetrieval --> GroundedAnswer: authorized evidence found
+    BroadRetrieval --> GroundedAnswer: authorized evidence found
     QARetrieval --> GroundedAnswer: authorized evidence found
-    StrictRetrieval --> NoEvidence: no qualifying evidence
+    BroadRetrieval --> NoEvidence: no qualifying evidence
     QARetrieval --> NoEvidence: no qualifying evidence
     GroundedAnswer --> ToolReady: answer and citations returned
 
@@ -713,7 +713,7 @@ Exact names may be adjusted during implementation, but preserve these boundaries
 - `apps/api/src/ai_notes/services/assistant_routes.py`
   - Keep operation typing separate from retrieval strategy typing.
 - `apps/api/src/ai_notes/services/retrieval.py`
-  - Expose composable strict metadata and normal Q&A retrieval paths without duplicating ranking.
+  - Expose composable broad-document and normal Q&A retrieval paths without duplicating ranking.
 - `apps/api/src/ai_notes/services/mcp_knowledge.py`
   - Coordinate grounded knowledge answers without general-answer fallback and call the existing
     LangChain-backed generative provider through the application contract.
@@ -796,11 +796,11 @@ environment values needed for deployed testing are identified.
 
 Deliverables:
 
-1. Extract metadata-constraint parsing and the `strict_metadata`/`qa_hybrid` decision into a typed
+1. Extract metadata-constraint parsing and the `broad_document`/`qa_hybrid` decision into a typed
    application component.
 2. Reuse existing retrieval methods; do not copy BM25, semantic, reranking, permission, or revision
    logic.
-3. Preserve current create-note strict retrieval and web Q&A behavior.
+3. Preserve current create-note broad-document retrieval and web Q&A behavior.
 4. Emit privacy-safe strategy and candidate-count logs with workspace and actor context.
 
 Verification: focused parser/router tests plus create-note, retrieval, and assistant regressions.
@@ -962,7 +962,7 @@ Deliverables:
 3. Run the full API, migration, MCP, App, browser, LangChain compatibility, and existing assistant
    regression suites.
 4. Run available local models from `.local/models` through the existing `.venv` local-lab path for
-   representative strict and Q&A smoke cases; do not download a replacement model unless none is
+  representative retrieval and Q&A smoke cases; do not download a replacement model unless none is
    present and the project execution rules require it.
 5. Update `docs/ARCHITECTURE.md`, its Mermaid flow, repository file map, README connection/setup,
    and this plan's navigation map to implemented reality.
@@ -977,7 +977,7 @@ tested global disable/rollback path.
 ### Unit tests
 
 - Retrieval strategy parsing and validation.
-- Strict metadata selection for explicit document, heading, table, and equation questions.
+- Broad-document selection for explicit document, heading, table, and equation questions.
 - Q&A hybrid selection for broad semantic questions.
 - No general-knowledge fallback when evidence is absent.
 - Selected-content origin rejection, count/size limits, encryption, expiry, and cleanup.
@@ -1002,7 +1002,7 @@ tested global disable/rollback path.
 
 ### Regression tests
 
-- Existing web create-note strict retrieval remains unchanged.
+- Existing web create-note broad-document retrieval remains unchanged.
 - Existing web Notes Q&A citations remain valid.
 - Existing update candidate selection and multi-note proposals remain valid.
 - Existing same-note atomic batch approval and stale-section rebase behavior remain valid.
@@ -1048,7 +1048,7 @@ work log. If a check fails, isolate the phase, revise, and rerun until stable or
 | Uncertain Drive response | Automatic retry could duplicate or corrupt a change. | Preserve `recovery_required`; never retry automatically. |
 | Tool called without a real UI click | A host model could attempt confirmation autonomously. | Confirmation token minted by UI event, strict session binding, host confirmation UX, and audit record. |
 | Selected session content persists too long | Host conversation data increases privacy exposure. | Encrypt, minimize, expire quickly, delete after completion, and never log bodies. |
-| Strict router misclassifies a question | Retrieval quality may fall or evidence may be missed. | Typed validation, constrained fallbacks, strategy metadata, golden evaluations, and regression tests. |
+| Retrieval router misclassifies a question | Retrieval quality may fall or evidence may be missed. | Typed validation, constrained fallbacks, strategy metadata, golden evaluations, and regression tests. |
 | MCP App unsupported or inconsistently implemented | Embedded approval may not render. | Capability detection plus complete browser fallback and ordinary-link fallback. |
 | Oversized selected content | Context, model, database, or UI limits may be exceeded. | Count/character limits, host-side selection, token-aware packing, and reject rather than silently alter. |
 | MCP dependency/protocol drift | Hosts may negotiate different capabilities or versions. | Pin tested SDK versions, protocol conformance tests, and capability-based behavior. |
@@ -1062,7 +1062,7 @@ The MCP feature is complete when all of the following are true:
 - Only `ask_knowledge`, `add_to_notes`, and `confirm_add_to_notes` are publicly advertised.
 - `ask_knowledge` answers exclusively from authorized notes and indexed documents with validated
   citations.
-- Its retrieval router can select strict metadata or normal Q&A retrieval without entering the
+- Its retrieval router can select broad-document or normal Q&A retrieval without entering the
   create-note flow.
 - The host resolves conversational references and supplies exact selected content; declared
   `ask_knowledge` items are excluded.

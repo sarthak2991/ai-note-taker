@@ -36,8 +36,6 @@ from ai_kit.documents import (
 )
 from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
 from pydantic import ValidationError
-from sklearn.cluster import AgglomerativeClustering, HDBSCAN
-from sklearn.preprocessing import normalize
 
 from ai_notes.core.config import Settings
 from ai_notes.core.logging import configure_logging
@@ -57,16 +55,14 @@ from ai_notes.services.chunk_cards import (
     ChunkCardProvider,
     ChunkReranker,
     CrossEncoderChunkReranker,
-    _bm25_scores,
     describe_chunk_cards,
 )
 from ai_notes.services.retrieval import rank_local_hybrid_candidates
 from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 
-KNOWLEDGE_BASE_FORMAT_VERSION = 4
+KNOWLEDGE_BASE_FORMAT_VERSION = 5
 OCR_CACHE_FORMAT_VERSION = 1
 GROQ_CARD_CACHE_FORMAT_VERSION = 3
-LOCAL_CLUSTER_ALGORITHMS = ("production", "agglomerative", "hdbscan")
 logger = logging.getLogger(__name__)
 
 
@@ -103,17 +99,6 @@ class LocalStageTiming:
     source_path: str
     stage: str
     seconds: float
-
-
-@dataclass(frozen=True)
-class LocalCluster:
-    """In-memory equivalent of one revision-scoped production chunk cluster."""
-
-    id: str
-    source_revision: str
-    label: str
-    centroid: tuple[float, ...]
-    chunk_ids: tuple[str, ...]
 
 
 @dataclass
@@ -939,16 +924,11 @@ class LocalKnowledgeLab:
     ocr_cache_dir: Path | None = None
     groq_card_cache_dir: Path | None = None
     skip_cards: bool = False
-    cluster_algorithm: str = "production"
-    cluster_similarity_threshold: float = 0.72
     chunks: list[LocalChunk] = field(default_factory=list)
-    clusters: list[LocalCluster] = field(default_factory=list)
     timings: list[LocalStageTiming] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        _validate_cluster_algorithm(self.cluster_algorithm)
-        if not -1 <= self.cluster_similarity_threshold <= 1:
-            raise ValueError("cluster_similarity_threshold_out_of_range")
+        return None
 
     async def ingest(self, paths: Iterable[Path]) -> None:
         """Extract, chunk, embed, and describe local files without durable state."""
@@ -1080,20 +1060,12 @@ class LocalKnowledgeLab:
                 chunk.coverage_roles = ()
                 chunk.has_equation = False
                 chunk.has_table = False
-            self.clusters = _build_local_clusters(
-                self.chunks,
-                encoder=self.encoder,
-                algorithm=self.cluster_algorithm,
-                similarity_threshold=self.cluster_similarity_threshold,
-            )
             logger.info(
                 "Local card generation skipped scope=system operation_id=local_lab "
-                "algorithm=%s chunk_count=%s cluster_count=%s",
-                self.cluster_algorithm,
+                "chunk_count=%s",
                 len(self.chunks),
-                len(self.clusters),
             )
-            self.timings.append(LocalStageTiming("all", "cluster_without_cards", time.perf_counter() - describe_started))
+            self.timings.append(LocalStageTiming("all", "describe", time.perf_counter() - describe_started))
             return
         logger.info(
             "Local card generation started scope=system operation_id=local_lab chunk_count=%s",
@@ -1119,18 +1091,10 @@ class LocalKnowledgeLab:
             chunk.topics = card.topics
             chunk.has_equation = card.has_equation
             chunk.has_table = card.has_table
-        self.clusters = _build_local_clusters(
-            self.chunks,
-            encoder=self.encoder,
-            algorithm=self.cluster_algorithm,
-            similarity_threshold=self.cluster_similarity_threshold,
-        )
         logger.info(
             "Local card generation complete scope=system operation_id=local_lab "
-            "algorithm=%s chunk_count=%s cluster_count=%s elapsed_seconds=%.3f",
-            self.cluster_algorithm,
+            "chunk_count=%s elapsed_seconds=%.3f",
             len(self.chunks),
-            len(self.clusters),
             time.perf_counter() - describe_started,
         )
         self.timings.append(
@@ -1162,23 +1126,12 @@ class LocalKnowledgeLab:
         *,
         encoder: EmbeddingEncoder,
         card_provider: ChunkCardProvider,
-        cluster_algorithm: str | None = None,
-        cluster_similarity_threshold: float | None = None,
     ) -> LocalKnowledgeLab:
         """Load an inspect-generated index without reprocessing its source files."""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload["format_version"] not in {2, 3, KNOWLEDGE_BASE_FORMAT_VERSION}:
+            if payload["format_version"] not in {2, 3, 4, KNOWLEDGE_BASE_FORMAT_VERSION}:
                 raise ValueError("unsupported_local_knowledge_base_format")
-            selected_cluster_algorithm = cluster_algorithm or str(
-                payload.get("cluster_algorithm", "production")
-            )
-            selected_cluster_similarity_threshold = (
-                cluster_similarity_threshold
-                if cluster_similarity_threshold is not None
-                else float(payload.get("cluster_similarity_threshold", 0.72))
-            )
-            _validate_cluster_algorithm(selected_cluster_algorithm)
             chunks = [
                 LocalChunk(**_local_chunk_payload(chunk))
                 for chunk in payload["chunks"]
@@ -1186,48 +1139,19 @@ class LocalKnowledgeLab:
             return cls(
                 encoder=encoder,
                 card_provider=card_provider,
-                cluster_algorithm=selected_cluster_algorithm,
-                cluster_similarity_threshold=selected_cluster_similarity_threshold,
                 chunks=chunks,
-                clusters=[
-                    LocalCluster(
-                        id=cluster["id"],
-                        source_revision=cluster["source_revision"],
-                        label=cluster["label"],
-                        centroid=tuple(cluster["centroid"]),
-                        chunk_ids=tuple(cluster["chunk_ids"]),
-                    )
-                    for cluster in payload.get("clusters", [])
-                ]
-                or _build_local_clusters(
-                    chunks,
-                    encoder=encoder,
-                    similarity_threshold=selected_cluster_similarity_threshold,
-                ),
             )
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise ValueError("invalid_local_knowledge_base") from error
 
-    def rebuild_clusters(self) -> None:
-        """Rebuild stored clusters with the current local clustering policy."""
-        self.clusters = _build_local_clusters(
-            self.chunks,
-            encoder=self.encoder,
-            algorithm=self.cluster_algorithm,
-            similarity_threshold=self.cluster_similarity_threshold,
-        )
-
     def write_knowledge_base(self, path: Path) -> None:
-        """Persist reusable chunks and clusters without rewriting source material."""
+        """Persist reusable chunks without rewriting source material."""
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps(
                 {
                     "format_version": KNOWLEDGE_BASE_FORMAT_VERSION,
-                    "cluster_algorithm": self.cluster_algorithm,
-                    "cluster_similarity_threshold": self.cluster_similarity_threshold,
                     "chunks": [asdict(chunk) for chunk in self.chunks],
-                    "clusters": [asdict(cluster) for cluster in self.clusters],
                 },
                 indent=2,
             ),
@@ -1293,12 +1217,10 @@ class LocalKnowledgeLab:
         source_paths: Iterable[Path] | None = None,
         topic_limit: int = 5,
         chunks_per_topic: int = 4,
-        cluster_similarity_threshold: float = 0.65,
-        chunk_similarity_threshold: float = 0.70,
         reranker: ChunkReranker | None = None,
         rerank_retention_fraction: float = 1.0,
     ) -> list[LocalChunk]:
-        """Mirror production create-note cluster evidence selection."""
+        """Rank local create-note evidence with the current hybrid path."""
         del topic_limit, chunks_per_topic
         if not 0 < rerank_retention_fraction <= 1:
             raise ValueError("local_rerank_retention_fraction_must_be_between_zero_and_one")
@@ -1324,42 +1246,18 @@ class LocalKnowledgeLab:
             )
         if not candidates:
             return []
-        try:
-            query_vector = tuple(self.encoder.encode(prompt))
-        except Exception:
-            query_vector = ()
-        if not query_vector:
-            return []
-        # Re-cluster explicit source selections so unrelated source clusters cannot
-        # affect their relevance scores.
-        clusters = (
-            _build_local_clusters(
-                candidates, encoder=self.encoder, algorithm=self.cluster_algorithm
-            )
-            if selected_paths
-            else self.clusters
+        selected = rank_local_hybrid_candidates(
+            [
+                (chunk.id, retrieval_text(chunk.section_path, chunk.text), tuple(chunk.vector), chunk)
+                for chunk in candidates
+            ],
+            prompt=prompt,
+            encoder=self.encoder,
+            limit=min(50, len(candidates)),
         )
-        chunk_clusters = {
-            chunk_id: cluster for cluster in clusters for chunk_id in cluster.chunk_ids
-        }
-        selected_cluster_ids = {
-            cluster.id
-            for cluster in clusters
-            if _cosine(query_vector, cluster.centroid) >= cluster_similarity_threshold
-        }
-        if not selected_cluster_ids:
-            return []
-        selected = [
-            chunk
-            for chunk in candidates
-            if (cluster := chunk_clusters.get(chunk.id)) is not None
-            and cluster.id in selected_cluster_ids
-            and _cosine(query_vector, tuple(chunk.vector)) >= chunk_similarity_threshold
-        ]
         logger.info(
             "Local create evidence selected scope=system operation_id=local_lab "
-            "cluster_count=%s chunk_count=%s",
-            len(selected_cluster_ids),
+            "chunk_count=%s",
             len(selected),
         )
         return self._rerank_and_limit(selected, prompt, reranker, rerank_retention_fraction)
@@ -1373,7 +1271,7 @@ class LocalKnowledgeLab:
         reranker: ChunkReranker | None = None,
         rerank_retention_fraction: float = 1.0,
     ) -> list[LocalChunk]:
-        """Route local create-note retrieval to strict metadata or semantic clusters."""
+        """Route local create-note retrieval to broad or topic hybrid ranking."""
         router = AssistantService(
             workspace_service=None,  # type: ignore[arg-type]
             provider=provider,
@@ -1390,24 +1288,22 @@ class LocalKnowledgeLab:
             api_keys={},
         )
         retrieval_path = filters.pop("retrieval_path")
-        if retrieval_path == "strict_metadata":
-            selected = self.strict_metadata_context(
-                prompt,
-                source_paths=source_paths,
-                document_title=filters["document_title"],
-                section_topic=filters["section_topic"],
-                has_equation=filters["has_equation"],
-                has_table=filters["has_table"],
-                reranker=reranker,
-                rerank_retention_fraction=rerank_retention_fraction,
-            )
-        else:
-            selected = self.context(
+        topics = tuple(filters.pop("topics"))
+        selected = (
+            self.topic_hybrid_context(
                 prompt,
                 source_paths=source_paths,
                 reranker=reranker,
                 rerank_retention_fraction=rerank_retention_fraction,
             )
+            if retrieval_path == "topic_hybrid"
+            else self.broad_document_context(
+                prompt,
+                source_paths=source_paths,
+                topics=topics,
+                reranker=reranker,
+            )
+        )
         logger.info(
             "Local create route resolved scope=system operation_id=local_lab "
             "selected_path=%s chunk_count=%s",
@@ -1416,97 +1312,70 @@ class LocalKnowledgeLab:
         )
         return selected
 
-    def strict_metadata_context(
+    def topic_hybrid_context(
         self,
         prompt: str,
         *,
-        source_paths: Iterable[Path] | None,
-        document_title: str | bool | None,
-        section_topic: str | bool | None,
-        has_equation: str | bool | None,
-        has_table: str | bool | None,
+        source_paths: Iterable[Path] | None = None,
         reranker: ChunkReranker | None = None,
         rerank_retention_fraction: float = 1.0,
     ) -> list[LocalChunk]:
-        """Apply production-equivalent exact metadata filters then local hybrid ranking."""
-        if not (
-            isinstance(document_title, str | type(None))
-            and isinstance(section_topic, str | type(None))
-        ):
-            raise ValueError("local_strict_metadata_text_filter_invalid")
-        if not isinstance(has_equation, bool) or not isinstance(has_table, bool):
-            raise ValueError("local_strict_metadata_boolean_filter_invalid")
-        candidates = self._source_scoped_chunks(source_paths)
-        title = _normalize_local_metadata(document_title)
-        topic = _normalize_local_metadata(section_topic)
-        filtered = [
-            chunk
-            for chunk in candidates
-            if (
-                not title
-                or _normalize_local_metadata(
-                    chunk.document_title or chunk.source_name
-                )
-                == title
-            )
-            and (
-                not topic
-                or _normalize_local_metadata(
-                    chunk.section_topic or " > ".join(chunk.section_path)
-                )
-                == topic
-            )
-            and chunk.has_equation is has_equation
-            and chunk.has_table is has_table
-        ]
-        lexical_scores = _bm25_scores(prompt, [chunk.text for chunk in filtered])
-        maximum_lexical = max(lexical_scores, default=0.0)
-        try:
-            query_vector = tuple(self.encoder.encode(prompt))
-            description_vectors = self.encoder.encode_many(
-                [
-                    f"This chunk belongs to: {' > '.join(chunk.section_path) or chunk.source_name}\n\n"
-                    f"{chunk.description}"
-                    for chunk in filtered
-                ],
-                batch_size=self.embedding_batch_size,
-            )
-        except Exception:
-            query_vector = ()
-            description_vectors = [()] * len(filtered)
-        hybrid_scores = [
-            0.3 * (lexical / maximum_lexical if maximum_lexical else 0.0)
-            + 0.7 * max(0.0, _cosine(query_vector, tuple(description_vector)))
-            for lexical, description_vector in zip(
-                lexical_scores, description_vectors, strict=True
-            )
-        ]
-        threshold_filtered = [
-            chunk
-            for chunk, score in zip(filtered, hybrid_scores, strict=True)
-            if score >= 0.8
-        ]
-        if threshold_filtered:
-            selected = self._rerank_and_limit(
-                threshold_filtered, prompt, reranker, rerank_retention_fraction
-            )
-        else:
-            selected = _sort_chunks(
-                [chunk for chunk in filtered if chunk.importance != "boilerplate"]
-            )
-            logger.info(
-                "Local strict fallback excluded boilerplate scope=system operation_id=local_lab "
-                "candidate_count=%s retained_count=%s",
-                len(filtered),
-                len(selected),
-            )
-        logger.info(
-            "Local strict metadata selected scope=system operation_id=local_lab "
-            "candidate_count=%s chunk_count=%s",
-            len(filtered),
-            len(selected),
+        """Select local topic-hybrid evidence with configured retention."""
+        return self.context(
+            prompt,
+            source_paths=source_paths,
+            reranker=reranker,
+            rerank_retention_fraction=rerank_retention_fraction,
         )
-        return selected
+
+    def broad_document_context(
+        self,
+        prompt: str,
+        *,
+        source_paths: Iterable[Path] | None = None,
+        topics: tuple[str, ...] = (),
+        reranker: ChunkReranker | None = None,
+    ) -> list[LocalChunk]:
+        """Select broad-document evidence with optional soft topic filtering."""
+        candidates = [
+            chunk
+            for chunk in self._source_scoped_chunks(source_paths)
+            if chunk.importance in {"core", "supporting"}
+        ]
+        topic_terms = {
+            term
+            for topic in topics
+            for term in topic.casefold().replace("-", " ").split()
+            if len(term) > 2
+        }
+        if topic_terms:
+            matched = [
+                chunk
+                for chunk in candidates
+                if topic_terms
+                & set(
+                    (
+                        " ".join(
+                            (*chunk.topics, chunk.section_topic, chunk.document_title, chunk.source_name)
+                        )
+                        .casefold()
+                        .replace("-", " ")
+                        .split()
+                    )
+                )
+            ]
+            if matched:
+                candidates = matched
+        ranked = rank_local_hybrid_candidates(
+            [
+                (chunk.id, retrieval_text(chunk.section_path, chunk.text), tuple(chunk.vector), chunk)
+                for chunk in candidates
+            ],
+            prompt=prompt,
+            encoder=self.encoder,
+            limit=min(50, len(candidates)),
+        )
+        return self._rerank_and_limit(ranked, prompt, reranker, 1.0)
 
     def _source_scoped_chunks(self, source_paths: Iterable[Path] | None) -> list[LocalChunk]:
         """Return indexed chunks, optionally limited to explicit local source selections."""
@@ -1607,44 +1476,27 @@ class LocalKnowledgeLab:
         (output_dir / "report.html").write_text(self._html_report(), encoding="utf-8")
 
     def _html_report(self) -> str:
-        chunks_by_id = {chunk.id: chunk for chunk in self.chunks}
-        clusters = "".join(
-            "<section class='cluster'>"
-            + "<h2>"
-            + html.escape(cluster.label or "Untitled cluster")
-            + "</h2><p><code>"
-            + html.escape(cluster.id)
-            + "</code> · "
-            + str(len(cluster.chunk_ids))
-            + " chunk(s)</p>"
-            + "".join(
-                "<article><strong>"
-                + html.escape(chunk.source_name)
-                + "</strong><small>"
-                + html.escape(" > ".join(chunk.section_path) or "Untitled")
-                + " · "
-                + html.escape(chunk.description)
-                + "</small><pre>"
-                + html.escape(chunk.text)
-                + "</pre></article>"
-                for chunk_id in cluster.chunk_ids
-                if (chunk := chunks_by_id.get(chunk_id)) is not None
-            )
-            + "</section>"
-            for cluster in self.clusters
+        chunks = "".join(
+            "<article><strong>"
+            + html.escape(chunk.source_name)
+            + "</strong><small>"
+            + html.escape(" > ".join(chunk.section_path) or "Untitled")
+            + " · "
+            + html.escape(chunk.description)
+            + "</small><pre>"
+            + html.escape(chunk.text)
+            + "</pre></article>"
+            for chunk in self.chunks
         )
         styles = """body{font:16px system-ui;margin:2rem;background:#f7f7f8;color:#1d1d21}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:1rem}
-.cluster{background:white;border:1px solid #ddd;border-radius:12px;padding:1rem}
 h1,h2{margin-top:0}article{border-top:1px solid #eee;padding:.75rem 0}
 small{display:block;color:#666;margin:.25rem 0}
 pre{white-space:pre-wrap;font:13px ui-monospace;margin:0}
 table{border-collapse:collapse;background:white;margin:1rem 0}
 th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         summary = (
-            f"{len(self.chunks)} heading-aware chunk cards across "
-            f"{len(self.clusters)} semantic clusters. "
-            f"Clustering algorithm: {self.cluster_algorithm}. "
+            f"{len(self.chunks)} heading-aware chunk cards. "
             "CSV files in this folder open in Excel. Timings begin after embedding-model loading."
         )
         timing_rows = "".join(
@@ -1657,12 +1509,12 @@ th,td{border:1px solid #ddd;padding:.5rem;text-align:left}th{background:#eee}"""
         )
         return (
             '<!doctype html><html><head><meta charset="utf-8">'
-            "<title>Local knowledge clusters</title><style>"
-            f"{styles}</style></head><body><h1>Local knowledge clusters</h1><p>{summary}</p>"
+            "<title>Local knowledge index</title><style>"
+            f"{styles}</style></head><body><h1>Local knowledge index</h1><p>{summary}</p>"
             "<h2>Ingestion timing</h2><table><thead><tr><th>Source</th><th>Stage</th>"
             "<th>Seconds</th></tr></thead><tbody>"
             f"{timing_rows}</tbody></table>"
-            f'<main class="grid">{clusters}</main></body></html>'
+            f'<main class="grid">{chunks}</main></body></html>'
         )
 
 
@@ -1882,176 +1734,6 @@ def _grounding_source(chunk: LocalChunk) -> GroundingSource:
     )
 
 
-def _validate_cluster_algorithm(algorithm: str) -> None:
-    if algorithm not in LOCAL_CLUSTER_ALGORITHMS:
-        choices = ", ".join(LOCAL_CLUSTER_ALGORITHMS)
-        raise ValueError(f"local_cluster_algorithm_must_be_one_of:{choices}")
-
-
-def _build_local_clusters(
-    chunks: list[LocalChunk],
-    *,
-    encoder: EmbeddingEncoder,
-    algorithm: str = "production",
-    similarity_threshold: float = 0.72,
-) -> list[LocalCluster]:
-    """Build revision-scoped local clusters with the selected algorithm."""
-    _validate_cluster_algorithm(algorithm)
-    if not -1 <= similarity_threshold <= 1:
-        raise ValueError("cluster_similarity_threshold_out_of_range")
-    if algorithm in {"agglomerative", "hdbscan"}:
-        return _build_experimental_local_clusters(chunks, algorithm=algorithm)
-
-    return _build_production_local_clusters(
-        chunks, encoder=encoder, similarity_threshold=similarity_threshold
-    )
-
-
-def _build_production_local_clusters(
-    chunks: list[LocalChunk], *, encoder: EmbeddingEncoder, similarity_threshold: float = 0.72
-) -> list[LocalCluster]:
-    """Reproduce the production revision-scoped clustering policy in memory."""
-    grouped: dict[str, list[LocalChunk]] = {}
-    for chunk in chunks:
-        grouped.setdefault(chunk.source_revision, []).append(chunk)
-    clusters: list[LocalCluster] = []
-    importance = {"core": 3, "supporting": 2, "boilerplate": 1}
-    for source_revision, source_chunks in grouped.items():
-        groups: list[list[LocalChunk]] = []
-        centroids: list[list[float]] = []
-        description_vectors = {
-            chunk.id: tuple(encoder.encode(chunk.description)) for chunk in source_chunks
-        }
-        if any(not vector for vector in description_vectors.values()):
-            raise ValueError("empty_description_embedding")
-        for chunk in source_chunks:
-            vector = list(chunk.vector)
-            description_vector = description_vectors[chunk.id]
-            best_index, best_score = -1, -1.0
-            for index, centroid in enumerate(centroids):
-                representative = groups[index][0]
-                heading_score = 1.0 if chunk.section_path == representative.section_path else 0.0
-                score = (
-                    0.65 * _cosine(tuple(vector), tuple(centroid))
-                    + 0.30 * _cosine(
-                        description_vector, description_vectors[representative.id]
-                    )
-                    + 0.05 * heading_score
-                )
-                if score > best_score:
-                    best_index, best_score = index, score
-            if best_score >= similarity_threshold:
-                groups[best_index].append(chunk)
-                count = len(groups[best_index])
-                centroids[best_index] = [
-                    ((value * (count - 1)) + incoming) / count
-                    for value, incoming in zip(centroids[best_index], vector, strict=True)
-                ]
-            else:
-                groups.append([chunk])
-                centroids.append(vector)
-        for index, (group, centroid) in enumerate(zip(groups, centroids, strict=True)):
-            representative = max(
-                group,
-                key=lambda chunk: (
-                    importance.get(chunk.importance, 0),
-                    _cosine(tuple(chunk.vector), tuple(centroid)),
-                    -chunk.ordinal,
-                ),
-            )
-            clusters.append(
-                LocalCluster(
-                    id=f"{source_revision}:cluster:{index}",
-                    source_revision=source_revision,
-                    label=representative.description,
-                    centroid=tuple(centroid),
-                    chunk_ids=tuple(chunk.id for chunk in group),
-                )
-            )
-    return clusters
-
-
-def _build_experimental_local_clusters(
-    chunks: list[LocalChunk], *, algorithm: str
-) -> list[LocalCluster]:
-    """Build clusters from content embeddings using an experiment algorithm."""
-    grouped: dict[str, list[LocalChunk]] = {}
-    for chunk in chunks:
-        grouped.setdefault(chunk.source_revision, []).append(chunk)
-    clusters: list[LocalCluster] = []
-    importance = {"core": 3, "supporting": 2, "boilerplate": 1}
-    for source_revision, source_chunks in grouped.items():
-        vectors = [list(chunk.vector) for chunk in source_chunks]
-        model_vectors, labels = _experimental_cluster_labels(vectors, algorithm=algorithm)
-        grouped_indices: dict[object, list[int]] = {}
-        for index, label in enumerate(labels):
-            # HDBSCAN labels -1 as noise. Keep every noise point as a singleton
-            # cluster so local retrieval never drops an otherwise valid chunk.
-            key: object = ("noise", index) if label == -1 else int(label)
-            grouped_indices.setdefault(key, []).append(index)
-        ordered_groups = sorted(grouped_indices.values(), key=lambda indices: indices[0])
-        for index, member_indices in enumerate(ordered_groups):
-            group = [source_chunks[member_index] for member_index in member_indices]
-            centroid = [
-                sum(model_vectors[member_index][dimension] for member_index in member_indices)
-                / len(member_indices)
-                for dimension in range(len(model_vectors[0]))
-            ]
-            representative = max(
-                group,
-                key=lambda chunk: (
-                    importance.get(chunk.importance, 0),
-                    _cosine(tuple(chunk.vector), tuple(centroid)),
-                    -chunk.ordinal,
-                ),
-            )
-            clusters.append(
-                LocalCluster(
-                    id=f"{source_revision}:cluster:{index}",
-                    source_revision=source_revision,
-                    label=representative.description,
-                    centroid=tuple(centroid),
-                    chunk_ids=tuple(chunk.id for chunk in group),
-                )
-            )
-    logger.info(
-        "Local experimental clustering complete scope=system operation_id=local_lab "
-        "algorithm=%s chunk_count=%s cluster_count=%s",
-        algorithm,
-        len(chunks),
-        len(clusters),
-    )
-    return clusters
-
-
-def _experimental_cluster_labels(
-    vectors: list[list[float]], *, algorithm: str
-) -> tuple[list[list[float]], list[int]]:
-    """Run the requested sklearn experiment with its fixed research parameters."""
-    if len(vectors) == 1:
-        return vectors, [0]
-    if algorithm == "agglomerative":
-        labels = AgglomerativeClustering(
-            n_clusters=None,
-            metric="cosine",
-            linkage="average",
-            distance_threshold=0.30,
-            compute_full_tree=True,
-            compute_distances=True,
-        ).fit_predict(vectors)
-        return vectors, [int(label) for label in labels]
-    if algorithm == "hdbscan":
-        normalized_vectors = normalize(vectors, copy=True).tolist()
-        labels = HDBSCAN(
-            min_cluster_size=3,
-            min_samples=2,
-            metric="euclidean",
-            cluster_selection_method="leaf",
-        ).fit_predict(normalized_vectors)
-        return normalized_vectors, [int(label) for label in labels]
-    raise ValueError(f"unsupported_experimental_cluster_algorithm:{algorithm}")
-
-
 def _sort_chunks(chunks: list[LocalChunk]) -> list[LocalChunk]:
     return sorted(chunks, key=lambda chunk: (chunk.source_revision, chunk.ordinal))
 
@@ -2091,23 +1773,6 @@ def _local_chunk_payload(chunk: dict[str, Any]) -> dict[str, Any]:
         "document_title": document_title,
         "section_topic": section_topic,
     }
-
-
-def _normalize_local_metadata(value: str | None) -> str:
-    """Normalize local card metadata using production's exact-match semantics."""
-    return " ".join((value or "").casefold().split())
-
-
-
-def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
-    if not left or len(left) != len(right):
-        return -1.0
-    denominator = (
-        sum(value * value for value in left) ** 0.5 * sum(value * value for value in right) ** 0.5
-    )
-    return (
-        sum(a * b for a, b in zip(left, right, strict=True)) / denominator if denominator else -1.0
-    )
 
 
 def _proposal_payload(proposal: GeneratedProposal) -> dict[str, object]:
@@ -2311,25 +1976,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-cards",
         action="store_true",
-        help=(
-            "Cluster local embeddings without LLM cards; headings label clusters and chunks "
-            "are supporting."
-        ),
-    )
-    parser.add_argument(
-        "--cluster-algorithm",
-        choices=LOCAL_CLUSTER_ALGORITHMS,
-        default="production",
-        help=(
-            "Cluster policy for local reports and retrieval: production preserves the current "
-            "hybrid policy; agglomerative and hdbscan run the fixed experiments."
-        ),
-    )
-    parser.add_argument(
-        "--cluster-similarity-threshold",
-        type=float,
-        default=0.72,
-        help="Minimum hybrid similarity for the default production clustering policy.",
+        help="Use heading metadata and supporting importance without LLM cards.",
     )
     parser.add_argument(
         "--embedding-model",
@@ -2500,10 +2147,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             args.knowledge_base,
             encoder=encoder,
             card_provider=card_provider,
-            cluster_algorithm=args.cluster_algorithm,
-            cluster_similarity_threshold=args.cluster_similarity_threshold,
         )
-        lab.rebuild_clusters()
         print(f"Loaded local knowledge base: {args.knowledge_base}")
     else:
         lab = LocalKnowledgeLab(
@@ -2521,8 +2165,6 @@ async def _main_async(args: argparse.Namespace) -> int:
             ocr_cache_dir=args.ocr_cache_dir or args.output_dir / "ocr-cache",
             groq_card_cache_dir=(args.groq_card_cache_dir or args.output_dir / "groq-card-cache"),
             skip_cards=args.skip_cards,
-            cluster_algorithm=args.cluster_algorithm,
-            cluster_similarity_threshold=args.cluster_similarity_threshold,
         )
         await lab.ingest(args.sources)
         lab.write_report(args.output_dir)

@@ -27,5 +27,5 @@ GRANT SELECT (service, created_at) ON operational_events TO ai_notes_retention;
 -- Cleanup is limited to derived indexing records and its seven-day activity trail.
 -- Cascading an extraction delete can remove these dependent derived records.
 GRANT DELETE ON content_extractions, content_chunks, content_embeddings, chunk_cards,
-    chunk_clusters, chunk_cluster_members, operational_events TO ai_notes_retention;
+    operational_events TO ai_notes_retention;
 GRANT INSERT ON operational_events TO ai_notes_retention;

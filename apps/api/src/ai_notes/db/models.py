@@ -536,43 +536,6 @@ class ChunkCard(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
-class ChunkCluster(Base):
-    """Semantic cluster derived from cards and embeddings for one extraction revision."""
-
-    __tablename__ = "chunk_clusters"
-    __table_args__ = (Index("ix_chunk_clusters_extraction", "content_extraction_id"),)
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
-    content_extraction_id: Mapped[str] = mapped_column(
-        ForeignKey("content_extractions.id", ondelete="CASCADE")
-    )
-    centroid_vector: Mapped[list[float]] = mapped_column(JSON)
-    representative_chunk_id: Mapped[str] = mapped_column(
-        ForeignKey("content_chunks.id", ondelete="CASCADE")
-    )
-    label: Mapped[str] = mapped_column(Text)
-    member_count: Mapped[int] = mapped_column(default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class ChunkClusterMember(Base):
-    __tablename__ = "chunk_cluster_members"
-    __table_args__ = (
-        UniqueConstraint("chunk_cluster_id", "content_chunk_id", name="uq_chunk_cluster_member"),
-    )
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    chunk_cluster_id: Mapped[str] = mapped_column(
-        ForeignKey("chunk_clusters.id", ondelete="CASCADE"), index=True
-    )
-    content_chunk_id: Mapped[str] = mapped_column(
-        ForeignKey("content_chunks.id", ondelete="CASCADE"), index=True
-    )
-    similarity: Mapped[float] = mapped_column()
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
 class Topic(Base):
     __tablename__ = "topics"
     __table_args__ = (
