@@ -61,7 +61,7 @@ class CrossEncoderChunkReranker:
 
             self._model = CrossEncoder(self.model_path)
         return [
-            float(score)
+            1.0 / (1.0 + math.exp(-float(score)))
             for score in self._model.predict(
                 [(instruction, chunk) for chunk in chunks], show_progress_bar=False
             )
@@ -290,7 +290,7 @@ class CardContextBuilder:
         chunk_similarity_threshold: float = 0.70,
         reranker: ChunkReranker | None = None,
         rerank_retention_fraction: float = 1.0,
-        topic_reranker_threshold: float = 0.0,
+        topic_reranker_max_ratio: float = 0.7,
     ) -> None:
         if not 0 < rerank_retention_fraction <= 1:
             raise ValueError("rerank_retention_fraction_must_be_between_zero_and_one")
@@ -300,7 +300,7 @@ class CardContextBuilder:
         self.chunk_similarity_threshold = chunk_similarity_threshold
         self.reranker = reranker
         self.rerank_retention_fraction = rerank_retention_fraction
-        self.topic_reranker_threshold = topic_reranker_threshold
+        self.topic_reranker_max_ratio = topic_reranker_max_ratio
 
     async def build_broad_document_context(
         self,
@@ -341,7 +341,11 @@ class CardContextBuilder:
             ]
             if matched:
                 candidates = matched
-        selected = await self._rerank_and_limit(candidates, instruction)
+        selected = await self._rerank_and_limit(
+            candidates,
+            instruction,
+            retention_fraction=1.0,
+        )
         return self._context_from_selected(selected)
 
     async def build_topic_hybrid_context(
@@ -403,16 +407,16 @@ class CardContextBuilder:
         ordered = candidates
         if self.reranker is not None:
             scores = await asyncio.to_thread(
-                self.reranker.score, instruction, [candidate.value[0].text for candidate in ordered]
+                self.reranker.score, instruction, [_reranker_text(candidate) for candidate in ordered]
             )
             if len(scores) != len(ordered):
                 raise RuntimeError("create_cross_encoder_score_count_mismatch")
-            ordered = [
-                candidate for score, candidate in sorted(
-                    zip(scores, ordered, strict=True), key=lambda value: value[0], reverse=True
-                ) if score >= self.topic_reranker_threshold
-            ]
-        return ordered[:10]
+            ordered = _filter_topic_reranked(
+                scores,
+                ordered,
+                max_ratio=self.topic_reranker_max_ratio,
+            )
+        return ordered
 
     async def build(
         self,
@@ -614,6 +618,7 @@ class CardContextBuilder:
         instruction: str,
         *,
         key: Callable[[CardSelectionCandidate], object] | None = None,
+        retention_fraction: float | None = None,
     ) -> list[CardSelectionCandidate]:
         ordered = sorted(
             candidates,
@@ -623,7 +628,7 @@ class CardContextBuilder:
             scores = await asyncio.to_thread(
                 self.reranker.score,
                 instruction,
-                [candidate.value[0].text for candidate in ordered],
+                [_reranker_text(candidate) for candidate in ordered],
             )
             if len(scores) != len(ordered):
                 raise RuntimeError("create_cross_encoder_score_count_mismatch")
@@ -634,7 +639,11 @@ class CardContextBuilder:
                     scored, key=lambda value: (value[1][0], -value[0]), reverse=True
                 )
             ]
-        limit = math.ceil(len(ordered) * self.rerank_retention_fraction)
+        limit = math.ceil(len(ordered) * (
+            self.rerank_retention_fraction
+            if retention_fraction is None
+            else retention_fraction
+        ))
         return ordered[:limit]
 
     @staticmethod
@@ -704,6 +713,32 @@ def _document_title_matches(card: ChunkCard, normalized_query: str) -> bool:
         candidates = re.split(r"\s+[—–-]\s+", card.document_title or "")
     candidates.append(card.document_title or "")
     return any(_normalize_metadata(candidate) == normalized_query for candidate in candidates)
+
+
+def _reranker_text(candidate: CardSelectionCandidate) -> str:
+    """Give the cross-encoder card metadata plus chunk evidence."""
+    chunk, card = candidate.value[0], candidate.value[1]
+    heading = card.section_topic or " > ".join(chunk.section_path or ())
+    topics = ", ".join(card.topics or ())
+    return (
+        f"Heading: {heading}\n"
+        f"Topics: {topics}\n"
+        f"Description: {card.description}\n"
+        f"Chunk: {chunk.text}"
+    )
+
+
+def _filter_topic_reranked(
+    scores: list[float],
+    candidates: list[CardSelectionCandidate],
+    *,
+    max_ratio: float,
+) -> list[CardSelectionCandidate]:
+    scored = sorted(zip(scores, candidates, strict=True), key=lambda value: value[0], reverse=True)
+    if not scored:
+        return []
+    cutoff = scored[0][0] * max_ratio
+    return [candidate for score, candidate in scored if score >= cutoff]
 
 
 def _bm25_scores(query: str, texts: list[str]) -> list[float]:

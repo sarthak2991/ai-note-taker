@@ -235,7 +235,7 @@ def get_assistant_service() -> AssistantService:
             chunk_similarity_threshold=settings.create_chunk_similarity_threshold,
             reranker=CrossEncoderChunkReranker(settings.create_cross_encoder_model_path),
             rerank_retention_fraction=settings.create_rerank_retention_fraction,
-            topic_reranker_threshold=settings.create_topic_reranker_threshold,
+            topic_reranker_max_ratio=settings.create_topic_reranker_max_ratio,
         ),
         create_target_total_tokens=settings.create_target_total_tokens,
         create_reserved_completion_tokens=settings.create_reserved_completion_tokens,

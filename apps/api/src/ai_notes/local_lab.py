@@ -1535,7 +1535,7 @@ class LocalKnowledgeLab:
     ) -> list[LocalChunk]:
         ordered = _sort_chunks(chunks)
         if reranker is not None:
-            scores = reranker.score(prompt, [chunk.text for chunk in ordered])
+            scores = reranker.score(prompt, [_local_reranker_text(chunk) for chunk in ordered])
             if len(scores) != len(ordered):
                 raise RuntimeError("local_cross_encoder_score_count_mismatch")
             ordered = [
@@ -2056,6 +2056,18 @@ def _sort_chunks(chunks: list[LocalChunk]) -> list[LocalChunk]:
     return sorted(chunks, key=lambda chunk: (chunk.source_revision, chunk.ordinal))
 
 
+def _local_reranker_text(chunk: LocalChunk) -> str:
+    """Give the cross-encoder local card metadata plus chunk evidence."""
+    heading = chunk.section_topic or " > ".join(chunk.section_path)
+    topics = ", ".join(chunk.topics)
+    return (
+        f"Heading: {heading}\n"
+        f"Topics: {topics}\n"
+        f"Description: {chunk.description}\n"
+        f"Chunk: {chunk.text}"
+    )
+
+
 def _local_chunk_payload(chunk: dict[str, Any]) -> dict[str, Any]:
     """Normalize current and legacy local-index chunks to production metadata."""
     source_path = str(chunk["source_path"])
@@ -2453,7 +2465,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             debug_output_path=args.debug_output,
             reranker=reranker,
             rerank_retention_fraction=settings.create_rerank_retention_fraction,
-            topic_reranker_threshold=settings.create_topic_reranker_threshold,
+            topic_reranker_max_ratio=settings.create_topic_reranker_max_ratio,
         )
         router_matches = sum(
             row["query_router_accuracy"] == "1.000000" for row in results

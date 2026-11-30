@@ -276,7 +276,7 @@ def test_evaluate_rows_uses_and_records_actual_pipeline_when_it_differs_from_gol
     assert result["retrieval_pipeline_taken"] == SEMANTIC_CLUSTER_PIPELINE
 
 
-def test_evaluate_rows_passes_production_reranker_and_retention_to_both_create_pipelines(
+def test_evaluate_rows_passes_production_reranker_and_retention_to_create_pipelines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     observed: list[tuple[str, object, float]] = []
@@ -316,6 +316,66 @@ def test_evaluate_rows_passes_production_reranker_and_retention_to_both_create_p
         (STRICT_METADATA_PIPELINE, reranker, 0.15),
         (SEMANTIC_CLUSTER_PIPELINE, reranker, 0.15),
     ]
+
+
+def test_broad_document_candidates_do_not_apply_retention_fraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks = [
+        _chunk(f"chunk-{index}", f"Attention evidence {index}", [1.0, 0.0])
+        for index in range(10)
+    ]
+    lab = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=None,  # type: ignore[arg-type]
+        chunks=chunks,
+        clusters=[],
+    )
+    monkeypatch.setattr(
+        runner,
+        "_rerank_local",
+        lambda candidates, **_: list(reversed(candidates)),
+    )
+
+    selected = runner._broad_document_candidates(
+        lab,
+        query="create an attention note",
+        topics=(),
+        retrieval_limit=10,
+        reranker=object(),  # type: ignore[arg-type]
+        rerank_retention_fraction=0.15,
+    )
+
+    assert len(selected) == 10
+    assert selected[0].id == "chunk-9"
+
+
+def test_topic_hybrid_candidates_apply_relative_max_filter_without_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks = [_chunk(f"chunk-{index}", f"alpha evidence {index}", [1.0, 0.0]) for index in range(12)]
+    lab = LocalKnowledgeLab(
+        encoder=FakeEmbeddingEncoder(),
+        card_provider=None,  # type: ignore[arg-type]
+        chunks=chunks,
+        clusters=[],
+    )
+    monkeypatch.setattr(
+        runner,
+        "_cosine",
+        lambda _left, _right: 1.0,
+    )
+
+    selected = runner._topic_hybrid_candidates(
+        lab,
+        query="alpha query",
+        topics=("alpha",),
+        retrieval_limit=10,
+        reranker=None,
+        reranker_max_ratio=0.7,
+    )
+
+    assert len(selected) == 12
 
 
 def test_omitted_limit_expands_for_all_expected_chunks(monkeypatch: pytest.MonkeyPatch) -> None:

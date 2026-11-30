@@ -96,7 +96,7 @@ def retrieve_for_pipeline(
     strict_filters: EvaluationRouterDecisionOutput | None = None,
     reranker: ChunkReranker | None = None,
     rerank_retention_fraction: float = 0.15,
-    topic_reranker_threshold: float = 0.0,
+    topic_reranker_max_ratio: float = 0.7,
 ) -> list[LocalChunk]:
     """Run exactly one named local retrieval pipeline against the frozen index."""
     if retrieval_limit < 1:
@@ -125,9 +125,9 @@ def retrieve_for_pipeline(
             lab,
             query=query,
             topics=tuple(strict_filters.topics) if strict_filters else (),
-            retrieval_limit=min(10, retrieval_limit),
+            retrieval_limit=10,
             reranker=reranker,
-            reranker_threshold=topic_reranker_threshold,
+            reranker_max_ratio=topic_reranker_max_ratio,
         )
     if pipeline == STRICT_METADATA_PIPELINE:
         if strict_filters is None:
@@ -204,7 +204,7 @@ def evaluate_rows(
     retrieval_limit: int | None = None,
     reranker: ChunkReranker | None = None,
     rerank_retention_fraction: float = 0.15,
-    topic_reranker_threshold: float = 0.0,
+    topic_reranker_max_ratio: float = 0.7,
 ) -> list[dict[str, str]]:
     """Evaluate provider-routed queries with each decision's actual pipeline."""
     if retrieval_limit is not None and retrieval_limit < 1:
@@ -234,7 +234,7 @@ def evaluate_rows(
                 strict_filters=decision,
                 reranker=reranker,
                 rerank_retention_fraction=rerank_retention_fraction,
-                topic_reranker_threshold=topic_reranker_threshold,
+                topic_reranker_max_ratio=topic_reranker_max_ratio,
             )
         except Exception as error:
             logger.warning(
@@ -458,7 +458,7 @@ async def evaluate_dataset(
     debug_output_path: Path | None = None,
     reranker: ChunkReranker | None = None,
     rerank_retention_fraction: float = 0.15,
-    topic_reranker_threshold: float = 0.0,
+    topic_reranker_max_ratio: float = 0.7,
 ) -> list[dict[str, str]]:
     """Load, validate, evaluate, and atomically write the router dataset."""
     if dataset_path.resolve() == output_path.resolve():
@@ -494,7 +494,7 @@ async def evaluate_dataset(
         retrieval_limit=retrieval_limit,
         reranker=reranker,
         rerank_retention_fraction=rerank_retention_fraction,
-        topic_reranker_threshold=topic_reranker_threshold,
+        topic_reranker_max_ratio=topic_reranker_max_ratio,
     )
     _write_results(output_path, results, fieldnames)
     if debug_output_path is not None:
@@ -555,7 +555,7 @@ def _broad_document_candidates(
         candidates,
         query=query,
         reranker=reranker,
-        retention_fraction=rerank_retention_fraction,
+        retention_fraction=1.0,
     )
     return selected[:retrieval_limit]
 
@@ -567,7 +567,7 @@ def _topic_hybrid_candidates(
     topics: tuple[str, ...],
     retrieval_limit: int,
     reranker: ChunkReranker | None,
-    reranker_threshold: float,
+    reranker_max_ratio: float,
 ) -> list[LocalChunk]:
     candidates = [chunk for chunk in lab.chunks if chunk.importance != "boilerplate"]
     topic_query = " ".join(topic for topic in topics if topic.strip()) or query
@@ -593,13 +593,15 @@ def _topic_hybrid_candidates(
             ranks[index] = ranks.get(index, 0.0) + 1 / (60 + rank)
     fused = [candidates[index] for index in sorted(ranks, key=ranks.__getitem__, reverse=True)]
     if reranker is not None and fused:
-        scored = list(zip(reranker.score(query, [chunk.text for chunk in fused]), fused, strict=True))
-        fused = [
-            chunk
-            for score, chunk in sorted(scored, key=lambda pair: pair[0], reverse=True)
-            if score >= reranker_threshold
-        ]
-    return fused[:retrieval_limit]
+        scored = list(
+            zip(reranker.score(query, [_reranker_text(chunk) for chunk in fused]), fused, strict=True)
+        )
+        fused = _filter_topic_reranked(
+            [score for score, _ in scored],
+            [chunk for _, chunk in scored],
+            max_ratio=reranker_max_ratio,
+        )
+    return fused
 
 
 def _rerank_local(
@@ -611,12 +613,37 @@ def _rerank_local(
 ) -> list[LocalChunk]:
     if reranker is None or not candidates:
         return candidates
-    scores = reranker.score(query, [chunk.text for chunk in candidates])
+    scores = reranker.score(query, [_reranker_text(chunk) for chunk in candidates])
     ordered = [
         chunk
         for _, chunk in sorted(zip(scores, candidates, strict=True), key=lambda pair: pair[0], reverse=True)
     ]
     return ordered[: math.ceil(len(ordered) * retention_fraction)]
+
+
+def _reranker_text(chunk: LocalChunk) -> str:
+    """Give the cross-encoder local card metadata plus chunk evidence."""
+    heading = chunk.section_topic or " > ".join(chunk.section_path)
+    topics = ", ".join(chunk.topics)
+    return (
+        f"Heading: {heading}\n"
+        f"Topics: {topics}\n"
+        f"Description: {chunk.description}\n"
+        f"Chunk: {chunk.text}"
+    )
+
+
+def _filter_topic_reranked(
+    scores: list[float],
+    candidates: list[LocalChunk],
+    *,
+    max_ratio: float,
+) -> list[LocalChunk]:
+    scored = sorted(zip(scores, candidates, strict=True), key=lambda value: value[0], reverse=True)
+    if not scored:
+        return []
+    cutoff = scored[0][0] * max_ratio
+    return [candidate for score, candidate in scored if score >= cutoff]
 
 
 def _bm25_scores(query: str, texts: list[str]) -> list[float]:

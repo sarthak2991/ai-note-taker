@@ -154,7 +154,7 @@ class Settings(BaseSettings):
         ".local/models/huggingface/cross-encoder-ms-marco-MiniLM-L-6-v2"
     )
     create_rerank_retention_fraction: float = Field(default=0.15, gt=0, le=1)
-    create_topic_reranker_threshold: float = Field(default=0.0, ge=-100, le=100)
+    create_topic_reranker_max_ratio: float = Field(default=0.7, ge=0, le=1)
     # Create batches are packed from the serialized chat request, not raw source
     # characters.  Keep a completion reservation so a full request fits its model.
     create_target_total_tokens: int = Field(default=50_000, ge=1_024, le=1_000_000)

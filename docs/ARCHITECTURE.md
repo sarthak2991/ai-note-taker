@@ -174,7 +174,8 @@ ai-note-taker/
   JSON/transcript, and records
   retrieval precision/recall, the actual `retrieval_pipeline_taken`, plus router accuracy without
   changing the gold CSV. Its strict-metadata and semantic-cluster evaluation paths use the
-  production cross-encoder reranker and configured create-evidence retention fraction.
+  production cross-encoder reranker and configured create-evidence retention fraction; broad-document
+  retrieval reranks all metadata-matched non-boilerplate candidates without that fraction cap.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders experimental semantic clusters with their member chunk cards and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
@@ -602,9 +603,9 @@ stateDiagram-v2
     QuotaWait --> IndexPending: worker resumes at quota window
     IndexPending --> ActionSelection: indexed source is ready
     ActionSelection --> TopicSelect: /create router selects broad document or topic/section evidence
-    TopicSelect --> CrossEncoder: broad document card evidence
+    TopicSelect --> CrossEncoder: broad document metadata filter and full rerank
     TopicSelect --> StrictRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
-    StrictRank --> CrossEncoder: RRF fusion, cross-encoder threshold, maximum 10 chunks
+    StrictRank --> CrossEncoder: RRF fusion, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
     CrossEncoder --> RuleCombine: token-bounded evidence batches
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
@@ -619,7 +620,7 @@ stateDiagram-v2
     LocalLab --> LocalClusters: --cluster-algorithm selects production, Agglomerative cosine, or normalized HDBSCAN; --skip-cards assigns heading labels/supporting importance
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
-    LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus reranked, retention-limited retrieved and missing chunk IDs; failures fall back per row
+    LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus route-specific reranked and missing chunk IDs; broad and topic-hybrid keep all filtered reranked candidates while other create paths may retain a configured fraction
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalLab --> LocalPacking: record card candidates plus every Q&A/create/update/merge request's provider/model and content-free packing limits in .local/chunk_card_packing.json
     LocalApproval --> LocalResponse: retain every provider attempt with raw reply and validation judgment

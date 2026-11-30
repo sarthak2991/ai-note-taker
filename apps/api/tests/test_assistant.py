@@ -264,7 +264,16 @@ async def test_card_context_returns_no_evidence_when_query_embedding_is_unavaila
             search_text=f"{heading} evidence",
         )
 
-    builder = CardContextBuilder(provider_name="groq", model="test")
+    class FakeReranker:
+        def score(self, _instruction: str, texts: list[str]) -> list[float]:
+            return list(range(len(texts)))
+
+    builder = CardContextBuilder(
+        provider_name="groq",
+        model="test",
+        reranker=FakeReranker(),
+        rerank_retention_fraction=0.15,
+    )
 
     async def rows(
         *_: object,
@@ -377,9 +386,13 @@ async def test_card_context_strict_selection_matches_document_title_candidates()
 
 
 @pytest.mark.anyio
-async def test_card_context_topic_hybrid_fuses_topics_and_semantics_then_limits_to_ten() -> None:
+async def test_card_context_topic_hybrid_fuses_topics_with_relative_max_filter() -> None:
     class Reranker:
         def score(self, _: str, chunks: list[str]) -> list[float]:
+            assert all(
+                all(label in chunk for label in ("Heading:", "Topics:", "Description:", "Chunk:"))
+                for chunk in chunks
+            )
             return [1.0 if "keep" in chunk else -1.0 for chunk in chunks]
 
     def row(index: int, *, keep: bool) -> tuple[ContentChunk, ChunkCard, None, str, str, str]:
@@ -397,9 +410,7 @@ async def test_card_context_topic_hybrid_fuses_topics_and_semantics_then_limits_
         )
         return chunk, card, None, "attachment", "attachment", "revision"
 
-    builder = CardContextBuilder(
-        provider_name="groq", model="test", reranker=Reranker(), topic_reranker_threshold=0.0
-    )
+    builder = CardContextBuilder(provider_name="groq", model="test", reranker=Reranker())
 
     async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, None, str, str, str]]:
         return [row(index, keep=index < 12) for index in range(25)]
@@ -411,7 +422,7 @@ async def test_card_context_topic_hybrid_fuses_topics_and_semantics_then_limits_
     )
 
     assert context is not None
-    assert len(context.chunks) == 10
+    assert len(context.chunks) == 12
     assert all("keep" in item[0].text for item in context.chunks)
 
 
@@ -435,7 +446,9 @@ async def test_card_context_broad_document_uses_topics_as_metadata_lexical_filte
     builder = CardContextBuilder(provider_name="groq", model="test")
 
     async def rows(*_: object) -> list[tuple[ContentChunk, ChunkCard, None, str, str, str]]:
-        return [row("matching", "retrieval"), row("other", "cooking")]
+        return [row(f"matching-{index}", "retrieval") for index in range(10)] + [
+            row("other", "cooking")
+        ]
 
     builder._rows = rows  # type: ignore[method-assign]
     context = await builder.build_broad_document_context(
@@ -444,7 +457,8 @@ async def test_card_context_broad_document_uses_topics_as_metadata_lexical_filte
     )
 
     assert context is not None
-    assert [item[0].id for item in context.chunks] == ["matching"]
+    assert len(context.chunks) == 10
+    assert all(item[0].id.startswith("matching-") for item in context.chunks)
 
 
 @pytest.mark.anyio
@@ -662,7 +676,10 @@ async def test_card_context_uses_matching_cluster_and_nearby_core_supporting_chu
     class FakeReranker:
         def score(self, instruction: str, chunks: list[str]) -> list[float]:
             assert instruction == "delivery plan"
-            assert chunks == ["Evidence 1", "Evidence 2"]
+            assert chunks == [
+                "Heading: Plan\nTopics: \nDescription: Close\nChunk: Evidence 1",
+                "Heading: Plan\nTopics: \nDescription: Distant\nChunk: Evidence 2",
+            ]
             return [0.1, 0.9]
 
     builder = CardContextBuilder(
