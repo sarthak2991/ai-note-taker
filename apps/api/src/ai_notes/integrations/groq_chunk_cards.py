@@ -158,6 +158,7 @@ class GroqChunkCardProvider:
         target_input_tokens: int | None = None,
         client: httpx.AsyncClient | None = None,
         before_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        provider_name: str = "groq",
     ) -> None:
         self.api_key, self.models, self.base_url = (
             api_key,
@@ -166,6 +167,7 @@ class GroqChunkCardProvider:
         )
         self.model = self.models[0] if self.models else "unconfigured"
         self.timeout_seconds, self.client = timeout_seconds, client
+        self.provider_name = provider_name
         self.before_request = before_request
         self.last_response: dict[str, Any] | None = None
         self.tokens_per_minute, self.tokens_per_day = tokens_per_minute, tokens_per_day
@@ -186,6 +188,7 @@ class GroqChunkCardProvider:
             model=self.model,
             chunks=chunks,
             max_completion_tokens=self._max_completion_tokens(self.model, chunks),
+            provider_name=self.provider_name,
         )
         return max(1, len(json.dumps(payload, ensure_ascii=False)) // 4)
 
@@ -232,6 +235,7 @@ class GroqChunkCardProvider:
             model=model,
             chunks=chunks,
             max_completion_tokens=self._max_completion_tokens(model, chunks),
+            provider_name=self.provider_name,
         )
         owns_client = self.client is None
         client = self.client or httpx.AsyncClient(timeout=self.timeout_seconds)
@@ -305,7 +309,11 @@ class GroqChunkCardProvider:
 
 
 def _request_payload(
-    *, model: str, chunks: list[dict[str, object]], max_completion_tokens: int
+    *,
+    model: str,
+    chunks: list[dict[str, object]],
+    max_completion_tokens: int,
+    provider_name: str = "groq",
 ) -> dict[str, Any]:
     """Build the exact card request used both for token estimation and submission."""
     request_chunks = [
@@ -355,7 +363,7 @@ def _request_payload(
             }
         },
     }
-    return {
+    payload: dict[str, Any] = {
         "model": model,
         "temperature": 0,
         "max_completion_tokens": max_completion_tokens,
@@ -374,3 +382,8 @@ def _request_payload(
             },
         ],
     }
+    if provider_name == "openrouter":
+        payload["reasoning_effort"] = "none"
+    elif provider_name == "nvidia_nim":
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    return payload

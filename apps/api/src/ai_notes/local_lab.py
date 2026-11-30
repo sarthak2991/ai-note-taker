@@ -2593,6 +2593,7 @@ def _lab_providers(
                 requests_per_day=settings.nvidia_ingestion_requests_per_day,
                 output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
                 target_input_tokens=settings.nvidia_ingestion_target_input_tokens,
+                provider_name="nvidia_nim",
             )
             for model in settings.nvidia_ingestion_models
         )
@@ -2609,6 +2610,7 @@ def _lab_providers(
                 requests_per_day=settings.openrouter_ingestion_requests_per_day,
                 output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
                 target_input_tokens=settings.openrouter_ingestion_target_input_tokens,
+                provider_name="openrouter",
             )
             for model in settings.openrouter_ingestion_models
         )

@@ -281,6 +281,11 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
                 {"role": "user", "content": messages.user},
             ],
         }
+        if route != AssistantRoute.GENERAL_ANSWER:
+            if self.provider_name == "openrouter":
+                payload["reasoning_effort"] = "none"
+            elif self.provider_name == "nvidia_nim":
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
         self.last_request = payload
         response_data, model = await self._dispatch(payload, active_key)
         raw_text = self._output_text(response_data)

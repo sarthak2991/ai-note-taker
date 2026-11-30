@@ -264,7 +264,9 @@ ai-note-taker/
   assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini.
   `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
   for that same contract. It creates a model per credential-bearing attempt, enforces the configured
-  route-specific structured-output strategy, and retains provider finish metadata for audit diagnosis;
+  route-specific structured-output strategy, disables reasoning for structured NVIDIA NIM and OpenRouter
+  routes, and retains provider finish metadata for audit diagnosis; the general-answer route leaves
+  provider reasoning enabled;
   it declares explicit vision capability while the existing dispatcher continues to own model selection, quota, and
   fallback. Every
   assistant request includes one minimal, route-specific answer, create, or update JSON template,
@@ -477,7 +479,7 @@ flowchart TD
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
     LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
     LL -->|record card candidates and every local LLM request's content-free packing| LCP[.local/chunk_card_packing.json]
-    LA -->|approved request| LGC[Sequential cards: Gemini → NIM → OpenRouter → Groq]
+    LA -->|approved request| LGC[Sequential cards: Gemini → NIM/OpenRouter reasoning off → Groq]
     LGC -->|immediately record raw reply and validation outcome| LAR[.local/llm_api_response.json + transcript]
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal with request-scoped configured keys]
@@ -512,7 +514,8 @@ flowchart TD
     WS --> Q
     AK --> PP[Prompt policy: immutable safety and route contract; current create/update request; non-conflicting workspace preferences; empty/unruled create gets default guidance]
     PP --> LCX[LangChain best-fit dispatcher with route schema enforcement]
-    LCX -->|capability-eligible model| PX[Selected provider/model]
+    LCX -->|capability-eligible model| RP[Reasoning policy: NIM/OpenRouter off for structured routes; general answer on]
+    RP --> PX[Selected provider/model]
     PX --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
     QL --> PX
     PX -->|model failure: bounded dispatcher fallback| PX

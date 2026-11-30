@@ -16,6 +16,37 @@ def test_factory_builds_non_retrying_request_scoped_model() -> None:
     assert "second-key" not in repr(second)
 
 
+@pytest.mark.parametrize(
+    ("provider", "expected_extra_body"),
+    [
+        ("nvidia_nim", {"chat_template_kwargs": {"enable_thinking": False}}),
+        ("openrouter", {"reasoning_effort": "none"}),
+    ],
+)
+def test_factory_disables_reasoning_for_structured_provider_requests(
+    provider: str, expected_extra_body: dict[str, object]
+) -> None:
+    model = LangChainModelFactory().create(
+        config=LangChainModelConfig(
+            provider, "model", "https://provider.test/v1", 12, 256, disable_reasoning=True
+        ),
+        api_key="key",
+    )
+
+    assert model.extra_body == expected_extra_body
+
+
+def test_factory_leaves_reasoning_unconfigured_when_not_disabled() -> None:
+    model = LangChainModelFactory().create(
+        config=LangChainModelConfig(
+            "openrouter", "model", "https://provider.test/v1", 12, 256
+        ),
+        api_key="key",
+    )
+
+    assert model.extra_body is None
+
+
 def test_provider_config_preserves_capability_and_quota_limits() -> None:
     config = LangChainModelConfig(
         "groq", "vision-model", "https://provider.test/v1", 12, 256,

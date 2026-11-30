@@ -5,7 +5,28 @@ import pytest
 
 from ai_notes.integrations.groq_chunk_cards import (
     GroqChunkCardProvider,
+    _request_payload,
 )
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "expected_key", "expected_value"),
+    [
+        ("nvidia_nim", "chat_template_kwargs", {"enable_thinking": False}),
+        ("openrouter", "reasoning_effort", "none"),
+    ],
+)
+def test_structured_ingestion_payload_disables_reasoning_per_provider(
+    provider_name: str, expected_key: str, expected_value: object
+) -> None:
+    payload = _request_payload(
+        model="model",
+        chunks=[{"chunk_id": "chunk-1", "heading": "Heading", "text": "Text"}],
+        max_completion_tokens=100,
+        provider_name=provider_name,
+    )
+
+    assert payload[expected_key] == expected_value
 
 
 @pytest.mark.anyio

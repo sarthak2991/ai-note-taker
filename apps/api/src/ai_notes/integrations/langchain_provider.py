@@ -87,6 +87,10 @@ class LangChainGenerativeAiProvider:
             config = replace(
                 self.config,
                 max_completion_tokens=max_completion_tokens or self.max_completion_tokens,
+                disable_reasoning=(
+                    self.provider_name in {"nvidia_nim", "openrouter"}
+                    and route != AssistantRoute.GENERAL_ANSWER
+                ),
             )
             if self.before_request is not None:
                 await self.before_request(self.last_request)

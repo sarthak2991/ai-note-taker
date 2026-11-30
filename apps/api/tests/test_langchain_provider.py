@@ -50,6 +50,47 @@ async def test_gateway_converts_answer_without_exposing_key() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("provider_name", ["nvidia_nim", "openrouter"])
+async def test_gateway_only_keeps_reasoning_for_general_answers(provider_name: str) -> None:
+    class CapturingFactory(Factory):
+        def __init__(self) -> None:
+            super().__init__()
+            self.disable_reasoning: list[bool] = []
+
+        def create(self, **kwargs: object) -> Model:
+            config = kwargs["config"]
+            self.disable_reasoning.append(bool(config.disable_reasoning))  # type: ignore[attr-defined]
+            return super().create(**kwargs)
+
+    factory = CapturingFactory()
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig(
+            provider_name, "model", "https://provider.test/v1", 12, 256
+        ),
+        factory=factory,
+    )
+
+    await provider.generate(
+        prompt="General question",
+        route=AssistantRoute.GENERAL_ANSWER,
+        sources=[],
+        instructions=[],
+        safety_identifier="id",
+        api_key="secret",
+    )
+    await provider.generate(
+        prompt="Grounded question",
+        route=AssistantRoute.ANSWER_FROM_NOTES,
+        sources=[],
+        instructions=[],
+        safety_identifier="id",
+        api_key="secret",
+    )
+
+    assert factory.disable_reasoning == [False, True]
+
+
+@pytest.mark.anyio
 async def test_gateway_maps_malformed_response_to_application_error() -> None:
     class BadModel:
         def with_structured_output(self, _: object, **__: object) -> "BadModel":
