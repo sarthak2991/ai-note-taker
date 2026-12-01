@@ -564,7 +564,7 @@ stateDiagram-v2
     PersonalScope --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract
-    Library --> Organize: folder/topic/tag/link/rule
+    Library --> Organize: create folder/topic/tag/link/rule
     EditNote --> Sync: save as native Docs heading styles
     EditNote --> VersionHistory: prior Drive content revision available
     VersionHistory --> Revert: user selects earlier Drive version

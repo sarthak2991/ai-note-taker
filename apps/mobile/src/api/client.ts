@@ -712,17 +712,6 @@ export function createTopic(
   );
 }
 
-export function listFolders(
-  sessionToken: string,
-  fetcher: Fetcher = fetch,
-): Promise<DriveFolder[]> {
-  return requestJson<DriveFolder[]>(
-    '/api/v1/folders',
-    authorizedJson('GET', sessionToken),
-    fetcher,
-  );
-}
-
 export function createFolder(
   sessionToken: string,
   payload: { name: string; parent_id?: string },

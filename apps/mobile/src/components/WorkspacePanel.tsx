@@ -10,7 +10,6 @@ import {
   getNote,
   listAttachments,
   listApprovals,
-  listFolders,
   listNotes,
   listNoteRevisions,
   reindexAttachment,
@@ -26,7 +25,6 @@ import {
   type Approval,
   type Attachment,
   type AssistantResult,
-  type DriveFolder,
   type Note,
   type NoteRevision,
   type UpdateCandidate,
@@ -62,7 +60,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const { notify, reportError } = useNotifications();
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [folders, setFolders] = useState<DriveFolder[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
@@ -99,15 +96,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextApprovals] = await Promise.all([
+      const [nextNotes, nextAttachments, nextApprovals] = await Promise.all([
         listNotes(sessionToken),
         listAttachments(sessionToken),
-        listFolders(sessionToken),
         listApprovals(sessionToken),
       ]);
       setNotes(nextNotes);
       setAttachments(nextAttachments);
-      setFolders(nextFolders);
       setApprovals(nextApprovals);
       setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
       setMessage(null);
@@ -123,14 +118,12 @@ export function WorkspacePanel({ sessionToken }: Props) {
     void synchronizeNotes(sessionToken).then(() => Promise.all([
       listNotes(sessionToken),
       listAttachments(sessionToken),
-      listFolders(sessionToken),
       listApprovals(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextApprovals]) => {
+      .then(([nextNotes, nextAttachments, nextApprovals]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
-        setFolders(nextFolders);
         setApprovals(nextApprovals);
         setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
         setMessage(null);
@@ -516,20 +509,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const moveSelectedNote = async (folderId: string) => {
-    if (!selected) return;
-    setBusy(true);
-    try {
-      const note = await updateNote(sessionToken, selected.id, { parent_id: folderId });
-      setSelected(note);
-      setMessage(`Moved to ${folders.find((folder) => folder.drive_file_id === folderId)?.name ?? 'folder'}.`);
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Move note');
-      setBusy(false);
-    }
-  };
-
   const addAnswerToNote = () => {
     if (!assistantResult?.answer) return;
     const enrichmentPrompt = `Incorporate this assistant answer into the selected note where it improves the document. `
@@ -688,18 +667,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
             value={content}
           />
           <SmallButton label="Save to Drive" onPress={saveNote} />
-          {folders.length ? (
-            <View style={styles.toolbar}>
-              {folders.filter((folder) => folder.drive_file_id !== selected.parent_ids[0]).map((folder) => (
-                <SmallButton
-                  key={folder.drive_file_id}
-                  label={`Move to ${folder.name}`}
-                  onPress={() => void moveSelectedNote(folder.drive_file_id)}
-                  secondary
-                />
-              ))}
-            </View>
-          ) : null}
           {noteRevisions.length ? (
             <View style={styles.versionHistory}>
               <Text style={styles.helper}>Drive version history</Text>
@@ -892,14 +859,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
                     secondary={actionDestination.knowledgeScope !== 'global'}
                   />
                 </View>
-                {folders.map((folder) => (
-                  <SmallButton
-                    key={`destination-${folder.drive_file_id}`}
-                    label={`Folder: ${folder.name}`}
-                    onPress={() => setActionDestination({ parentId: folder.drive_file_id })}
-                    secondary={actionDestination.parentId !== folder.drive_file_id}
-                  />
-                ))}
                 <TextInput
                   accessibilityLabel="New folder name"
                   onChangeText={setNewFolderName}
