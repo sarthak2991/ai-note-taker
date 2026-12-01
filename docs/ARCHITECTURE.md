@@ -305,9 +305,14 @@ ai-note-taker/
   from the official Expo template. `LICENSE` retains the template license.
 - `apps/mobile/src/app/_layout.tsx` is the Expo Router root and provides native
   safe-area context plus shared stack configuration.
-- `apps/mobile/src/app/index.tsx` is the current home route. It renders onboarding
-  and the connected workspace, deduplicates the page-load health check, and performs
-  a fresh health call only when the user selects Retry.
+- `apps/mobile/src/app/index.tsx` is the current home route. It renders the combined
+  signed-out login hero with the Drive CTA and workflow cards, replaces that surface with
+  the connected workspace and retained notification control after Drive setup succeeds,
+  deduplicates the page-load health check, and performs a fresh health call only when the user
+  selects Retry.
+- `apps/mobile/src/app/keys.tsx` is the authenticated key-management route opened beside
+  Sync Drive. It restores the session token from platform-secure storage and hosts the focused
+  provider and LlamaParse credential screen.
 - `apps/mobile/src/api/client.ts` is the only network boundary. Feature code
   should use typed functions from this module instead of calling `fetch` directly;
   it returns typed, approved public API errors with their safe code and request ID.
@@ -328,7 +333,12 @@ ai-note-taker/
   controls plus selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
-  proposals; each update-note group writes once with revision checks.
+  proposals; each update-note group writes once with revision checks. The assistant composer
+  supports an explicit Enter send button, while its Documents panel shows attachment indexing
+  status and its `+` picker attaches indexed Drive documents to the next request.
+- `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
+  LlamaParse keys. Each secret is entered beside its Save action, encrypted through the typed
+  API boundary, and represented in the workspace only by a configured/not-configured status.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
@@ -541,6 +551,8 @@ stateDiagram-v2
     DriveSetup --> Reconcile: root created
     Conflict --> DriveSetup: user resolves name conflict
     Reconcile --> Library: current Drive tree and revisions checked
+    Library --> KeySettings: Configure keys beside Sync Drive
+    KeySettings --> Library: return to workspace; statuses remain masked
     Library --> EditNote: open existing note
     PersonalScope --> Extract
     FolderScope --> Extract
@@ -600,7 +612,8 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
-    AskAI --> ProviderKeys: configure one or more encrypted personal provider keys
+    KeySettings --> ProviderKeys: save LlamaParse and provider credentials inline
+    AskAI --> ProviderKeys: use configured encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalRouter: /create supplies production-compatible document titles (filename + root heading) and section topics, then asks retrieval router for broad_document or topic_hybrid

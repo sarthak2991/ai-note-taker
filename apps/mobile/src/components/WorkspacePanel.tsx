@@ -1,6 +1,6 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
   createRule,
@@ -11,8 +11,6 @@ import {
   deleteRule,
   editApprovalProposal,
   dismissInterruptedApproval,
-  deleteProviderCredential,
-  deleteLlamaParseCredential,
   getLlamaParseCredentialStatus,
   getOperationMetrics,
   getWorkspaceAiSettings,
@@ -34,14 +32,12 @@ import {
   submitAssistantRequest,
   submitSelectedNoteUpdates,
   synchronizeNotes,
+  uploadFile,
   getProviderCredentialStatus,
-  saveProviderCredential,
-  saveLlamaParseCredential,
   updateNote,
   updateRule,
   updateWorkspaceAiSettings,
   updateUserAiPreferences,
-  uploadFile,
   type Approval,
   type Attachment,
   type AssistantResult,
@@ -56,17 +52,13 @@ import {
   type OcrTier,
   type UserAiPreferences,
 } from '../api/client';
+import { router } from 'expo-router';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
 
 type Props = {
   sessionToken: string;
-};
-
-type UploadDestination = {
-  label: string;
-  parentId?: string;
 };
 
 type PendingNoteAction = {
@@ -86,6 +78,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [folders, setFolders] = useState<DriveFolder[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
+  const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
+  const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
+  const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [topics, setTopics] = useState<Topic[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
@@ -122,9 +117,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [editProposalName, setEditProposalName] = useState('');
   const [savingProposalEdit, setSavingProposalEdit] = useState(false);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
-  const [providerKeys, setProviderKeys] = useState<Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', string>>({ groq: '', gemini: '', nvidia_nim: '', openrouter: '' });
   const [configuredProviders, setConfiguredProviders] = useState<Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>>({ groq: false, gemini: false, nvidia_nim: false, openrouter: false });
-  const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
   const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
   const [busy, setBusy] = useState(true);
@@ -363,23 +356,29 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const upload = async (destination: UploadDestination) => {
-    const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true });
+  const addImage = async () => {
+    setAttachmentMenuOpen(false);
+    const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true, type: 'image/*' });
     if (result.canceled) return;
     setBusy(true);
     try {
       const asset = result.assets[0];
       const response = await fetch(asset.uri);
-      await uploadFile(sessionToken, {
+      const uploaded = await uploadFile(sessionToken, {
         name: asset.name,
         mimeType: asset.mimeType ?? 'application/octet-stream',
         content: await response.arrayBuffer(),
-        parentId: destination.parentId,
+        knowledgeScope: 'personal',
       });
-      setMessage(`${asset.name} uploaded to ${destination.label}.`);
       await sync();
+      const latestAttachments = await listAttachments(sessionToken);
+      const uploadedAttachment = latestAttachments.find((attachment) => attachment.drive_file_id === uploaded.drive_file_id);
+      if (uploadedAttachment) {
+        setSelectedAttachmentIds((ids) => ids.includes(uploadedAttachment.id) ? ids : [...ids, uploadedAttachment.id]);
+      }
+      setMessage(`${asset.name} added to the assistant.`);
     } catch (error) {
-      reportError(error, 'Upload file');
+      reportError(error, 'Add image');
       setBusy(false);
     }
   };
@@ -815,64 +814,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const saveProviderKey = (provider: 'groq' | 'gemini' | 'nvidia_nim' | 'openrouter') => {
-    const apiKey = providerKeys[provider].trim();
-    if (!apiKey) return;
-    Alert.alert('Encrypt and save key?', `Your ${provider} key will be encrypted before storage and cannot be displayed again.`, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Save encrypted key', onPress: () => void (async () => {
-        setBusy(true);
-        try {
-          await saveProviderCredential(sessionToken, provider, apiKey);
-          setProviderKeys((current) => ({ ...current, [provider]: '' }));
-          setConfiguredProviders((current) => ({ ...current, [provider]: true }));
-          setMessage(`${provider} key saved as encrypted credential.`);
-        } catch (error) {
-          reportError(error, 'Save provider credential');
-        } finally { setBusy(false); }
-      })() },
-    ]);
-  };
-
-  const removeProviderKey = async (provider: 'groq' | 'gemini' | 'nvidia_nim' | 'openrouter') => {
-    setBusy(true);
-    try {
-      await deleteProviderCredential(sessionToken, provider);
-      setConfiguredProviders((current) => ({ ...current, [provider]: false }));
-      setMessage(`${provider} key removed.`);
-    } catch (error) {
-      reportError(error, 'Remove provider credential');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const savePersonalLlamaParseKey = async () => {
-    if (!llamaParseApiKey.trim()) return;
-    setBusy(true);
-    try {
-      await saveLlamaParseCredential(sessionToken, llamaParseApiKey);
-      setLlamaParseApiKey('');
-      setHasLlamaParseCredential(true);
-      setMessage('Personal LlamaParse key saved securely.');
-    } catch (error) {
-      reportError(error, 'Save LlamaParse credential');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const removePersonalLlamaParseKey = async () => {
-    setBusy(true);
-    try {
-      await deleteLlamaParseCredential(sessionToken);
-      setHasLlamaParseCredential(false);
-      setMessage('Personal LlamaParse key removed.');
-    } catch (error) {
-      reportError(error, 'Remove LlamaParse credential');
-    } finally {
-      setBusy(false);
-    }
+  const openDocuments = (selectionMode: boolean) => {
+    setDocumentsSelectionMode(selectionMode);
+    setDocumentsPanelOpen(true);
   };
 
   return (
@@ -886,6 +830,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       </View>
       <View style={styles.toolbar}>
         <SmallButton label="Sync Drive" onPress={sync} secondary />
+        <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
       {operationMetrics ? (
@@ -920,47 +865,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
           </Pressable>
         ))}
       </View>
-
-      {attachments.length ? (
-        <View style={styles.noteList}>
-          <Text style={styles.subheading}>Attachments for assistant</Text>
-          {attachments.map((attachment) => {
-            const selectedForAssistant = selectedAttachmentIds.includes(attachment.id);
-            return (
-              <Pressable
-                key={attachment.id}
-                accessibilityLabel={`Select ${attachment.name} for assistant`}
-                onPress={() =>
-                  setSelectedAttachmentIds((ids) =>
-                    ids.includes(attachment.id)
-                      ? ids.filter((id) => id !== attachment.id)
-                      : [...ids, attachment.id],
-                  )
-                }
-                style={styles.noteRow}
-              >
-                <View style={styles.noteCopy}>
-                  <Text style={styles.noteName}>{attachment.name}</Text>
-                  <Text style={styles.noteMeta}>
-                    {attachment.knowledge_scope} · {attachment.mime_type} · {attachment.extraction_status ?? 'pending'}
-                  </Text>
-                </View>
-                <View style={styles.attachmentActions}>
-                  {attachment.extraction_status !== 'unsupported' ? (
-                    <Pressable
-                      onPress={() => void reindex('attachment', attachment.id)}
-                      style={styles.textButton}
-                    >
-                      <Text style={styles.textButtonLabel}>Re-index</Text>
-                    </Pressable>
-                  ) : null}
-                  <Text style={styles.textButtonLabel}>{selectedForAssistant ? 'Selected' : 'Select'}</Text>
-                </View>
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
 
       {selected ? (
         <View style={styles.editor}>
@@ -1019,57 +923,60 @@ export function WorkspacePanel({ sessionToken }: Props) {
               ? 'Grounding read-only requests in selected attachments.'
               : 'Select a note or attachment for grounded answers and summaries.'}
         </Text>
-        <TextInput
-          accessibilityLabel="Assistant request"
-          multiline
-          onChangeText={setAssistantPrompt}
-          onSubmitEditing={() => void askAssistant('answer_from_notes', assistantResponseMode)}
-          onKeyPress={Platform.OS === 'web' ? (event) => {
-            if (event.nativeEvent.key === 'Enter') {
-              event.preventDefault();
-              void askAssistant('answer_from_notes', assistantResponseMode);
-            }
-          } : undefined}
-          placeholder="Ask about the selected note, then press Enter to send…"
-          returnKeyType="send"
-          submitBehavior="submit"
-          style={[styles.input, styles.assistantInput]}
-          textAlignVertical="top"
-          value={assistantPrompt}
-        />
-        <Text accessibilityLiveRegion="polite" accessibilityRole="status" style={styles.assistantStatus}>
-          {assistantRequestStatus.kind === 'sending'
-            ? 'Request sent to the API — the assistant is working…'
-            : assistantRequestStatus.kind === 'complete'
-              ? assistantRequestStatus.message
-              : 'Press Enter to send your question.'}
-        </Text>
+        <View style={styles.assistantComposer}>
+          <TextInput
+            accessibilityLabel="Assistant request"
+            multiline
+            onChangeText={setAssistantPrompt}
+            onSubmitEditing={() => void askAssistant('answer_from_notes', assistantResponseMode)}
+            onKeyPress={Platform.OS === 'web' ? (event) => {
+              if (event.nativeEvent.key === 'Enter') {
+                event.preventDefault();
+                void askAssistant('answer_from_notes', assistantResponseMode);
+              }
+            } : undefined}
+            placeholder="Ask about the selected note, then press Enter to send…"
+            returnKeyType="send"
+            submitBehavior="submit"
+            style={[styles.input, styles.assistantInput]}
+            textAlignVertical="top"
+            value={assistantPrompt}
+          />
+          <Pressable
+            accessibilityLabel="Add attachment"
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={() => setAttachmentMenuOpen(true)}
+            style={[styles.composerButton, styles.addImageButton, busy && styles.buttonDisabled]}
+          >
+            <Text style={styles.addImageText}>+</Text>
+          </Pressable>
+          <Pressable
+            accessibilityLabel="Send assistant request"
+            accessibilityRole="button"
+            disabled={busy || assistantRequestStatus.kind === 'sending'}
+            onPress={() => void askAssistant('answer_from_notes', assistantResponseMode)}
+            style={[styles.composerButton, styles.sendButton, (busy || assistantRequestStatus.kind === 'sending') && styles.buttonDisabled]}
+          >
+            <Text style={styles.sendButtonText}>↵</Text>
+          </Pressable>
+        </View>
+        {assistantRequestStatus.kind !== 'idle' ? (
+          <Text accessibilityLiveRegion="polite" accessibilityRole="status" style={styles.assistantStatus}>
+            {assistantRequestStatus.kind === 'sending' ? 'Request sent to the API — the assistant is working…' : assistantRequestStatus.message}
+          </Text>
+        ) : null}
         <View style={styles.toolbar}>
           <SmallButton label="From notes" onPress={() => setAssistantResponseMode('notes')} secondary={assistantResponseMode !== 'notes'} />
           <SmallButton label="General" onPress={() => setAssistantResponseMode('general')} secondary={assistantResponseMode !== 'general'} />
           <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
+          <SmallButton label="Documents" onPress={() => openDocuments(false)} secondary />
         </View>
         <Text style={styles.helper}>
           {hasLlamaParseCredential
             ? 'A personal LlamaParse key is active for your PDF extraction.'
             : 'Add your personal LlamaParse key to extract PDFs.'}
         </Text>
-        <TextInput
-          accessibilityLabel="Personal LlamaParse API key"
-          autoCapitalize="none"
-          autoCorrect={false}
-          onChangeText={setLlamaParseApiKey}
-          placeholder="Personal LlamaParse API key"
-          secureTextEntry
-          style={styles.input}
-          value={llamaParseApiKey}
-        />
-        <View style={styles.toolbar}>
-          <SmallButton label="Save LlamaParse key" onPress={() => void savePersonalLlamaParseKey()} secondary />
-          {hasLlamaParseCredential ? (
-            <SmallButton label="Remove key" onPress={() => void removePersonalLlamaParseKey()} secondary />
-          ) : null}
-        </View>
         {pendingNoteAction ? (
           <View style={styles.actionSelection}>
             {pendingNoteAction.route === '/update' ? (
@@ -1215,7 +1122,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             </View>
           </View>
         ) : null}
-        <Text style={styles.helper}>Add one or more encrypted AI provider keys. The assistant selects the best available provider and falls back when needed.</Text>
+        <Text style={styles.helper}>Configure encrypted AI provider keys from the Configure keys screen. The assistant selects the best available provider and falls back when needed.</Text>
         {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').length ? (
           <View>
             <Text style={styles.helper}>Optional draft context</Text>
@@ -1229,25 +1136,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
             ))}
           </View>
         ) : null}
-        {(['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map((provider) => (
-          <View key={provider}>
-            <Text style={styles.helper}>{provider}: {configuredProviders[provider] ? 'encrypted credential configured' : 'no credential configured'}</Text>
-            <TextInput
-              accessibilityLabel={`${provider} API key`}
-              autoCapitalize="none"
-              autoCorrect={false}
-              onChangeText={(value) => setProviderKeys((current) => ({ ...current, [provider]: value }))}
-              placeholder={`${provider} API key`}
-              secureTextEntry
-              style={styles.input}
-              value={providerKeys[provider]}
-            />
-            <View style={styles.toolbar}>
-              <SmallButton label={`Save ${provider} key`} onPress={() => saveProviderKey(provider)} secondary />
-              {configuredProviders[provider] ? <SmallButton label="Remove key" onPress={() => void removeProviderKey(provider)} secondary /> : null}
-            </View>
-          </View>
-        ))}
+        <Text style={styles.helper}>
+          Configured providers: {Object.entries(configuredProviders).filter(([, configured]) => configured).map(([provider]) => provider).join(', ') || 'none'}.
+        </Text>
         {aiPreferences ? (
           <View style={styles.aiPreferences}>
             <Text style={styles.subheading}>AI preferences</Text>
@@ -1380,6 +1271,71 @@ export function WorkspacePanel({ sessionToken }: Props) {
                   <SmallButton label="Cancel" onPress={() => setEditingApproval(null)} secondary />
                   <SmallButton label={savingProposalEdit ? 'Saving…' : 'Save edit'} disabled={savingProposalEdit} onPress={() => void saveApprovalEdit()} />
                 </View>
+              </View>
+            </View>
+          </Modal>
+        ) : null}
+        {attachmentMenuOpen ? (
+          <Modal animationType="fade" onRequestClose={() => setAttachmentMenuOpen(false)} transparent visible>
+            <View style={styles.attachmentMenuBackdrop}>
+              <View style={styles.attachmentMenu}>
+                <Text style={styles.subheading}>Add to assistant</Text>
+                <SmallButton label="Upload image" onPress={() => void addImage()} />
+                <SmallButton label="Attach indexed document" onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
+                <SmallButton label="Cancel" onPress={() => setAttachmentMenuOpen(false)} secondary />
+              </View>
+            </View>
+          </Modal>
+        ) : null}
+        {documentsPanelOpen ? (
+          <Modal
+            animationType="slide"
+            onRequestClose={() => setDocumentsPanelOpen(false)}
+            transparent
+            visible
+          >
+            <View style={styles.documentsBackdrop}>
+              <View style={styles.documentsPanel}>
+                <View style={styles.headingRow}>
+                  <Text style={styles.subheading}>Documents</Text>
+                  <Pressable accessibilityRole="button" onPress={() => setDocumentsPanelOpen(false)} style={styles.textButton}>
+                    <Text style={styles.textButtonLabel}>Close</Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.helper}>
+                  {documentsSelectionMode
+                    ? 'Choose indexed documents to attach to your next assistant request.'
+                    : 'Review documents and their current indexing status.'}
+                </Text>
+                <ScrollView contentContainerStyle={styles.documentsList}>
+                  {attachments.length ? attachments.map((attachment) => {
+                    const status = attachment.extraction_status ?? 'pending';
+                    const indexed = status === 'indexed';
+                    const selectedForAssistant = selectedAttachmentIds.includes(attachment.id);
+                    return (
+                      <View key={attachment.id} style={[styles.documentRow, !indexed && styles.disabledRow]}>
+                        <View style={styles.noteCopy}>
+                          <Text style={styles.noteName}>{attachment.name}</Text>
+                          <Text style={styles.noteMeta}>{attachment.mime_type} · Indexing: {status}</Text>
+                        </View>
+                        {documentsSelectionMode && indexed ? (
+                          <Pressable
+                            accessibilityLabel={`${selectedForAssistant ? 'Remove' : 'Attach'} ${attachment.name}`}
+                            accessibilityRole="button"
+                            onPress={() => setSelectedAttachmentIds((ids) => ids.includes(attachment.id) ? ids.filter((id) => id !== attachment.id) : [...ids, attachment.id])}
+                            style={styles.textButton}
+                          >
+                            <Text style={styles.textButtonLabel}>{selectedForAssistant ? 'Attached' : 'Attach'}</Text>
+                          </Pressable>
+                        ) : !indexed && status !== 'unsupported' ? (
+                          <Pressable accessibilityRole="button" onPress={() => void reindex('attachment', attachment.id)} style={styles.textButton}>
+                            <Text style={styles.textButtonLabel}>Re-index</Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    );
+                  }) : <Text style={styles.empty}>No documents have been added yet.</Text>}
+                </ScrollView>
               </View>
             </View>
           </Modal>
@@ -1587,6 +1543,7 @@ function SmallButton({
 }) {
   return (
     <Pressable
+      accessibilityRole="button"
       disabled={disabled}
       onPress={onPress}
       style={[styles.smallButton, secondary && styles.secondaryButton, disabled && styles.buttonDisabled]}
@@ -1828,9 +1785,38 @@ const styles = StyleSheet.create({
     padding: spacing.md,
   },
   disabledRow: { opacity: 0.55 },
-  assistantInput: { minHeight: 96 },
+  assistantComposer: { position: 'relative' },
+  assistantInput: { minHeight: 96, paddingBottom: 48, paddingLeft: 48, paddingRight: 48 },
+  composerButton: { alignItems: 'center', borderRadius: radius.pill, bottom: 10, height: 34, justifyContent: 'center', position: 'absolute', width: 34 },
+  addImageButton: { backgroundColor: colors.white, borderColor: colors.line, borderWidth: 1, left: 10 },
+  sendButton: { backgroundColor: colors.ink, right: 10 },
+  addImageText: { color: colors.ink, fontSize: 22, fontWeight: '500', lineHeight: 24 },
+  sendButtonText: { color: colors.white, fontSize: 22, fontWeight: '500', lineHeight: 24 },
   assistantStatus: { color: colors.inkSoft, fontSize: 12 },
   assistantError: { color: colors.coral, fontWeight: '700' },
+  documentsBackdrop: {
+    backgroundColor: 'rgba(17, 24, 39, 0.45)',
+    flex: 1,
+    justifyContent: 'flex-end',
+  },
+  documentsPanel: {
+    backgroundColor: colors.paper,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    gap: spacing.sm,
+    maxHeight: '82%',
+    padding: spacing.lg,
+  },
+  documentsList: { gap: spacing.sm, paddingBottom: spacing.lg },
+  documentRow: {
+    alignItems: 'center',
+    backgroundColor: colors.white,
+    borderColor: colors.line,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    flexDirection: 'row',
+    padding: spacing.sm,
+  },
   actionSelection: {
     backgroundColor: colors.white,
     borderColor: colors.line,
