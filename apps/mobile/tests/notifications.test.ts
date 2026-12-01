@@ -22,6 +22,22 @@ describe('notifications', () => {
     expect(second.notifications).toHaveLength(1);
   });
 
+  it('supports success notifications for completed workspace actions', () => {
+    const result = upsertNotification([], {
+      severity: 'success',
+      action: 'Save note',
+      title: 'Note saved',
+      message: 'Saved to Google Drive.',
+    }, 300, 'success-1');
+
+    expect(result.notification).toMatchObject({
+      id: 'success-1',
+      severity: 'success',
+      title: 'Note saved',
+      message: 'Saved to Google Drive.',
+    });
+  });
+
   it('keeps only the five newest unique notifications', () => {
     let notifications: AppNotification[] = [];
     for (let index = 0; index < MAX_NOTIFICATIONS + 2; index += 1) {

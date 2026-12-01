@@ -342,7 +342,8 @@ ai-note-taker/
 - `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
   Drive-backed content reversion, manual sync, extraction status/re-index controls,
   an operational summary, selected-source or workspace-grounded assistant and approval controls for an
-  authenticated workspace. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
+  authenticated workspace. Completed workspace actions use the shared top-right success toast, while
+  progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
   `Show documents` open their respective lists in modals; the assistant `+` menu offers note selection separately
   from attaching indexed documents.
   Pending create and update proposals share checkbox selection, optional

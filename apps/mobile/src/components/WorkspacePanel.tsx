@@ -59,6 +59,9 @@ function createIdempotencyKey(): string {
 
 export function WorkspacePanel({ sessionToken }: Props) {
   const { notify, reportError } = useNotifications();
+  const notifySuccess = (action: string, title: string, successMessage: string) => {
+    notify({ severity: 'success', action, title, message: successMessage });
+  };
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
@@ -175,7 +178,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       } catch {
         setNoteRevisions([]);
       }
-      setMessage('Saved to Google Drive.');
+      notifySuccess('Save note', 'Note saved', 'Saved to Google Drive.');
       await refresh();
     } catch (error) {
       reportError(error, 'Save note');
@@ -197,7 +200,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
       } catch {
         setNoteRevisions([]);
       }
-      setMessage(`Restored Drive version ${note.revision_id ?? revision.id}.`);
+      notifySuccess(
+        'Restore Drive version',
+        'Note restored',
+        `Restored Drive version ${note.revision_id ?? revision.id}.`,
+      );
       await refresh();
     } catch (error) {
       reportError(error, 'Restore Drive version');
@@ -221,7 +228,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       const result = await synchronizeNotes(sessionToken);
-      setMessage(
+      notifySuccess(
+        'Sync Google Drive',
+        'Drive synced',
         `Sync found ${result.items_seen} items, added ${result.notes_added} notes, and refreshed ${result.notes_updated} changed notes.`,
       );
       await refresh();
@@ -239,7 +248,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
       } else {
         await reindexAttachment(sessionToken, id);
       }
-      setMessage(`${kind === 'note' ? 'Note' : 'Attachment'} re-indexed.`);
+      notifySuccess(
+        'Re-index file',
+        `${kind === 'note' ? 'Note' : 'Attachment'} queued`,
+        `${kind === 'note' ? 'Note' : 'Attachment'} re-indexed.`,
+      );
       await refresh();
     } catch (error) {
       reportError(error, 'Re-index file');
@@ -267,7 +280,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       if (uploadedAttachment) {
         setSelectedAttachmentIds((ids) => ids.includes(uploadedAttachment.id) ? ids : [...ids, uploadedAttachment.id]);
       }
-      setMessage(`${asset.name} added to the assistant.`);
+      notifySuccess('Add image', 'Image added', `${asset.name} added to the assistant.`);
     } catch (error) {
       reportError(error, 'Add image');
       setBusy(false);
@@ -306,7 +319,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
       }, createIdempotencyKey());
       setAssistantResult(result);
-      setMessage(
+      notifySuccess(
+        'Assistant request',
+        result.kind === 'proposal' ? 'Proposal ready' : 'Assistant response ready',
         result.kind === 'proposal'
           ? 'Review the assistant proposal before approving it.'
           : 'Assistant response completed.',
@@ -478,7 +493,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
           attachment_ids: actionSourceAttachmentIds,
           selected_chunk_ids: selectedCandidateChunkIds,
         });
-        setMessage(`Review ${result.results.length} update proposals before approving them.`);
+        notifySuccess(
+          'Create update proposals',
+          'Update proposals ready',
+          `Review ${result.results.length} update proposals before approving them.`,
+        );
         setPendingNoteAction(null);
         await refresh();
       } catch (error) {
@@ -507,7 +526,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       const folder = await createFolder(sessionToken, { name: newFolderName.trim() });
       setNewFolderName('');
       setActionDestination({ parentId: folder.drive_file_id });
-      setMessage(`Folder ${folder.name} created and selected.`);
+      notifySuccess('Create folder', 'Folder created', `Folder ${folder.name} created and selected.`);
       await refresh();
     } catch (error) {
       reportError(error, 'Create folder');
@@ -556,7 +575,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         : { content: editProposalContent };
       await editApprovalProposal(sessionToken, editingApproval.id, values);
       setEditingApproval(null);
-      setMessage('Proposal edit saved.');
+      notifySuccess('Save proposal edit', 'Proposal edit saved', 'Proposal edit saved.');
       await refresh();
     } catch (error) {
       reportError(error, 'Save proposal edit');
@@ -585,7 +604,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
               setBusy(true);
               try {
                 await decideApprovalGroup(sessionToken, group.map((approval) => approval.id), selected);
-                setMessage(`Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`);
+                notifySuccess(
+                  'Apply proposal decision',
+                  'Proposal decision applied',
+                  `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
+                );
                 await refresh();
               } catch (error) {
                 reportError(error, 'Apply proposal decision');
@@ -602,7 +625,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await dismissInterruptedApproval(sessionToken, approvalId);
-      setMessage('Interrupted proposal dismissed. Submit a new proposal if needed.');
+      notifySuccess(
+        'Dismiss proposal',
+        'Proposal dismissed',
+        'Interrupted proposal dismissed. Submit a new proposal if needed.',
+      );
       await refresh();
     } catch (error) {
       reportError(error, 'Dismiss proposal');
