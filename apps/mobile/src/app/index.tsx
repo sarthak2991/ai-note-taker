@@ -11,7 +11,6 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { getApiHealth, type ApiHealth } from '../api/client';
-import { useGoogleDrivePicker } from '../auth/use-google-drive-picker';
 import { useGoogleOnboarding } from '../auth/use-google-onboarding';
 import { StatusCard } from '../components/StatusCard';
 import { InternalToolsPanel } from '../components/InternalToolsPanel';
@@ -46,7 +45,6 @@ function loadInitialApiState(): Promise<LoadState> {
 export default function App() {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const google = useGoogleOnboarding(state.kind === 'ready');
-  const drivePicker = useGoogleDrivePicker(state.kind === 'ready');
 
   const checkApi = useCallback(async () => {
     setState({ kind: 'loading' });
@@ -154,8 +152,6 @@ export default function App() {
             <View style={styles.workspacePanel}>
               <WorkspacePanel
                 sessionToken={google.state.signIn.session_token}
-                pickDriveFiles={drivePicker.pick}
-                drivePickerReady={drivePicker.ready}
               />
               <InternalToolsPanel sessionToken={google.state.signIn.session_token} />
             </View>

@@ -318,7 +318,7 @@ ai-note-taker/
 - `apps/mobile/src/components/StatusCard.tsx` presents API availability with
   accessible text and native controls shared by mobile and web.
 - `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
-  Drive-backed content reversion, file upload, trash/restore, manual sync, extraction status/re-index controls,
+  Drive-backed content reversion, manual sync, extraction status/re-index controls,
   an operational summary, and topic/tag controls plus full global/folder/note rule
   management (operation targeting, edit, enable/disable, and deletion)
   controls plus selected-source or workspace-grounded assistant and approval controls for an
@@ -537,14 +537,6 @@ stateDiagram-v2
     Conflict --> DriveSetup: user resolves name conflict
     Reconcile --> Library: current Drive tree and revisions checked
     Library --> EditNote: open existing note
-    Library --> Upload: add file from device
-    Library --> DriveImport: select existing Drive file
-    DriveImport --> PersonalScope: picker file access granted
-    DriveImport --> FolderScope: picker file access granted
-    DriveImport --> GlobalScope: picker file access granted
-    Upload --> PersonalScope: no destination selected
-    Upload --> FolderScope: shared folder selected
-    Upload --> GlobalScope: editor selects global
     PersonalScope --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract

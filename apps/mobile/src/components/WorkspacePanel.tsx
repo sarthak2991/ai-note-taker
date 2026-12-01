@@ -18,7 +18,6 @@ import {
   getWorkspaceAiSettings,
   getUserAiPreferences,
   getNote,
-  importDriveFile,
   listAttachments,
   listApprovals,
   listFolders,
@@ -62,8 +61,11 @@ import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './appr
 
 type Props = {
   sessionToken: string;
-  pickDriveFiles: () => Promise<string[]>;
-  drivePickerReady: boolean;
+};
+
+type UploadDestination = {
+  label: string;
+  parentId?: string;
 };
 
 type PendingNoteAction = {
@@ -77,7 +79,7 @@ type AssistantRequestStatus =
   | { kind: 'complete'; message: string }
   | { kind: 'error'; message: string };
 
-export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady }: Props) {
+export function WorkspacePanel({ sessionToken }: Props) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [folders, setFolders] = useState<DriveFolder[]>([]);
@@ -123,7 +125,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
   const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
   const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
-  const [showTrash, setShowTrash] = useState(false);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -133,8 +134,8 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     try {
       await synchronizeNotes(sessionToken);
       const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings, nextAiPreferences] = await Promise.all([
-        listNotes(sessionToken, showTrash),
-        listAttachments(sessionToken, showTrash),
+        listNotes(sessionToken),
+        listAttachments(sessionToken),
         listFolders(sessionToken),
         listTopics(sessionToken),
         listTags(sessionToken),
@@ -165,13 +166,13 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     } finally {
       setBusy(false);
     }
-  }, [sessionToken, showTrash]);
+  }, [sessionToken]);
 
   useEffect(() => {
     let active = true;
     void synchronizeNotes(sessionToken).then(() => Promise.all([
-      listNotes(sessionToken, showTrash),
-      listAttachments(sessionToken, showTrash),
+      listNotes(sessionToken),
+      listAttachments(sessionToken),
       listFolders(sessionToken),
       listTopics(sessionToken),
       listTags(sessionToken),
@@ -211,7 +212,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     return () => {
       active = false;
     };
-  }, [sessionToken, showTrash]);
+  }, [sessionToken]);
 
   const openNote = async (note: Note) => {
     setBusy(true);
@@ -273,6 +274,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     try {
       const saved = await updateUserAiPreferences(sessionToken, {
         schema_version: aiPreferences.schema_version,
+        revision: aiPreferences.revision,
         llm: { enabled_models: next },
         ocr: { tier },
       });
@@ -359,10 +361,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
     }
   };
 
-  const upload = async (
-    knowledgeScope?: 'personal' | 'folder' | 'global',
-    parentId?: string,
-  ) => {
+  const upload = async (destination: UploadDestination) => {
     const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true });
     if (result.canceled) return;
     setBusy(true);
@@ -373,37 +372,12 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         name: asset.name,
         mimeType: asset.mimeType ?? 'application/octet-stream',
         content: await response.arrayBuffer(),
-        knowledgeScope,
-        parentId,
+        parentId: destination.parentId,
       });
-      setMessage(`${asset.name} uploaded to ${knowledgeScope ?? 'folder'} knowledge.`);
+      setMessage(`${asset.name} uploaded to ${destination.label}.`);
       await sync();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'File upload failed.');
-      setBusy(false);
-    }
-  };
-
-  const importFromDrive = async (
-    knowledgeScope?: 'personal' | 'folder' | 'global',
-    parentId?: string,
-  ) => {
-    setBusy(true);
-    try {
-      const driveFileIds = await pickDriveFiles();
-      if (!driveFileIds.length) return;
-      await Promise.all(
-        driveFileIds.map((driveFileId) =>
-          importDriveFile(sessionToken, { driveFileId, knowledgeScope, parentId }),
-        ),
-      );
-      setMessage(
-        `${driveFileIds.length} Drive file${driveFileIds.length === 1 ? '' : 's'} queued for indexing.`,
-      );
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Drive file import failed.');
-    } finally {
       setBusy(false);
     }
   };
@@ -910,20 +884,7 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
       <View style={styles.toolbar}>
-        <SmallButton label="Upload private file" onPress={() => void upload('personal')} secondary />
-        <SmallButton
-          label="Import from Drive"
-          onPress={() => void importFromDrive('personal')}
-          disabled={!drivePickerReady}
-          secondary
-        />
-        <SmallButton label="Upload global file" onPress={() => void upload('global')} secondary />
         <SmallButton label="Sync Drive" onPress={sync} secondary />
-        <SmallButton
-          label={showTrash ? 'Hide trash' : 'Show trash'}
-          onPress={() => setShowTrash((value) => !value)}
-          secondary
-        />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
       {operationMetrics ? (
@@ -1466,21 +1427,6 @@ export function WorkspacePanel({ sessionToken, pickDriveFiles, drivePickerReady 
             {folders.map((folder) => (
               <View key={folder.drive_file_id} style={styles.noteRow}>
                 <Text style={styles.noteName}>{folder.name}</Text>
-                <View style={styles.attachmentActions}>
-                  <Pressable
-                    onPress={() => void upload(undefined, folder.drive_file_id)}
-                    style={styles.textButton}
-                  >
-                    <Text style={styles.textButtonLabel}>Upload</Text>
-                  </Pressable>
-                  <Pressable
-                    disabled={!drivePickerReady}
-                    onPress={() => void importFromDrive(undefined, folder.drive_file_id)}
-                    style={[styles.textButton, !drivePickerReady && styles.buttonDisabled]}
-                  >
-                    <Text style={styles.textButtonLabel}>Import Drive</Text>
-                  </Pressable>
-                </View>
               </View>
             ))}
           </View>
