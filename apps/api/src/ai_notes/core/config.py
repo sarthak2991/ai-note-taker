@@ -157,9 +157,10 @@ class Settings(BaseSettings):
     create_target_total_tokens: int = Field(default=50_000, ge=1_024, le=1_000_000)
     create_reserved_completion_tokens: int = Field(default=4_096, ge=128, le=16_384)
     create_safety_margin_tokens: int = Field(default=512, ge=0, le=8_192)
-    ingestion_worker_poll_seconds: float = 2.0
+    ingestion_worker_poll_seconds: float = 180.0
+    ingestion_worker_deferred_poll_seconds: float = 300.0
     ingestion_worker_lease_seconds: int = 900
-    ingestion_worker_max_attempts: int = 5
+    ingestion_worker_max_attempts: int = 3
     retention_worker_interval_seconds: int = Field(default=21_600, ge=60)
     retention_grace_hours: int = Field(default=24, ge=1)
     retention_batch_size: int = Field(default=100, ge=1, le=1_000)

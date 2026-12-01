@@ -102,8 +102,10 @@ flowchart LR
    and chooses an extractor solely from the MIME type.
 4. The extractor returns a document-shaped result: normalized text,
    structure/section data, and source locators. It must not log file content.
-5. The shared normalizer creates stable chunks and persists their citation
-   locators atomically before making the new revision available to search.
+5. The shared normalizer creates stable chunks and persists an extraction/chunk
+   checkpoint before embeddings or paid card generation. A retry reuses this
+   checkpoint and the checksum-keyed embedding/card records, so completed work
+   is not sent to a provider again.
 6. An asynchronous embedding job encodes each indexed chunk with BGE Small and
    persists a model-versioned vector; a failed vector job never blocks lexical
    search or exposes a partially indexed source.
@@ -120,7 +122,19 @@ flowchart LR
 
 The initial worker may use a PostgreSQL-backed `extraction_jobs` table and
 `FOR UPDATE SKIP LOCKED` claiming. This supplies durable retry state without
-introducing a queue service before it is operationally justified.
+introducing a queue service before it is operationally justified. The worker
+allows three attempts by default, retries only classified transient failures,
+and leaves bad-request or rate-limit failures out of the attempt loop. Rate
+limits are deferred without consuming an attempt. A source revision that is
+already indexed is completed as a duplicate without fetching or rebuilding it.
+When the queue contains only deferred jobs, the worker uses a 300-second idle
+timeout, capped by the next job's due time. Ready work uses a 180-second
+recovery timeout. On PostgreSQL, enqueue emits a transaction-safe `NOTIFY`
+after the job commit and the worker holds a dedicated `LISTEN` connection, so
+newly committed work wakes an idle worker promptly. The durable claim query
+remains the source of truth: its bounded timeout recovers from missed
+notifications, listener outages, and scheduled retry/quota availability
+without requiring a broker.
 
 ## Extraction Contracts
 
@@ -147,6 +161,8 @@ ephemeral file only because the provider SDK accepts a file path, then consumes 
 through the shared normalization path. It never logs or persists source bytes. PDF content
 currently keeps heading/line citations only, because page ranges are not inferred from
 rendered Markdown. Image sources are rejected before an extraction job is created.
+If the source owner has not configured a LlamaParse key, the job is marked
+`failed_permanent` with `missing_llamaparse_key`; it is not retried or deferred.
 
 The implementation persists an application-owned LlamaParse extractor-policy
 version as `extractor_version`. Any intentional conversion-policy change (for
@@ -157,6 +173,12 @@ LlamaParse conversion failures are classified as retryable provider/runtime erro
 or permanent malformed/unsupported-document errors. The persisted error code
 is safe metadata only; no source text, PDF bytes, or exception payload that may
 contain content is logged.
+
+Imported documents and attachments require at least one configured personal AI
+provider for derived card generation. If no eligible provider key is available,
+the job is marked `failed_permanent` with `missing_provider_key` rather than
+silently indexing without cards. Provider rate limits remain deferred separately
+and do not consume an ingestion attempt.
 
 ### Markdown and Plain Text
 

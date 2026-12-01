@@ -27,7 +27,7 @@ from ai_kit.documents import (
     retrieval_text,
     supports_ingestion_mime_type,
 )
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob, Note, NoteVersion
@@ -40,6 +40,7 @@ __all__ = [
     "GOOGLE_DOCUMENT_MIME_TYPE",
     "NATIVE_EXTRACTOR_VERSION",
     "SourceRevisionSupersededError",
+    "IngestionCredentialError",
     "TEXT_MIME_TYPES",
     "LlamaParseDocumentConverter",
     "DocumentConversionError",
@@ -59,9 +60,15 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+INGESTION_WAKE_CHANNEL = "ai_notes_ingestion_wake"
+
 
 class SourceRevisionSupersededError(Exception):
     """The source changed while a worker was deriving its search artifacts."""
+
+
+class IngestionCredentialError(RuntimeError):
+    """A required user-owned ingestion credential is not configured."""
 
 
 class IngestionService:
@@ -120,6 +127,10 @@ class IngestionService:
         )
         session.add(job)
         await session.flush()
+        # PostgreSQL delivers NOTIFY only after the surrounding transaction
+        # commits, so a worker never wakes for a job that was rolled back.
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            await session.execute(select(func.pg_notify(INGESTION_WAKE_CHANNEL, str(job.id))))
         return job
 
     async def index_job(
@@ -127,7 +138,7 @@ class IngestionService:
         session: AsyncSession,
         *,
         job: ExtractionJob,
-        raw: bytes,
+        raw: bytes | None,
         filename: str = "source",
         actor_email: str | None = None,
         chunk_cards: ChunkCardService | None = None,
@@ -140,6 +151,111 @@ class IngestionService:
                 datetime.now(UTC),
                 job.attempt_count + 1,
             )
+        extraction = await self._find_resumable_extraction(session, job)
+        chunks = (
+            list(
+                await session.scalars(
+                    select(ContentChunk)
+                    .where(ContentChunk.content_extraction_id == extraction.id)
+                    .order_by(ContentChunk.ordinal)
+                )
+            )
+            if extraction is not None
+            else []
+        )
+        if extraction is None or not chunks:
+            if raw is None:
+                raise DocumentConversionUnavailableError("ingestion_checkpoint_missing")
+            extraction, chunks = await self._create_extraction_and_chunks(
+                session,
+                job=job,
+                raw=raw,
+                filename=filename,
+                document_converter=document_converter,
+            )
+            await session.commit()
+        if self.embeddings:
+            await self.embeddings.index(session, chunks=chunks)
+        derived_knowledge = await self._uses_derived_knowledge(session, job=job)
+        # App-created notes are mutable output artifacts. Imported supported
+        # documents and attachments receive reusable retrieval cards.
+        active_chunk_cards = chunk_cards or self.chunk_cards
+        if derived_knowledge and active_chunk_cards:
+            await active_chunk_cards.describe(session, chunks=chunks, document_title=filename)
+        now = datetime.now(UTC)
+        extraction.status, extraction.completed_at = "indexed", now
+        job.status, job.completed_at, job.error_code = "indexed", now, None
+        if actor_email:
+            logger.info(
+                "Document extraction indexed workspace_id=%s actor_email=%s job_id=%s",
+                job.workspace_id,
+                actor_email.strip().casefold(),
+                job.id,
+            )
+        else:
+            logger.info("Document extraction indexed scope=system operation_id=%s", job.id)
+        return extraction
+
+    async def get_resumable_checkpoint(
+        self, session: AsyncSession, job: ExtractionJob
+    ) -> ContentExtraction | None:
+        return await self._find_resumable_extraction(session, job)
+
+    async def requires_card_generation(
+        self, session: AsyncSession, job: ExtractionJob
+    ) -> bool:
+        return await self._uses_derived_knowledge(session, job=job)
+
+    async def discard_resumable_checkpoint(
+        self, session: AsyncSession, job: ExtractionJob
+    ) -> None:
+        filters = [
+            ContentExtraction.source_revision_id == job.source_revision_id,
+            ContentExtraction.status != "indexed",
+        ]
+        if job.note_version_id:
+            filters.append(ContentExtraction.note_version_id == job.note_version_id)
+        elif job.attachment_id:
+            filters.append(ContentExtraction.attachment_id == job.attachment_id)
+        await session.execute(delete(ContentExtraction).where(*filters))
+
+    async def _find_resumable_extraction(
+        self, session: AsyncSession, job: ExtractionJob
+    ) -> ContentExtraction | None:
+        filters = [
+            ContentExtraction.source_revision_id == job.source_revision_id,
+            ContentExtraction.status != "indexed",
+        ]
+        if job.note_version_id:
+            filters.append(ContentExtraction.note_version_id == job.note_version_id)
+        elif job.attachment_id:
+            filters.append(ContentExtraction.attachment_id == job.attachment_id)
+        else:
+            return None
+        extraction = await session.scalar(
+            select(ContentExtraction)
+            .where(*filters)
+            .order_by(ContentExtraction.created_at.desc(), ContentExtraction.id.desc())
+            .limit(1)
+        )
+        if extraction is None:
+            return None
+        chunk_id = await session.scalar(
+            select(ContentChunk.id)
+            .where(ContentChunk.content_extraction_id == extraction.id)
+            .limit(1)
+        )
+        return extraction if chunk_id is not None else None
+
+    async def _create_extraction_and_chunks(
+        self,
+        session: AsyncSession,
+        *,
+        job: ExtractionJob,
+        raw: bytes,
+        filename: str,
+        document_converter: MarkdownDocumentConverter | None,
+    ) -> tuple[ContentExtraction, list[ContentChunk]]:
         try:
             if job.mime_type in TEXT_MIME_TYPES | {GOOGLE_DOCUMENT_MIME_TYPE}:
                 document = extract_native_text(raw, mime_type=job.mime_type)
@@ -234,27 +350,7 @@ class IngestionService:
             chunks.append(chunk)
             session.add(chunk)
         await session.flush()
-        if self.embeddings:
-            await self.embeddings.index(session, chunks=chunks)
-        derived_knowledge = await self._uses_derived_knowledge(session, job=job)
-        # App-created notes are mutable output artifacts. Imported supported
-        # documents and attachments receive reusable retrieval cards.
-        active_chunk_cards = chunk_cards or self.chunk_cards
-        if derived_knowledge and active_chunk_cards:
-            await active_chunk_cards.describe(session, chunks=chunks, document_title=filename)
-        now = datetime.now(UTC)
-        extraction.status, extraction.completed_at = "indexed", now
-        job.status, job.completed_at, job.error_code = "indexed", now, None
-        if actor_email:
-            logger.info(
-                "Document extraction indexed workspace_id=%s actor_email=%s job_id=%s",
-                job.workspace_id,
-                actor_email.strip().casefold(),
-                job.id,
-            )
-        else:
-            logger.info("Document extraction indexed scope=system operation_id=%s", job.id)
-        return extraction
+        return extraction, chunks
 
     async def index_native_job(
         self, session: AsyncSession, *, job: ExtractionJob, raw: bytes
