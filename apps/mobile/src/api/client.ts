@@ -184,16 +184,6 @@ export type Approval = {
 
 export type ProviderCredentialStatus = { configured: boolean };
 export type LlamaParseCredentialStatus = { configured: boolean };
-export type OperationMetrics = {
-  total_jobs: number;
-  indexed_jobs: number;
-  pending_jobs: number;
-  extracting_jobs: number;
-  retryable_failures: number;
-  permanent_failures: number;
-  unsupported_jobs: number;
-  total_attempts: number;
-};
 export type OperationalEvent = {
   id: string;
   created_at: string;
@@ -390,17 +380,6 @@ export function listAttachments(
 ): Promise<Attachment[]> {
   return requestJson<Attachment[]>(
     `/api/v1/notes/attachments?include_trashed=${includeTrashed}`,
-    authorizedJson('GET', sessionToken),
-    fetcher,
-  );
-}
-
-export function getOperationMetrics(
-  sessionToken: string,
-  fetcher: Fetcher = fetch,
-): Promise<OperationMetrics> {
-  return requestJson<OperationMetrics>(
-    '/api/v1/notes/operations/metrics',
     authorizedJson('GET', sessionToken),
     fetcher,
   );
