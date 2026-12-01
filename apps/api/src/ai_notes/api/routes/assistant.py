@@ -24,6 +24,8 @@ from ai_notes.services.assistant import (
 )
 from ai_notes.services.user_ai_preferences import (
     UserAiPreferences,
+    UserLlmPreferences,
+    UserOcrPreferences,
     canonicalize_user_ai_preferences,
     enabled_model_map,
     parse_user_ai_preferences,
@@ -131,8 +133,8 @@ class AvailableModelResponse(BaseModel):
 class UserAiPreferencesResponse(BaseModel):
     schema_version: int
     revision: int
-    llm: dict[str, list[str]]
-    ocr: dict[str, str]
+    llm: UserLlmPreferences
+    ocr: UserOcrPreferences
     available_models: list[AvailableModelResponse]
 
 
@@ -217,8 +219,8 @@ async def _user_ai_preferences_response(
     return UserAiPreferencesResponse(
         schema_version=preferences.schema_version,
         revision=preferences.revision,
-        llm=preferences.llm.model_dump(),
-        ocr=preferences.ocr.model_dump(),
+        llm=preferences.llm,
+        ocr=preferences.ocr,
         available_models=models,
     )
 

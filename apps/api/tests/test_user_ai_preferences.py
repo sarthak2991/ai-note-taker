@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ai_notes.api.routes.assistant import UserAiPreferencesResponse
 from ai_notes.integrations.generative_ai import (
     BestFitGenerativeAiProvider,
     GeneratedResult,
@@ -23,6 +24,21 @@ def test_preferences_default_to_fast_and_unrestricted_models() -> None:
 
     assert preferences.ocr.tier == DEFAULT_OCR_TIER
     assert enabled_model_map(preferences) == {}
+
+
+def test_preferences_response_accepts_default_empty_model_map() -> None:
+    preferences = parse_user_ai_preferences(None)
+
+    response = UserAiPreferencesResponse(
+        schema_version=preferences.schema_version,
+        revision=preferences.revision,
+        llm=preferences.llm,
+        ocr=preferences.ocr,
+        available_models=[],
+    )
+
+    assert response.llm.enabled_models == {}
+    assert response.ocr.tier == DEFAULT_OCR_TIER
 
 
 def test_explicit_provider_allowlist_applies_to_vision_models() -> None:
