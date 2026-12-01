@@ -140,7 +140,7 @@ export default function App() {
               <FeatureCard
                 number="03"
                 title="Organized your way"
-                body="Use folders, topics, tags, links, and deterministic workspace rules."
+                body="Use folders and links, with direct workspace or folder RULES.md instructions."
               />
             </View>
           </View>

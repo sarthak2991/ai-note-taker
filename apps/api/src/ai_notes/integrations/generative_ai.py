@@ -65,6 +65,7 @@ class GroundingSource:
     section_path: tuple[str, ...] = ()
     line_start: int | None = None
     line_end: int | None = None
+    parent_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

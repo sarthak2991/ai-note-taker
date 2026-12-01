@@ -10,12 +10,7 @@ from ai_notes.db.models import (
     ContentExtraction,
     KnowledgeScopeFolder,
     Note,
-    NoteTag,
-    NoteTopic,
     NoteVersion,
-    Rule,
-    Tag,
-    Topic,
     User,
     Workspace,
 )
@@ -45,12 +40,7 @@ def test_schema_contains_app_records_without_drive_mirror_tables() -> None:
         "attachments",
         "content_extractions",
         "knowledge_scope_folders",
-        "topics",
-        "note_topics",
-        "tags",
-        "note_tags",
         "note_links",
-        "rules",
         "ai_conversations",
         "ai_messages",
         "ai_runs",
@@ -93,13 +83,7 @@ async def test_note_organization_and_extraction_state_round_trip(
         drive_file_id="drive-note-1",
         created_by_user_id=user.id,
     )
-    topic = Topic(
-        workspace_id=workspace.id,
-        name="Research",
-        normalized_name="research",
-    )
-    tag = Tag(workspace_id=workspace.id, name="Important", normalized_name="important")
-    db_session.add_all([note, topic, tag])
+    db_session.add(note)
     await db_session.flush()
 
     version = NoteVersion(
@@ -116,23 +100,7 @@ async def test_note_organization_and_extraction_state_round_trip(
         extracted_text="Derived searchable text",
         section_map=[{"section": "intro", "start": 0, "end": 23}],
     )
-    rule = Rule(
-        workspace_id=workspace.id,
-        scope_type="global",
-        scope_id=None,
-        operation="summarize",
-        effect="instruction",
-        instruction="Prefer concise summaries.",
-        created_by_user_id=user.id,
-    )
-    db_session.add_all(
-        [
-            extraction,
-            NoteTopic(note_id=note.id, topic_id=topic.id),
-            NoteTag(note_id=note.id, tag_id=tag.id),
-            rule,
-        ]
-    )
+    db_session.add(extraction)
     await db_session.commit()
 
     stored_note = await db_session.scalar(select(Note).where(Note.id == note.id))
@@ -144,8 +112,6 @@ async def test_note_organization_and_extraction_state_round_trip(
     assert stored_note.drive_file_id == "drive-note-1"
     assert stored_extraction is not None
     assert stored_extraction.section_map == [{"section": "intro", "start": 0, "end": 23}]
-    assert rule.enabled is True
-    assert rule.version == 1
 
 
 @pytest.mark.anyio

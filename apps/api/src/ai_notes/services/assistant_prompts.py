@@ -209,7 +209,9 @@ def build_system_prompt(
     sections = [assistant_system_prompt(route=route)]
     if instructions:
         sections.append(
-            "WORKSPACE PREFERENCES (apply in order unless the current user request conflicts):\n"
+            "WORKSPACE PREFERENCES (apply in order unless the current user request conflicts). "
+            "RULES.MD INSTRUCTIONS apply directly; do not infer, inherit, merge, or resolve "
+            "other rules:\n"
             + "\n".join(f"{index}. {value}" for index, value in enumerate(instructions, start=1))
         )
     if route == AssistantRoute.CREATE_NOTE and include_default_create_guidance:

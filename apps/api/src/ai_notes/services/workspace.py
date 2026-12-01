@@ -1,11 +1,10 @@
 import logging
 import secrets
-import unicodedata
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
@@ -17,12 +16,7 @@ from ai_notes.db.models import (
     KnowledgeScopeFolder,
     Note,
     NoteLink,
-    NoteTag,
-    NoteTopic,
     NoteVersion,
-    Rule,
-    Tag,
-    Topic,
     User,
     Workspace,
     WorkspaceMember,
@@ -42,6 +36,7 @@ from ai_notes.services.user_ai_preferences import DEFAULT_OCR_TIER, parse_user_a
 logger = logging.getLogger(__name__)
 TEXT_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown", GOOGLE_DOCUMENT_MIME_TYPE}
 KNOWLEDGE_SCOPES = {"personal", "folder", "global"}
+RULES_FILE_NAME = "RULES.md"
 
 
 def _user_ocr_tier(user: User) -> str:
@@ -93,6 +88,7 @@ class AttachmentView:
     trashed: bool
     modified_at: datetime | None
     revision_id: str | None
+    parent_ids: tuple[str, ...] = ()
     knowledge_scope: str = "personal"
     scope_folder_id: str | None = None
     extraction_status: str | None = None
@@ -118,10 +114,6 @@ class OperationMetrics:
     permanent_failures: int
     unsupported_jobs: int
     total_attempts: int
-
-
-def normalize_name(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).strip().casefold().split())
 
 
 class WorkspaceService:
@@ -415,6 +407,58 @@ class WorkspaceService:
         token, _ = await self._drive_context(session, user, workspace)
         return attachment, await self.drive.download(token, attachment.drive_file_id)
 
+    async def get_rules_file(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        source_parent_ids: list[tuple[str, ...]],
+        use_workspace_root: bool = False,
+    ) -> str | None:
+        """Read one direct RULES.md file without inheriting or merging folder policy."""
+        token, root = await self._drive_context(session, user, workspace)
+        parent_ids = [parents for parents in source_parent_ids if parents]
+        direct_parents = {
+            parents[0]
+            for parents in parent_ids
+            if len(parents) == 1
+        }
+        target_folder_id = (
+            next(iter(direct_parents))
+            if not use_workspace_root
+            and parent_ids
+            and len(parent_ids) == len(source_parent_ids)
+            and all(len(parents) == 1 for parents in parent_ids)
+            and len(direct_parents) == 1
+            else root.drive_file_id
+        )
+        children = await self.drive.list_children(token, target_folder_id)
+        rules_item = next(
+            (
+                item
+                for item in children
+                if item.name == RULES_FILE_NAME and not item.is_folder and not item.trashed
+            ),
+            None,
+        )
+        if rules_item is None:
+            return None
+        if rules_item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
+            content = await self.drive.get_google_document_markdown(token, rules_item.id)
+        else:
+            try:
+                content = (await self.drive.download(token, rules_item.id)).decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise WorkspaceContentError("RULES.md must be a UTF-8 text file.") from error
+        logger.info(
+            "Rules file loaded workspace_id=%s actor_email=%s folder_id=%s",
+            workspace.id,
+            user.email.strip().casefold(),
+            target_folder_id,
+        )
+        return content.strip() or None
+
     async def get_note(
         self,
         session: AsyncSession,
@@ -466,11 +510,11 @@ class WorkspaceService:
         return NoteView(
             id=note.id,
             drive_file_id=note.drive_file_id,
-            name=note.drive_file_id,
-            mime_type="text/markdown",
-            parent_ids=(),
-            trashed=False,
-            modified_at=note.updated_at,
+            name=item.name,
+            mime_type=item.mime_type,
+            parent_ids=item.parent_ids,
+            trashed=item.trashed,
+            modified_at=item.modified_at,
             revision_id=version.drive_revision_id,
             knowledge_scope=note.knowledge_scope,
             scope_folder_id=note.scope_folder_id,
@@ -681,7 +725,14 @@ class WorkspaceService:
         notes_to_index: list[tuple[Note, DriveItem, NoteVersion | None]] = []
         attachments_to_index: list[tuple[Attachment, DriveItem]] = []
         for item in items:
-            if item.is_folder:
+            if item.is_folder or item.name == RULES_FILE_NAME:
+                if item.name == RULES_FILE_NAME:
+                    existing_note = known_notes.get(item.id)
+                    if existing_note is not None:
+                        existing_note.deleted_at = datetime.now(UTC)
+                    existing_attachment = known_attachments.get(item.id)
+                    if existing_attachment is not None:
+                        existing_attachment.deleted_at = datetime.now(UTC)
                 continue
             existing_note = known_notes.get(item.id)
             if existing_note is not None:
@@ -1023,141 +1074,6 @@ class WorkspaceService:
         self._log("Drive folder update completed", workspace, user, item.id)
         return item
 
-    async def create_topic(
-        self,
-        session: AsyncSession,
-        *,
-        user: User,
-        workspace: Workspace,
-        name: str,
-        parent_topic_id: str | None = None,
-    ) -> Topic:
-        clean = self._clean_name(name, "Untitled topic")
-        if parent_topic_id:
-            await self._topic(session, workspace.id, parent_topic_id)
-        topic = Topic(
-            workspace_id=workspace.id,
-            parent_topic_id=parent_topic_id,
-            name=clean,
-            normalized_name=normalize_name(clean),
-        )
-        session.add(topic)
-        try:
-            await session.commit()
-        except Exception as error:
-            await session.rollback()
-            raise WorkspaceConflictError("A topic with this name already exists.") from error
-        self._log("Topic creation completed", workspace, user, topic.id)
-        return topic
-
-    async def list_topics(self, session: AsyncSession, workspace: Workspace) -> list[Topic]:
-        return list(
-            await session.scalars(
-                select(Topic)
-                .where(Topic.workspace_id == workspace.id, Topic.deleted_at.is_(None))
-                .order_by(Topic.name)
-            )
-        )
-
-    async def update_topic(
-        self,
-        session: AsyncSession,
-        *,
-        user: User,
-        workspace: Workspace,
-        topic_id: str,
-        name: str | None = None,
-        parent_topic_id: str | None = None,
-        delete_topic: bool = False,
-    ) -> Topic:
-        topic = await self._topic(session, workspace.id, topic_id)
-        if parent_topic_id is not None:
-            if parent_topic_id == topic.id:
-                raise WorkspaceConflictError("A topic cannot contain itself.")
-            await self._topic(session, workspace.id, parent_topic_id)
-            topic.parent_topic_id = parent_topic_id
-        if name is not None:
-            topic.name = self._clean_name(name, topic.name)
-            topic.normalized_name = normalize_name(topic.name)
-        if delete_topic:
-            topic.deleted_at = datetime.now(UTC)
-        topic.updated_at = datetime.now(UTC)
-        await session.commit()
-        self._log("Topic update completed", workspace, user, topic.id)
-        return topic
-
-    async def create_tag(
-        self, session: AsyncSession, *, user: User, workspace: Workspace, name: str
-    ) -> Tag:
-        clean = self._clean_name(name, "tag")
-        existing = await session.scalar(
-            select(Tag).where(
-                Tag.workspace_id == workspace.id,
-                Tag.normalized_name == normalize_name(clean),
-            )
-        )
-        if existing:
-            if existing.deleted_at:
-                existing.deleted_at = None
-                await session.commit()
-            return existing
-        tag = Tag(workspace_id=workspace.id, name=clean, normalized_name=normalize_name(clean))
-        session.add(tag)
-        await session.commit()
-        self._log("Tag creation completed", workspace, user, tag.id)
-        return tag
-
-    async def list_tags(self, session: AsyncSession, workspace: Workspace) -> list[Tag]:
-        return list(
-            await session.scalars(
-                select(Tag)
-                .where(Tag.workspace_id == workspace.id, Tag.deleted_at.is_(None))
-                .order_by(Tag.name)
-            )
-        )
-
-    async def delete_tag(
-        self, session: AsyncSession, *, user: User, workspace: Workspace, tag_id: str
-    ) -> None:
-        tag = await self._tag(session, workspace.id, tag_id)
-        tag.deleted_at = datetime.now(UTC)
-        await session.commit()
-        self._log("Tag deletion completed", workspace, user, tag.id)
-
-    async def set_note_topics(
-        self,
-        session: AsyncSession,
-        *,
-        user: User,
-        workspace: Workspace,
-        note_id: str,
-        topic_ids: list[str],
-    ) -> None:
-        await self._note(session, workspace.id, note_id)
-        for topic_id in set(topic_ids):
-            await self._topic(session, workspace.id, topic_id)
-        await session.execute(delete(NoteTopic).where(NoteTopic.note_id == note_id))
-        session.add_all(NoteTopic(note_id=note_id, topic_id=value) for value in set(topic_ids))
-        await session.commit()
-        self._log("Note topics assignment completed", workspace, user, note_id)
-
-    async def set_note_tags(
-        self,
-        session: AsyncSession,
-        *,
-        user: User,
-        workspace: Workspace,
-        note_id: str,
-        tag_ids: list[str],
-    ) -> None:
-        await self._note(session, workspace.id, note_id)
-        for tag_id in set(tag_ids):
-            await self._tag(session, workspace.id, tag_id)
-        await session.execute(delete(NoteTag).where(NoteTag.note_id == note_id))
-        session.add_all(NoteTag(note_id=note_id, tag_id=value) for value in set(tag_ids))
-        await session.commit()
-        self._log("Note tags assignment completed", workspace, user, note_id)
-
     async def create_link(
         self,
         session: AsyncSession,
@@ -1214,123 +1130,6 @@ class WorkspaceService:
         await session.delete(link)
         await session.commit()
         self._log("Note link deletion completed", workspace, user, link_id)
-
-    async def create_rule(
-        self,
-        session: AsyncSession,
-        *,
-        user: User,
-        workspace: Workspace,
-        scope_type: str,
-        scope_id: str | None,
-        operation: str,
-        instruction: str,
-        effect: str = "instruction",
-        priority: int = 0,
-    ) -> Rule:
-        await self._validate_rule_scope(session, workspace.id, scope_type, scope_id)
-        if effect not in {"instruction", "allow", "deny"}:
-            raise WorkspaceContentError("Rule effect must be instruction, allow, or deny.")
-        rule = Rule(
-            workspace_id=workspace.id,
-            scope_type=scope_type,
-            scope_id=scope_id,
-            operation=operation,
-            effect=effect,
-            instruction=instruction.strip(),
-            priority=priority,
-            created_by_user_id=user.id,
-        )
-        session.add(rule)
-        await session.commit()
-        self._log("Rule creation completed", workspace, user, rule.id)
-        return rule
-
-    async def list_rules(self, session: AsyncSession, workspace: Workspace) -> list[Rule]:
-        return list(
-            await session.scalars(
-                select(Rule)
-                .where(Rule.workspace_id == workspace.id)
-                .order_by(Rule.scope_type, Rule.priority, Rule.created_at)
-            )
-        )
-
-    async def update_rule(
-        self,
-        session: AsyncSession,
-        *,
-        user: User,
-        workspace: Workspace,
-        rule_id: str,
-        instruction: str | None = None,
-        priority: int | None = None,
-        enabled: bool | None = None,
-    ) -> Rule:
-        rule = await session.scalar(
-            select(Rule).where(Rule.id == rule_id, Rule.workspace_id == workspace.id)
-        )
-        if rule is None:
-            raise WorkspaceItemNotFoundError("Rule not found.")
-        if instruction is not None:
-            rule.instruction = instruction.strip()
-        if priority is not None:
-            rule.priority = priority
-        if enabled is not None:
-            rule.enabled = enabled
-        rule.version += 1
-        rule.updated_at = datetime.now(UTC)
-        await session.commit()
-        self._log("Rule update completed", workspace, user, rule.id)
-        return rule
-
-    async def delete_rule(
-        self, session: AsyncSession, *, user: User, workspace: Workspace, rule_id: str
-    ) -> None:
-        rule = await session.scalar(
-            select(Rule).where(Rule.id == rule_id, Rule.workspace_id == workspace.id)
-        )
-        if rule is None:
-            raise WorkspaceItemNotFoundError("Rule not found.")
-        await session.delete(rule)
-        await session.commit()
-        self._log("Rule deletion completed", workspace, user, rule_id)
-
-    async def resolve_rules(
-        self,
-        session: AsyncSession,
-        *,
-        workspace: Workspace,
-        note_id: str,
-        operation: str,
-    ) -> list[Rule]:
-        note = await self._note(session, workspace.id, note_id)
-        rules = list(
-            await session.scalars(
-                select(Rule).where(
-                    Rule.workspace_id == workspace.id,
-                    Rule.enabled.is_(True),
-                    Rule.operation.in_([operation, "*"]),
-                )
-            )
-        )
-        def rank(rule: Rule) -> tuple[int, int, int, datetime]:
-            if rule.scope_type == "global":
-                specificity = 0
-            elif (
-                rule.scope_type == "folder"
-                and note.knowledge_scope == "folder"
-                and rule.scope_id == note.scope_folder_id
-            ):
-                specificity = 1
-            elif rule.scope_type == "note" and rule.scope_id == note_id:
-                specificity = 2
-            else:
-                specificity = 99
-            return specificity, 0, rule.priority, rule.created_at
-
-        applicable = [rule for rule in rules if rank(rule)[0] != 99]
-        applicable.sort(key=rank)
-        return applicable
 
     async def _drive_context(
         self, session: AsyncSession, user: User, workspace: Workspace
@@ -1490,53 +1289,6 @@ class WorkspaceService:
         return note
 
     @staticmethod
-    async def _topic(session: AsyncSession, workspace_id: str, topic_id: str) -> Topic:
-        topic = await session.scalar(
-            select(Topic).where(
-                Topic.id == topic_id,
-                Topic.workspace_id == workspace_id,
-                Topic.deleted_at.is_(None),
-            )
-        )
-        if topic is None:
-            raise WorkspaceItemNotFoundError("Topic not found.")
-        return topic
-
-    @staticmethod
-    async def _tag(session: AsyncSession, workspace_id: str, tag_id: str) -> Tag:
-        tag = await session.scalar(
-            select(Tag).where(
-                Tag.id == tag_id,
-                Tag.workspace_id == workspace_id,
-                Tag.deleted_at.is_(None),
-            )
-        )
-        if tag is None:
-            raise WorkspaceItemNotFoundError("Tag not found.")
-        return tag
-
-    async def _validate_rule_scope(
-        self, session: AsyncSession, workspace_id: str, scope_type: str, scope_id: str | None
-    ) -> None:
-        if scope_type == "global" and scope_id is None:
-            return
-        if scope_type == "folder" and scope_id:
-            folder = await session.scalar(
-                select(KnowledgeScopeFolder).where(
-                    KnowledgeScopeFolder.workspace_id == workspace_id,
-                    KnowledgeScopeFolder.drive_folder_id == scope_id,
-                    KnowledgeScopeFolder.scope_type == "folder",
-                )
-            )
-            if folder is not None:
-                return
-            raise WorkspaceItemNotFoundError("Folder scope not found.")
-        if scope_type == "note" and scope_id:
-            await self._note(session, workspace_id, scope_id)
-            return
-        raise WorkspaceContentError("Rule scope must be global, folder, or note.")
-
-    @staticmethod
     def _record_version(session: AsyncSession, note: Note, item: DriveItem) -> NoteVersion:
         revision = WorkspaceService._item_revision(item, fallback=f"created:{note.id}")
         version = NoteVersion(note_id=note.id, drive_revision_id=revision)
@@ -1660,6 +1412,7 @@ class WorkspaceService:
             trashed=item.trashed,
             modified_at=item.modified_at,
             revision_id=item.revision_id,
+            parent_ids=item.parent_ids,
             knowledge_scope=attachment.knowledge_scope,
             scope_folder_id=attachment.scope_folder_id,
         )

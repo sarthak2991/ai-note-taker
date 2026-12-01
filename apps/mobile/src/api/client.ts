@@ -74,8 +74,6 @@ export type Attachment = {
   extraction_error_code: string | null;
 };
 
-export type Topic = { id: string; name: string; parent_topic_id: string | null };
-export type Tag = { id: string; name: string };
 export type DriveFolder = {
   drive_file_id: string;
   name: string;
@@ -90,17 +88,6 @@ export type NoteLink = {
   target_note_id: string;
   link_type: string;
   created_at: string;
-};
-export type Rule = {
-  id: string;
-  scope_type: 'global' | 'folder' | 'note';
-  scope_id: string | null;
-  operation: string;
-  effect: 'instruction' | 'allow' | 'deny';
-  instruction: string;
-  priority: number;
-  enabled: boolean;
-  version: number;
 };
 export type WorkspaceAiSettings = { default_create_instruction: string | null };
 export type OcrTier = 'fast' | 'cost_effective' | 'agentic' | 'agentic_plus';
@@ -692,26 +679,6 @@ export function importDriveFile(
   );
 }
 
-export function listTopics(sessionToken: string, fetcher: Fetcher = fetch): Promise<Topic[]> {
-  return requestJson<Topic[]>(
-    '/api/v1/topics',
-    authorizedJson('GET', sessionToken),
-    fetcher,
-  );
-}
-
-export function createTopic(
-  sessionToken: string,
-  name: string,
-  fetcher: Fetcher = fetch,
-): Promise<Topic> {
-  return requestJson<Topic>(
-    '/api/v1/topics',
-    authorizedJson('POST', sessionToken, { name }),
-    fetcher,
-  );
-}
-
 export function createFolder(
   sessionToken: string,
   payload: { name: string; parent_id?: string },
@@ -733,52 +700,6 @@ export function updateFolder(
   return requestJson<DriveFolder>(
     `/api/v1/folders/${folderId}`,
     authorizedJson('PATCH', sessionToken, payload),
-    fetcher,
-  );
-}
-
-export function listTags(sessionToken: string, fetcher: Fetcher = fetch): Promise<Tag[]> {
-  return requestJson<Tag[]>(
-    '/api/v1/tags',
-    authorizedJson('GET', sessionToken),
-    fetcher,
-  );
-}
-
-export function createTag(
-  sessionToken: string,
-  name: string,
-  fetcher: Fetcher = fetch,
-): Promise<Tag> {
-  return requestJson<Tag>(
-    '/api/v1/tags',
-    authorizedJson('POST', sessionToken, { name }),
-    fetcher,
-  );
-}
-
-export function assignNoteTopics(
-  sessionToken: string,
-  noteId: string,
-  ids: string[],
-  fetcher: Fetcher = fetch,
-): Promise<void> {
-  return requestEmpty(
-    `/api/v1/notes/${noteId}/topics`,
-    authorizedJson('PUT', sessionToken, { ids }),
-    fetcher,
-  );
-}
-
-export function assignNoteTags(
-  sessionToken: string,
-  noteId: string,
-  ids: string[],
-  fetcher: Fetcher = fetch,
-): Promise<void> {
-  return requestEmpty(
-    `/api/v1/notes/${noteId}/tags`,
-    authorizedJson('PUT', sessionToken, { ids }),
     fetcher,
   );
 }
@@ -820,14 +741,6 @@ export function deleteNoteLink(
   return requestEmpty(
     `/api/v1/links/${linkId}`,
     authorizedJson('DELETE', sessionToken),
-    fetcher,
-  );
-}
-
-export function listRules(sessionToken: string, fetcher: Fetcher = fetch): Promise<Rule[]> {
-  return requestJson<Rule[]>(
-    '/api/v1/rules',
-    authorizedJson('GET', sessionToken),
     fetcher,
   );
 }
@@ -874,68 +787,6 @@ export function updateUserAiPreferences(
   return requestJson<UserAiPreferences>(
     '/api/v1/assistant/user/ai-preferences',
     authorizedJson('PUT', sessionToken, payload),
-    fetcher,
-  );
-}
-
-export type RuleCreateInput = {
-  scopeType: Rule['scope_type'];
-  scopeId?: string;
-  operation: string;
-  instruction: string;
-};
-
-export function createRule(
-  sessionToken: string,
-  payload: RuleCreateInput,
-  fetcher: Fetcher = fetch,
-): Promise<Rule> {
-  return requestJson<Rule>(
-    '/api/v1/rules',
-    authorizedJson('POST', sessionToken, {
-      scope_type: payload.scopeType,
-      scope_id: payload.scopeType === 'global' ? null : payload.scopeId,
-      operation: payload.operation,
-      effect: 'instruction',
-      instruction: payload.instruction,
-    }),
-    fetcher,
-  );
-}
-
-export function createGlobalRule(
-  sessionToken: string,
-  instruction: string,
-  fetcher: Fetcher = fetch,
-): Promise<Rule> {
-  return createRule(
-    sessionToken,
-    { scopeType: 'global', operation: '*', instruction },
-    fetcher,
-  );
-}
-
-export function updateRule(
-  sessionToken: string,
-  ruleId: string,
-  payload: { instruction?: string; enabled?: boolean },
-  fetcher: Fetcher = fetch,
-): Promise<Rule> {
-  return requestJson<Rule>(
-    `/api/v1/rules/${ruleId}`,
-    authorizedJson('PATCH', sessionToken, payload),
-    fetcher,
-  );
-}
-
-export function deleteRule(
-  sessionToken: string,
-  ruleId: string,
-  fetcher: Fetcher = fetch,
-): Promise<void> {
-  return requestEmpty(
-    `/api/v1/rules/${ruleId}`,
-    authorizedJson('DELETE', sessionToken),
     fetcher,
   );
 }

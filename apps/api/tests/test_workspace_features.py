@@ -15,8 +15,6 @@ from ai_notes.db.models import (
     ExtractionJob,
     KnowledgeScopeFolder,
     Note,
-    NoteTag,
-    NoteTopic,
     NoteVersion,
     User,
     Workspace,
@@ -318,6 +316,47 @@ async def test_selected_drive_file_is_registered_and_queued_for_ingestion(
     )
     assert job is not None
     assert job.mime_type == 'application/pdf'
+
+
+@pytest.mark.anyio
+async def test_rules_file_uses_direct_folder_or_workspace_root_without_inheritance(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    folder_a = await drive.create_folder("token", parent_id="root", name="Folder A")
+    folder_b = await drive.create_folder("token", parent_id="root", name="Folder B")
+    await drive.create_file(
+        "token",
+        parent_id="root",
+        name="RULES.md",
+        mime_type="text/markdown",
+        content=b"Workspace rules",
+    )
+    await drive.create_file(
+        "token",
+        parent_id=folder_a.id,
+        name="RULES.md",
+        mime_type="text/markdown",
+        content=b"Folder A rules",
+    )
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    assert await service.get_rules_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        source_parent_ids=[(folder_a.id,)],
+    ) == "Folder A rules"
+    assert await service.get_rules_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        source_parent_ids=[(folder_a.id,), (folder_b.id,)],
+    ) == "Workspace rules"
 
 
 @pytest.mark.anyio
@@ -678,97 +717,6 @@ async def test_drive_notification_triggers_reconciliation_once(db_session: Async
         resource_id="resource-1",
         message_number="2",
     )
-
-
-@pytest.mark.anyio
-async def test_organization_and_rule_resolution_are_workspace_scoped(
-    db_session: AsyncSession,
-) -> None:
-    user, workspace = await workspace_context(db_session)
-    drive = FakeDrive()
-    service = WorkspaceService(
-        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
-        drive_gateway=drive,  # type: ignore[arg-type]
-    )
-    folder = await service.create_folder(
-        db_session, user=user, workspace=workspace, name="Rules folder"
-    )
-    note = await service.create_note(
-        db_session,
-        user=user,
-        workspace=workspace,
-        name="Rules.md",
-        content="Rules",
-        parent_id=folder.id,
-    )
-    parent = await service.create_topic(
-        db_session, user=user, workspace=workspace, name="Work"
-    )
-    child = await service.create_topic(
-        db_session,
-        user=user,
-        workspace=workspace,
-        name="Planning",
-        parent_topic_id=parent.id,
-    )
-    tag = await service.create_tag(
-        db_session, user=user, workspace=workspace, name="Important"
-    )
-    await service.set_note_topics(
-        db_session,
-        user=user,
-        workspace=workspace,
-        note_id=note.id,
-        topic_ids=[child.id],
-    )
-    await service.set_note_tags(
-        db_session,
-        user=user,
-        workspace=workspace,
-        note_id=note.id,
-        tag_ids=[tag.id],
-    )
-    global_rule = await service.create_rule(
-        db_session,
-        user=user,
-        workspace=workspace,
-        scope_type="global",
-        scope_id=None,
-        operation="summarize",
-        effect="instruction",
-        instruction="Be concise.",
-    )
-    await service.create_rule(
-        db_session,
-        user=user,
-        workspace=workspace,
-        scope_type="folder",
-        scope_id=folder.id,
-        operation="summarize",
-        effect="instruction",
-        instruction="Mention deadlines.",
-    )
-    deny = await service.create_rule(
-        db_session,
-        user=user,
-        workspace=workspace,
-        scope_type="note",
-        scope_id=note.id,
-        operation="summarize",
-        effect="deny",
-        instruction="Do not summarize.",
-    )
-
-    resolved = await service.resolve_rules(
-        db_session, workspace=workspace, note_id=note.id, operation="summarize"
-    )
-    note_topics = list(await db_session.scalars(select(NoteTopic)))
-    note_tags = list(await db_session.scalars(select(NoteTag)))
-
-    assert resolved[-1].id == deny.id
-    assert global_rule.id in [rule.id for rule in resolved]
-    assert len(note_topics) == 1
-    assert len(note_tags) == 1
 
 
 @pytest.mark.anyio

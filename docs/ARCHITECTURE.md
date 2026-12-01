@@ -50,7 +50,7 @@ ai-note-taker/
   records plus personal/folder/global Drive scope metadata, app-owned note references,
   versions/extractions, idempotent ingestion jobs,
   citation-aware chunks, embedding state, and revision-scoped heading-aware card metadata,
-  topics/tags/links, rules, AI audit
+  links, AI audit
   records, and approvals. It intentionally has no Drive file/folder mirror;
   `db/session.py` owns the async SQLAlchemy engine and session factory.
 - `apps/api/src/ai_notes/api/dependencies.py` authenticates bearer sessions,
@@ -62,7 +62,7 @@ ai-note-taker/
   trash/restore, manual synchronization, current extraction status, explicit re-index
   controls, and workspace-scoped operational metrics.
   `organization.py`
-  exposes folder, topic, tag, link/backlink, and rule operations; `assistant.py`
+  exposes folder and link/backlink operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus LlamaParse PDF-to-Markdown extraction. Before chunks or embeddings are created,
@@ -148,7 +148,7 @@ ai-note-taker/
   `.local/llm_api_transcript.jsonl`. It streams privacy-safe,
   stage-level local-ingestion progress to the console (source name,
   stage, counts, and duration only) and intentionally excludes
-  Drive, workspace permission/rule resolution, durable approvals, and revision-conflict handling.
+  Drive, workspace `RULES.md` loading, durable approvals, and revision-conflict handling.
   Its `evaluate` action runs the frozen retrieval/router CSV against an existing knowledge base
   and chunk catalog without ingestion or source reprocessing. It sends bounded, approval-gated
   LLM router batches with available document-title context, accepts metadata filters on any retrieval
@@ -197,8 +197,8 @@ ai-note-taker/
 - `apps/api/src/ai_notes/services/onboarding.py` orchestrates sign-in, encrypted
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
-  global knowledge, folder inheritance, organization ownership, relationships, and
-  deterministic rule resolution.
+  global knowledge, folder inheritance, organization ownership, relationships, and direct
+  Drive `RULES.md` reads without rule inheritance or resolution.
 - `apps/api/src/ai_notes/services/assistant_routes.py` defines the small set of typed
   assistant operations. `services/assistant.py` routes all read-only requests through Q&A
   (including requests to summarize or identify tasks), and accepts only explicit `/create` and `/update`
@@ -210,10 +210,10 @@ ai-note-taker/
   than sending whole selected notes to Groq. Image-bearing updates are bounded and routed to Groq vision;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
-  destinations stored with their approval. Workspace settings can define an editable
-  default instruction when `/create` has no user text. Otherwise the
+  destinations stored with their approval. Otherwise the
   client-selected Notes, General, or Combined response mode determines the answer path.
-  It loads selected Drive notes, resolves global/folder/note rules deterministically, and uses
+  It loads selected Drive notes, reads the direct `RULES.md` for their folder (or the `AI Notes`
+  root when selected sources span folders), and uses
   the best-fit configured provider with the requesting user's personal key to produce section patches, persists AI audit records, validates
   citations/proposals, and creates separately approvable proposals per changed section.
   `services/user_ai_preferences.py` validates one non-secret, versioned JSON
@@ -237,12 +237,13 @@ ai-note-taker/
   full-document or overlapping updates require a fresh proposal.
   Every non-general assistant request keeps its immutable safety, grounding, approval, and output
   contract. For note creation and updates, the current user request controls authoring scope,
-  format, tone, and detail; deterministically resolved workspace rules act as preferences and
-  defaults when they do not conflict. Create-specific default authoring guidance is supplied only when a create action
-  has neither a user request nor any workspace rule or default-create instruction, rather than
+  format, tone, and detail; the selected `RULES.md` text acts as a preference when it does not
+  conflict. No folder ancestry is searched and no rules are merged or resolved. Create-specific
+  default authoring guidance is supplied only when a create action
+  has neither a user request nor any `RULES.md` instruction, rather than
   competing with a supplied instruction;
   sources and conversation remain explicitly untrusted user-message reference data.
-  General-answer prompts omit note sources and workspace rules, use a dedicated
+  General-answer prompts omit note sources and `RULES.md`, use a dedicated
   general-knowledge, answer-only system prompt, and include the four latest
   ask/general exchanges. General responses may contain model-provided HTTPS
   web citations; these are stored with the AI run, marked unverified, and
@@ -294,8 +295,8 @@ ai-note-taker/
 - `apps/api/src/ai_notes/api/routes/health.py` exposes service readiness without
   touching user data or external services.
 - `apps/api/tests/` verifies health, request correlation, encrypted credentials,
-  onboarding, persistence, Drive-backed lifecycle/sync, organization assignments,
-  links/backlinks, rule resolution, explicit assistant commands, grounded citations, and
+  onboarding, persistence, Drive-backed lifecycle/sync, folder/link operations,
+  direct `RULES.md` prompt loading, explicit assistant commands, grounded citations, and
   approval execution without Drive mirror tables.
 
 ### Frontend files
@@ -463,7 +464,7 @@ flowchart TD
     G --> D
     S -->|native Docs with outline headings; files and folders| D
     D -->|current revisions| S
-    S --> R[Deterministic global/folder/note rule resolution]
+    S --> R[Read one direct RULES.md]
     R --> C[Groq policy-bearing update proposal]
     C -->|cited section patches| A
     S -->|enqueue job| J[(Idempotent extraction job)]
@@ -526,9 +527,13 @@ flowchart TD
     RA --> LQ
     RR --> LQ
     LQ -->|serialized token pack: configured model context and quota capacity; 4,096-token draft reservation| AK
-    M --> WS[Workspace default create instruction]
-    WS --> Q
-    AK --> PP[Prompt policy: immutable safety and route contract; current create/update request; non-conflicting workspace preferences; empty/unruled create gets default guidance]
+    M --> WS[Drive folder context]
+    WS --> RF{Selected sources span folders?}
+    RF -->|yes| WR[AI Notes/RULES.md]
+    RF -->|no| FR[Selected folder/RULES.md]
+    WR --> PP
+    FR --> PP
+    AK --> PP[Prompt policy: immutable safety and route contract; current create/update request; direct RULES.md preference; no rule resolution]
     PP --> LCX[LangChain best-fit dispatcher with route schema enforcement]
     LCX -->|capability-eligible model| RP[Reasoning policy: NIM/OpenRouter off for structured routes; general answer on]
     RP --> PX[Selected provider/model]
@@ -568,18 +573,18 @@ stateDiagram-v2
     PersonalScope --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract
-    Library --> Organize: create folder/topic/tag/link/rule
+    Library --> Organize: create folder/link
     EditNote --> Sync: save as native Docs heading styles
     EditNote --> VersionHistory: prior Drive content revision available
     VersionHistory --> Revert: user selects earlier Drive version
     Revert --> Sync: current revision check, restore content as new revision
     Revert --> VersionHistory: note changed; refresh before retrying
     Organize --> Sync: persist relation or Drive folder
-    Library --> RuleSetup: configure global, folder, or note AI instructions
+    Library --> RuleSetup: edit direct RULES.md in Drive
     Library --> DeploymentQueue: allowlisted operator queues build or recreate
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
-    RuleSetup --> RuleCombine: resolved scope and operation policy
+    RuleSetup --> RuleCombine: direct file text is selected; no resolution
     UpdateSource[Command /update] --> CandidateSearch: query or Add-to-Note context retrieves note sections
     CandidateSearch --> ScopeFilter: user selects or deselects targets and evidence sections
     ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits; text stays on Groq

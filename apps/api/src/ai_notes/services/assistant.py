@@ -15,7 +15,6 @@ from ai_notes.db.models import (
     AiMessage,
     AiRun,
     ApprovalRequest,
-    Rule,
     User,
     Workspace,
 )
@@ -425,12 +424,16 @@ class AssistantService:
         )
         if additional_sources:
             sources.extend(additional_sources)
-        rules = (
-            await self._rules(
-                session, workspace=workspace, note_ids=unique_note_ids, operation=route.value
+        rules_file = (
+            await self._rules_file(
+                session,
+                user=user,
+                workspace=workspace,
+                sources=sources,
+                use_workspace_root=grounding_scope == "workspace",
             )
             if route != AssistantRoute.GENERAL_ANSWER
-            else []
+            else None
         )
         references = [
             {
@@ -443,7 +446,8 @@ class AssistantService:
             }
             for source in sources
         ]
-        references.extend({"rule_id": rule.id, "rule_version": rule.version} for rule in rules)
+        if rules_file:
+            references.append({"rules_file": "RULES.md"})
         references.append({"grounding_scope": grounding_scope})
         references.append({"response_mode": response_mode or route.value})
         run = AiRun(
@@ -477,7 +481,7 @@ class AssistantService:
         )
 
         try:
-            instructions = await self._combined_instructions(route=route, rules=rules)
+            instructions = await self._combined_instructions(route=route, rules_file=rules_file)
             include_default_create_guidance = (
                 uses_default_create_request
                 and not workspace_default_create_instruction
@@ -487,7 +491,7 @@ class AssistantService:
                 run.input_references = [
                     *references,
                     {
-                        "rule_resolution": "deterministic",
+                        "rules_source": "RULES.md" if rules_file else None,
                         "effective_instruction_count": len(instructions),
                     },
                 ]
@@ -617,6 +621,7 @@ class AssistantService:
                             section_path=tuple(chunk.section_path or ()),
                             line_start=chunk.line_start,
                             line_end=chunk.line_end,
+                            parent_ids=source_metadata[attachment_id].parent_ids,
                         )
                         for (
                             chunk,
@@ -1862,6 +1867,7 @@ class AssistantService:
                         name=note.name,
                         revision_id=note.revision_id,
                         content=content,
+                        parent_ids=note.parent_ids,
                     )
                 )
         attachments = {
@@ -1932,6 +1938,7 @@ class AssistantService:
                                     "Propose an add patch only.\n\nExisting headings:\n"
                                     + self._markdown_heading_outline(note.content or "")
                                 ),
+                                parent_ids=note.parent_ids,
                             )
                         )
                     continue
@@ -1964,6 +1971,7 @@ class AssistantService:
                             section_path=chunk.section_path,
                             line_start=chunk.line_start,
                             line_end=chunk.line_end,
+                            parent_ids=note.parent_ids,
                         )
                     )
             return sources
@@ -2016,6 +2024,11 @@ class AssistantService:
                         section_path=chunk.section_path,
                         line_start=chunk.line_start,
                         line_end=chunk.line_end,
+                        parent_ids=(
+                            attachments[chunk.attachment_id].parent_ids
+                            if chunk.attachment_id in attachments
+                            else ()
+                        ),
                     )
                 )
         return sources
@@ -2135,56 +2148,57 @@ class AssistantService:
                     section_path=chunk.section_path,
                     line_start=chunk.line_start,
                     line_end=chunk.line_end,
+                    parent_ids=(
+                        attachment_cache[chunk.attachment_id].parent_ids
+                        if chunk.attachment_id in attachment_cache
+                        else note_cache[chunk.note_id].parent_ids
+                        if chunk.note_id in note_cache
+                        else ()
+                    ),
                 )
             )
         if not sources:
             raise AssistantError("No current indexed workspace content matches this request.")
         return sources
 
-    async def _rules(
-        self,
-        session: AsyncSession,
-        *,
-        workspace: Workspace,
-        note_ids: list[str],
-        operation: str,
-    ) -> list[Rule]:
-        collected: dict[str, Rule] = {}
-        if note_ids:
-            for note_id in note_ids:
-                for rule in await self.workspace_service.resolve_rules(
-                    session, workspace=workspace, note_id=note_id, operation=operation
-                ):
-                    collected[rule.id] = rule
-        else:
-            rules = await session.scalars(
-                select(Rule)
-                .where(
-                    Rule.workspace_id == workspace.id,
-                    Rule.enabled.is_(True),
-                    Rule.scope_type == "global",
-                    Rule.operation.in_([operation, "*"]),
-                )
-                .order_by(Rule.priority, Rule.created_at)
-            )
-            collected = {rule.id: rule for rule in rules}
-        return list(collected.values())
-
     async def _combined_instructions(
-        self, *, route: AssistantRoute, rules: list[Rule]
+        self, *, route: AssistantRoute, rules_file: str | None
     ) -> list[str]:
         """Return model-ready policy for proposal generation.
 
-        The database resolver establishes applicability and precedence; the
-        ordered rule text is passed directly to Groq without model rewriting.
+        The selected direct RULES.md text is passed directly to the provider
+        without inheritance, merging, or model-based rule resolution.
         """
-        instructions = [rule.instruction for rule in rules if rule.instruction.strip()]
+        instructions = [rules_file] if rules_file and rules_file.strip() else []
         if route not in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
             return instructions
         character_count = sum(len(instruction) for instruction in instructions)
         if character_count > self.rule_context_characters:
-            raise AssistantError("Applicable rules exceed the assistant context limit.")
+            raise AssistantError("RULES.md exceeds the assistant context limit.")
         return instructions
+
+    async def _rules_file(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        sources: list[GroundingSource],
+        use_workspace_root: bool,
+    ) -> str | None:
+        loader = getattr(self.workspace_service, "get_rules_file", None)
+        if loader is None:
+            return None
+        rules_file = await loader(
+            session,
+            user=user,
+            workspace=workspace,
+            source_parent_ids=[source.parent_ids for source in sources],
+            use_workspace_root=use_workspace_root,
+        )
+        if rules_file and len(rules_file) > self.rule_context_characters:
+            raise AssistantError("RULES.md exceeds the assistant context limit.")
+        return rules_file
 
     async def _execute(
         self,
@@ -2231,21 +2245,6 @@ class AssistantService:
                 note_id=proposal.target_id,
                 trashed=True,
             )
-        elif proposal.operation == "create_topic":
-            await self.workspace_service.create_topic(
-                session,
-                user=user,
-                workspace=workspace,
-                name=proposal.name or "Untitled topic",
-            )
-        elif proposal.operation == "assign_tags" and proposal.target_id:
-            await self.workspace_service.set_note_tags(
-                session,
-                user=user,
-                workspace=workspace,
-                note_id=proposal.target_id,
-                tag_ids=list(proposal.tag_ids),
-            )
         else:
             raise AssistantError("The approved proposal is not executable.")
 
@@ -2255,7 +2254,7 @@ class AssistantService:
         selected_ids: set[str],
         sources_by_ref: dict[str, GroundingSource] | None = None,
     ) -> None:
-        if proposal.operation in {"update_note", "trash_note", "assign_tags"}:
+        if proposal.operation in {"update_note", "trash_note"}:
             if not proposal.target_id or proposal.target_id not in selected_ids:
                 raise GenerativeAiError("Groq targeted a note outside the selected context.")
         if proposal.operation == "create_note" and not proposal.name:
@@ -2267,10 +2266,6 @@ class AssistantService:
             and not proposal.patches
         ):
             raise GenerativeAiError("A note update proposal requires a change.")
-        if proposal.operation == "create_topic" and not proposal.name:
-            raise GenerativeAiError("A topic proposal requires a name.")
-        if proposal.operation == "assign_tags" and not proposal.tag_ids:
-            raise GenerativeAiError("A tag proposal requires at least one tag ID.")
         if proposal.operation == "update_note" and not proposal.source_refs:
             raise GenerativeAiError("A note update proposal requires supporting citations.")
         if sources_by_ref and any(ref not in sources_by_ref for ref in proposal.source_refs):
@@ -2320,7 +2315,7 @@ class AssistantService:
     @staticmethod
     def _validated_stored_proposal(value: dict[str, object]) -> GeneratedProposal:
         operation = value.get("operation")
-        allowed = {"create_note", "update_note", "trash_note", "create_topic", "assign_tags"}
+        allowed = {"create_note", "update_note", "trash_note"}
         if operation not in allowed:
             raise AssistantError("Stored proposal contains an unsupported operation.")
         tag_ids = value.get("tag_ids", [])

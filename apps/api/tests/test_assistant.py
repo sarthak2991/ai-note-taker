@@ -27,7 +27,6 @@ from ai_notes.db.models import (
     ChunkCard,
     ContentChunk,
     ContentEmbedding,
-    Rule,
     User,
     Workspace,
 )
@@ -75,6 +74,7 @@ class FakeWorkspaceService:
         self.attachment_mime_type = "application/pdf"
         self.executed: list[tuple[str, object]] = []
         self.rules: list[object] = []
+        self.rules_file: str | None = None
         self.get_note_calls: list[str] = []
         self.update_grounding_calls: list[str] = []
 
@@ -125,6 +125,9 @@ class FakeWorkspaceService:
 
     async def resolve_rules(self, *_: object, **__: object) -> list[object]:
         return self.rules
+
+    async def get_rules_file(self, *_: object, **__: object) -> str | None:
+        return self.rules_file
 
     async def update_note(
         self, *_: object, note_id: str, content: str | None, **__: object
@@ -1484,37 +1487,12 @@ async def test_create_proposal_uses_edited_content_in_group_decision(
 
 
 @pytest.mark.anyio
-async def test_update_sends_all_resolved_rule_text_to_groq_in_precedence_order(
+async def test_update_sends_direct_rules_file_text_to_groq_without_resolution(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
     workspace_service = FakeWorkspaceService()
-    workspace_service.rules = [
-        Rule(
-            id="global-rule",
-            workspace_id=workspace.id,
-            scope_type="global",
-            scope_id=None,
-            operation="update_note",
-            effect="allow",
-            instruction="Use US English.",
-            priority=0,
-            version=1,
-            created_by_user_id=user.id,
-        ),
-        Rule(
-            id="note-rule",
-            workspace_id=workspace.id,
-            scope_type="note",
-            scope_id="note-1",
-            operation="update_note",
-            effect="deny",
-            instruction="Use British spelling for this note.",
-            priority=0,
-            version=1,
-            created_by_user_id=user.id,
-        ),
-    ]
+    workspace_service.rules_file = "Use British spelling for this note."
     provider = FakeProvider(
         GeneratedResult(
             kind="proposal",
@@ -1546,15 +1524,13 @@ async def test_update_sends_all_resolved_rule_text_to_groq_in_precedence_order(
     )
 
     assert provider.calls[0]["instructions"] == [
-        "Use US English.",
         "Use British spelling for this note.",
     ]
     run = await db_session.scalar(select(AiRun).order_by(AiRun.created_at.desc()))
     assert run is not None
-    assert {"rule_id": "global-rule", "rule_version": 1} in run.input_references
     assert {
-        "rule_resolution": "deterministic",
-        "effective_instruction_count": 2,
+        "rules_source": "RULES.md",
+        "effective_instruction_count": 1,
     } in run.input_references
 
 

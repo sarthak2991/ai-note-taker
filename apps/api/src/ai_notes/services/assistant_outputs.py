@@ -26,7 +26,7 @@ class SectionPatchOutput(BaseModel):
 class ProposalOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["create_note", "update_note", "trash_note", "create_topic", "assign_tags"]
+    operation: Literal["create_note", "update_note", "trash_note"]
     target_id: str | None = Field(default=None, max_length=80)
     name: str | None = Field(default=None, max_length=500)
     content: str | None = Field(default=None, max_length=200_000)

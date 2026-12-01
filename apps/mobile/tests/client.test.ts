@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  assignNoteTags,
   createNote,
-  createRule,
   decideApprovalGroup,
   exchangeGoogleCode,
   getApiBaseUrl,
@@ -355,38 +353,6 @@ describe('API client', () => {
     );
   });
 
-  it('creates a note-scoped rule through the authenticated API', async () => {
-    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          id: 'rule-1', scope_type: 'note', scope_id: 'note-1', operation: 'update_note',
-          effect: 'instruction', instruction: 'Preserve headings.', priority: 2, enabled: true, version: 1,
-        }),
-        { status: 201 },
-      ),
-    );
-
-    await createRule(
-      'app-session',
-      {
-        scopeType: 'note', scopeId: 'note-1', operation: 'update_note',
-        instruction: 'Preserve headings.',
-      },
-      fetcher,
-    );
-
-    expect(fetcher).toHaveBeenCalledWith(
-      'http://localhost:8000/api/v1/rules',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({
-          scope_type: 'note', scope_id: 'note-1', operation: 'update_note', effect: 'instruction',
-          instruction: 'Preserve headings.',
-        }),
-      }),
-    );
-  });
-
   it('uses Drive trash semantics instead of permanently deleting a note', async () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(
       new Response(JSON.stringify({ id: 'note-1', trashed: true }), { status: 200 }),
@@ -431,20 +397,6 @@ describe('API client', () => {
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ expected_revision_id: 'version-2' }),
-      }),
-    );
-  });
-
-  it('replaces note tag assignments through the organization API', async () => {
-    const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(null, { status: 204 }));
-
-    await assignNoteTags('app-session', 'note-1', ['tag-1', 'tag-2'], fetcher);
-
-    expect(fetcher).toHaveBeenCalledWith(
-      'http://localhost:8000/api/v1/notes/note-1/tags',
-      expect.objectContaining({
-        method: 'PUT',
-        body: JSON.stringify({ ids: ['tag-1', 'tag-2'] }),
       }),
     );
   });

@@ -536,62 +536,6 @@ class ChunkCard(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
-class Topic(Base):
-    __tablename__ = "topics"
-    __table_args__ = (
-        UniqueConstraint("workspace_id", "normalized_name", name="uq_topics_workspace_name"),
-    )
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
-    parent_topic_id: Mapped[str | None] = mapped_column(
-        ForeignKey("topics.id", ondelete="SET NULL"), index=True
-    )
-    name: Mapped[str] = mapped_column(String(255))
-    normalized_name: Mapped[str] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, onupdate=utc_now
-    )
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
-class NoteTopic(Base):
-    __tablename__ = "note_topics"
-
-    note_id: Mapped[str] = mapped_column(
-        ForeignKey("notes.id", ondelete="CASCADE"), primary_key=True
-    )
-    topic_id: Mapped[str] = mapped_column(
-        ForeignKey("topics.id", ondelete="CASCADE"), primary_key=True
-    )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class Tag(Base):
-    __tablename__ = "tags"
-    __table_args__ = (
-        UniqueConstraint("workspace_id", "normalized_name", name="uq_tags_workspace_name"),
-    )
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
-    name: Mapped[str] = mapped_column(String(100))
-    normalized_name: Mapped[str] = mapped_column(String(100))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
-class NoteTag(Base):
-    __tablename__ = "note_tags"
-
-    note_id: Mapped[str] = mapped_column(
-        ForeignKey("notes.id", ondelete="CASCADE"), primary_key=True
-    )
-    tag_id: Mapped[str] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
 class NoteLink(Base):
     __tablename__ = "note_links"
     __table_args__ = (
@@ -607,33 +551,6 @@ class NoteLink(Base):
     target_note_id: Mapped[str] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
     link_type: Mapped[str] = mapped_column(String(30), default="related")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class Rule(Base):
-    __tablename__ = "rules"
-    __table_args__ = (
-        CheckConstraint(
-            "(scope_type = 'global' AND scope_id IS NULL) OR "
-            "(scope_type <> 'global' AND scope_id IS NOT NULL)",
-            name="ck_rules_scope_id",
-        ),
-    )
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
-    scope_type: Mapped[str] = mapped_column(String(20))
-    scope_id: Mapped[str | None] = mapped_column(String(36))
-    operation: Mapped[str] = mapped_column(String(30))
-    effect: Mapped[str] = mapped_column(String(20))
-    instruction: Mapped[str] = mapped_column(Text)
-    priority: Mapped[int] = mapped_column(Integer, default=0)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    version: Mapped[int] = mapped_column(Integer, default=1)
-    created_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, onupdate=utc_now
-    )
 
 
 class AiConversation(Base):
