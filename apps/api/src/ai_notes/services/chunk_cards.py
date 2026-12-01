@@ -102,6 +102,7 @@ async def describe_chunk_cards(
     chunks: list[dict[str, object]],
     batch_size: int | None = None,
     on_quota_wait: Callable[[int], Awaitable[None]] | None = None,
+    on_batch: Callable[[dict[str, ChunkCardData]], Awaitable[None]] | None = None,
 ) -> dict[str, ChunkCardData]:
     """Describe sections in batches sized from the provider's complete request estimate."""
     if batch_size is not None and batch_size < 1:
@@ -129,11 +130,11 @@ async def describe_chunk_cards(
                 (batch_size is not None and len(candidate) > batch_size)
                 or not accepts(estimated_input_tokens=estimate, chunk_count=len(candidate))
             ):
-                await _describe_batch(provider, batch, cards, on_quota_wait)
+                await _describe_batch(provider, batch, cards, on_quota_wait, on_batch)
                 batch = []
             batch.append(chunk)
     if batch:
-        await _describe_batch(provider, batch, cards, on_quota_wait)
+        await _describe_batch(provider, batch, cards, on_quota_wait, on_batch)
     return cards
 
 
@@ -142,6 +143,7 @@ async def _describe_batch(
     batch: list[dict[str, object]],
     cards: dict[str, ChunkCardData],
     on_quota_wait: Callable[[int], Awaitable[None]] | None,
+    on_batch: Callable[[dict[str, ChunkCardData]], Awaitable[None]] | None,
 ) -> None:
     """Describe one batch, optionally letting a local caller wait for provider quota."""
     while True:
@@ -168,6 +170,8 @@ async def _describe_batch(
             bool(card.get("has_table", False)),
             str(card.get("_model")) if card.get("_model") else None,
         )
+    if on_batch is not None:
+        await on_batch({str(chunk["chunk_id"]): cards[str(chunk["chunk_id"])] for chunk in batch})
 
 
 def select_card_candidates(
@@ -241,7 +245,32 @@ class ChunkCardService:
             )
             if exists is None:
                 pending.append(chunk)
-        cards = await describe_chunk_cards(
+        pending_by_id = {chunk.id: chunk for chunk in pending}
+
+        async def persist_batch(batch_cards: dict[str, ChunkCardData]) -> None:
+            for chunk_id, card in batch_cards.items():
+                chunk = pending_by_id[chunk_id]
+                session.add(
+                    ChunkCard(
+                        workspace_id=chunk.workspace_id,
+                        content_chunk_id=chunk.id,
+                        model_name=self.provider.provider_name,
+                        model_revision=card.model_revision or self.provider.model,
+                        input_checksum=chunk.content_checksum,
+                        description=card.description,
+                        document_title=normalized_document_title,
+                        document_title_candidates=document_title_candidates,
+                        section_topic=" > ".join(chunk.section_path or [normalized_document_title]),
+                        has_equation=card.has_equation,
+                        has_table=card.has_table,
+                        importance=card.importance,
+                        coverage_roles=list(card.coverage_roles),
+                        topics=list(card.topics),
+                    )
+                )
+            await session.commit()
+
+        await describe_chunk_cards(
             self.provider,
             chunks=[
                 {
@@ -252,27 +281,8 @@ class ChunkCardService:
                 for chunk in pending
             ],
             batch_size=self.batch_size,
+            on_batch=persist_batch,
         )
-        for chunk in pending:
-            card = cards[chunk.id]
-            session.add(
-                ChunkCard(
-                    workspace_id=chunk.workspace_id,
-                    content_chunk_id=chunk.id,
-                    model_name=self.provider.provider_name,
-                    model_revision=card.model_revision or self.provider.model,
-                    input_checksum=chunk.content_checksum,
-                    description=card.description,
-                    document_title=normalized_document_title,
-                    document_title_candidates=document_title_candidates,
-                    section_topic=" > ".join(chunk.section_path or [normalized_document_title]),
-                    has_equation=card.has_equation,
-                    has_table=card.has_table,
-                    importance=card.importance,
-                    coverage_roles=list(card.coverage_roles),
-                    topics=list(card.topics),
-                )
-            )
 
 
 class CardContextBuilder:

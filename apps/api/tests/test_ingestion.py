@@ -1,7 +1,7 @@
 import asyncio
 import sys
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +31,7 @@ from ai_notes.services.ingestion import (
     DocumentConversionError,
     DocumentConversionUnavailableError,
     IngestionService,
+    IngestionCredentialError,
     LlamaParseDocumentConverter,
     chunk_document,
     extract_native_text,
@@ -212,11 +213,20 @@ class FakeWorkerOnboarding:
 
 
 class FakeWorkerDrive:
-    def __init__(self, *, raw: bytes, revision_id: str = "revision-1", fails: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        raw: bytes,
+        revision_id: str = "revision-1",
+        fails: bool = False,
+        mime_type: str = "text/markdown",
+    ) -> None:
         self.raw = raw
         self.revision_id = revision_id
         self.fails = fails
+        self.mime_type = mime_type
         self.item_reads = 0
+        self.download_reads = 0
 
     async def get_item(self, token: str, file_id: str) -> DriveItem:
         self.item_reads += 1
@@ -225,7 +235,7 @@ class FakeWorkerDrive:
         return DriveItem(
             id=file_id,
             name="source.md",
-            mime_type="text/markdown",
+            mime_type=self.mime_type,
             parent_ids=(),
             trashed=False,
             modified_at=None,
@@ -233,6 +243,7 @@ class FakeWorkerDrive:
         )
 
     async def download(self, token: str, file_id: str) -> bytes:
+        self.download_reads += 1
         return self.raw
 
 
@@ -378,6 +389,139 @@ async def test_worker_retries_transient_drive_failure(db_session: AsyncSession) 
 
 
 @pytest.mark.anyio
+async def test_worker_resumes_from_chunk_checkpoint_without_redownloading_source(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+
+    class FailOnceProvider(FakeChunkCardProvider):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("temporary card provider failure")
+            return await super().describe_chunks(chunks=chunks)
+
+    provider = FailOnceProvider()
+    drive = FakeWorkerDrive(raw=b"# Worker\n\nCheckpoint this document.")
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(chunk_cards=ChunkCardService(provider=provider)),
+        drive=drive,  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "failed_retryable"
+    assert drive.download_reads == 1
+
+    job.available_at = datetime.now(UTC)
+    await db_session.commit()
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+
+    assert job.status == "indexed"
+    assert drive.download_reads == 1
+    assert provider.calls == 2
+
+
+@pytest.mark.anyio
+async def test_worker_uses_long_idle_poll_for_deferred_jobs(db_session: AsyncSession) -> None:
+    job = await _worker_job(db_session)
+    job.status = "waiting_ai_quota"
+    job.available_at = datetime.now(UTC) + timedelta(seconds=900)
+    await db_session.commit()
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=FakeWorkerDrive(raw=b""),  # type: ignore[arg-type]
+    )
+
+    assert await worker._idle_sleep_seconds() == 300
+
+
+@pytest.mark.anyio
+async def test_worker_does_not_retry_bad_request_drive_failure(db_session: AsyncSession) -> None:
+    job = await _worker_job(db_session)
+
+    class BadRequestDrive(FakeWorkerDrive):
+        async def get_item(self, token: str, file_id: str) -> DriveItem:
+            raise GoogleDriveError("Google Drive operation failed (400).")
+
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=BadRequestDrive(raw=b""),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "failed_permanent"
+    assert job.error_code == "request_not_retryable"
+
+
+@pytest.mark.anyio
+async def test_worker_fails_imported_ingestion_when_provider_key_is_missing(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+
+    async def no_cards(
+        session: AsyncSession, user: User, workspace_id: str
+    ) -> ChunkCardService | None:
+        return None
+
+    drive = FakeWorkerDrive(raw=b"# Worker\n\nCards required.")
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        chunk_card_service_factory=no_cards,
+        drive=drive,  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "failed_permanent"
+    assert job.error_code == "missing_provider_key"
+    assert drive.download_reads == 0
+
+
+@pytest.mark.anyio
+async def test_worker_fails_pdf_ingestion_when_llamaparse_key_is_missing(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    job.mime_type = "application/pdf"
+    await db_session.commit()
+
+    async def no_converter(
+        session: AsyncSession, user: User, workspace_id: str, job: ExtractionJob
+    ) -> object:
+        raise IngestionCredentialError("missing_llamaparse_key")
+
+    drive = FakeWorkerDrive(raw=b"pdf", mime_type="application/pdf")
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        document_converter_factory=no_converter,  # type: ignore[arg-type]
+        drive=drive,  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "failed_permanent"
+    assert job.error_code == "missing_llamaparse_key"
+    assert drive.download_reads == 0
+
+
+@pytest.mark.anyio
 async def test_worker_loop_survives_poll_failure_and_applies_backoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -408,6 +552,41 @@ async def test_worker_loop_survives_poll_failure_and_applies_backoff(
 
     assert calls == 2
     assert sleeps == [1]
+
+
+@pytest.mark.anyio
+async def test_worker_waits_for_wake_queue_when_idle() -> None:
+    waits: list[float] = []
+
+    class WakeQueue:
+        async def open(self) -> None:
+            return None
+
+        async def wait(self, timeout_seconds: float) -> None:
+            waits.append(timeout_seconds)
+            worker.stop()
+
+        async def close(self) -> None:
+            return None
+
+    class IdleWorker(ExtractionWorker):
+        async def run_once(self) -> bool:
+            return False
+
+        async def _idle_sleep_seconds(self) -> float:
+            return 42.0
+
+    worker = IdleWorker(
+        sessions=None,  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=object(),  # type: ignore[arg-type]
+        wake_queue=WakeQueue(),
+    )
+
+    await worker.run_forever()
+
+    assert waits == [42.0]
 
 
 @pytest.mark.anyio

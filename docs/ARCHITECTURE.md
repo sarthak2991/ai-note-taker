@@ -82,10 +82,13 @@ ai-note-taker/
   description embeddings prefix that heading metadata before the generated description. It packs
   larger-provider batches to a 45K-token input target and falls back after quota or
   provider failures; if no key is
-  configured, it indexes locally without generated cards. No shared server credential is used.
+  configured, imported-document ingestion fails with `missing_provider_key`; no shared server credential is used.
   `worker.py` is the separately
-  deployed polling worker: it claims jobs with a lease, validates the source revision
-  from its one required Drive fetch, skips already-indexed current revisions, uses database revision checks before publish, and retries transient failures
+  deployed wakeable worker: PostgreSQL enqueue commits notify its dedicated listener,
+  while bounded durable queue queries recover missed signals and scheduled retries; it claims jobs with a lease, validates the source revision
+  from its one required Drive fetch, skips already-indexed current revisions, checkpoints
+  extraction/chunks before paid derivation, resumes completed stages, uses database revision
+  checks before publish, and retries classified transient failures up to three attempts
   with bounded exponential backoff. Its distinct PostgreSQL role can read only
   source/job/derived-index data plus encrypted Google OAuth connections and the
   source owner's encrypted Groq and LlamaParse credentials required for Drive refresh,
@@ -467,12 +470,13 @@ flowchart TD
     S -->|renew changes watch when configured| D
     J --> PG
     API --> APIIMG[Slim API image: no ML/OCR libraries]
-    W[Separate ML ingestion worker] -->|claim with lease and retry| J
+    W[Separate ML ingestion worker] -->|claim with lease, classified retry up to 3 attempts| J
     W --> WORKERIMG[ML worker image: OCR and embeddings]
     W -->|backend OAuth token and one source fetch| D
     D -->|current source bytes and revision| W
     W -->|database revision changed: rollback output, mark superseded, and exit| J
-    W -->|poll/session failure: correlated log, capped backoff, and next poll| WB[Worker recovery loop]
+    J -->|committed PostgreSQL notify| W
+    W -->|listener/session failure: correlated log, capped backoff, and bounded durable recheck| WB[Worker recovery loop]
     RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
     RW -->|retain activity events 7 days| PG
     API -->|read/write validated non-secret model and OCR preferences| UP[(User ai_preferences JSON)]
@@ -585,6 +589,11 @@ stateDiagram-v2
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Chunks --> Checkpoint: persist extraction and chunks before embeddings/cards
+    Checkpoint --> RetryStage: transient stage failure; resume from checkpoint
+    RetryStage --> Checkpoint: reuse completed extraction, embeddings, and cards
+    Checkpoint --> Cards: generate only missing paid cards
+    Checkpoint --> Search: reuse indexed chunks and embeddings
     Extract --> Library: current revision already indexed; skip duplicate work
     Chunks --> Retention: newer revision indexed, then 24-hour grace period
     Retention --> Chunks: delete stale derived extraction, chunks, embeddings, and cards
