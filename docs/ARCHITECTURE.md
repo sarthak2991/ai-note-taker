@@ -312,7 +312,7 @@ ai-note-taker/
   selects Retry.
 - `apps/mobile/src/app/keys.tsx` is the authenticated key-management route opened beside
   Sync Drive. It restores the session token from platform-secure storage and hosts the focused
-  provider and LlamaParse credential screen.
+  provider, LlamaParse credential, model-selection, and OCR-tier preference screen.
 - `apps/mobile/src/api/client.ts` is the only network boundary. Feature code
   should use typed functions from this module instead of calling `fetch` directly;
   it returns typed, approved public API errors with their safe code and request ID.
@@ -339,6 +339,7 @@ ai-note-taker/
 - `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
   LlamaParse keys. Each secret is entered beside its Save action, encrypted through the typed
   API boundary, and represented in the workspace only by a configured/not-configured status.
+  It also owns enabled-model and OCR-tier preferences so all AI configuration stays together.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
@@ -613,8 +614,10 @@ stateDiagram-v2
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
     KeySettings --> ProviderKeys: save LlamaParse and provider credentials inline
+    KeySettings --> AiPreferences: configure enabled models and OCR tier
     AskAI --> ProviderKeys: use configured encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
+    AiPreferences --> AskAI: use saved model and OCR preferences
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalRouter: /create supplies production-compatible document titles (filename + root heading) and section topics, then asks retrieval router for broad_document or topic_hybrid
     LocalRouter --> LocalBroad: broad_document ranks metadata-matched local cards

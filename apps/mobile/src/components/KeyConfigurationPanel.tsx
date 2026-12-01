@@ -6,8 +6,12 @@ import {
   deleteProviderCredential,
   getLlamaParseCredentialStatus,
   getProviderCredentialStatus,
+  getUserAiPreferences,
   saveLlamaParseCredential,
   saveProviderCredential,
+  updateUserAiPreferences,
+  type OcrTier,
+  type UserAiPreferences,
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
@@ -38,6 +42,8 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
   const [configuredProviders, setConfiguredProviders] = useState<ProviderStatus>(emptyProviderStatus);
   const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
   const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
+  const [aiPreferences, setAiPreferences] = useState<UserAiPreferences | null>(null);
+  const [savingAiPreferences, setSavingAiPreferences] = useState(false);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -46,13 +52,15 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     void Promise.all([
       Promise.all(providers.map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const)),
       getLlamaParseCredentialStatus(sessionToken),
+      getUserAiPreferences(sessionToken),
     ])
-      .then(([providerStatuses, llamaParseCredential]) => {
+      .then(([providerStatuses, llamaParseCredential, nextAiPreferences]) => {
         if (!active) return;
         setConfiguredProviders(Object.fromEntries(
           providerStatuses.map(([provider, status]) => [provider, status.configured]),
         ) as ProviderStatus);
         setHasLlamaParseCredential(llamaParseCredential.configured);
+        setAiPreferences(nextAiPreferences);
       })
       .catch((error: unknown) => {
         if (active) reportError(error, 'Load key settings');
@@ -64,6 +72,14 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       active = false;
     };
   }, [reportError, sessionToken]);
+
+  const refreshAiPreferences = async () => {
+    try {
+      setAiPreferences(await getUserAiPreferences(sessionToken));
+    } catch (error) {
+      reportError(error, 'Refresh AI preferences');
+    }
+  };
 
   const saveProviderKey = (provider: Provider) => {
     const apiKey = providerKeys[provider].trim();
@@ -82,6 +98,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
               setProviderKeys((current) => ({ ...current, [provider]: '' }));
               setConfiguredProviders((current) => ({ ...current, [provider]: true }));
               setMessage(`${provider} key saved as encrypted credential.`);
+              await refreshAiPreferences();
             } catch (error) {
               reportError(error, 'Save provider credential');
             } finally {
@@ -99,6 +116,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       await deleteProviderCredential(sessionToken, provider);
       setConfiguredProviders((current) => ({ ...current, [provider]: false }));
       setMessage(`${provider} key removed.`);
+      await refreshAiPreferences();
     } catch (error) {
       reportError(error, 'Remove provider credential');
     } finally {
@@ -114,6 +132,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       setLlamaParseApiKey('');
       setHasLlamaParseCredential(true);
       setMessage('Personal LlamaParse key saved securely.');
+      await refreshAiPreferences();
     } catch (error) {
       reportError(error, 'Save LlamaParse credential');
     } finally {
@@ -127,11 +146,45 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       await deleteLlamaParseCredential(sessionToken);
       setHasLlamaParseCredential(false);
       setMessage('Personal LlamaParse key removed.');
+      await refreshAiPreferences();
     } catch (error) {
       reportError(error, 'Remove LlamaParse credential');
     } finally {
       setBusy(false);
     }
+  };
+
+  const saveAiPreferences = async (next: UserAiPreferences['llm']['enabled_models'], tier: OcrTier) => {
+    if (!aiPreferences) return;
+    setSavingAiPreferences(true);
+    try {
+      const saved = await updateUserAiPreferences(sessionToken, {
+        schema_version: aiPreferences.schema_version,
+        revision: aiPreferences.revision,
+        llm: { enabled_models: next },
+        ocr: { tier },
+      });
+      setAiPreferences(saved);
+      setMessage('AI preferences saved.');
+    } catch (error) {
+      reportError(error, 'Save AI preferences');
+    } finally {
+      setSavingAiPreferences(false);
+    }
+  };
+
+  const toggleAiModel = (provider: string, model: string) => {
+    if (!aiPreferences || savingAiPreferences) return;
+    const current = aiPreferences.llm.enabled_models[provider];
+    const enabled = current === undefined || current.includes(model);
+    const nextModels = { ...aiPreferences.llm.enabled_models };
+    const providerModels = current ?? aiPreferences.available_models
+      .filter((item) => item.provider === provider)
+      .map((item) => item.model);
+    nextModels[provider] = enabled
+      ? providerModels.filter((item) => item !== model)
+      : [...providerModels, model];
+    void saveAiPreferences(nextModels, aiPreferences.ocr.tier);
   };
 
   return (
@@ -192,6 +245,53 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
           </View>
         ))}
       </View>
+
+      {aiPreferences ? (
+        <View style={styles.aiPreferences}>
+          <Text style={styles.subheading}>AI preferences</Text>
+          <Text style={styles.helper}>
+            Enable only models with a configured personal credential. The server still enforces capability and quota rules.
+          </Text>
+          {aiPreferences.available_models.map((item) => {
+            const providerSelection = aiPreferences.llm.enabled_models[item.provider];
+            const enabled = providerSelection === undefined || providerSelection.includes(item.model);
+            return (
+              <Pressable
+                accessibilityLabel={`${enabled ? 'Disable' : 'Enable'} ${item.provider} ${item.model}`}
+                disabled={savingAiPreferences || !item.configured}
+                key={`${item.provider}:${item.model}`}
+                onPress={() => toggleAiModel(item.provider, item.model)}
+                style={[styles.preferenceRow, !item.configured ? styles.disabledRow : null]}
+              >
+                <View style={styles.preferenceCopy}>
+                  <Text style={styles.preferenceName}>{item.provider}: {item.model}</Text>
+                  <Text style={styles.preferenceMeta}>
+                    {!item.configured ? 'Credential required' : enabled ? 'Enabled for assistant calls' : 'Disabled by you'}
+                  </Text>
+                </View>
+                <Text style={styles.preferenceMeta}>{enabled ? 'ON' : 'OFF'}</Text>
+              </Pressable>
+            );
+          })}
+          <Text style={styles.helper}>OCR tier (default: Fast). Higher tiers use more LlamaParse credits per page.</Text>
+          <View style={styles.toolbar}>
+            {([
+              ['fast', 'Fast · 1 credit/page'],
+              ['cost_effective', 'Cost-effective · 3 credits/page'],
+              ['agentic', 'Agentic · 10 credits/page'],
+              ['agentic_plus', 'Agentic Plus · 25 credits/page'],
+            ] as const).map(([tier, label]) => (
+              <SmallButton
+                key={tier}
+                label={label}
+                onPress={() => void saveAiPreferences(aiPreferences.llm.enabled_models, tier)}
+                secondary={aiPreferences.ocr.tier !== tier || !hasLlamaParseCredential}
+                disabled={!hasLlamaParseCredential || savingAiPreferences}
+              />
+            ))}
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -229,16 +329,22 @@ function KeyInputRow({
 }
 
 function SmallButton({
+  disabled = false,
   label,
   onPress,
   secondary = false,
 }: {
+  disabled?: boolean;
   label: string;
   onPress: () => void;
   secondary?: boolean;
 }) {
   return (
-    <Pressable onPress={onPress} style={[styles.smallButton, secondary && styles.secondaryButton]}>
+    <Pressable
+      disabled={disabled}
+      onPress={onPress}
+      style={[styles.smallButton, secondary && styles.secondaryButton, disabled && styles.disabledButton]}
+    >
       <Text style={[styles.smallButtonLabel, secondary && styles.secondaryButtonLabel]}>{label}</Text>
     </Pressable>
   );
@@ -252,6 +358,7 @@ const styles = StyleSheet.create({
   subheading: { color: colors.ink, fontSize: 18, fontWeight: '800' },
   helper: { color: colors.inkSoft, fontSize: 12, lineHeight: 18 },
   message: { color: colors.inkSoft, fontSize: 13 },
+  toolbar: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   keyGroup: { gap: spacing.sm },
   providerGroup: { gap: spacing.xs },
   keyInputRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
@@ -266,6 +373,25 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   keyInput: { flex: 1, minWidth: 220 },
+  aiPreferences: {
+    backgroundColor: colors.paper,
+    borderRadius: radius.md,
+    gap: spacing.sm,
+    padding: spacing.md,
+  },
+  disabledRow: { opacity: 0.55 },
+  preferenceRow: {
+    alignItems: 'center',
+    backgroundColor: colors.white,
+    borderColor: colors.line,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    flexDirection: 'row',
+    padding: spacing.md,
+  },
+  preferenceCopy: { flex: 1 },
+  preferenceName: { color: colors.ink, fontSize: 16, fontWeight: '800' },
+  preferenceMeta: { color: colors.inkSoft, fontSize: 11, marginTop: 3 },
   smallButton: {
     backgroundColor: colors.ink,
     borderRadius: radius.md,
@@ -273,6 +399,7 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
   },
   secondaryButton: { backgroundColor: colors.white, borderColor: colors.line, borderWidth: 1 },
+  disabledButton: { opacity: 0.45 },
   smallButtonLabel: { color: colors.white, fontSize: 12, fontWeight: '800' },
   secondaryButtonLabel: { color: colors.ink },
 });

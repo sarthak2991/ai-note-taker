@@ -14,7 +14,6 @@ import {
   getLlamaParseCredentialStatus,
   getOperationMetrics,
   getWorkspaceAiSettings,
-  getUserAiPreferences,
   getNote,
   listAttachments,
   listApprovals,
@@ -37,7 +36,6 @@ import {
   updateNote,
   updateRule,
   updateWorkspaceAiSettings,
-  updateUserAiPreferences,
   type Approval,
   type Attachment,
   type AssistantResult,
@@ -49,8 +47,6 @@ import {
   type Tag,
   type Topic,
   type UpdateCandidate,
-  type OcrTier,
-  type UserAiPreferences,
 } from '../api/client';
 import { router } from 'expo-router';
 import { colors, radius, spacing } from '../theme';
@@ -96,8 +92,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [ruleOperation, setRuleOperation] = useState('*');
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [defaultCreateInstruction, setDefaultCreateInstruction] = useState('');
-  const [aiPreferences, setAiPreferences] = useState<UserAiPreferences | null>(null);
-  const [savingAiPreferences, setSavingAiPreferences] = useState(false);
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantResponseMode, setAssistantResponseMode] = useState<'notes' | 'general' | 'combined'>('notes');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
@@ -128,7 +122,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings, nextAiPreferences] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings] = await Promise.all([
         listNotes(sessionToken),
         listAttachments(sessionToken),
         listFolders(sessionToken),
@@ -140,7 +134,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
         getLlamaParseCredentialStatus(sessionToken),
         getOperationMetrics(sessionToken),
         getWorkspaceAiSettings(sessionToken),
-        getUserAiPreferences(sessionToken),
       ]);
       setNotes(nextNotes);
       setAttachments(nextAttachments);
@@ -154,7 +147,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setHasLlamaParseCredential(llamaParseCredential.configured);
       setOperationMetrics(metrics);
       setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
-      setAiPreferences(nextAiPreferences);
       setMessage(null);
     } catch (error) {
       reportError(error, 'Load workspace');
@@ -177,9 +169,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
       getLlamaParseCredentialStatus(sessionToken),
       getOperationMetrics(sessionToken),
       getWorkspaceAiSettings(sessionToken),
-      getUserAiPreferences(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings, nextAiPreferences]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
@@ -193,7 +184,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
         setHasLlamaParseCredential(llamaParseCredential.configured);
         setOperationMetrics(metrics);
         setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
-        setAiPreferences(nextAiPreferences);
         setMessage(null);
       })
       .catch((error: unknown) => {
@@ -261,35 +251,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } finally {
       setBusy(false);
     }
-  };
-
-  const saveAiPreferences = async (next: UserAiPreferences['llm']['enabled_models'], tier: OcrTier) => {
-    if (!aiPreferences) return;
-    setSavingAiPreferences(true);
-    try {
-      const saved = await updateUserAiPreferences(sessionToken, {
-        schema_version: aiPreferences.schema_version,
-        revision: aiPreferences.revision,
-        llm: { enabled_models: next },
-        ocr: { tier },
-      });
-      setAiPreferences(saved);
-      setMessage('AI preferences saved.');
-    } catch (error) {
-      reportError(error, 'Save AI preferences');
-    } finally {
-      setSavingAiPreferences(false);
-    }
-  };
-
-  const toggleAiModel = (provider: string, model: string) => {
-    if (!aiPreferences || savingAiPreferences) return;
-    const current = aiPreferences.llm.enabled_models[provider];
-    const enabled = current === undefined || current.includes(model);
-    const nextModels = { ...aiPreferences.llm.enabled_models };
-    const providerModels = current ?? aiPreferences.available_models.filter((item) => item.provider === provider).map((item) => item.model);
-    nextModels[provider] = enabled ? providerModels.filter((item) => item !== model) : [...providerModels, model];
-    void saveAiPreferences(nextModels, aiPreferences.ocr.tier);
   };
 
   const revertNote = async (revision: NoteRevision) => {
@@ -1139,48 +1100,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
         <Text style={styles.helper}>
           Configured providers: {Object.entries(configuredProviders).filter(([, configured]) => configured).map(([provider]) => provider).join(', ') || 'none'}.
         </Text>
-        {aiPreferences ? (
-          <View style={styles.aiPreferences}>
-            <Text style={styles.subheading}>AI preferences</Text>
-            <Text style={styles.helper}>Enable only models with a configured personal credential. The server still enforces capability and quota rules.</Text>
-            {aiPreferences.available_models.map((item) => {
-              const providerSelection = aiPreferences.llm.enabled_models[item.provider];
-              const enabled = providerSelection === undefined || providerSelection.includes(item.model);
-              return (
-                <Pressable
-                  accessibilityLabel={`${enabled ? 'Disable' : 'Enable'} ${item.provider} ${item.model}`}
-                  disabled={savingAiPreferences || !item.configured}
-                  key={`${item.provider}:${item.model}`}
-                  onPress={() => toggleAiModel(item.provider, item.model)}
-                  style={[styles.noteRow, !item.configured ? styles.disabledRow : null]}
-                >
-                  <View style={styles.noteCopy}>
-                    <Text style={styles.noteName}>{item.provider}: {item.model}</Text>
-                    <Text style={styles.noteMeta}>{!item.configured ? 'Credential required' : enabled ? 'Enabled for assistant calls' : 'Disabled by you'}</Text>
-                  </View>
-                  <Text style={styles.noteMeta}>{enabled ? 'ON' : 'OFF'}</Text>
-                </Pressable>
-              );
-            })}
-            <Text style={styles.helper}>OCR tier (default: Fast). Higher tiers use more LlamaParse credits per page.</Text>
-            <View style={styles.toolbar}>
-              {([
-                ['fast', 'Fast · 1 credit/page'],
-                ['cost_effective', 'Cost-effective · 3 credits/page'],
-                ['agentic', 'Agentic · 10 credits/page'],
-                ['agentic_plus', 'Agentic Plus · 25 credits/page'],
-              ] as const).map(([tier, label]) => (
-                <SmallButton
-                  key={tier}
-                  label={label}
-                  onPress={() => void saveAiPreferences(aiPreferences.llm.enabled_models, tier)}
-                  secondary={aiPreferences.ocr.tier !== tier || !hasLlamaParseCredential}
-                  disabled={!hasLlamaParseCredential || savingAiPreferences}
-                />
-              ))}
-            </View>
-          </View>
-        ) : null}
         {assistantResult?.answer ? (
           <View style={styles.assistantResult}>
             <Text style={styles.helper}>
@@ -1280,7 +1199,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <View style={styles.attachmentMenuBackdrop}>
               <View style={styles.attachmentMenu}>
                 <Text style={styles.subheading}>Add to assistant</Text>
-                <SmallButton label="Upload image" onPress={() => void addImage()} />
+                <SmallButton label="Upload image" onPress={() => void addImage()} secondary />
                 <SmallButton label="Attach indexed document" onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
                 <SmallButton label="Cancel" onPress={() => setAttachmentMenuOpen(false)} secondary />
               </View>
@@ -1778,12 +1697,6 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     paddingTop: spacing.lg,
   },
-  aiPreferences: {
-    backgroundColor: colors.paper,
-    borderRadius: radius.md,
-    gap: spacing.sm,
-    padding: spacing.md,
-  },
   disabledRow: { opacity: 0.55 },
   assistantComposer: { position: 'relative' },
   assistantInput: { minHeight: 96, paddingBottom: 48, paddingLeft: 48, paddingRight: 48 },
@@ -1794,6 +1707,21 @@ const styles = StyleSheet.create({
   sendButtonText: { color: colors.white, fontSize: 22, fontWeight: '500', lineHeight: 24 },
   assistantStatus: { color: colors.inkSoft, fontSize: 12 },
   assistantError: { color: colors.coral, fontWeight: '700' },
+  attachmentMenuBackdrop: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(17, 24, 39, 0.45)',
+    flex: 1,
+    justifyContent: 'center',
+    padding: spacing.lg,
+  },
+  attachmentMenu: {
+    backgroundColor: colors.paper,
+    borderRadius: radius.lg,
+    gap: spacing.sm,
+    maxWidth: 360,
+    padding: spacing.lg,
+    width: '100%',
+  },
   documentsBackdrop: {
     backgroundColor: 'rgba(17, 24, 39, 0.45)',
     flex: 1,
