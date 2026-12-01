@@ -3,6 +3,7 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 
 import { listDockerServices, runDockerOperation, watchDockerOperation } from '../api/client';
 import { colors, radius, spacing } from '../theme';
+import { useNotifications } from '../notifications';
 
 type Props = { sessionToken: string };
 type Action = 'build' | 'restart';
@@ -12,7 +13,7 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
   const [services, setServices] = useState<string[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [unavailable, setUnavailable] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { reportError } = useNotifications();
   const [notice, setNotice] = useState<string | null>(null);
   const [offset, setOffset] = useState(0);
   const stopWatching = useRef<(() => void) | null>(null);
@@ -27,15 +28,15 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
         if (!active) return;
         const message = reason instanceof Error ? reason.message : 'Could not load Docker controls.';
         if (message === 'You do not have access to this action.') setUnavailable(true);
-        else setError(message);
+        else reportError(reason, 'Load Docker controls');
       });
     return () => { active = false; };
-  }, [offset, sessionToken]);
+  }, [offset, reportError, sessionToken]);
 
   if (unavailable) return null;
 
   const operate = async (service: string, action: Action) => {
-    setBusy(`${service}:${action}`); setError(null); setNotice(null);
+    setBusy(`${service}:${action}`); setNotice(null);
     let watching = false;
     try {
       const operation = await runDockerOperation(sessionToken, { service, action });
@@ -51,12 +52,12 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
             stopWatching.current = null;
           }
         },
-        (watchError) => { setError(watchError.message); setBusy(null); },
+        (watchError) => { reportError(watchError, 'Watch Docker operation'); setBusy(null); },
       );
       watching = true;
       return;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Docker operation failed.');
+      reportError(reason, 'Run Docker operation');
     } finally {
       if (!watching) setBusy(null);
     }
@@ -74,11 +75,10 @@ export function DockerOperationsPanel({ sessionToken }: Props) {
           <OperationButton label="Restart & recreate" busy={busy === `${service}:restart`} disabled={busy !== null} onPress={() => void operate(service, 'restart')} />
         </View>
       </View>)}
-      {!error ? <View style={styles.pagination}><Pressable accessibilityRole="button" disabled={offset === 0 || busy !== null} onPress={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))} style={[styles.button, (offset === 0 || busy !== null) && styles.buttonDisabled]}><Text style={styles.buttonText}>Previous</Text></Pressable><Text style={styles.pageLabel}>Page {Math.floor(offset / PAGE_SIZE) + 1}</Text><Pressable accessibilityRole="button" disabled={services.length < PAGE_SIZE || busy !== null} onPress={() => setOffset((value) => value + PAGE_SIZE)} style={[styles.button, (services.length < PAGE_SIZE || busy !== null) && styles.buttonDisabled]}><Text style={styles.buttonText}>Next</Text></Pressable></View> : null}
-      {!error && !busy && services.length === 0 ? <Text style={styles.empty}>No Docker services are configured.</Text> : null}
+      <View style={styles.pagination}><Pressable accessibilityRole="button" disabled={offset === 0 || busy !== null} onPress={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))} style={[styles.button, (offset === 0 || busy !== null) && styles.buttonDisabled]}><Text style={styles.buttonText}>Previous</Text></Pressable><Text style={styles.pageLabel}>Page {Math.floor(offset / PAGE_SIZE) + 1}</Text><Pressable accessibilityRole="button" disabled={services.length < PAGE_SIZE || busy !== null} onPress={() => setOffset((value) => value + PAGE_SIZE)} style={[styles.button, (services.length < PAGE_SIZE || busy !== null) && styles.buttonDisabled]}><Text style={styles.buttonText}>Next</Text></Pressable></View>
+      {!busy && services.length === 0 ? <Text style={styles.empty}>No Docker services are configured.</Text> : null}
       {busy ? <ActivityIndicator color={colors.ink} style={styles.loader} /> : null}
       {notice ? <Text style={styles.notice}>{notice}</Text> : null}
-      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
     </View>
   );
 }

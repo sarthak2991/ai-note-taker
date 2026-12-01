@@ -8,6 +8,7 @@ import {
   type IngestionDocumentDetail,
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
+import { useNotifications } from '../notifications';
 
 type Props = { sessionToken: string };
 const PAGE_SIZE = 10;
@@ -26,7 +27,7 @@ export function IngestionInspectorPanel({ sessionToken }: Props) {
   const [busy, setBusy] = useState(true);
   const [detailBusy, setDetailBusy] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { reportError } = useNotifications();
   const [refreshToken, setRefreshToken] = useState(0);
   const [offset, setOffset] = useState(0);
   const [chunkOffset, setChunkOffset] = useState(0);
@@ -34,26 +35,26 @@ export function IngestionInspectorPanel({ sessionToken }: Props) {
   useEffect(() => {
     let active = true;
     void listIngestionDocuments(sessionToken, { limit: PAGE_SIZE, offset })
-      .then((value) => { if (active) { setDocuments(value); setError(null); } })
+      .then((value) => { if (active) setDocuments(value); })
       .catch((reason: unknown) => {
         if (!active) return;
         const message = reason instanceof Error ? reason.message : 'Could not load ingestion data.';
         if (message === 'You do not have access to this action.') setUnavailable(true);
-        else setError(message);
+        else reportError(reason, 'Load ingestion details');
       })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
-  }, [offset, refreshToken, sessionToken]);
+  }, [offset, refreshToken, reportError, sessionToken]);
 
   if (unavailable) return null;
 
   const inspect = async (document: IngestionDocument, nextChunkOffset = 0) => {
-    setDetailBusy(true); setError(null);
+    setDetailBusy(true);
     try {
       setChunkOffset(nextChunkOffset);
       setSelected(await getIngestionDocument(sessionToken, document.job_id, { limit: PAGE_SIZE, offset: nextChunkOffset }));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not load document index details.');
+      reportError(reason, 'Load document index details');
     } finally {
       setDetailBusy(false);
     }
@@ -64,15 +65,14 @@ export function IngestionInspectorPanel({ sessionToken }: Props) {
       <View style={styles.heading}><View><Text style={styles.kicker}>INTERNAL TOOL</Text><Text style={styles.title}>Ingestion inspector</Text></View><Pressable accessibilityRole="button" onPress={() => { setBusy(true); setOffset(0); setRefreshToken((value) => value + 1); }} style={styles.refresh}><Text style={styles.refreshText}>Refresh</Text></Pressable></View>
       <Text style={styles.hint}>Attachment jobs and chunk previews are paginated. Complete extracted text and embedding vectors stay private.</Text>
       {busy ? <ActivityIndicator color={colors.ink} style={styles.loader} /> : null}
-      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
-      {!busy && !error && documents.length === 0 ? <Text style={styles.empty}>No ingestion jobs in this workspace.</Text> : null}
+      {!busy && documents.length === 0 ? <Text style={styles.empty}>No ingestion jobs in this workspace.</Text> : null}
       {documents.map((document) => <Pressable key={document.job_id} accessibilityRole="button" onPress={() => void inspect(document)} style={[styles.document, selected?.job_id === document.job_id && styles.documentSelected]}>
         <Text style={styles.status}>{document.job_status}</Text><Text style={styles.documentTitle}>{document.mime_type}</Text>
         <Text style={styles.meta}>attachment: {document.attachment_id}</Text><Text style={styles.meta}>revision: {document.source_revision_id}</Text>
         <Text style={styles.meta}>created: {formatTime(document.created_at)} · attempts: {document.attempt_count}</Text>
         {document.job_error_code ? <Text style={styles.error}>error: {document.job_error_code}</Text> : null}
       </Pressable>)}
-      {!busy && !error ? <Pager offset={offset} itemCount={documents.length} onPrevious={() => { setSelected(null); setOffset((value) => Math.max(0, value - PAGE_SIZE)); }} onNext={() => { setSelected(null); setOffset((value) => value + PAGE_SIZE); }} /> : null}
+      {!busy ? <Pager offset={offset} itemCount={documents.length} onPrevious={() => { setSelected(null); setOffset((value) => Math.max(0, value - PAGE_SIZE)); }} onNext={() => { setSelected(null); setOffset((value) => value + PAGE_SIZE); }} /> : null}
       {detailBusy ? <ActivityIndicator color={colors.ink} style={styles.loader} /> : null}
       {selected ? <Detail document={selected} chunkOffset={chunkOffset} detailBusy={detailBusy} onPrevious={() => void inspect(selected, Math.max(0, chunkOffset - PAGE_SIZE))} onNext={() => void inspect(selected, chunkOffset + PAGE_SIZE)} /> : null}
     </View>

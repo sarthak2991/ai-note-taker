@@ -310,7 +310,11 @@ ai-note-taker/
   a fresh health call only when the user selects Retry.
 - `apps/mobile/src/api/client.ts` is the only network boundary. Feature code
   should use typed functions from this module instead of calling `fetch` directly;
-  it displays only approved public API error messages.
+  it returns typed, approved public API errors with their safe code and request ID.
+- `apps/mobile/src/notification-model.ts` maps safe public and transport errors to
+  approved user copy, and deduplicates persistent notifications without importing
+  any platform UI. `notifications.tsx` provides the shared web/mobile toast,
+  notification button, unread count, and accessible notification panel.
 - `apps/mobile/src/auth/use-google-onboarding.ts` runs Google authorization-code
   PKCE, exchanges the result through FastAPI, resumes sessions, and provisions
   the Drive root. `session-storage.ts` uses native secure storage and web
@@ -573,8 +577,9 @@ stateDiagram-v2
     AssistantPending --> Answer: selected sources
     AssistantPending --> GeneralAnswer: explicit selected-draft context plus general response
     AssistantPending --> CombinedAnswer: synthesize cited notes with clearly labeled general context
-    AssistantPending --> AssistantError: API failure shown beside the request
-    AssistantError --> AskAI: user corrects configuration or retries
+    AssistantPending --> AssistantError: API failure creates toast and notification entry
+    AssistantError --> Notifications: panel retains safe error, action, and support reference
+    Notifications --> AskAI: user corrects a user-side issue or continues after service recovery
     AssistantPending --> QARerank: qa_hybrid RRF top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> AddToNote: select candidate note targets

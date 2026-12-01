@@ -15,6 +15,7 @@ import { useGoogleOnboarding } from '../auth/use-google-onboarding';
 import { StatusCard } from '../components/StatusCard';
 import { InternalToolsPanel } from '../components/InternalToolsPanel';
 import { WorkspacePanel } from '../components/WorkspacePanel';
+import { NotificationButton, useNotifications } from '../notifications';
 import { colors, radius, spacing } from '../theme';
 
 type LoadState =
@@ -45,6 +46,7 @@ function loadInitialApiState(): Promise<LoadState> {
 export default function App() {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const google = useGoogleOnboarding(state.kind === 'ready');
+  const { reportError } = useNotifications();
 
   const checkApi = useCallback(async () => {
     setState({ kind: 'loading' });
@@ -61,6 +63,14 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (state.kind === 'error') reportError(new Error(state.message), 'Check connection');
+  }, [reportError, state]);
+
+  useEffect(() => {
+    if (google.state.kind === 'error') reportError(new Error(google.state.message), 'Connect Google Drive');
+  }, [google.state, reportError]);
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
@@ -74,6 +84,7 @@ export default function App() {
             <View style={styles.stagePill}>
               <Text style={styles.stageText}>NOTES + ORGANIZATION</Text>
             </View>
+            <NotificationButton />
           </View>
 
           <Text style={styles.eyebrow}>YOUR KNOWLEDGE, WITH YOU</Text>
@@ -112,11 +123,6 @@ export default function App() {
                 ? 'Sign in securely; the app requests access only to files it creates or you select.'
                 : 'Google sign-in is not configured by the API yet.'}
             </Text>
-            {google.state.kind === 'error' ? (
-              <Text accessibilityRole="alert" style={styles.authError}>
-                {google.state.message}
-              </Text>
-            ) : null}
             {google.state.kind === 'complete' ? (
               <View style={styles.connectedCard}>
                 <Text style={styles.connectedKicker}>CONNECTED</Text>

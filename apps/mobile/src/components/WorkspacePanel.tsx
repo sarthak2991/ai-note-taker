@@ -57,6 +57,7 @@ import {
   type UserAiPreferences,
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
+import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
 
 type Props = {
@@ -80,6 +81,7 @@ type AssistantRequestStatus =
   | { kind: 'error'; message: string };
 
 export function WorkspacePanel({ sessionToken }: Props) {
+  const { notify, reportError } = useNotifications();
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [folders, setFolders] = useState<DriveFolder[]>([]);
@@ -162,11 +164,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setAiPreferences(nextAiPreferences);
       setMessage(null);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Workspace could not be loaded.');
+      reportError(error, 'Load workspace');
     } finally {
       setBusy(false);
     }
-  }, [sessionToken]);
+  }, [reportError, sessionToken]);
 
   useEffect(() => {
     let active = true;
@@ -203,7 +205,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       })
       .catch((error: unknown) => {
         if (active) {
-          setMessage(error instanceof Error ? error.message : 'Workspace could not be loaded.');
+          reportError(error, 'Load workspace');
         }
       })
       .finally(() => {
@@ -212,7 +214,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     return () => {
       active = false;
     };
-  }, [sessionToken]);
+  }, [reportError, sessionToken]);
 
   const openNote = async (note: Note) => {
     setBusy(true);
@@ -228,7 +230,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         setNoteRevisions([]);
       }
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Note could not be opened.');
+      reportError(error, 'Open note');
     } finally {
       setBusy(false);
     }
@@ -248,7 +250,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage('Saved to Google Drive.');
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Note could not be saved.');
+      reportError(error, 'Save note');
       setBusy(false);
     }
   };
@@ -262,7 +264,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setDefaultCreateInstruction(settings.default_create_instruction ?? '');
       setMessage('Default create instruction saved.');
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Default instruction could not be saved.');
+      reportError(error, 'Save default instruction');
     } finally {
       setBusy(false);
     }
@@ -281,7 +283,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setAiPreferences(saved);
       setMessage('AI preferences saved.');
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'AI preferences could not be saved.');
+      reportError(error, 'Save AI preferences');
     } finally {
       setSavingAiPreferences(false);
     }
@@ -314,7 +316,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`Restored Drive version ${note.revision_id ?? revision.id}.`);
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Drive version could not be restored.');
+      reportError(error, 'Restore Drive version');
       setBusy(false);
     }
   };
@@ -326,7 +328,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       if (selected?.id === note.id) setSelected(null);
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Trash state could not be changed.');
+      reportError(error, 'Change trash state');
       setBusy(false);
     }
   };
@@ -340,7 +342,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       );
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Drive sync failed.');
+      reportError(error, 'Sync Google Drive');
       setBusy(false);
     }
   };
@@ -356,7 +358,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`${kind === 'note' ? 'Note' : 'Attachment'} re-indexed.`);
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Re-indexing failed.');
+      reportError(error, 'Re-index file');
       setBusy(false);
     }
   };
@@ -377,7 +379,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`${asset.name} uploaded to ${destination.label}.`);
       await sync();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'File upload failed.');
+      reportError(error, 'Upload file');
       setBusy(false);
     }
   };
@@ -396,7 +398,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       }
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : `${kind} could not be created.`);
+      reportError(error, `Create ${kind}`);
       setBusy(false);
     }
   };
@@ -404,7 +406,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const saveRule = async () => {
     if (!newRule.trim()) return;
     if (!editingRuleId && ruleScope !== 'global' && !ruleScopeId) {
-      setMessage(`Select a ${ruleScope} before creating its rule.`);
+      notify({ severity: 'warning', action: 'Create rule', title: 'Choose a rule scope', message: `Select a ${ruleScope} before creating its rule.` });
       return;
     }
     setBusy(true);
@@ -426,7 +428,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setEditingRuleId(null);
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Rule could not be saved.');
+      reportError(error, 'Save rule');
       setBusy(false);
     }
   };
@@ -453,7 +455,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       await updateRule(sessionToken, rule.id, { enabled });
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Rule could not be updated.');
+      reportError(error, 'Update rule');
       setBusy(false);
     }
   };
@@ -465,7 +467,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       if (editingRuleId === rule.id) cancelRuleEdit();
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Rule could not be deleted.');
+      reportError(error, 'Delete rule');
       setBusy(false);
     }
   };
@@ -514,9 +516,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
       await refresh();
       return true;
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Assistant request failed.';
-      setMessage(errorMessage);
-      setAssistantRequestStatus({ kind: 'error', message: errorMessage });
+      reportError(error, 'Assistant request');
+      setAssistantRequestStatus({ kind: 'idle' });
       setBusy(false);
       return false;
     }
@@ -544,7 +545,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
           setSelectedCandidateChunkIds(candidates.map((candidate) => candidate.chunk_id));
           setActionNoteIds([...new Set(candidates.map((candidate) => candidate.note_id))].slice(0, 10));
         })
-        .catch((error) => setMessage(error instanceof Error ? error.message : 'Update target retrieval failed.'));
+        .catch((error) => reportError(error, 'Load update targets'));
     }
   };
 
@@ -552,7 +553,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setActionNoteIds((ids) => {
       if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
       if (sourceCount(actionSourceNoteIds, actionSourceAttachmentIds) >= 10) {
-        setMessage('Select at most 10 sources for an action.');
+      notify({ severity: 'warning', action: 'Choose sources', title: 'Choose fewer sources', message: 'Select at most 10 sources for an action.' });
         return ids;
       }
       return [...ids, noteId];
@@ -578,7 +579,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   ) => {
     if (source.extraction_status === 'indexed') return;
     if (source.extraction_status === 'unsupported') {
-      setMessage(`${source.name} cannot be used because its file type is not supported for indexing.`);
+      notify({ severity: 'warning', action: 'Choose source', title: 'File type not supported', message: 'This file type can’t be indexed. Choose a supported file and try again.' });
       return;
     }
     if (['pending', 'extracting', 'chunking', 'embedding'].includes(source.extraction_status ?? '')) {
@@ -599,7 +600,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       }
       setMessage(`${source.name} is being indexed. You can create a note when indexing finishes.`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : `${source.name} could not be queued for indexing.`);
+      reportError(error, 'Queue file for indexing');
     }
   };
 
@@ -616,7 +617,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setActionSourceNoteIds((ids) => {
       if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
       if (sourceCount([...ids, noteId], actionSourceAttachmentIds) > 10) {
-        setMessage('Select at most 10 sources for an action.');
+        notify({ severity: 'warning', action: 'Choose sources', title: 'Choose fewer sources', message: 'Select at most 10 sources for an action.' });
         return ids;
       }
       return [...ids, noteId];
@@ -631,7 +632,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setActionSourceAttachmentIds((ids) => {
       if (ids.includes(attachmentId)) return ids.filter((id) => id !== attachmentId);
       if (sourceCount(actionSourceNoteIds, [...ids, attachmentId]) > 10) {
-        setMessage('Select at most 10 sources for an action.');
+        notify({ severity: 'warning', action: 'Choose sources', title: 'Choose fewer sources', message: 'Select at most 10 sources for an action.' });
         return ids;
       }
       return [...ids, attachmentId];
@@ -655,7 +656,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       return;
     }
     if (pendingNoteAction.route === '/update' && actionNoteIds.length === 0) {
-      setMessage('Select at least one note to update.');
+      notify({ severity: 'warning', action: 'Choose note', title: 'Choose a note', message: 'Select at least one note to update, then try again.' });
       return;
     }
     if (pendingNoteAction.route === '/update' && actionNoteIds.length > 1) {
@@ -672,7 +673,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         setPendingNoteAction(null);
         await refresh();
       } catch (error) {
-        setMessage(error instanceof Error ? error.message : 'Update proposals could not be created.');
+        reportError(error, 'Create update proposals');
         setBusy(false);
       }
       return;
@@ -700,7 +701,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`Folder ${folder.name} created and selected.`);
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Folder could not be created.');
+      reportError(error, 'Create folder');
       setBusy(false);
     }
   };
@@ -714,7 +715,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`Moved to ${folders.find((folder) => folder.drive_file_id === folderId)?.name ?? 'folder'}.`);
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Note could not be moved.');
+      reportError(error, 'Move note');
       setBusy(false);
     }
   };
@@ -763,7 +764,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage('Proposal edit saved.');
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Proposal edit could not be saved.');
+      reportError(error, 'Save proposal edit');
     } finally {
       setSavingProposalEdit(false);
     }
@@ -792,7 +793,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 setMessage(`Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`);
                 await refresh();
               } catch (error) {
-                setMessage(error instanceof Error ? error.message : 'Proposal decision failed.');
+                reportError(error, 'Apply proposal decision');
                 setBusy(false);
               }
             })();
@@ -809,7 +810,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage('Interrupted proposal dismissed. Submit a new proposal if needed.');
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Interrupted proposal could not be dismissed.');
+      reportError(error, 'Dismiss proposal');
       setBusy(false);
     }
   };
@@ -827,7 +828,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
           setConfiguredProviders((current) => ({ ...current, [provider]: true }));
           setMessage(`${provider} key saved as encrypted credential.`);
         } catch (error) {
-          setMessage(error instanceof Error ? error.message : `${provider} key could not be saved.`);
+          reportError(error, 'Save provider credential');
         } finally { setBusy(false); }
       })() },
     ]);
@@ -840,7 +841,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setConfiguredProviders((current) => ({ ...current, [provider]: false }));
       setMessage(`${provider} key removed.`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : `${provider} key could not be removed.`);
+      reportError(error, 'Remove provider credential');
     } finally {
       setBusy(false);
     }
@@ -855,7 +856,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setHasLlamaParseCredential(true);
       setMessage('Personal LlamaParse key saved securely.');
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'LlamaParse key could not be saved.');
+      reportError(error, 'Save LlamaParse credential');
     } finally {
       setBusy(false);
     }
@@ -868,7 +869,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setHasLlamaParseCredential(false);
       setMessage('Personal LlamaParse key removed.');
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'LlamaParse key could not be removed.');
+      reportError(error, 'Remove LlamaParse credential');
     } finally {
       setBusy(false);
     }
@@ -1036,19 +1037,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
           textAlignVertical="top"
           value={assistantPrompt}
         />
-        {assistantRequestStatus.kind === 'error' ? (
-          <Text accessibilityRole="alert" style={[styles.assistantStatus, styles.assistantError]}>
-            API request failed: {assistantRequestStatus.message}
-          </Text>
-        ) : (
-          <Text accessibilityLiveRegion="polite" accessibilityRole="status" style={styles.assistantStatus}>
-            {assistantRequestStatus.kind === 'sending'
-              ? 'Request sent to the API — the assistant is working…'
-              : assistantRequestStatus.kind === 'complete'
-                ? assistantRequestStatus.message
-                : 'Press Enter to send your question.'}
-          </Text>
-        )}
+        <Text accessibilityLiveRegion="polite" accessibilityRole="status" style={styles.assistantStatus}>
+          {assistantRequestStatus.kind === 'sending'
+            ? 'Request sent to the API — the assistant is working…'
+            : assistantRequestStatus.kind === 'complete'
+              ? assistantRequestStatus.message
+              : 'Press Enter to send your question.'}
+        </Text>
         <View style={styles.toolbar}>
           <SmallButton label="From notes" onPress={() => setAssistantResponseMode('notes')} secondary={assistantResponseMode !== 'notes'} />
           <SmallButton label="General" onPress={() => setAssistantResponseMode('general')} secondary={assistantResponseMode !== 'general'} />

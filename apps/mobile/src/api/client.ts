@@ -1,3 +1,5 @@
+import { PublicApiError } from '../notification-model';
+
 const DEFAULT_API_URL = 'http://localhost:8000';
 const REQUEST_TIMEOUT_MS = 6000;
 
@@ -1218,8 +1220,12 @@ async function requestEmpty(
   }
 }
 
-async function publicApiError(response: Response): Promise<Error> {
-  const payload = (await response.json().catch(() => null)) as { message?: unknown } | null;
-  if (typeof payload?.message === 'string') return new Error(payload.message);
-  return new Error('Something went wrong. Please try again shortly.');
+async function publicApiError(response: Response): Promise<PublicApiError> {
+  const payload = (await response.json().catch(() => null)) as { code?: unknown; message?: unknown; request_id?: unknown } | null;
+  return new PublicApiError(
+    typeof payload?.message === 'string' ? payload.message : 'Something went wrong. Please try again shortly.',
+    typeof payload?.code === 'string' ? payload.code : undefined,
+    typeof payload?.request_id === 'string' ? payload.request_id : undefined,
+    response.status,
+  );
 }
