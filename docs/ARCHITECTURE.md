@@ -328,9 +328,7 @@ ai-note-taker/
   status control with accessible text and a retry action when unavailable, shared by mobile and web.
 - `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
   Drive-backed content reversion, manual sync, extraction status/re-index controls,
-  an operational summary, and topic/tag controls plus full global/folder/note rule
-  management (operation targeting, edit, enable/disable, and deletion)
-  controls plus selected-source or workspace-grounded assistant and approval controls for an
+  an operational summary, selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals; each update-note group writes once with revision checks. The assistant composer

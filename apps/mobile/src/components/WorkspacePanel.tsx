@@ -3,26 +3,18 @@ import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
-  createRule,
   createFolder,
-  createTag,
-  createTopic,
   decideApprovalGroup,
-  deleteRule,
   editApprovalProposal,
   dismissInterruptedApproval,
   getLlamaParseCredentialStatus,
   getOperationMetrics,
-  getWorkspaceAiSettings,
   getNote,
   listAttachments,
   listApprovals,
   listFolders,
   listNotes,
   listNoteRevisions,
-  listRules,
-  listTags,
-  listTopics,
   reindexAttachment,
   reindexNote,
   retrieveUpdateCandidates,
@@ -34,8 +26,6 @@ import {
   uploadFile,
   getProviderCredentialStatus,
   updateNote,
-  updateRule,
-  updateWorkspaceAiSettings,
   type Approval,
   type Attachment,
   type AssistantResult,
@@ -43,9 +33,6 @@ import {
   type Note,
   type NoteRevision,
   type OperationMetrics,
-  type Rule,
-  type Tag,
-  type Topic,
   type UpdateCandidate,
 } from '../api/client';
 import { router } from 'expo-router';
@@ -77,21 +64,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
-  const [topics, setTopics] = useState<Topic[]>([]);
-  const [tags, setTags] = useState<Tag[]>([]);
-  const [rules, setRules] = useState<Rule[]>([]);
   const [selected, setSelected] = useState<Note | null>(null);
   const [noteRevisions, setNoteRevisions] = useState<NoteRevision[]>([]);
   const [name, setName] = useState('');
   const [content, setContent] = useState('');
-  const [newTopic, setNewTopic] = useState('');
-  const [newTag, setNewTag] = useState('');
-  const [newRule, setNewRule] = useState('');
-  const [ruleScope, setRuleScope] = useState<Rule['scope_type']>('global');
-  const [ruleScopeId, setRuleScopeId] = useState<string | null>(null);
-  const [ruleOperation, setRuleOperation] = useState('*');
-  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
-  const [defaultCreateInstruction, setDefaultCreateInstruction] = useState('');
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantResponseMode, setAssistantResponseMode] = useState<'notes' | 'general' | 'combined'>('notes');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
@@ -122,31 +98,23 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextApprovals, providerStatuses, llamaParseCredential, metrics] = await Promise.all([
         listNotes(sessionToken),
         listAttachments(sessionToken),
         listFolders(sessionToken),
-        listTopics(sessionToken),
-        listTags(sessionToken),
-        listRules(sessionToken),
         listApprovals(sessionToken),
         Promise.all((['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const)),
         getLlamaParseCredentialStatus(sessionToken),
         getOperationMetrics(sessionToken),
-        getWorkspaceAiSettings(sessionToken),
       ]);
       setNotes(nextNotes);
       setAttachments(nextAttachments);
       setFolders(nextFolders);
-      setTopics(nextTopics);
-      setTags(nextTags);
-      setRules(nextRules);
       setApprovals(nextApprovals);
       setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
       setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
       setHasLlamaParseCredential(llamaParseCredential.configured);
       setOperationMetrics(metrics);
-      setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
       setMessage(null);
     } catch (error) {
       reportError(error, 'Load workspace');
@@ -161,29 +129,21 @@ export function WorkspacePanel({ sessionToken }: Props) {
       listNotes(sessionToken),
       listAttachments(sessionToken),
       listFolders(sessionToken),
-      listTopics(sessionToken),
-      listTags(sessionToken),
-      listRules(sessionToken),
       listApprovals(sessionToken),
       Promise.all((['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const)),
       getLlamaParseCredentialStatus(sessionToken),
       getOperationMetrics(sessionToken),
-      getWorkspaceAiSettings(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextTopics, nextTags, nextRules, nextApprovals, providerStatuses, llamaParseCredential, metrics, aiSettings]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextApprovals, providerStatuses, llamaParseCredential, metrics]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
         setFolders(nextFolders);
-        setTopics(nextTopics);
-        setTags(nextTags);
-        setRules(nextRules);
         setApprovals(nextApprovals);
         setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
         setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
         setHasLlamaParseCredential(llamaParseCredential.configured);
         setOperationMetrics(metrics);
-        setDefaultCreateInstruction(aiSettings.default_create_instruction ?? '');
         setMessage(null);
       })
       .catch((error: unknown) => {
@@ -234,21 +194,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
       await refresh();
     } catch (error) {
       reportError(error, 'Save note');
-      setBusy(false);
-    }
-  };
-
-  const saveDefaultCreateInstruction = async () => {
-    setBusy(true);
-    try {
-      const settings = await updateWorkspaceAiSettings(sessionToken, {
-        default_create_instruction: defaultCreateInstruction.trim() || null,
-      });
-      setDefaultCreateInstruction(settings.default_create_instruction ?? '');
-      setMessage('Default create instruction saved.');
-    } catch (error) {
-      reportError(error, 'Save default instruction');
-    } finally {
       setBusy(false);
     }
   };
@@ -340,94 +285,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`${asset.name} added to the assistant.`);
     } catch (error) {
       reportError(error, 'Add image');
-      setBusy(false);
-    }
-  };
-
-  const addOrganizationItem = async (kind: 'topic' | 'tag') => {
-    const value = kind === 'topic' ? newTopic : newTag;
-    if (!value.trim()) return;
-    setBusy(true);
-    try {
-      if (kind === 'topic') {
-        await createTopic(sessionToken, value);
-        setNewTopic('');
-      } else {
-        await createTag(sessionToken, value);
-        setNewTag('');
-      }
-      await refresh();
-    } catch (error) {
-      reportError(error, `Create ${kind}`);
-      setBusy(false);
-    }
-  };
-
-  const saveRule = async () => {
-    if (!newRule.trim()) return;
-    if (!editingRuleId && ruleScope !== 'global' && !ruleScopeId) {
-      notify({ severity: 'warning', action: 'Create rule', title: 'Choose a rule scope', message: `Select a ${ruleScope} before creating its rule.` });
-      return;
-    }
-    setBusy(true);
-    try {
-      if (editingRuleId) {
-        await updateRule(sessionToken, editingRuleId, { instruction: newRule.trim() });
-      } else {
-        await createRule(sessionToken, {
-          scopeType: ruleScope,
-          ...(ruleScope === 'global' ? {} : { scopeId: ruleScopeId ?? undefined }),
-          operation: ruleOperation,
-          instruction: newRule.trim(),
-        });
-      }
-      setNewRule('');
-      setRuleScope('global');
-      setRuleScopeId(null);
-      setRuleOperation('*');
-      setEditingRuleId(null);
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Save rule');
-      setBusy(false);
-    }
-  };
-
-  const editRule = (rule: Rule) => {
-    setEditingRuleId(rule.id);
-    setNewRule(rule.instruction);
-    setRuleScope(rule.scope_type);
-    setRuleScopeId(rule.scope_id);
-    setRuleOperation(rule.operation);
-  };
-
-  const cancelRuleEdit = () => {
-    setEditingRuleId(null);
-    setNewRule('');
-    setRuleScope('global');
-    setRuleScopeId(null);
-    setRuleOperation('*');
-  };
-
-  const setRuleEnabled = async (rule: Rule, enabled: boolean) => {
-    setBusy(true);
-    try {
-      await updateRule(sessionToken, rule.id, { enabled });
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Update rule');
-      setBusy(false);
-    }
-  };
-
-  const removeRule = async (rule: Rule) => {
-    setBusy(true);
-    try {
-      await deleteRule(sessionToken, rule.id);
-      if (editingRuleId === rule.id) cancelRuleEdit();
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Delete rule');
       setBusy(false);
     }
   };
@@ -785,7 +642,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       <View style={styles.headingRow}>
         <View>
           <Text style={styles.kicker}>YOUR LIBRARY</Text>
-          <Text style={styles.heading}>Notes and organization</Text>
+          <Text style={styles.heading}>Notes workspace</Text>
         </View>
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
@@ -1261,83 +1118,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ) : null}
       </View>
 
-      <View style={styles.organization}>
-        <Text style={styles.subheading}>Organization</Text>
-        <Text style={styles.subheading}>AI Settings</Text>
-        <Text style={styles.helper}>
-          Used only for Create without an instruction. A typed instruction always takes priority.
-        </Text>
-        <TextInput
-          accessibilityLabel="Default Create Instruction"
-          multiline
-          onChangeText={setDefaultCreateInstruction}
-          placeholder="Create a concise project brief from selected sources..."
-          style={[styles.input, styles.assistantInput]}
-          textAlignVertical="top"
-          value={defaultCreateInstruction}
-        />
-        <View style={styles.toolbar}>
-          <SmallButton label="Project brief" onPress={() => setDefaultCreateInstruction('Create a concise project brief with goals, decisions, milestones, risks, and next steps.')} secondary />
-          <SmallButton label="Meeting notes" onPress={() => setDefaultCreateInstruction('Create meeting notes with decisions, owners, deadlines, and unresolved questions.')} secondary />
-          <SmallButton label="Save default" onPress={() => void saveDefaultCreateInstruction()} secondary />
-        </View>
-        <View style={styles.toolbar}>
-          <TextInput
-            accessibilityLabel="New workspace folder name"
-            onChangeText={setNewFolderName}
-            placeholder="New folder name"
-            style={styles.input}
-            value={newFolderName}
-          />
-          <SmallButton label="Create folder" onPress={() => void createWorkspaceFolder()} secondary />
-        </View>
-        {folders.length ? (
-          <View style={styles.noteList}>
-            <Text style={styles.helper}>Folder actions</Text>
-            {folders.map((folder) => (
-              <View key={folder.drive_file_id} style={styles.noteRow}>
-                <Text style={styles.noteName}>{folder.name}</Text>
-              </View>
-            ))}
-          </View>
-        ) : null}
-        <Composer
-          label="Topic"
-          value={newTopic}
-          onChange={setNewTopic}
-          onAdd={() => void addOrganizationItem('topic')}
-        />
-        <Text style={styles.chips}>{topics.map((value) => value.name).join('  ·  ') || 'No topics'}</Text>
-        <Composer
-          label="Tag"
-          value={newTag}
-          onChange={setNewTag}
-          onAdd={() => void addOrganizationItem('tag')}
-        />
-        <Text style={styles.chips}>{tags.map((value) => `#${value.name}`).join('  ') || 'No tags'}</Text>
-        <RuleEditor
-          editing={editingRuleId !== null}
-          folders={folders}
-          notes={notes}
-          onCancel={cancelRuleEdit}
-          onDelete={(rule) => void removeRule(rule)}
-          onEdit={editRule}
-          onSave={() => void saveRule()}
-          onSetEnabled={(rule, enabled) => void setRuleEnabled(rule, enabled)}
-          onSetInstruction={setNewRule}
-          onSetOperation={setRuleOperation}
-          onSetScope={(scope) => {
-            setRuleScope(scope);
-            setRuleScopeId(null);
-          }}
-          onSetScopeId={setRuleScopeId}
-          operation={ruleOperation}
-          rules={rules}
-          scope={ruleScope}
-          scopeId={ruleScopeId}
-          instruction={newRule}
-        />
-      </View>
     </View>
   );
 }
@@ -1469,170 +1249,6 @@ function SmallButton({
     >
       <Text style={[styles.smallButtonLabel, secondary && styles.secondaryButtonLabel]}>{label}</Text>
     </Pressable>
-  );
-}
-
-function RuleEditor({
-  editing,
-  folders,
-  notes,
-  onCancel,
-  onDelete,
-  onEdit,
-  onSave,
-  onSetEnabled,
-  onSetInstruction,
-  onSetOperation,
-  onSetScope,
-  onSetScopeId,
-  operation,
-  rules,
-  scope,
-  scopeId,
-  instruction,
-}: {
-  editing: boolean;
-  folders: DriveFolder[];
-  notes: Note[];
-  onCancel: () => void;
-  onDelete: (rule: Rule) => void;
-  onEdit: (rule: Rule) => void;
-  onSave: () => void;
-  onSetEnabled: (rule: Rule, enabled: boolean) => void;
-  onSetInstruction: (value: string) => void;
-  onSetOperation: (value: string) => void;
-  onSetScope: (value: Rule['scope_type']) => void;
-  onSetScopeId: (value: string | null) => void;
-  operation: string;
-  rules: Rule[];
-  scope: Rule['scope_type'];
-  scopeId: string | null;
-  instruction: string;
-}) {
-  const targets = scope === 'folder'
-    ? folders.map((folder) => ({ id: folder.drive_file_id, name: folder.name }))
-    : notes.map((note) => ({ id: note.id, name: note.name }));
-  const targetLabel = scope === 'folder' ? 'folder' : 'note';
-
-  return (
-    <View style={styles.ruleEditor}>
-      <Text style={styles.subheading}>{editing ? 'Edit rule' : 'Add rule'}</Text>
-      <Text style={styles.helper}>
-        Rules guide AI-created and AI-updated notes. The scope and operation cannot be changed after creation.
-      </Text>
-      {!editing ? (
-        <>
-          <Text style={styles.ruleLabel}>Scope</Text>
-          <View style={styles.choiceRow}>
-            {(['global', 'folder', 'note'] as const).map((value) => (
-              <Pressable
-                accessibilityRole="button"
-                key={value}
-                onPress={() => onSetScope(value)}
-                style={[styles.choice, scope === value && styles.choiceSelected]}
-              >
-                <Text style={[styles.choiceLabel, scope === value && styles.choiceLabelSelected]}>
-                  {value}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-          {scope !== 'global' ? (
-            <>
-              <Text style={styles.ruleLabel}>Applies to</Text>
-              {targets.length ? (
-                <View style={styles.choiceRow}>
-                  {targets.map((target) => (
-                      <Pressable
-                        accessibilityRole="button"
-                        key={target.id}
-                        onPress={() => onSetScopeId(target.id)}
-                        style={[styles.choice, scopeId === target.id && styles.choiceSelected]}
-                      >
-                        <Text style={[styles.choiceLabel, scopeId === target.id && styles.choiceLabelSelected]}>
-                          {target.name}
-                        </Text>
-                      </Pressable>
-                  ))}
-                </View>
-              ) : (
-                <Text style={styles.helper}>Create a {targetLabel} first, then return to add its rule.</Text>
-              )}
-            </>
-          ) : null}
-          <Text style={styles.ruleLabel}>Operation</Text>
-          <View style={styles.choiceRow}>
-            {['*', 'create_note', 'update_note'].map((value) => (
-              <Pressable
-                accessibilityRole="button"
-                key={value}
-                onPress={() => onSetOperation(value)}
-                style={[styles.choice, operation === value && styles.choiceSelected]}
-              >
-                <Text style={[styles.choiceLabel, operation === value && styles.choiceLabelSelected]}>
-                  {value === '*' ? 'All AI actions' : value.replace('_', ' ')}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </>
-      ) : null}
-      <TextInput
-        accessibilityLabel="Rule instruction"
-        multiline
-        onChangeText={onSetInstruction}
-        placeholder="Describe the instruction the AI must follow"
-        style={[styles.input, styles.ruleInstruction]}
-        value={instruction}
-      />
-      <View style={styles.toolbar}>
-        <SmallButton label={editing ? 'Save rule' : 'Add rule'} onPress={onSave} secondary />
-        {editing ? <SmallButton label="Cancel" onPress={onCancel} secondary /> : null}
-      </View>
-      <Text style={styles.ruleLabel}>Saved rules</Text>
-      {rules.length ? rules.map((rule) => (
-        <View key={rule.id} style={styles.ruleRow}>
-          <Text style={styles.resultText}>{rule.instruction}</Text>
-          <Text style={styles.ruleMeta}>
-            {rule.scope_type} · {rule.operation} · {rule.enabled ? 'enabled' : 'disabled'}
-          </Text>
-          <View style={styles.toolbar}>
-            <SmallButton label="Edit" onPress={() => onEdit(rule)} secondary />
-            <SmallButton
-              label={rule.enabled ? 'Disable' : 'Enable'}
-              onPress={() => onSetEnabled(rule, !rule.enabled)}
-              secondary
-            />
-            <SmallButton label="Delete" onPress={() => onDelete(rule)} secondary />
-          </View>
-        </View>
-      )) : <Text style={styles.helper}>No rules configured.</Text>}
-    </View>
-  );
-}
-
-function Composer({
-  label,
-  value,
-  onChange,
-  onAdd,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  onAdd: () => void;
-}) {
-  return (
-    <View style={styles.composer}>
-      <TextInput
-        accessibilityLabel={`New ${label}`}
-        onChangeText={onChange}
-        placeholder={`New ${label.toLowerCase()}`}
-        style={[styles.input, styles.composerInput]}
-        value={value}
-      />
-      <SmallButton label={`Add ${label}`} onPress={onAdd} secondary />
-    </View>
   );
 }
 
@@ -1808,37 +1424,4 @@ const styles = StyleSheet.create({
   comparisonBody: { color: colors.inkSoft, fontSize: 12, lineHeight: 17 },
   helper: { color: colors.inkSoft, fontSize: 12, lineHeight: 18 },
   resultText: { color: colors.ink, fontSize: 14, lineHeight: 21 },
-  organization: {
-    borderTopColor: colors.line,
-    borderTopWidth: 1,
-    gap: spacing.sm,
-    paddingTop: spacing.lg,
-  },
-  ruleEditor: {
-    backgroundColor: colors.white,
-    borderColor: colors.line,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    gap: spacing.sm,
-    padding: spacing.md,
-  },
-  ruleLabel: { color: colors.ink, fontSize: 12, fontWeight: '800' },
-  ruleInstruction: { minHeight: 90, textAlignVertical: 'top' },
-  choiceRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
-  choice: {
-    backgroundColor: colors.paper,
-    borderColor: colors.line,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  choiceSelected: { backgroundColor: colors.ink, borderColor: colors.ink },
-  choiceLabel: { color: colors.ink, fontSize: 12, fontWeight: '800' },
-  choiceLabelSelected: { color: colors.white },
-  ruleRow: { borderTopColor: colors.line, borderTopWidth: 1, gap: spacing.xs, paddingTop: spacing.sm },
-  ruleMeta: { color: colors.inkSoft, fontSize: 11 },
-  composer: { alignItems: 'center', flexDirection: 'row', gap: spacing.sm },
-  composerInput: { flex: 1 },
-  chips: { color: colors.inkSoft, fontSize: 13, lineHeight: 20 },
 });
