@@ -6,6 +6,8 @@ x-api-image: &api-image
     context: .
     dockerfile: apps/api/Dockerfile
     target: api
+    args:
+      INSTALL_ML_DEPS: ${AI_NOTES_INSTALL_ML_DEPS:-false}
 
 x-worker-image: &worker-image
   image: ai-notes-worker:production

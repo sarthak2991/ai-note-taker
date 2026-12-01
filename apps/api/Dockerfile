@@ -15,11 +15,13 @@ COPY apps/api/pyproject.toml /build/api/pyproject.toml
 
 FROM dependency-manifests AS api-dependencies
 
+ARG INSTALL_ML_DEPS=false
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python -c "import tomllib; from pathlib import Path; projects = [tomllib.loads(path.read_text()) for path in (Path('/build/ai_kit/pyproject.toml'), Path('/build/api/pyproject.toml'))]; print('\\n'.join(requirement for project in projects for requirement in project['build-system']['requires'] + project['project']['dependencies'] if not requirement.startswith('ai-kit')))" > /tmp/requirements.txt \
+RUN INSTALL_ML_DEPS="${INSTALL_ML_DEPS}" python -c "import os, tomllib; from pathlib import Path; projects = [tomllib.loads(path.read_text()) for path in (Path('/build/ai_kit/pyproject.toml'), Path('/build/api/pyproject.toml'))]; requirements = [requirement for project in projects for requirement in project['build-system']['requires'] + project['project']['dependencies'] if not requirement.startswith('ai-kit')]; include_ml = os.environ['INSTALL_ML_DEPS'].lower() in {'1', 'true', 'yes'}; requirements += [requirement for project in projects for requirement in project['project'].get('optional-dependencies', {}).get('ml', [])] if include_ml else []; print('\\n'.join(dict.fromkeys(requirements)))" > /tmp/requirements.txt \
     && pip install --no-cache-dir -r /tmp/requirements.txt
 
 
