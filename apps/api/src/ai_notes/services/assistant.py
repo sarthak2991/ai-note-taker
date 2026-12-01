@@ -40,7 +40,12 @@ from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.llm_audit import LlmAuditService
-from ai_notes.services.retrieval import RetrievalService, RetrievedChunk
+from ai_notes.services.retrieval import (
+    RetrievalService,
+    RetrievedChunk,
+    UpdateChunkMapping,
+    map_update_chunks,
+)
 from ai_notes.services.retrieval_strategy import RetrievalStrategy, RetrievalStrategyRouter
 from ai_notes.services.user_ai_preferences import (
     enabled_model_map,
@@ -338,34 +343,44 @@ class AssistantService:
         unique_attachment_ids = list(dict.fromkeys(attachment_ids or []))
         images: list[ImageInput] = []
         if route == AssistantRoute.UPDATE_NOTE and unique_attachment_ids:
-            if self.vision_provider is None:
-                raise AssistantUnavailableError("Image updates are unavailable on this server.")
-            if len(unique_attachment_ids) > 3:
-                raise AssistantError("Select at most 3 images for an update.")
+            image_attachments: list[str] = []
             image_bytes = 0
             for attachment_id in unique_attachment_ids:
-                attachment, image = await self.workspace_service.get_attachment_bytes(
+                attachment = await self.workspace_service.get_attachment(
                     session, user=user, workspace=workspace, attachment_id=attachment_id
                 )
                 if not attachment.mime_type.startswith("image/"):
-                    raise AssistantError(
-                        "Only image attachments can be used for direct note updates."
-                    )
+                    if attachment.extraction_status != "indexed":
+                        raise AssistantError(
+                            f"{attachment.name} is still indexing. "
+                            "Wait for indexing to finish before using it in an update."
+                        )
+                    continue
+                image_attachments.append(attachment_id)
+            if len(image_attachments) > 3:
+                raise AssistantError("Select at most 3 images for an update.")
+            for attachment_id in image_attachments:
+                attachment, image = await self.workspace_service.get_attachment_bytes(
+                    session, user=user, workspace=workspace, attachment_id=attachment_id
+                )
                 if len(image) > 20 * 1024 * 1024:
                     raise AssistantError(f"{attachment.name} exceeds the 20 MB image limit.")
                 image_bytes += len(image)
                 if image_bytes > 20 * 1024 * 1024:
                     raise AssistantError("Selected images exceed Groq's 20 MB request limit.")
                 images.append(ImageInput(mime_type=attachment.mime_type, data=image))
-            active_provider = self.vision_provider
-            vision_provider_name = str(getattr(active_provider, "provider_name", ""))
-            vision_model = str(getattr(active_provider, "model", ""))
-            if not is_model_enabled(
-                selected_models, provider=vision_provider_name, model=vision_model
-            ):
-                raise NoEnabledEligibleModelError(
-                    "No enabled eligible model is configured for this request."
-                )
+            if image_attachments:
+                if self.vision_provider is None:
+                    raise AssistantUnavailableError("Image updates are unavailable on this server.")
+                active_provider = self.vision_provider
+                vision_provider_name = str(getattr(active_provider, "provider_name", ""))
+                vision_model = str(getattr(active_provider, "model", ""))
+                if not is_model_enabled(
+                    selected_models, provider=vision_provider_name, model=vision_model
+                ):
+                    raise NoEnabledEligibleModelError(
+                        "No enabled eligible model is configured for this request."
+                    )
         if route == AssistantRoute.CREATE_NOTE and unique_source_note_ids:
             raise AssistantError(
                 "Notes cannot be used as create sources. Select indexed attachments instead."
@@ -1904,6 +1919,25 @@ class AssistantService:
         if route == AssistantRoute.UPDATE_NOTE:
             if self.retrieval_service is None:
                 raise AssistantUnavailableError("Update grounding is unavailable on this server.")
+            text_attachments = {
+                attachment.id: attachment
+                for attachment in attachments.values()
+                if not attachment.mime_type.startswith("image/")
+            }
+            unindexed_attachment = next(
+                (
+                    attachment
+                    for attachment in text_attachments.values()
+                    if attachment.extraction_status != "indexed"
+                ),
+                None,
+            )
+            if unindexed_attachment is not None:
+                raise AssistantError(
+                    f"{unindexed_attachment.name} is still indexing. "
+                    "Wait for indexing to finish before using it in an update."
+                )
+            retrieval_limit = max(self.retrieval_limit, len(selected_chunk_ids or ()))
             retrieved = await self.retrieval_service.retrieve(
                 session,
                 workspace_id=workspace.id,
@@ -1913,15 +1947,39 @@ class AssistantService:
                     for _, note in selected_notes
                     if note.revision_id is not None
                 },
-                revisions_by_attachment_id={},
-                limit=max(self.retrieval_limit, len(selected_chunk_ids or ())),
+                revisions_by_attachment_id={
+                    attachment.id: attachment.revision_id
+                    for attachment in text_attachments.values()
+                    if attachment.revision_id is not None
+                },
+                limit=retrieval_limit,
             )
             if selected_chunk_ids:
-                retrieved = [chunk for chunk in retrieved if chunk.chunk_id in selected_chunk_ids]
+                retrieved = [
+                    chunk
+                    for chunk in retrieved
+                    if chunk.attachment_id is not None or chunk.chunk_id in selected_chunk_ids
+                ]
             relevant_chunks: dict[str, list[RetrievedChunk]] = {}
+            relevant_attachment_chunks: list[RetrievedChunk] = []
             for chunk in retrieved:
                 if chunk.note_id:
                     relevant_chunks.setdefault(chunk.note_id, []).append(chunk)
+                elif chunk.attachment_id in text_attachments:
+                    relevant_attachment_chunks.append(chunk)
+            mappings = map_update_chunks(
+                relevant_attachment_chunks,
+                [
+                    chunk
+                    for chunk in retrieved
+                    if chunk.note_id in (target_note_ids or set())
+                ],
+            )
+            mappings_by_document_chunk: dict[str, list[UpdateChunkMapping]] = {}
+            for mapping in mappings:
+                mappings_by_document_chunk.setdefault(mapping.document_chunk.chunk_id, []).append(
+                    mapping
+                )
             for index, note in selected_notes:
                 chunks = relevant_chunks.get(note.id, [])
                 if not chunks:
@@ -1974,6 +2032,47 @@ class AssistantService:
                             parent_ids=note.parent_ids,
                         )
                     )
+            for chunk in relevant_attachment_chunks:
+                attachment = text_attachments.get(chunk.attachment_id)
+                if attachment is None:
+                    continue
+                document_mappings = mappings_by_document_chunk.get(chunk.chunk_id, [])
+                mapping_context = "".join(
+                    (
+                        "Mapped target note section: "
+                        f"{'> '.join(mapping.note_chunk.section_path) or 'Document'}\n"
+                        f"Mapping score: {mapping.score:.3f} "
+                        f"(semantic={mapping.semantic_score:.3f}, "
+                        f"lexical={mapping.lexical_score:.3f})\n"
+                    )
+                    for mapping in document_mappings
+                ) or "No target-note chunk matched; consider an add patch when appropriate.\n"
+                card_context = (
+                    f"Topics: {', '.join(chunk.card_topics)}\n"
+                    f"Description: {chunk.card_description}\n"
+                )
+                content = f"{mapping_context}{card_context}Document evidence:\n{chunk.text}"
+                total += len(content)
+                if total > self.max_context_characters:
+                    raise AssistantError(
+                        "Relevant update sections exceed the assistant context limit."
+                    )
+                sources.append(
+                    GroundingSource(
+                        ref=f"chunk-{chunk.chunk_id}",
+                        note_id=None,
+                        attachment_id=attachment.id,
+                        source_type=chunk.source_type,
+                        drive_file_id=attachment.drive_file_id,
+                        name=attachment.name,
+                        revision_id=chunk.revision_id,
+                        content=content,
+                        section_path=chunk.section_path,
+                        line_start=chunk.line_start,
+                        line_end=chunk.line_end,
+                        parent_ids=attachment.parent_ids,
+                    )
+                )
             return sources
         if self.retrieval_service and (sources or attachments):
             retrieved = await self.retrieval_service.retrieve(

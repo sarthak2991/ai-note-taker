@@ -7,7 +7,7 @@ import logging
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ai_kit.embeddings import EmbeddingEncoder
 from sqlalchemy import and_, func, literal_column, or_, select
@@ -42,6 +42,108 @@ class RetrievedChunk:
     section_path: tuple[str, ...]
     line_start: int | None
     line_end: int | None
+    embedding: tuple[float, ...] = ()
+    card_description: str = ""
+    card_topics: tuple[str, ...] = ()
+    card_section_topic: str = ""
+    card_description_embedding: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class UpdateChunkMapping:
+    """A bounded relationship between document evidence and a target-note chunk."""
+
+    document_chunk: RetrievedChunk
+    note_chunk: RetrievedChunk
+    semantic_score: float
+    lexical_score: float
+    score: float
+
+
+def map_update_chunks(
+    document_chunks: list[RetrievedChunk],
+    note_chunks: list[RetrievedChunk],
+    *,
+    minimum_score: float = 0.8,
+) -> list[UpdateChunkMapping]:
+    """Map selected document evidence to target-note chunks with an 80/20 score.
+
+    Document card descriptions and topics enrich the lexical representation. When
+    a card description embedding is available it is preferred for the document's
+    semantic score; otherwise the indexed chunk embedding is used.
+    """
+    if not 0 <= minimum_score <= 1:
+        raise ValueError("minimum_score_must_be_between_zero_and_one")
+    mappings: list[UpdateChunkMapping] = []
+    for document_chunk in document_chunks:
+        scored = sorted(
+            (
+                UpdateChunkMapping(
+                    document_chunk=document_chunk,
+                    note_chunk=note_chunk,
+                    semantic_score=_mapping_semantic_score(document_chunk, note_chunk),
+                    lexical_score=_mapping_lexical_score(document_chunk, note_chunk),
+                    score=0.0,
+                )
+                for note_chunk in note_chunks
+            ),
+            key=lambda mapping: (
+                0.8 * mapping.semantic_score + 0.2 * mapping.lexical_score,
+                mapping.note_chunk.chunk_id,
+            ),
+            reverse=True,
+        )
+        for mapping in scored:
+            score = 0.8 * mapping.semantic_score + 0.2 * mapping.lexical_score
+            if score < minimum_score:
+                continue
+            mappings.append(
+                replace(
+                    mapping,
+                    score=score,
+                )
+            )
+    return mappings
+
+
+def _mapping_semantic_score(document_chunk: RetrievedChunk, note_chunk: RetrievedChunk) -> float:
+    document_vectors = (
+        document_chunk.card_description_embedding,
+        document_chunk.embedding,
+    )
+    note_vectors = (
+        note_chunk.card_description_embedding,
+        note_chunk.embedding,
+    )
+    for document_vector in document_vectors:
+        for note_vector in note_vectors:
+            if document_vector and note_vector and len(document_vector) == len(note_vector):
+                return max(0.0, min(1.0, _cosine(document_vector, note_vector)))
+    return 0.0
+
+
+def _mapping_lexical_score(document_chunk: RetrievedChunk, note_chunk: RetrievedChunk) -> float:
+    document_terms = _mapping_terms(
+        document_chunk.text,
+        document_chunk.section_path,
+        document_chunk.card_description,
+        document_chunk.card_topics,
+        document_chunk.card_section_topic,
+    )
+    note_terms = _mapping_terms(
+        note_chunk.text,
+        note_chunk.section_path,
+        note_chunk.card_description,
+        note_chunk.card_topics,
+        note_chunk.card_section_topic,
+    )
+    if not document_terms or not note_terms:
+        return 0.0
+    return 2 * len(document_terms & note_terms) / (len(document_terms) + len(note_terms))
+
+
+def _mapping_terms(*values: object) -> set[str]:
+    return set(re.findall(r"[\w]+", " ".join(str(value) for value in values).casefold()))
 
 
 def rank_local_hybrid_candidates[RankedValue](
@@ -465,8 +567,29 @@ class RetrievalService:
                     section_path=tuple(chunk.section_path or ()),
                     line_start=chunk.line_start,
                     line_end=chunk.line_end,
+                    embedding=(
+                        tuple(by_id[chunk_id][2].vector_data or ())
+                        if by_id[chunk_id][2]
+                        else ()
+                    ),
                 )
             )
+        cards = await self._cards_for_chunks(session, [chunk.chunk_id for chunk in result])
+        enriched_result: list[RetrievedChunk] = []
+        for chunk in result:
+            card = cards.get(chunk.chunk_id)
+            enriched_result.append(
+                replace(
+                    chunk,
+                    card_description=card.description if card else "",
+                    card_topics=tuple(card.topics or ()) if card else (),
+                    card_section_topic=card.section_topic if card else "",
+                    card_description_embedding=(
+                        self._card_description_embedding(card) if card else ()
+                    ),
+                )
+            )
+        result = enriched_result
         if not rerank or self.reranker is None or not result:
             return result
         cards = await self._reranker_cards(session, [chunk.chunk_id for chunk in result])
@@ -484,6 +607,50 @@ class RetrievalService:
             len(reranked),
         )
         return reranked
+
+    def _encode_card_description(self, card: ChunkCard) -> tuple[float, ...]:
+        text = " ".join(
+            value
+            for value in (
+                card.section_topic,
+                " ".join(card.topics or ()),
+                card.description,
+            )
+            if value
+        )
+        try:
+            return tuple(self.encoder.encode(text))
+        except Exception:
+            return ()
+
+    def _card_description_embedding(self, card: ChunkCard) -> tuple[float, ...]:
+        if (
+            card.description_vector_data
+            and card.description_embedding_model_name == self.model_name
+            and card.description_embedding_model_revision == self.model_revision
+        ):
+            return tuple(card.description_vector_data)
+        return self._encode_card_description(card)
+
+    async def _cards_for_chunks(
+        self, session: AsyncSession, chunk_ids: list[str]
+    ) -> dict[str, ChunkCard]:
+        if not chunk_ids:
+            return {}
+        cards = await session.scalars(
+            select(ChunkCard)
+            .where(ChunkCard.content_chunk_id.in_(chunk_ids))
+            .order_by(ChunkCard.created_at.desc())
+        )
+        selected: dict[str, ChunkCard] = {}
+        for card in cards:
+            current = selected.get(card.content_chunk_id)
+            if current is None or (
+                card.description_vector_data is not None
+                and current.description_vector_data is None
+            ):
+                selected[card.content_chunk_id] = card
+        return selected
 
     async def _reranker_cards(
         self, session: AsyncSession, chunk_ids: list[str]

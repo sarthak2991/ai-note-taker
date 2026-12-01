@@ -220,7 +220,13 @@ ai-note-taker/
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
-  all requests extract up to five topics or section names. Broad-document retrieval uses those
+  `/update` accepts indexed supported attachments as supporting document sources, retrieves their
+  current chunks alongside selected note sections, and lets the model add unmatched source-backed
+  sections to the selected target note. Its update mapper relates document chunks to target-note
+  chunks with 80% semantic and 20% lexical similarity, requiring a combined score of at least
+  `0.80`, enriching document text with persisted
+  chunk-card descriptions and topics before sending the paired evidence to the provider; images
+  remain a bounded vision input. All requests extract up to five topics or section names. Broad-document retrieval uses those
   values as a soft lexical filter over card topics, section topics, and document-title candidates.
   The experimental topic path takes the top 20 generated-card-topic lexical matches and
   top 20 semantic matches, merges them with reciprocal-rank fusion, cross-encoder thresholding,
@@ -510,7 +516,7 @@ flowchart TD
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
     PG --> H[Permission/scope-filtered FTS/cosine hybrid retrieval; Q&A post-RRF cosine ≥ 0.70]
-    H -->|chunk evidence and candidate notes| UC[Update candidate retrieval]
+    H -->|chunk evidence and candidate notes| UC[Update candidate retrieval: note sections + selected indexed document chunks]
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
@@ -542,8 +548,9 @@ flowchart TD
     PX -->|model failure: bounded dispatcher fallback| PX
     PX -->|structured proposal or answer| S
     Q -->|/update note| UC
-    UC -->|unique candidate notes: one Drive access check each| UT[Verified update targets]
-    UT -->|selected notes: latest indexed content, no Drive draft read| PP
+    UC -->|selected note revisions + selected indexed attachment revisions| UT[Verified update targets and source evidence]
+    UT --> UM[Update mapper: 80% semantic + 20% lexical; combined score ≥ 0.80]
+    UM -->|paired target sections and document evidence; heading outline for unmatched add patches| PP
     Q -->|Notes: direct note chunks plus attachment knowledge retrieval| PP
     Q -->|General: bounded conversation context| PP
     Q -->|Combined: grounded and general drafts, then cited synthesis| PP
@@ -585,9 +592,12 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: direct file text is selected; no resolution
-    UpdateSource[Command /update] --> CandidateSearch: query or Add-to-Note context retrieves note sections
-    CandidateSearch --> ScopeFilter: user selects or deselects targets and evidence sections
-    ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits; text stays on Groq
+    UpdateSource[Command /update] --> CandidateSearch: query or Add-to-Note context retrieves note sections and selected indexed document chunks
+    CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
+    ScopeFilter --> UpdateEvidence: current note sections plus source-document chunks
+    ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
+    UpdateEvidence --> UpdateMapper: 80% semantic + 20% lexical mapping; combined score ≥ 0.80
+    UpdateMapper --> GroqJudge: paired target sections and document evidence remain cited sources
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
     GroqJudge --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job

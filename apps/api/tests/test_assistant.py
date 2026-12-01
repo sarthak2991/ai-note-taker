@@ -214,10 +214,15 @@ class PerSelectedNoteUpdateProvider(FakeProvider):
 
 class FakeWorkspaceRetrievalService:
     async def retrieve(
-        self, *_: object, revisions_by_note_id: dict[str, str], prompt: str, **__: object
+        self,
+        *_: object,
+        revisions_by_note_id: dict[str, str],
+        revisions_by_attachment_id: dict[str, str] | None = None,
+        prompt: str,
+        **__: object,
     ) -> list[RetrievedChunk]:
         section = "Timeline" if "timeline" in prompt.casefold() else "Plan"
-        return [
+        chunks = [
             RetrievedChunk(
                 chunk_id=f"chunk-{note_id}",
                 note_id=note_id,
@@ -230,9 +235,32 @@ class FakeWorkspaceRetrievalService:
                 section_path=(section,),
                 line_start=1,
                 line_end=2,
+                embedding=(1.0, 0.0),
+                card_description=f"{section} evidence",
+                card_topics=(section.casefold(),),
             )
             for note_id, revision_id in revisions_by_note_id.items()
         ]
+        chunks.extend(
+            RetrievedChunk(
+                chunk_id=f"attachment-chunk-{attachment_id}",
+                note_id=None,
+                attachment_id=attachment_id,
+                source_type="attachment",
+                drive_file_id=f"drive-{attachment_id}",
+                name="Meeting notes",
+                revision_id=revision_id,
+                text="Source document evidence for the requested update.",
+                section_path=("Source",),
+                line_start=1,
+                line_end=2,
+                embedding=(1.0, 0.0),
+                card_description="Launch decision summary",
+                card_topics=("decision",),
+            )
+            for attachment_id, revision_id in (revisions_by_attachment_id or {}).items()
+        )
+        return chunks
 
     async def retrieve_workspace(self, *_: object, **__: object) -> list[RetrievedChunk]:
         return [
@@ -858,6 +886,53 @@ async def test_update_sends_only_the_semantically_matched_target_section(
 
     assert [source.content for source in provider.sources] == ["# Plan\nShip this week."]
     assert "Timeline" not in provider.sources[0].content
+
+
+@pytest.mark.anyio
+async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content=None,
+                tag_ids=(),
+                preview="Add source-backed details.",
+                reason="The selected document contains new information.",
+                source_refs=("source-1", "chunk-attachment-chunk-attachment-1"),
+                patches=(SectionPatch("Decisions", "add", "Approve the launch."),),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Add the decisions from the selected document.",
+        note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
+        selected_chunk_ids=["chunk-note-1"],
+        explicit_route="/update",
+    )
+
+    assert result.kind == "proposal"
+    attachment_sources = [source for source in provider.sources if source.attachment_id]
+    assert len(attachment_sources) == 1
+    assert attachment_sources[0].name == "Meeting notes"
+    assert "Mapped target note section: Plan" in attachment_sources[0].content
+    assert "semantic=1.000" in attachment_sources[0].content
+    assert "Source document evidence" in attachment_sources[0].content
 
 
 @pytest.mark.anyio
@@ -1537,9 +1612,11 @@ async def test_update_sends_direct_rules_file_text_to_groq_without_resolution(
 @pytest.mark.anyio
 async def test_update_rejects_images_when_vision_is_not_configured(db_session: AsyncSession) -> None:
     user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.attachment_mime_type = "image/png"
     provider = FakeProvider(GeneratedResult(kind="answer", answer="Should not run."))
     service = AssistantService(
-        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=provider,
     )
 

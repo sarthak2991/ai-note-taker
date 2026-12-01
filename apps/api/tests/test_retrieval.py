@@ -1,6 +1,13 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
-from ai_notes.services.retrieval import RetrievedChunk, _rerank_qa_candidates
+from ai_notes.db.models import ChunkCard
+from ai_notes.services.retrieval import (
+    RetrievalService,
+    RetrievedChunk,
+    _rerank_qa_candidates,
+    map_update_chunks,
+)
 
 
 def _chunk(chunk_id: str, text: str) -> RetrievedChunk:
@@ -62,3 +69,104 @@ def test_qa_reranker_keeps_tied_scores() -> None:
     selected = _rerank_qa_candidates(candidates, {}, "question", Reranker())
 
     assert [candidate.chunk_id for candidate in selected] == ["one", "two"]
+
+
+def test_update_mapper_weights_semantic_similarity_above_lexical_similarity() -> None:
+    document = RetrievedChunk(
+        chunk_id="document-1",
+        note_id=None,
+        attachment_id="attachment-1",
+        source_type="attachment",
+        drive_file_id="drive-1",
+        name="source.pdf",
+        revision_id="revision-1",
+        text="launch decision",
+        section_path=("Source",),
+        line_start=1,
+        line_end=2,
+        embedding=(1.0, 0.0),
+        card_description="Decision summary",
+        card_topics=("launch",),
+    )
+    semantic_match = RetrievedChunk(
+        chunk_id="note-semantic",
+        note_id="note-1",
+        attachment_id=None,
+        source_type="note",
+        drive_file_id="drive-note-1",
+        name="Plan.md",
+        revision_id="revision-1",
+        text="biology research",
+        section_path=("Research",),
+        line_start=1,
+        line_end=2,
+        embedding=(1.0, 0.0),
+    )
+    lexical_match = RetrievedChunk(
+        chunk_id="note-lexical",
+        note_id="note-1",
+        attachment_id=None,
+        source_type="note",
+        drive_file_id="drive-note-1",
+        name="Plan.md",
+        revision_id="revision-1",
+        text="launch decision",
+        section_path=("Decisions",),
+        line_start=1,
+        line_end=2,
+        embedding=(0.0, 1.0),
+    )
+
+    mappings = map_update_chunks([document], [semantic_match, lexical_match])
+
+    assert len(mappings) == 1
+    assert mappings[0].note_chunk.chunk_id == "note-semantic"
+    assert mappings[0].semantic_score == 1.0
+    assert mappings[0].score == 0.8
+
+
+def test_update_mapper_keeps_every_target_section_above_the_threshold() -> None:
+    document = replace(_chunk("document", "source evidence"), embedding=(1.0, 0.0))
+    first_match = replace(
+        _chunk("first", "first target"),
+        note_id="note-1",
+        attachment_id=None,
+        source_type="note",
+        embedding=(1.0, 0.0),
+        section_path=("First",),
+    )
+    second_match = replace(
+        _chunk("second", "second target"),
+        note_id="note-1",
+        attachment_id=None,
+        source_type="note",
+        embedding=(1.0, 0.0),
+        section_path=("Second",),
+    )
+
+    mappings = map_update_chunks([document], [first_match, second_match])
+
+    assert [mapping.note_chunk.section_path for mapping in mappings] == [("Second",), ("First",)]
+
+
+def test_card_description_embedding_reencodes_when_models_do_not_match() -> None:
+    class Encoder:
+        def encode(self, text: str) -> tuple[float, float]:
+            assert "Decision" in text
+            return (1.0, 0.0)
+
+    card = ChunkCard(
+        description="Decision details",
+        importance="core",
+        coverage_roles=[],
+        description_vector_data=[0.0, 1.0],
+        description_embedding_model_name="other-model",
+        description_embedding_model_revision="other-revision",
+    )
+    retrieval = RetrievalService(
+        encoder=Encoder(),  # type: ignore[arg-type]
+        model_name="active-model",
+        model_revision="active-revision",
+    )
+
+    assert retrieval._card_description_embedding(card) == (1.0, 0.0)

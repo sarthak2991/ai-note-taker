@@ -337,7 +337,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ? selectedAttachmentIds.filter(
           (id) => attachments.find((attachment) => attachment.id === id)?.extraction_status !== 'unsupported',
         )
-        : selectedAttachmentIds.filter((id) => attachments.find((attachment) => attachment.id === id)?.mime_type.startsWith('image/')),
+        : selectedAttachmentIds.filter((id) => {
+          const attachment = attachments.find((value) => value.id === id);
+          return Boolean(attachment?.mime_type.startsWith('image/') || attachment?.extraction_status === 'indexed');
+        }),
     );
     setActionDestination({ knowledgeScope: 'personal' });
     setPendingNoteAction({ route, prompt: requestPrompt.trim() });
@@ -783,7 +786,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <Text style={styles.subheading}>Sources</Text>
             <Text style={styles.helper}>
               {pendingNoteAction.route === '/update'
-                ? 'Choose supporting indexed notes. Update targets are included automatically.'
+                ? 'Choose supporting indexed notes or documents. Update targets are included automatically; matching source sections can add new target sections.'
                 : 'Choose indexed supported attachments for the new-note proposal. Existing notes are not create sources.'}
             </Text>
             {pendingNoteAction.route === '/update' && notes.filter((note) => !note.trashed).map((note) => {
@@ -803,19 +806,24 @@ export function WorkspacePanel({ sessionToken }: Props) {
               );
             })}
             {pendingNoteAction.route === '/update' && attachments
-              .filter((attachment) => !attachment.trashed && attachment.mime_type.startsWith('image/'))
+              .filter((attachment) => !attachment.trashed && (
+                attachment.mime_type.startsWith('image/') || attachment.extraction_status === 'indexed'
+              ))
               .map((attachment) => {
-                const selectedAsImage = actionSourceAttachmentIds.includes(attachment.id);
+                const selectedAsSource = actionSourceAttachmentIds.includes(attachment.id);
+                const isImage = attachment.mime_type.startsWith('image/');
                 return (
                   <Pressable
-                    accessibilityLabel={`Use ${attachment.name} as an image for update`}
-                    key={`update-image-${attachment.id}`}
+                    accessibilityLabel={`Use ${attachment.name} as a source for update`}
+                    key={`update-attachment-${attachment.id}`}
                     onPress={() => toggleActionSourceAttachment(attachment.id)}
                     style={styles.noteRow}
                   >
                     <View style={styles.noteCopy}>
                       <Text style={styles.noteName}>{attachment.name}</Text>
-                      <Text style={styles.noteMeta}>{selectedAsImage ? 'Selected image (vision model)' : 'Use image for update'}</Text>
+                      <Text style={styles.noteMeta}>{selectedAsSource
+                        ? (isImage ? 'Selected image (vision model)' : 'Selected indexed document source')
+                        : (isImage ? 'Use image for update' : 'Use indexed document for update')}</Text>
                     </View>
                   </Pressable>
                 );
@@ -839,7 +847,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
               );
             })}
             {pendingNoteAction.route === '/update' && !notes.some((note) => !note.trashed) ? (
-              <Text style={styles.empty}>No indexed notes are available as sources.</Text>
+              <Text style={styles.empty}>No notes are available to update or use as sources.</Text>
             ) : null}
             {pendingNoteAction.route === '/create' && !attachments.some((attachment) => !attachment.trashed && attachment.extraction_status !== 'unsupported') ? (
               <Text style={styles.empty}>No supported attachments are available as sources.</Text>
