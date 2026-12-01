@@ -53,11 +53,13 @@ CMD ["uvicorn", "ai_notes.main:app", "--host", "0.0.0.0", "--port", "8000", "--p
 
 FROM dependency-manifests AS worker-dependencies
 
+ARG INSTALL_ML_DEPS=false
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libglib2.0-0 libgl1 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python -c "import tomllib; from pathlib import Path; projects = [tomllib.loads(path.read_text()) for path in (Path('/build/ai_kit/pyproject.toml'), Path('/build/api/pyproject.toml'))]; base = [requirement for project in projects for requirement in project['build-system']['requires'] + project['project']['dependencies'] if not requirement.startswith('ai-kit')]; optional = [requirement for project in projects for group in ('ml', 'document') for requirement in project['project']['optional-dependencies'][group]]; print('\\n'.join(base + optional))" > /tmp/requirements.txt \
+RUN INSTALL_ML_DEPS="${INSTALL_ML_DEPS}" python -c "import os, tomllib; from pathlib import Path; projects = [tomllib.loads(path.read_text()) for path in (Path('/build/ai_kit/pyproject.toml'), Path('/build/api/pyproject.toml'))]; base = [requirement for project in projects for requirement in project['build-system']['requires'] + project['project']['dependencies'] if not requirement.startswith('ai-kit')]; optional = [requirement for project in projects for requirement in project['project']['optional-dependencies']['document']]; include_ml = os.environ['INSTALL_ML_DEPS'].lower() in {'1', 'true', 'yes'}; optional += [requirement for project in projects for requirement in project['project']['optional-dependencies']['ml']] if include_ml else []; print('\\n'.join(dict.fromkeys(base + optional)))" > /tmp/requirements.txt \
     && pip install --no-cache-dir -r /tmp/requirements.txt
 
 

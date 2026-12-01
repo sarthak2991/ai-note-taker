@@ -229,6 +229,7 @@ AI_NOTES_DATABASE_URL=postgresql+asyncpg://ai_notes:<password>@postgres:5432/ai_
 AI_NOTES_INGESTION_DATABASE_URL=postgresql+asyncpg://ai_notes_ingestion:<distinct-password>@postgres:5432/ai_notes
 AI_NOTES_RETENTION_DATABASE_URL=postgresql+asyncpg://ai_notes_retention:<distinct-password>@postgres:5432/ai_notes
 AI_NOTES_AUTO_CREATE_SCHEMA=false
+AI_NOTES_INSTALL_ML_DEPS=false
 AI_NOTES_CORS_ORIGINS=["https://<vercel-project>.vercel.app"]
 AI_NOTES_DRIVE_NOTIFICATION_CALLBACK_URL=https://api.<domain>/api/v1/drive/notifications
 AI_NOTES_TOKEN_ENCRYPTION_KEY=<Fernet-key>

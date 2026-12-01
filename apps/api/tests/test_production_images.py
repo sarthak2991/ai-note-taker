@@ -12,6 +12,10 @@ def test_production_compose_separates_slim_api_from_ml_worker_images() -> None:
     assert "FROM api-dependencies AS api" in dockerfile
     assert "ARG INSTALL_ML_DEPS=false" in dockerfile
     assert "INSTALL_ML_DEPS" in compose
+    assert dockerfile.count("ARG INSTALL_ML_DEPS=false") == 2
+    assert compose.count("INSTALL_ML_DEPS: ${AI_NOTES_INSTALL_ML_DEPS:-false}") == 2
+    assert "project['project']['optional-dependencies']['document']" in dockerfile
+    assert "project['project']['optional-dependencies']['ml']" in dockerfile
     assert '"/build/ai_kit"' in dockerfile
     assert "FROM worker-dependencies AS worker" in dockerfile
     assert "COPY packages/ai_kit/pyproject.toml /build/ai_kit/pyproject.toml" in dockerfile
