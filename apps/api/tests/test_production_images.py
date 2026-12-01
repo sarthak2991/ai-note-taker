@@ -10,6 +10,8 @@ def test_production_compose_separates_slim_api_from_ml_worker_images() -> None:
     assert "FROM python:3.12-slim AS model-init" in dockerfile
     assert "FROM python:3.12-slim AS dependency-manifests" in dockerfile
     assert "FROM api-dependencies AS api" in dockerfile
+    assert "ARG INSTALL_ML_DEPS=false" in dockerfile
+    assert "INSTALL_ML_DEPS" in compose
     assert '"/build/ai_kit"' in dockerfile
     assert "FROM worker-dependencies AS worker" in dockerfile
     assert "COPY packages/ai_kit/pyproject.toml /build/ai_kit/pyproject.toml" in dockerfile
