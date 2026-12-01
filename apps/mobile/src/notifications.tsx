@@ -97,7 +97,7 @@ function NotificationPanel({ onClose }: { onClose: () => void }) {
 
 function Toast({ notification }: { notification: AppNotification | null }) {
   if (!notification) return null;
-  return <View accessibilityLiveRegion="assertive" accessibilityRole="alert" style={styles.toast}><Text style={styles.toastTitle}>{notification.title}</Text><Text style={styles.toastMessage}>{notification.message}</Text></View>;
+  return <View accessibilityLiveRegion="assertive" accessibilityRole="alert" style={[styles.toast, notification.severity === 'success' && styles.successToast]}><Text style={styles.toastTitle}>{notification.title}</Text><Text style={styles.toastMessage}>{notification.message}</Text></View>;
 }
 
 const styles = StyleSheet.create({
@@ -107,4 +107,5 @@ const styles = StyleSheet.create({
   modalPanel: { maxWidth: 380, width: '100%' },
   buttonWrap: { position: 'relative', zIndex: 40 },
   toast: { backgroundColor: colors.ink, borderRadius: radius.md, maxWidth: 440, padding: spacing.sm, position: 'absolute', right: spacing.lg, top: spacing.lg, zIndex: 50 }, toastTitle: { color: colors.white, fontSize: 13, fontWeight: '800' }, toastMessage: { color: colors.paper, fontSize: 12, lineHeight: 17, marginTop: 2 },
+  successToast: { backgroundColor: '#16794D' },
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { PublicApiError, notificationForError, upsertNotification } from '../src/notification-model';
+import { MAX_NOTIFICATIONS, PublicApiError, notificationForError, type AppNotification, upsertNotification } from '../src/notification-model';
 
 describe('notifications', () => {
   it('maps a safe public API error to approved user copy and preserves the support reference', () => {
@@ -20,6 +20,21 @@ describe('notifications', () => {
 
     expect(second.notification).toMatchObject({ id: 'first', count: 2, createdAt: 200, read: false });
     expect(second.notifications).toHaveLength(1);
+  });
+
+  it('keeps only the five newest unique notifications', () => {
+    let notifications: AppNotification[] = [];
+    for (let index = 0; index < MAX_NOTIFICATIONS + 2; index += 1) {
+      notifications = upsertNotification(notifications, {
+        severity: 'warning',
+        title: `Notice ${index}`,
+        message: `Message ${index}`,
+        action: 'Test notification',
+      }, index, `notice-${index}`).notifications;
+    }
+
+    expect(notifications).toHaveLength(MAX_NOTIFICATIONS);
+    expect(notifications.map((item) => item.title)).toEqual(['Notice 6', 'Notice 5', 'Notice 4', 'Notice 3', 'Notice 2']);
   });
 
   it('identifies AI preference configuration errors and claims only confirmed internal failures', () => {

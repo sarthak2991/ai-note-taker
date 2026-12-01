@@ -1,4 +1,4 @@
-export type NotificationSeverity = 'error' | 'warning';
+export type NotificationSeverity = 'error' | 'warning' | 'success';
 export type AppNotification = {
   id: string;
   severity: NotificationSeverity;
@@ -12,6 +12,8 @@ export type AppNotification = {
 };
 
 export type NotifyInput = Omit<AppNotification, 'id' | 'createdAt' | 'read' | 'count'>;
+
+export const MAX_NOTIFICATIONS = 5;
 
 export class PublicApiError extends Error {
   constructor(message: string, readonly code?: string, readonly requestId?: string, readonly status?: number) {
@@ -90,5 +92,8 @@ export function upsertNotification(current: AppNotification[], input: NotifyInpu
   const key = `${input.severity}:${input.title}:${input.message}:${input.action}`;
   const existing = current.find((item) => `${item.severity}:${item.title}:${item.message}:${item.action}` === key);
   const notification = existing ? { ...existing, count: existing.count + 1, createdAt: now, read: false } : { ...input, id, createdAt: now, read: false, count: 1 };
-  return { notification, notifications: [notification, ...current.filter((item) => item.id !== notification.id)] };
+  return {
+    notification,
+    notifications: [notification, ...current.filter((item) => item.id !== notification.id)].slice(0, MAX_NOTIFICATIONS),
+  };
 }

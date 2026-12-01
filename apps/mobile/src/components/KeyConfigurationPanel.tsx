@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
   deleteLlamaParseCredential,
@@ -31,8 +31,13 @@ type Props = {
   sessionToken: string;
 };
 
+type PendingProviderSave = {
+  apiKey: string;
+  provider: Provider;
+};
+
 export function KeyConfigurationPanel({ sessionToken }: Props) {
-  const { reportError } = useNotifications();
+  const { notify, reportError } = useNotifications();
   const [providerKeys, setProviderKeys] = useState<Record<Provider, string>>({
     groq: '',
     gemini: '',
@@ -44,6 +49,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
   const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [aiPreferences, setAiPreferences] = useState<UserAiPreferences | null>(null);
   const [savingAiPreferences, setSavingAiPreferences] = useState(false);
+  const [pendingProviderSave, setPendingProviderSave] = useState<PendingProviderSave | null>(null);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -102,30 +108,26 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
   const saveProviderKey = (provider: Provider) => {
     const apiKey = providerKeys[provider].trim();
     if (!apiKey) return;
-    Alert.alert(
-      'Encrypt and save key?',
-      `Your ${provider} key will be encrypted before storage and cannot be displayed again.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Save encrypted key',
-          onPress: () => void (async () => {
-            setBusy(true);
-            try {
-              await saveProviderCredential(sessionToken, provider, apiKey);
-              setProviderKeys((current) => ({ ...current, [provider]: '' }));
-              await refreshProviderStatus(provider);
-              setMessage(`${provider} key saved as encrypted credential.`);
-              await refreshAiPreferences();
-            } catch (error) {
-              reportError(error, 'Save provider credential');
-            } finally {
-              setBusy(false);
-            }
-          })(),
-        },
-      ],
-    );
+    setPendingProviderSave({ apiKey, provider });
+  };
+
+  const confirmProviderKeySave = async () => {
+    if (!pendingProviderSave) return;
+    const { apiKey, provider } = pendingProviderSave;
+    setPendingProviderSave(null);
+    setBusy(true);
+    try {
+      await saveProviderCredential(sessionToken, provider, apiKey);
+      setProviderKeys((current) => ({ ...current, [provider]: '' }));
+      await refreshProviderStatus(provider);
+      setMessage(`${provider} key saved as encrypted credential.`);
+      notify({ severity: 'success', action: 'Save provider credential', title: 'Key saved', message: `${provider} key saved securely.` });
+      await refreshAiPreferences();
+    } catch (error) {
+      reportError(error, 'Save provider credential');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const removeProviderKey = async (provider: Provider) => {
@@ -134,6 +136,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       await deleteProviderCredential(sessionToken, provider);
       await refreshProviderStatus(provider);
       setMessage(`${provider} key removed.`);
+      notify({ severity: 'success', action: 'Remove provider credential', title: 'Key removed', message: `${provider} key removed securely.` });
       await refreshAiPreferences();
     } catch (error) {
       reportError(error, 'Remove provider credential');
@@ -150,6 +153,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       setLlamaParseApiKey('');
       await refreshLlamaParseStatus();
       setMessage('Personal LlamaParse key saved securely.');
+      notify({ severity: 'success', action: 'Save LlamaParse credential', title: 'LlamaParse key saved', message: 'Your personal LlamaParse key is ready for PDF extraction.' });
       await refreshAiPreferences();
     } catch (error) {
       reportError(error, 'Save LlamaParse credential');
@@ -164,6 +168,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       await deleteLlamaParseCredential(sessionToken);
       await refreshLlamaParseStatus();
       setMessage('Personal LlamaParse key removed.');
+      notify({ severity: 'success', action: 'Remove LlamaParse credential', title: 'LlamaParse key removed', message: 'Your personal LlamaParse key was removed.' });
       await refreshAiPreferences();
     } catch (error) {
       reportError(error, 'Remove LlamaParse credential');
@@ -172,7 +177,11 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     }
   };
 
-  const saveAiPreferences = async (next: UserAiPreferences['llm']['enabled_models'], tier: OcrTier) => {
+  const saveAiPreferences = async (
+    next: UserAiPreferences['llm']['enabled_models'],
+    tier: OcrTier,
+    successMessage = 'AI preferences saved.',
+  ) => {
     if (!aiPreferences) return;
     setSavingAiPreferences(true);
     try {
@@ -183,7 +192,8 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
         ocr: { tier },
       });
       setAiPreferences(saved);
-      setMessage('AI preferences saved.');
+      setMessage(successMessage);
+      notify({ severity: 'success', action: 'Save AI preferences', title: 'AI preferences saved', message: successMessage });
     } catch (error) {
       reportError(error, 'Save AI preferences');
     } finally {
@@ -202,7 +212,11 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     nextModels[provider] = enabled
       ? providerModels.filter((item) => item !== model)
       : [...providerModels, model];
-    void saveAiPreferences(nextModels, aiPreferences.ocr.tier);
+    void saveAiPreferences(
+      nextModels,
+      aiPreferences.ocr.tier,
+      `${provider} ${model} ${enabled ? 'disabled' : 'enabled'}.`,
+    );
   };
 
   return (
@@ -219,6 +233,26 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       </Text>
       {message ? <Text style={styles.message}>{message}</Text> : null}
 
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setPendingProviderSave(null)}
+        transparent
+        visible={pendingProviderSave !== null}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.confirmationCard}>
+            <Text style={styles.confirmationTitle}>Encrypt and save key?</Text>
+            <Text style={styles.helper}>
+              Your {pendingProviderSave?.provider ?? 'provider'} key will be encrypted before storage and cannot be displayed again.
+            </Text>
+            <View style={styles.toolbar}>
+              <SmallButton label="Cancel" onPress={() => setPendingProviderSave(null)} secondary />
+              <SmallButton label="Save encrypted key" onPress={() => void confirmProviderKeySave()} />
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       <View style={styles.keyGroup}>
         <Text style={styles.subheading}>LlamaParse</Text>
         <Text style={styles.helper}>
@@ -228,15 +262,14 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
         </Text>
         <KeyInputRow
           accessibilityLabel="Personal LlamaParse API key"
+          disabled={hasLlamaParseCredential}
           onChangeText={setLlamaParseApiKey}
+          onRemove={hasLlamaParseCredential ? () => void removePersonalLlamaParseKey() : undefined}
           onSave={() => void savePersonalLlamaParseKey()}
           placeholder="Personal LlamaParse API key"
           saveLabel="Save key"
           value={llamaParseApiKey}
         />
-        {hasLlamaParseCredential ? (
-          <SmallButton label="Remove key" onPress={() => void removePersonalLlamaParseKey()} secondary />
-        ) : null}
       </View>
 
       <View style={styles.keyGroup}>
@@ -251,21 +284,20 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
             </Text>
             <KeyInputRow
               accessibilityLabel={`${provider} API key`}
+              disabled={configuredProviders[provider]}
               onChangeText={(value) => setProviderKeys((current) => ({ ...current, [provider]: value }))}
+              onRemove={configuredProviders[provider] ? () => void removeProviderKey(provider) : undefined}
               onSave={() => saveProviderKey(provider)}
               placeholder={`${provider} API key`}
               saveLabel="Save key"
               value={providerKeys[provider]}
             />
-            {configuredProviders[provider] ? (
-              <SmallButton label="Remove key" onPress={() => void removeProviderKey(provider)} secondary />
-            ) : null}
           </View>
         ))}
       </View>
 
       {aiPreferences ? (
-        <View style={styles.aiPreferences}>
+        <View style={styles.keyGroup}>
           <Text style={styles.subheading}>AI preferences</Text>
           <Text style={styles.helper}>
             Enable only models with a configured personal credential. The server still enforces capability and quota rules.
@@ -316,14 +348,18 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
 
 function KeyInputRow({
   accessibilityLabel,
+  disabled = false,
   onChangeText,
+  onRemove,
   onSave,
   placeholder,
   saveLabel,
   value,
 }: {
   accessibilityLabel: string;
+  disabled?: boolean;
   onChangeText: (value: string) => void;
+  onRemove?: () => void;
   onSave: () => void;
   placeholder: string;
   saveLabel: string;
@@ -335,13 +371,15 @@ function KeyInputRow({
         accessibilityLabel={accessibilityLabel}
         autoCapitalize="none"
         autoCorrect={false}
+        editable={!disabled}
         onChangeText={onChangeText}
         placeholder={placeholder}
         secureTextEntry
-        style={[styles.input, styles.keyInput]}
+        style={[styles.input, styles.keyInput, disabled && styles.disabledInput]}
         value={value}
       />
-      <SmallButton label={saveLabel} onPress={onSave} secondary />
+      {onRemove ? <SmallButton label="Remove key" onPress={onRemove} secondary /> : null}
+      <SmallButton disabled={disabled} label={saveLabel} onPress={onSave} secondary />
     </View>
   );
 }
@@ -391,12 +429,23 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   keyInput: { flex: 1, minWidth: 220 },
-  aiPreferences: {
-    backgroundColor: colors.paper,
-    borderRadius: radius.md,
-    gap: spacing.sm,
-    padding: spacing.md,
+  disabledInput: { backgroundColor: colors.line, color: colors.inkSoft },
+  modalBackdrop: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(16, 24, 40, 0.55)',
+    flex: 1,
+    justifyContent: 'center',
+    padding: spacing.lg,
   },
+  confirmationCard: {
+    backgroundColor: colors.white,
+    borderRadius: radius.lg,
+    gap: spacing.md,
+    maxWidth: 420,
+    padding: spacing.lg,
+    width: '100%',
+  },
+  confirmationTitle: { color: colors.ink, fontSize: 18, fontWeight: '800' },
   disabledRow: { opacity: 0.55 },
   preferenceRow: {
     alignItems: 'center',

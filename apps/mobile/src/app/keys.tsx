@@ -6,6 +6,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { getSessionToken } from '../auth/session-storage';
 import { KeyConfigurationPanel } from '../components/KeyConfigurationPanel';
+import { NotificationButton } from '../notifications';
 import { colors, radius, spacing } from '../theme';
 
 export default function KeysRoute() {
@@ -22,7 +23,7 @@ export default function KeysRoute() {
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="dark" />
       <ScrollView contentContainerStyle={styles.page}>
-        <View style={styles.toolbar}>
+        <View style={styles.topBar}>
           <Pressable
             accessibilityRole="button"
             onPress={() => (router.canGoBack() ? router.back() : router.replace('/'))}
@@ -30,6 +31,7 @@ export default function KeysRoute() {
           >
             <Text style={styles.backButtonLabel}>← Workspace</Text>
           </Pressable>
+          <NotificationButton />
         </View>
         {loading ? (
           <View style={styles.loading}>
@@ -49,7 +51,7 @@ export default function KeysRoute() {
 const styles = StyleSheet.create({
   safeArea: { backgroundColor: colors.paper, flex: 1 },
   page: { flexGrow: 1, gap: spacing.lg, padding: spacing.lg },
-  toolbar: { alignItems: 'flex-start' },
+  topBar: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
   backButton: {
     backgroundColor: colors.white,
     borderColor: colors.line,
