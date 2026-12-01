@@ -7,6 +7,7 @@ import pytest
 
 from ai_notes.integrations.langchain_models import LangChainModelConfig
 from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
+from ai_notes.integrations.generative_ai import GenerativeAiAuthenticationError
 from ai_notes.services.assistant_routes import AssistantRoute
 
 
@@ -140,6 +141,40 @@ async def test_gateway_records_safe_http_failure_diagnostics(caplog: pytest.LogC
     }
     assert "must not be logged" not in caplog.text
     assert "status=400 error_code=invalid_request_error" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_gateway_classifies_authentication_failure_without_fallback_error() -> None:
+    class ProviderFailure(Exception):
+        status_code = 401
+
+    class FailingModel:
+        def with_structured_output(self, _: object, **__: object) -> "FailingModel":
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            raise ProviderFailure()
+
+    class FailingFactory:
+        def create(self, **_: object) -> FailingModel:
+            return FailingModel()
+
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256),
+        factory=FailingFactory(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GenerativeAiAuthenticationError) as raised:
+        await provider.generate(
+            prompt="Question",
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier="id",
+            api_key="secret",
+        )
+
+    assert raised.value.status_code == 401
 
 
 @pytest.mark.anyio

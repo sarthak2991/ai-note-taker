@@ -124,7 +124,7 @@ The initial worker may use a PostgreSQL-backed `extraction_jobs` table and
 `FOR UPDATE SKIP LOCKED` claiming. This supplies durable retry state without
 introducing a queue service before it is operationally justified. The worker
 allows three attempts by default, retries only classified transient failures,
-and leaves bad-request or rate-limit failures out of the attempt loop. Rate
+and leaves bad-request, authentication, or rate-limit failures out of the attempt loop. Rate
 limits are deferred without consuming an attempt. A source revision that is
 already indexed is completed as a duplicate without fetching or rebuilding it.
 When the queue contains only deferred jobs, the worker uses a 300-second idle
@@ -169,8 +169,8 @@ version as `extractor_version`. Any intentional conversion-policy change (for
 example, table rendering or OCR configuration) changes that version and
 therefore triggers a clean re-extraction rather than silently mixing outputs.
 
-LlamaParse conversion failures are classified as retryable provider/runtime errors
-or permanent malformed/unsupported-document errors. The persisted error code
+LlamaParse conversion failures are classified as retryable provider/runtime errors,
+permanent authentication failures, or permanent malformed/unsupported-document errors. The persisted error code
 is safe metadata only; no source text, PDF bytes, or exception payload that may
 contain content is logged.
 

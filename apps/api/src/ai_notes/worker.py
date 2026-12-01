@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
+    DocumentConversionAuthenticationError,
     DocumentConversionError,
     DocumentConversionRetryableError,
     DocumentConversionUnavailableError,
@@ -43,7 +44,11 @@ from ai_notes.db.models import (
 from ai_notes.db.session import session_factory
 from ai_notes.integrations.gemini_chunk_cards import GeminiChunkCardProvider
 from ai_notes.integrations.google_drive import GoogleDriveError, GoogleDriveGateway
-from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, GroqChunkCardProvider
+from ai_notes.integrations.groq_chunk_cards import (
+    ChunkCardQuotaError,
+    GroqChunkCardProvider,
+    ProviderAuthenticationError,
+)
 from ai_notes.services.ai_credentials import (
     GEMINI_PROVIDER,
     NVIDIA_NIM_PROVIDER,
@@ -64,7 +69,7 @@ from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_HTTP_STATUS_CODES = {408, 500, 502, 503, 504}
-_NON_RETRYABLE_HTTP_STATUS_CODES = {400, 429}
+_NON_RETRYABLE_HTTP_STATUS_CODES = {400, 401, 403, 429}
 _HTTP_STATUS_PATTERN = re.compile(r"(?:\b(?:status|status_code)\D+|\()([45]\d{2})\b")
 
 
@@ -426,6 +431,14 @@ class ExtractionWorker:
                 )
             except IngestionCredentialError as error:
                 await self._fail_permanently(session, job, str(error), actor_email)
+            except ProviderAuthenticationError:
+                await self._fail_permanently(
+                    session, job, "provider_authentication_failed", actor_email
+                )
+            except DocumentConversionAuthenticationError:
+                await self._fail_permanently(
+                    session, job, "llamaparse_authentication_failed", actor_email
+                )
             except ChunkCardQuotaError as error:
                 await self._defer_for_ai_quota(session, job, error.retry_after_seconds, actor_email)
             except (DocumentConversionUnavailableError, DocumentConversionRetryableError) as error:

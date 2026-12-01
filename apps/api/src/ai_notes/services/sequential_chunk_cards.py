@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
+from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError, ProviderAuthenticationError
 
 
 class SequentialChunkCardProvider:
@@ -41,6 +41,8 @@ class SequentialChunkCardProvider:
             estimate = provider.estimate_input_tokens(chunks=chunks)
             try:
                 return await provider.describe_chunks(chunks=chunks)
+            except ProviderAuthenticationError:
+                raise
             except (ChunkCardQuotaError, RuntimeError) as error:
                 errors.append(error)
         # A large Gemini-sized batch may exceed Groq's 8K free-tier budget.

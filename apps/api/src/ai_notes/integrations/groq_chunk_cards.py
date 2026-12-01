@@ -96,6 +96,15 @@ class ChunkCardQuotaError(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class ProviderAuthenticationError(RuntimeError):
+    """The configured provider credential was rejected by the provider."""
+
+    def __init__(self, provider_name: str, status_code: int) -> None:
+        super().__init__(f"{provider_name}_authentication_failed")
+        self.provider_name = provider_name
+        self.status_code = status_code
+
+
 @dataclass(frozen=True)
 class GroqModelLimit:
     model: str
@@ -257,8 +266,18 @@ class GroqChunkCardProvider:
             self.last_response = data if isinstance(data, dict) else None
             raw = data["choices"][0]["message"]["content"]
             output = _Cards.model_validate_json(raw)
+        except httpx.HTTPError as error:
+            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in {401, 403}:
+                raise ProviderAuthenticationError(self.provider_name, error.response.status_code) from error
+            logger.warning(
+                "Chunk-card request failed scope=system operation_id=chunk_card_generation "
+                "provider=%s model=%s error_type=%s validation=not_applicable",
+                self.provider_name,
+                model,
+                type(error).__name__,
+            )
+            raise RuntimeError("groq_chunk_card_request_failed") from error
         except (
-            httpx.HTTPError,
             KeyError,
             TypeError,
             json.JSONDecodeError,

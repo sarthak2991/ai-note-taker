@@ -27,6 +27,7 @@ from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
 from ai_notes.services.chunk_cards import ChunkCardService, describe_chunk_cards
 from ai_notes.services.ingestion import (
+    DocumentConversionAuthenticationError,
     llamaparse_extractor_version,
     DocumentConversionError,
     DocumentConversionUnavailableError,
@@ -37,6 +38,7 @@ from ai_notes.services.ingestion import (
     extract_native_text,
     extract_pdf_document,
 )
+from ai_notes.integrations.groq_chunk_cards import ProviderAuthenticationError
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
 from ai_notes.worker import ExtractionWorker
 import ai_notes.worker as worker_module
@@ -139,6 +141,25 @@ def test_llamaparse_builds_a_v2_client(monkeypatch: pytest.MonkeyPatch) -> None:
     assert options == {
         "api_key": "test-key",
     }
+
+
+def test_llamaparse_authentication_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Parser:
+        class Parsing:
+            def parse(self, **_: object) -> SimpleNamespace:
+                error = RuntimeError("unauthorized")
+                error.status_code = 401  # type: ignore[attr-defined]
+                raise error
+
+        def __init__(self) -> None:
+            self.parsing = self.Parsing()
+
+    monkeypatch.setattr(LlamaParseDocumentConverter, "_build_parser", lambda _: Parser())
+
+    with pytest.raises(DocumentConversionAuthenticationError):
+        LlamaParseDocumentConverter(api_key="bad-key").convert(
+            raw=b"pdf", filename="source.pdf", mime_type="application/pdf"
+        )
 
 
 def test_llamaparse_reuses_parser_and_returns_markdown(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -519,6 +540,33 @@ async def test_worker_fails_pdf_ingestion_when_llamaparse_key_is_missing(
     assert job.status == "failed_permanent"
     assert job.error_code == "missing_llamaparse_key"
     assert drive.download_reads == 0
+
+
+@pytest.mark.anyio
+async def test_worker_does_not_retry_provider_authentication_failure(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+
+    class AuthenticationFailProvider(FakeChunkCardProvider):
+        async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+            raise ProviderAuthenticationError("groq", 401)
+
+    drive = FakeWorkerDrive(raw=b"# Worker\n\nProvider auth failure.")
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(
+            chunk_cards=ChunkCardService(provider=AuthenticationFailProvider())
+        ),
+        drive=drive,  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "failed_permanent"
+    assert job.error_code == "provider_authentication_failed"
+    assert job.attempt_count == 1
 
 
 @pytest.mark.anyio

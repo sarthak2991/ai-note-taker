@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from ai_notes.integrations.gemini_chunk_cards import GeminiChunkCardProvider
+from ai_notes.integrations.groq_chunk_cards import ProviderAuthenticationError
 
 
 @pytest.mark.anyio
@@ -103,3 +104,28 @@ async def test_gemini_logs_validation_failure_without_exposing_request_content(
         for message in messages
     )
     assert all("Private source text" not in message for message in messages)
+
+
+@pytest.mark.anyio
+async def test_gemini_authentication_failure_does_not_try_the_next_model() -> None:
+    request_urls: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        request_urls.append(str(request.url))
+        return httpx.Response(403, json={"error": "forbidden"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    provider = GeminiChunkCardProvider(
+        api_key="bad-key",
+        models=["gemini-first", "gemini-second"],
+        client=client,
+    )
+
+    with pytest.raises(ProviderAuthenticationError) as raised:
+        await provider.describe_chunks(chunks=[{"chunk_id": "one", "heading": "H", "text": "T"}])
+
+    await client.aclose()
+    assert raised.value.status_code == 403
+    assert request_urls == [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-first:generateContent"
+    ]

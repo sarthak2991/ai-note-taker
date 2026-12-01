@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from ai_notes.integrations.groq_chunk_cards import (
     ChunkCardQuotaError,
+    ProviderAuthenticationError,
     _Cards,
     _request_payload,
     _safe_validation_summary,
@@ -133,6 +134,17 @@ class GeminiChunkCardProvider:
                     cards = _Cards.model_validate_json(data["candidates"][0]["content"]["parts"][0]["text"]).cards
                     self.model = model
                     break
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code in {401, 403}:
+                        raise ProviderAuthenticationError("gemini", error.response.status_code) from error
+                    logger.warning(
+                        "Gemini card request failed scope=system "
+                        "operation_id=chunk_card_generation provider=gemini model=%s error_type=%s "
+                        "validation=not_applicable",
+                        model,
+                        type(error).__name__,
+                    )
+                    last_error = error
                 except (
                     httpx.HTTPError,
                     KeyError,
@@ -154,6 +166,8 @@ class GeminiChunkCardProvider:
                     last_error = error
             else:
                 raise RuntimeError("gemini_chunk_card_request_failed") from last_error
+        except ProviderAuthenticationError:
+            raise
         except RuntimeError as error:
             raise RuntimeError("gemini_chunk_card_request_failed") from error
         finally:

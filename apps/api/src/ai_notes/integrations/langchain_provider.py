@@ -10,6 +10,7 @@ from ai_notes.integrations.generative_ai import (
     GeneratedCitation,
     GeneratedProposal,
     GeneratedResult,
+    GenerativeAiAuthenticationError,
     GenerativeAiConfigurationError,
     GenerativeAiError,
     GroundingSource,
@@ -150,6 +151,8 @@ class LangChainGenerativeAiProvider:
                 if status_code is not None
                 else ""
             )
+            if status_code in {401, 403}:
+                raise GenerativeAiAuthenticationError(self.provider_name, status_code) from error
             raise GenerativeAiError(f"{self.provider_name} request failed{diagnostic}.") from error
         if isinstance(output, (RetrievalFilterOutput, EvaluationRouterBatchOutput)):
             return GeneratedResult(kind="answer", answer=output.model_dump_json(), metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model} | ({"finish_reason": finish_reason} if isinstance(finish_reason, str) else {}))

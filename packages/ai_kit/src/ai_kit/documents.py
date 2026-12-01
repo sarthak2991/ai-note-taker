@@ -66,6 +66,10 @@ class DocumentConversionUnavailableError(DocumentConversionError):
     """The configured document converter cannot be initialized."""
 
 
+class DocumentConversionAuthenticationError(DocumentConversionError):
+    """The document provider rejected the configured credential."""
+
+
 class DocumentConversionRetryableError(DocumentConversionError):
     """A transient converter or model failure that can be retried later."""
 
@@ -147,10 +151,34 @@ class LlamaParseDocumentConverter(MarkdownDocumentConverter):
         except DocumentConversionUnavailableError:
             raise
         except Exception as error:
+            if _is_authentication_error(error):
+                raise DocumentConversionAuthenticationError(
+                    "llamaparse_authentication_failed"
+                ) from error
             raise DocumentConversionRetryableError("llamaparse_conversion_failed") from error
         if not markdown.strip():
             raise DocumentConversionError("llamaparse_empty_output")
         return markdown
+
+
+def _is_authentication_error(error: BaseException) -> bool:
+    """Recognize provider auth failures without depending on one SDK exception type."""
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        status_code = getattr(current, "status_code", None)
+        response_status = getattr(getattr(current, "response", None), "status_code", None)
+        if status_code in {401, 403} or response_status in {401, 403}:
+            return True
+        message = str(current).casefold()
+        if "unauthorized" in message or "forbidden" in message or "invalid api key" in message:
+            return True
+        pending.extend((current.__cause__, current.__context__))
+    return False
 
 
 def checksum(value: str | bytes) -> str:

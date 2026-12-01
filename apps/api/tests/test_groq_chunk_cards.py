@@ -5,6 +5,7 @@ import pytest
 
 from ai_notes.integrations.groq_chunk_cards import (
     GroqChunkCardProvider,
+    ProviderAuthenticationError,
     _request_payload,
 )
 
@@ -128,3 +129,29 @@ def test_groq_chunk_card_provider_honors_configured_input_packing_target() -> No
 
     assert provider.can_accept(estimated_input_tokens=45_000, chunk_count=1)
     assert not provider.can_accept(estimated_input_tokens=45_001, chunk_count=1)
+
+
+@pytest.mark.anyio
+async def test_groq_authentication_failure_is_not_wrapped_as_retryable_provider_error() -> None:
+    async def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": "invalid_api_key"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    provider = GroqChunkCardProvider(
+        api_key="bad-key",
+        models=["model"],
+        base_url="https://example.test/openai/v1",
+        timeout_seconds=10,
+        tokens_per_minute=100_000,
+        tokens_per_day=1_000_000,
+        requests_per_minute=100,
+        requests_per_day=1_000,
+        output_tokens_per_chunk=100,
+        client=client,
+    )
+
+    with pytest.raises(ProviderAuthenticationError) as raised:
+        await provider.describe_chunks(chunks=[{"chunk_id": "one", "heading": "H", "text": "T"}])
+
+    await client.aclose()
+    assert raised.value.status_code == 401

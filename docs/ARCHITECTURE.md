@@ -91,7 +91,8 @@ ai-note-taker/
   while bounded durable queue queries recover missed signals and scheduled retries; it claims jobs with a lease, validates the source revision
   from its one required Drive fetch, skips already-indexed current revisions, checkpoints
   extraction/chunks before paid derivation, resumes completed stages, uses database revision
-  checks before publish, and retries classified transient failures up to three attempts
+  checks before publish, retries classified transient failures up to three attempts, and treats
+  provider authentication failures as terminal without fallback retries
   with bounded exponential backoff. Its distinct PostgreSQL role can read only
   source/job/derived-index data plus encrypted Google OAuth connections and the
   source owner's encrypted Groq and LlamaParse credentials required for Drive refresh,
@@ -489,6 +490,7 @@ flowchart TD
     J --> PG
     API --> APIIMG[Slim API image: no ML/OCR libraries]
     W[Separate ML ingestion worker] -->|claim with lease, classified retry up to 3 attempts| J
+    W -->|provider 401/403: permanent credential failure| J
     W --> WORKERIMG[ML worker image: OCR and embeddings]
     W -->|backend OAuth token and one source fetch| D
     D -->|current source bytes and revision| W

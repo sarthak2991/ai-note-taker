@@ -41,6 +41,7 @@ from ai_notes.integrations.generative_ai import (
     GeneratedCitation,
     GeneratedProposal,
     GeneratedResult,
+    GenerativeAiAuthenticationError,
     GenerativeAiError,
     GroqChatProvider,
     GroundingSource,
@@ -2050,6 +2051,44 @@ async def test_best_fit_dispatcher_falls_back_on_transport_failure() -> None:
     assert calls == ["first", "second"]
     assert result.answer == "ok"
     assert result.metadata["fallback_count"] == 1
+
+
+@pytest.mark.anyio
+async def test_best_fit_dispatcher_does_not_fallback_on_authentication_failure() -> None:
+    calls: list[str] = []
+
+    class Candidate:
+        api_key = None
+        supports_vision = False
+        model = "model"
+
+        def __init__(self, name: str, fail: bool = False) -> None:
+            self.provider_name, self.fail = name, fail
+
+        def create_input_token_capacity(self, **_: object) -> int:
+            return 50_000
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            calls.append(self.provider_name)
+            if self.fail:
+                raise GenerativeAiAuthenticationError(self.provider_name, 401)
+            return GeneratedResult(kind="answer", answer="ok", metadata={"model": self.model})
+
+    dispatcher = BestFitGenerativeAiProvider(
+        [Candidate("first", fail=True), Candidate("second")]  # type: ignore[list-item]
+    )
+
+    with pytest.raises(GenerativeAiAuthenticationError):
+        await dispatcher.generate(
+            prompt="short",
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier="test",
+            api_keys={"first": "key", "second": "key"},
+        )
+
+    assert calls == ["first"]
 
 
 @pytest.mark.anyio

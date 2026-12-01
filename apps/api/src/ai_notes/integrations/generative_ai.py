@@ -44,6 +44,15 @@ class GenerativeAiError(RuntimeError):
     pass
 
 
+class GenerativeAiAuthenticationError(GenerativeAiError):
+    """A provider rejected the configured assistant credential."""
+
+    def __init__(self, provider_name: str, status_code: int) -> None:
+        super().__init__(f"{provider_name}_authentication_failed")
+        self.provider_name = provider_name
+        self.status_code = status_code
+
+
 class GenerativeAiConfigurationError(GenerativeAiError):
     pass
 
@@ -493,6 +502,17 @@ class BestFitGenerativeAiProvider:
                         "fallback_providers": ",".join(failures),
                     },
                 )
+            except GenerativeAiAuthenticationError as error:
+                self._record_attempt(provider, error)
+                if reservation is not None:
+                    persisted = await self._fail_reservation(
+                        quota_session, reservation=reservation, provider_name=provider.provider_name
+                    )
+                    if not persisted:
+                        raise GenerativeAiError(
+                            "Provider quota accounting is unavailable."
+                        ) from error
+                raise
             except GenerativeAiError as error:
                 self._record_attempt(provider, error)
                 if reservation is not None:
