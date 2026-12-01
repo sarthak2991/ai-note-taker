@@ -73,9 +73,10 @@ export default function App() {
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <StatusBar style="light" />
+      <StatusBar style={google.state.kind === 'complete' ? 'dark' : 'light'} />
       <ScrollView contentContainerStyle={styles.page}>
-        <View style={styles.hero}>
+        {google.state.kind !== 'complete' ? (
+          <View style={styles.hero}>
           <View style={styles.brandRow}>
             <View style={styles.brandMark}>
               <Text style={styles.brandGlyph}>N</Text>
@@ -98,11 +99,11 @@ export default function App() {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Connect Google Drive"
-              disabled={!google.canConnect || google.state.kind === 'complete'}
+              disabled={!google.canConnect}
               onPress={google.connect}
               style={[
                 styles.primaryButton,
-                (!google.canConnect || google.state.kind === 'complete') && styles.buttonDisabled,
+                !google.canConnect && styles.buttonDisabled,
               ]}
             >
               <Text style={styles.primaryButtonText}>
@@ -112,8 +113,6 @@ export default function App() {
                     ? 'Preparing your Drive…'
                     : google.needsDriveRetry
                       ? 'Retry Drive setup'
-                    : google.state.kind === 'complete'
-                      ? 'Google Drive connected'
                       : 'Connect Google Drive'}
               </Text>
               <Text style={styles.buttonArrow}>→</Text>
@@ -123,17 +122,36 @@ export default function App() {
                 ? 'Sign in securely; the app requests access only to files it creates or you select.'
                 : 'Google sign-in is not configured by the API yet.'}
             </Text>
-            {google.state.kind === 'complete' ? (
-              <View style={styles.connectedCard}>
-                <Text style={styles.connectedKicker}>CONNECTED</Text>
-                <Text style={styles.connectedTitle}>{google.state.signIn.user.email}</Text>
-                <Text style={styles.connectedDetail}>
-                  {google.state.root.name} is {google.state.root.status} and ready in Google Drive.
-                </Text>
-              </View>
-            ) : null}
           </View>
-        </View>
+
+          <View style={styles.workflowSection}>
+            <Text style={styles.workflowLabel}>BUILT FOR YOUR WORKFLOW</Text>
+            <View style={styles.featureGrid}>
+              <FeatureCard
+                number="01"
+                title="Write in your Drive"
+                body="Create, edit, move, trash, restore, and synchronize notes you own."
+              />
+              <FeatureCard
+                number="02"
+                title="One app, every screen"
+                body="A shared React Native experience for iOS, Android, and web."
+              />
+              <FeatureCard
+                number="03"
+                title="Organized your way"
+                body="Use folders, topics, tags, links, and deterministic workspace rules."
+              />
+            </View>
+          </View>
+          </View>
+        ) : null}
+
+        {google.state.kind === 'complete' ? (
+          <View style={styles.connectedToolbar}>
+            <NotificationButton />
+          </View>
+        ) : null}
 
         <View style={styles.content}>
           {state.kind === 'loading' ? (
@@ -163,24 +181,6 @@ export default function App() {
             </View>
           ) : null}
 
-          <Text style={styles.sectionLabel}>BUILT FOR YOUR WORKFLOW</Text>
-          <View style={styles.featureGrid}>
-            <FeatureCard
-              number="01"
-              title="Write in your Drive"
-              body="Create, edit, move, trash, restore, and synchronize notes you own."
-            />
-            <FeatureCard
-              number="02"
-              title="One app, every screen"
-              body="A shared React Native experience for iOS, Android, and web."
-            />
-            <FeatureCard
-              number="03"
-              title="Organized your way"
-              body="Use folders, topics, tags, links, and deterministic workspace rules."
-            />
-          </View>
         </View>
       </ScrollView>
     </SafeAreaView>
@@ -306,6 +306,16 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: spacing.sm,
   },
+  workflowSection: {
+    marginTop: 44,
+  },
+  workflowLabel: {
+    color: colors.muted,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.6,
+    marginBottom: spacing.md,
+  },
   authError: {
     color: '#FFAA98',
     fontSize: 13,
@@ -346,6 +356,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
     paddingVertical: 40,
   },
+  connectedToolbar: {
+    alignItems: 'flex-end',
+    backgroundColor: colors.paper,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+  },
   workspacePanel: {
     marginTop: 40,
   },
@@ -363,40 +379,32 @@ const styles = StyleSheet.create({
     color: colors.inkSoft,
     fontSize: 14,
   },
-  sectionLabel: {
-    color: colors.inkSoft,
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 1.6,
-    marginBottom: spacing.md,
-    marginTop: 40,
-  },
   featureGrid: {
     gap: spacing.sm,
   },
   featureCard: {
-    backgroundColor: colors.white,
-    borderColor: colors.line,
+    backgroundColor: colors.inkMuted,
+    borderColor: '#66766D',
     borderRadius: radius.lg,
     borderWidth: 1,
     padding: spacing.lg,
   },
   featureNumber: {
-    color: colors.coral,
+    color: colors.accent,
     fontSize: 11,
     fontWeight: '900',
     letterSpacing: 1,
     marginBottom: 28,
   },
   featureTitle: {
-    color: colors.ink,
+    color: colors.white,
     fontSize: 20,
     fontWeight: '800',
     letterSpacing: -0.5,
     marginBottom: spacing.sm,
   },
   featureBody: {
-    color: colors.inkSoft,
+    color: colors.muted,
     fontSize: 14,
     lineHeight: 21,
   },

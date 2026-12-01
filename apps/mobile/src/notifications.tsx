@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { colors, radius, spacing } from './theme';
 import {
@@ -73,11 +73,17 @@ export function NotificationButton() {
   const [open, setOpen] = useState(false);
   const unread = notifications.filter((item) => !item.read).length;
   const toggle = () => { const next = !open; setOpen(next); if (next) markRead(); };
-  return <View>
+  return <View style={styles.buttonWrap}>
     <Pressable accessibilityRole="button" accessibilityLabel={`Notifications${unread ? `, ${unread} unread` : ''}`} onPress={toggle} style={styles.button}>
       <Text style={styles.bell}>●</Text><Text style={styles.buttonText}>Notifications</Text>{unread ? <Text style={styles.badge}>{unread}</Text> : null}
     </Pressable>
-    {open ? <NotificationPanel onClose={() => setOpen(false)} /> : null}
+    <Modal animationType="fade" onRequestClose={() => setOpen(false)} transparent visible={open}>
+      <View style={styles.modalBackdrop}>
+        <View style={styles.modalPanel}>
+          <NotificationPanel onClose={() => setOpen(false)} />
+        </View>
+      </View>
+    </Modal>
   </View>;
 }
 
@@ -96,6 +102,9 @@ function Toast({ notification }: { notification: AppNotification | null }) {
 
 const styles = StyleSheet.create({
   button: { alignItems: 'center', borderColor: colors.line, borderRadius: radius.pill, borderWidth: 1, flexDirection: 'row', gap: 5, paddingHorizontal: 10, paddingVertical: 7 }, bell: { color: colors.coral, fontSize: 13 }, buttonText: { color: colors.ink, fontSize: 11, fontWeight: '800' }, badge: { backgroundColor: colors.coral, borderRadius: 10, color: colors.white, fontSize: 10, fontWeight: '800', minWidth: 18, overflow: 'hidden', paddingHorizontal: 5, textAlign: 'center' },
-  panel: { backgroundColor: colors.white, borderColor: colors.line, borderRadius: radius.md, borderWidth: 1, elevation: 8, marginTop: spacing.sm, maxWidth: 380, padding: spacing.sm, position: 'absolute', right: 0, top: 36, width: 330, zIndex: 30 }, panelHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' }, panelTitle: { color: colors.ink, fontSize: 16, fontWeight: '800' }, panelActions: { alignItems: 'flex-end', marginTop: spacing.xs }, link: { color: colors.inkMuted, fontSize: 11, fontWeight: '800' }, item: { borderTopColor: colors.line, borderTopWidth: 1, flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm, paddingTop: spacing.sm }, itemCopy: { flex: 1 }, itemTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' }, itemMessage: { color: colors.inkSoft, fontSize: 12, lineHeight: 17, marginTop: 2 }, itemMeta: { color: colors.inkMuted, fontSize: 10, marginTop: 4 }, empty: { color: colors.inkMuted, fontSize: 12, marginTop: spacing.sm },
-  toast: { backgroundColor: colors.ink, borderRadius: radius.md, bottom: spacing.lg, left: spacing.md, maxWidth: 440, padding: spacing.sm, position: 'absolute', right: spacing.md, zIndex: 50 }, toastTitle: { color: colors.white, fontSize: 13, fontWeight: '800' }, toastMessage: { color: colors.paper, fontSize: 12, lineHeight: 17, marginTop: 2 },
+  panel: { backgroundColor: colors.white, borderColor: colors.line, borderRadius: radius.md, borderWidth: 1, elevation: 8, maxWidth: 380, padding: spacing.sm, width: 330 }, panelHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' }, panelTitle: { color: colors.ink, fontSize: 16, fontWeight: '800' }, panelActions: { alignItems: 'flex-end', marginTop: spacing.xs }, link: { color: colors.inkMuted, fontSize: 11, fontWeight: '800' }, item: { borderTopColor: colors.line, borderTopWidth: 1, flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm, paddingTop: spacing.sm }, itemCopy: { flex: 1 }, itemTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' }, itemMessage: { color: colors.inkSoft, fontSize: 12, lineHeight: 17, marginTop: 2 }, itemMeta: { color: colors.inkMuted, fontSize: 10, marginTop: 4 }, empty: { color: colors.inkMuted, fontSize: 12, marginTop: spacing.sm },
+  modalBackdrop: { alignItems: 'flex-end', backgroundColor: 'rgba(23, 34, 29, 0.18)', flex: 1, paddingHorizontal: spacing.lg, paddingTop: 72 },
+  modalPanel: { maxWidth: 380, width: '100%' },
+  buttonWrap: { position: 'relative', zIndex: 40 },
+  toast: { backgroundColor: colors.ink, borderRadius: radius.md, maxWidth: 440, padding: spacing.sm, position: 'absolute', right: spacing.lg, top: spacing.lg, zIndex: 50 }, toastTitle: { color: colors.white, fontSize: 13, fontWeight: '800' }, toastMessage: { color: colors.paper, fontSize: 12, lineHeight: 17, marginTop: 2 },
 });

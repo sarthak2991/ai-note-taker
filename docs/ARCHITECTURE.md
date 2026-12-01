@@ -319,8 +319,8 @@ ai-note-taker/
   PKCE, exchanges the result through FastAPI, resumes sessions, and provisions
   the Drive root. `session-storage.ts` uses native secure storage and web
   session-only storage for the application token.
-- `apps/mobile/src/components/StatusCard.tsx` presents API availability with
-  accessible text and native controls shared by mobile and web.
+- `apps/mobile/src/components/StatusCard.tsx` presents API availability as a compact
+  status control with accessible text and a retry action when unavailable, shared by mobile and web.
 - `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
   Drive-backed content reversion, manual sync, extraction status/re-index controls,
   an operational summary, and topic/tag controls plus full global/folder/note rule
@@ -531,7 +531,8 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
     [*] --> ServiceCheck: one health call per page/app load
-    ServiceCheck --> SignIn: API available
+    ServiceCheck --> LoginSurface: API available; Drive CTA and workflow cards visible
+    LoginSurface --> SignIn: user connects Google Drive
     ServiceCheck --> Retry: API unavailable
     Retry --> ServiceCheck
     SignIn --> TokenExchange: authorization code + PKCE

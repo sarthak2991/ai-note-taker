@@ -10,40 +10,50 @@ type StatusCardProps = {
 };
 
 export function StatusCard({ isAvailable, environment, detail, onRetry }: StatusCardProps) {
-  return (
-    <View accessibilityRole="summary" style={styles.card}>
+  const label = isAvailable ? 'API connected' : 'API unavailable';
+  const content = (
+    <>
       <View style={[styles.indicator, isAvailable ? styles.available : styles.unavailable]} />
-      <View style={styles.copy}>
-        <Text style={styles.kicker}>SYSTEM STATUS</Text>
-        <Text style={styles.title}>{isAvailable ? 'API connected' : 'API unavailable'}</Text>
-        <Text style={styles.detail}>{detail}</Text>
-        {environment ? <Text style={styles.environment}>{environment}</Text> : null}
-      </View>
-      {!isAvailable ? (
-        <Pressable accessibilityRole="button" onPress={onRetry} style={styles.retryButton}>
-          <Text style={styles.retryText}>Retry</Text>
-        </Pressable>
-      ) : null}
+      <Text style={styles.title}>{label}</Text>
+      {environment ? <Text style={styles.environment}>{environment}</Text> : null}
+      {!isAvailable ? <Text style={styles.retryText}>Retry</Text> : null}
+    </>
+  );
+
+  return isAvailable ? (
+    <View accessibilityLabel={`${label}. ${detail}`} accessibilityRole="summary" style={styles.card}>
+      {content}
     </View>
+  ) : (
+    <Pressable
+      accessibilityLabel={`${label}. ${detail}`}
+      accessibilityRole="button"
+      onPress={onRetry}
+      style={styles.card}
+    >
+      {content}
+    </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
   card: {
     alignItems: 'flex-start',
+    alignSelf: 'flex-start',
     backgroundColor: colors.white,
     borderColor: colors.line,
-    borderRadius: radius.lg,
+    borderRadius: radius.pill,
     borderWidth: 1,
     flexDirection: 'row',
-    padding: spacing.lg,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 10,
   },
   indicator: {
     borderRadius: 6,
     height: 12,
-    marginRight: spacing.md,
-    marginTop: 5,
-    width: 12,
+    marginRight: spacing.sm,
+    marginTop: 4,
+    width: 10,
   },
   available: {
     backgroundColor: '#67B87A',
@@ -51,27 +61,11 @@ const styles = StyleSheet.create({
   unavailable: {
     backgroundColor: colors.coral,
   },
-  copy: {
-    flex: 1,
-  },
-  kicker: {
-    color: colors.inkSoft,
-    fontSize: 9,
-    fontWeight: '800',
-    letterSpacing: 1.4,
-    marginBottom: spacing.xs,
-  },
   title: {
     color: colors.ink,
-    fontSize: 18,
+    fontSize: 12,
     fontWeight: '800',
-    letterSpacing: -0.3,
-  },
-  detail: {
-    color: colors.inkSoft,
-    fontSize: 13,
-    lineHeight: 19,
-    marginTop: spacing.xs,
+    letterSpacing: 0.1,
   },
   environment: {
     alignSelf: 'flex-start',
@@ -80,23 +74,17 @@ const styles = StyleSheet.create({
     color: colors.inkSoft,
     fontSize: 10,
     fontWeight: '700',
-    marginTop: spacing.sm,
+    marginLeft: spacing.sm,
+    marginTop: 0,
     overflow: 'hidden',
     paddingHorizontal: 9,
     paddingVertical: 4,
     textTransform: 'uppercase',
   },
-  retryButton: {
-    borderColor: colors.ink,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    marginLeft: spacing.sm,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-  },
   retryText: {
     color: colors.ink,
     fontSize: 12,
     fontWeight: '800',
+    marginLeft: spacing.sm,
   },
 });
