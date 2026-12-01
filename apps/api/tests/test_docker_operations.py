@@ -52,9 +52,9 @@ async def test_docker_operations_use_fixed_compose_arguments_for_allowed_service
         return 0, "built-image-id", ""
 
     service = DockerOperationsService(
-        compose_file="/srv/ai-note-taker/compose.production.yaml",
-        project_directory="/srv/ai-note-taker",
-        env_file="/srv/ai-note-taker/.env.production",
+        compose_file="/home/ai-notes-controller/src/ai-note-taker/compose.production.yaml",
+        project_directory="/home/ai-notes-controller/src/ai-note-taker",
+        env_file="/home/ai-notes-controller/src/ai-note-taker/.env.production",
         allowed_services=frozenset({"api"}),
         timeout_seconds=30,
         runner=runner,
@@ -64,9 +64,9 @@ async def test_docker_operations_use_fixed_compose_arguments_for_allowed_service
 
     assert result.output == "built-image-id"
     assert commands == [[
-        "docker", "compose", "--project-directory", "/srv/ai-note-taker", "--file",
-        "/srv/ai-note-taker/compose.production.yaml", "--env-file",
-        "/srv/ai-note-taker/.env.production", "build", "--quiet", "api",
+        "docker", "compose", "--project-directory", "/home/ai-notes-controller/src/ai-note-taker", "--file",
+        "/home/ai-notes-controller/src/ai-note-taker/compose.production.yaml", "--env-file",
+        "/home/ai-notes-controller/src/ai-note-taker/.env.production", "build", "--quiet", "api",
     ]]
 
 
@@ -92,8 +92,8 @@ async def test_restart_recreates_only_the_selected_service() -> None:
         return 0, "api recreated", ""
 
     service = DockerOperationsService(
-        compose_file="/srv/ai-note-taker/compose.production.yaml",
-        project_directory="/srv/ai-note-taker",
+        compose_file="/home/ai-notes-controller/src/ai-note-taker/compose.production.yaml",
+        project_directory="/home/ai-notes-controller/src/ai-note-taker",
         env_file=None,
         allowed_services=frozenset({"api"}),
         timeout_seconds=30,
@@ -103,8 +103,8 @@ async def test_restart_recreates_only_the_selected_service() -> None:
     await service.perform(service="api", action="restart")
 
     assert commands == [[
-        "docker", "compose", "--project-directory", "/srv/ai-note-taker", "--file",
-        "/srv/ai-note-taker/compose.production.yaml", "up", "--detach", "--no-deps",
+        "docker", "compose", "--project-directory", "/home/ai-notes-controller/src/ai-note-taker", "--file",
+        "/home/ai-notes-controller/src/ai-note-taker/compose.production.yaml", "up", "--detach", "--no-deps",
         "--force-recreate", "api",
     ]]
 

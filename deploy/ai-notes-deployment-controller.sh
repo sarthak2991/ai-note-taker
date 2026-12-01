@@ -5,6 +5,8 @@ set -euo pipefail
 : "${AI_NOTES_CONTROLLER_API_URL:?set controller API URL}"
 : "${AI_NOTES_DEPLOYMENT_CONTROLLER_TOKEN:?set controller token}"
 
+project_directory="${HOME}/src/ai-note-taker"
+
 api() {
   curl --fail --silent --show-error \
     --header "X-AI-Notes-Controller-Token: ${AI_NOTES_DEPLOYMENT_CONTROLLER_TOKEN}" \
@@ -30,7 +32,7 @@ while true; do
   else
     command=(docker compose --env-file .env.production -f compose.production.yaml up --detach --no-deps --force-recreate "${service}")
   fi
-  setsid bash -c 'cd /srv/ai-note-taker && exec "$@"' bash "${command[@]}" &
+  setsid bash -c 'cd "$1" && shift && exec "$@"' bash "${project_directory}" "${command[@]}" &
   child_pid=$!
   cancelled=false
   while kill -0 "${child_pid}" 2>/dev/null; do
