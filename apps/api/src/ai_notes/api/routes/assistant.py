@@ -1,8 +1,12 @@
+import hashlib
+import json
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from ai_notes.api.dependencies import (
     AiCredentials,
@@ -30,6 +34,7 @@ from ai_notes.services.user_ai_preferences import (
     enabled_model_map,
     parse_user_ai_preferences,
 )
+from ai_notes.db.models import AssistantRequestReplay
 
 router = APIRouter(tags=["assistant"])
 logger = logging.getLogger(__name__)
@@ -79,6 +84,78 @@ class AssistantResponse(BaseModel):
 
 class AssistantBatchResponse(BaseModel):
     results: list[AssistantResponse] = Field(default_factory=list)
+
+
+def _request_hash(payload: AssistantRequest) -> str:
+    serialized = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+def _key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+async def _claim_request_replay(
+    session: DatabaseSession, *, auth: CurrentAuth, payload: AssistantRequest, idempotency_key: str
+) -> AssistantRequestReplay | AssistantResponse:
+    key = idempotency_key.strip()
+    if not key or len(key) > 200:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A valid Idempotency-Key is required.")
+    workspace_id = auth.workspace.id
+    user_id = auth.user.id
+    actor_email = auth.user.email.strip().casefold()
+    key_hash, request_hash = _key_hash(key), _request_hash(payload)
+    record = AssistantRequestReplay(
+        workspace_id=workspace_id,
+        requested_by_user_id=user_id,
+        idempotency_key_hash=key_hash,
+        request_hash=request_hash,
+        status="processing",
+    )
+    session.add(record)
+    try:
+        await session.commit()
+        logger.info(
+            "Assistant request replay claimed workspace_id=%s actor_email=%s",
+            workspace_id,
+            actor_email,
+        )
+        return record
+    except IntegrityError:
+        await session.rollback()
+    existing = await session.scalar(
+        select(AssistantRequestReplay).where(
+            AssistantRequestReplay.workspace_id == workspace_id,
+            AssistantRequestReplay.requested_by_user_id == user_id,
+            AssistantRequestReplay.idempotency_key_hash == key_hash,
+        )
+    )
+    if existing is None:  # Defensive retry boundary after a concurrent transaction rollback.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Assistant request is being processed.")
+    if existing.request_hash != request_hash:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency key was used for a different request.")
+    if existing.status == "completed" and existing.response_payload is not None:
+        logger.info(
+            "Assistant request replay returned workspace_id=%s actor_email=%s",
+            workspace_id,
+            actor_email,
+        )
+        return AssistantResponse.model_validate(existing.response_payload)
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Assistant request is already being processed.")
+
+
+async def _complete_request_replay(
+    session: DatabaseSession, record: AssistantRequestReplay, response: AssistantResponse
+) -> None:
+    record.status = "completed"
+    record.response_payload = response.model_dump(mode="json")
+    record.completed_at = datetime.now(UTC)
+    await session.commit()
+
+
+async def _release_request_replay(session: DatabaseSession, record: AssistantRequestReplay) -> None:
+    await session.delete(record)
+    await session.commit()
 
 
 class UpdateCandidateResponse(BaseModel):
@@ -271,7 +348,13 @@ async def submit_assistant_request(
     auth: CurrentAuth,
     session: DatabaseSession,
     operations: AssistantOperations,
+    idempotency_key: str = Header(alias="Idempotency-Key"),
 ) -> AssistantResponse:
+    replay = await _claim_request_replay(
+        session, auth=auth, payload=payload, idempotency_key=idempotency_key
+    )
+    if isinstance(replay, AssistantResponse):
+        return replay
     try:
         result = await operations.submit(
             session,
@@ -290,7 +373,7 @@ async def submit_assistant_request(
             conversation_id=payload.conversation_id,
             draft_approval_id=payload.draft_approval_id,
         )
-        return AssistantResponse(
+        response = AssistantResponse(
             conversation_id=result.conversation_id,
             run_id=result.run_id,
             route=result.route,
@@ -301,7 +384,10 @@ async def submit_assistant_request(
             proposal=result.proposal,
             response_mode=result.response_mode,
         )
+        await _complete_request_replay(session, replay, response)
+        return response
     except Exception as error:
+        await _release_request_replay(session, replay)
         _record_provider_failure(request, error)
         _raise_api_error(error)
 

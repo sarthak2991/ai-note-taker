@@ -1,5 +1,5 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
@@ -7,7 +7,6 @@ import {
   decideApprovalGroup,
   editApprovalProposal,
   dismissInterruptedApproval,
-  getOperationMetrics,
   getNote,
   listAttachments,
   listApprovals,
@@ -30,7 +29,6 @@ import {
   type DriveFolder,
   type Note,
   type NoteRevision,
-  type OperationMetrics,
   type UpdateCandidate,
 } from '../api/client';
 import { router } from 'expo-router';
@@ -52,6 +50,13 @@ type AssistantRequestStatus =
   | { kind: 'sending' }
   | { kind: 'complete'; message: string }
   | { kind: 'error'; message: string };
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `assistant-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
 
 export function WorkspacePanel({ sessionToken }: Props) {
   const { notify, reportError } = useNotifications();
@@ -85,28 +90,26 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [editProposalName, setEditProposalName] = useState('');
   const [savingProposalEdit, setSavingProposalEdit] = useState(false);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
-  const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
+  const assistantRequestInFlight = useRef(false);
 
   const refresh = useCallback(async () => {
     await Promise.resolve();
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextApprovals, metrics] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextApprovals] = await Promise.all([
         listNotes(sessionToken),
         listAttachments(sessionToken),
         listFolders(sessionToken),
         listApprovals(sessionToken),
-        getOperationMetrics(sessionToken),
       ]);
       setNotes(nextNotes);
       setAttachments(nextAttachments);
       setFolders(nextFolders);
       setApprovals(nextApprovals);
       setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
-      setOperationMetrics(metrics);
       setMessage(null);
     } catch (error) {
       reportError(error, 'Load workspace');
@@ -122,16 +125,14 @@ export function WorkspacePanel({ sessionToken }: Props) {
       listAttachments(sessionToken),
       listFolders(sessionToken),
       listApprovals(sessionToken),
-      getOperationMetrics(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextApprovals, metrics]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextApprovals]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
         setFolders(nextFolders);
         setApprovals(nextApprovals);
         setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
-        setOperationMetrics(metrics);
         setMessage(null);
       })
       .catch((error: unknown) => {
@@ -288,7 +289,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
     destination?: { parentId?: string; knowledgeScope?: 'personal' | 'global' },
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
-    if (!requestPrompt.trim() || assistantRequestStatus.kind === 'sending') return false;
+    if (!requestPrompt.trim() || assistantRequestStatus.kind === 'sending' || assistantRequestInFlight.current) return false;
+    // This changes synchronously, before React can render the disabled control.
+    assistantRequestInFlight.current = true;
     setAssistantRequestStatus({ kind: 'sending' });
     setMessage('Assistant request sent. Preparing your response…');
     setBusy(true);
@@ -305,7 +308,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ...(route ? { route } : {}),
         ...(responseMode ? { response_mode: responseMode } : {}),
         ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
-      });
+      }, createIdempotencyKey());
       setAssistantResult(result);
       setMessage(
         result.kind === 'proposal'
@@ -325,6 +328,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setAssistantRequestStatus({ kind: 'idle' });
       setBusy(false);
       return false;
+    } finally {
+      assistantRequestInFlight.current = false;
     }
   };
 
@@ -639,15 +644,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
         <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
-      {operationMetrics ? (
-        <Text style={styles.operationSummary}>
-          Indexing: {operationMetrics.indexed_jobs}/{operationMetrics.total_jobs} complete
-          {operationMetrics.retryable_failures
-            ? ` · ${operationMetrics.retryable_failures} recoverable failure${operationMetrics.retryable_failures === 1 ? '' : 's'}`
-            : ''}
-        </Text>
-      ) : null}
-
       <View style={styles.noteList}>
         {notes.length === 0 && !busy ? <Text style={styles.empty}>No notes yet.</Text> : null}
         {notes.map((note) => (
@@ -778,7 +774,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
           <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
           <SmallButton label="Documents" onPress={() => openDocuments(false)} secondary />
         </View>
-        <Text style={styles.helper}>Configure your personal LlamaParse key from the Configure keys screen for PDF extraction.</Text>
         {pendingNoteAction ? (
           <View style={styles.actionSelection}>
             {pendingNoteAction.route === '/update' ? (
@@ -924,7 +919,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
             </View>
           </View>
         ) : null}
-        <Text style={styles.helper}>Configure encrypted AI provider keys from the Configure keys screen. The assistant selects the best available provider and falls back when needed.</Text>
         {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').length ? (
           <View>
             <Text style={styles.helper}>Optional draft context</Text>
@@ -1252,7 +1246,6 @@ const styles = StyleSheet.create({
   smallButtonLabel: { color: colors.white, fontSize: 12, fontWeight: '800' },
   secondaryButtonLabel: { color: colors.ink },
   message: { color: colors.inkSoft, fontSize: 13 },
-  operationSummary: { color: colors.inkSoft, fontSize: 12 },
   noteList: { gap: spacing.sm },
   noteRow: {
     alignItems: 'center',

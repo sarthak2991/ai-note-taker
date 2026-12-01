@@ -10,6 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from ai_notes.core.security import TokenCipher
+from ai_notes.api.dependencies import AuthContext
+from ai_notes.api.routes.assistant import (
+    AssistantRequest,
+    AssistantResponse,
+    _claim_request_replay,
+    _complete_request_replay,
+)
 from ai_notes.db.models import (
     AiConversation,
     AiMessage,
@@ -432,6 +439,31 @@ async def context(session: AsyncSession) -> tuple[User, Workspace]:
     session.add_all([user, workspace])
     await session.commit()
     return user, workspace
+
+
+@pytest.mark.anyio
+async def test_assistant_request_replay_returns_completed_response_without_reexecution(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    auth = AuthContext(user=user, workspace=workspace)
+    payload = AssistantRequest(prompt="Summarize this note.", note_ids=["note-1"])
+    claimed = await _claim_request_replay(
+        db_session, auth=auth, payload=payload, idempotency_key="same-request"
+    )
+    assert not isinstance(claimed, AssistantResponse)
+    response = AssistantResponse(
+        conversation_id="conversation-1", run_id="run-1", route="answer_from_notes",
+        kind="answer", answer="Summary", citations=[], approval_id=None, proposal=None,
+    )
+    await _complete_request_replay(db_session, claimed, response)
+
+    replayed = await _claim_request_replay(
+        db_session, auth=auth, payload=payload, idempotency_key="same-request"
+    )
+
+    assert isinstance(replayed, AssistantResponse)
+    assert replayed.model_dump() == response.model_dump()
 
 
 def test_explicit_action_commands_override_response_mode() -> None:

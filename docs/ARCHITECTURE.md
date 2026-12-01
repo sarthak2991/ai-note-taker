@@ -332,8 +332,9 @@ ai-note-taker/
   authenticated workspace. Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals; each update-note group writes once with revision checks. The assistant composer
-  supports an explicit Enter send button, while its Documents panel shows attachment indexing
-  status and its `+` picker attaches indexed Drive documents to the next request.
+  supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
+  idempotency key. Its Documents panel shows attachment indexing status and its `+` picker
+  attaches indexed Drive documents to the next request.
 - `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
   LlamaParse keys. Each secret is entered beside its Save action, encrypted through the typed
   API boundary, and represented in the workspace only by a configured/not-configured status.
@@ -393,11 +394,18 @@ proposal through an internal `merge_note` prompt that retains the original draft
 returns only its original chunk refs as citations. The ingestion worker keeps its polling
 process alive across database/session failures with correlated system logging and capped
 backoff, while the Docker-operation SSE stream emits a safe error event before closing when
-its event query cannot be completed.
+its event query cannot be completed. Assistant submissions carry an opaque idempotency key:
+the API persists the request fingerprint and response per workspace/user, returns a completed
+response for an exact retry, rejects an in-progress duplicate, and rejects key reuse with a
+different payload before a second model call or proposal can be created.
 
 ```mermaid
 flowchart TD
     U[User on iOS, Android, or web] --> M[Expo React Native client]
+    M -->|synchronous in-flight lock + opaque idempotency key| ID[Assistant request replay guard]
+    ID -->|first matching request| API
+    ID -->|completed exact retry: stored response| M
+    ID -->|in-progress or mismatched retry: conflict| EH
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
@@ -585,7 +593,9 @@ stateDiagram-v2
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
     Library --> AskAI: ask questions, summaries, or task/deadline requests in Notes, General, or Combined mode
-    AskAI --> AssistantPending: press Enter; sent-to-API confirmation and processing state
+    AskAI --> AssistantPending: press Enter; synchronous client lock plus idempotency key
+    AssistantPending --> AssistantReplay: exact retry returns stored response; active duplicate is rejected
+    AssistantReplay --> Answer
     AssistantPending --> Answer: selected sources
     AssistantPending --> GeneralAnswer: explicit selected-draft context plus general response
     AssistantPending --> CombinedAnswer: synthesize cited notes with clearly labeled general context

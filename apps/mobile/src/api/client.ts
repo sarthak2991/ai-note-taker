@@ -988,11 +988,13 @@ export function submitAssistantRequest(
     conversation_id?: string;
     draft_approval_id?: string;
   },
+  idempotencyKey: string,
   fetcher: Fetcher = fetch,
 ): Promise<AssistantResult> {
+  const init = authorizedJson('POST', sessionToken, payload);
   return requestJson<AssistantResult>(
     '/api/v1/assistant/requests',
-    authorizedJson('POST', sessionToken, payload),
+    { ...init, headers: { ...init.headers, 'Idempotency-Key': idempotencyKey } },
     fetcher,
   );
 }
