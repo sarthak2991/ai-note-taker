@@ -498,7 +498,7 @@ flowchart TD
     RW -->|retain activity events 7 days| PG
     API -->|read/write validated non-secret model and OCR preferences| UP[(User ai_preferences JSON)]
     UP -->|request-scoped enabled-model filter| LCX
-    S -->|snapshot Parse v2 tier in extraction policy; explicit Re-index creates new policy job| J
+    S -->|snapshot Parse v2 tier; Re-index requeues with fresh attempts and committed worker wake| J
     W -->|source-owner key; snapshotted Parse v2 tier, default Fast| DL[LlamaParse]
     DL -->|remove doc tags/layout whitespace; chunk, embed, and title cards as filename + root heading| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]

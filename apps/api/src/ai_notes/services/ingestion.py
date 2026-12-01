@@ -370,9 +370,16 @@ class IngestionService:
             )
         )
         job.status = "pending"
+        job.attempt_count = 0
         job.error_code = None
+        job.available_at = datetime.now(UTC)
         job.claimed_at = None
         job.completed_at = None
+        # Re-indexing an existing job must wake an idle PostgreSQL worker just
+        # like creating a new job does. The notification is delivered only
+        # after the caller commits the surrounding transaction.
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            await session.execute(select(func.pg_notify(INGESTION_WAKE_CHANNEL, str(job.id))))
 
     @staticmethod
     async def _uses_derived_knowledge(session: AsyncSession, *, job: ExtractionJob) -> bool:

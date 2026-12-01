@@ -652,6 +652,14 @@ async def test_reindex_controls_replace_current_derived_output(db_session: Async
         content=b"First attachment",
     )
 
+    existing_jobs = list(await db_session.scalars(select(ExtractionJob)))
+    assert len(existing_jobs) == 2
+    for job in existing_jobs:
+        job.status = "failed_permanent"
+        job.attempt_count = 3
+        job.error_code = "retry_exhausted"
+    await db_session.commit()
+
     refreshed_note = await service.reindex_note(
         db_session, user=user, workspace=workspace, note_id=note.id
     )
