@@ -28,7 +28,10 @@ ai-note-taker/
   `api` target with local cross-encoder reranking, ML/document-enabled `worker`, and
   minimal `model-init` targets.
   Dependency layers are keyed to the package manifests, so source-only HTTP
-  changes do not reinstall API or ML dependencies.
+  changes do not reinstall API or ML dependencies. The shared
+  `AI_NOTES_INSTALL_ML_DEPS` build flag independently enables the sentence-transformers
+  optional group for both `api` and `worker`; the worker always retains its document/OCR
+  dependencies.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
   correlation, and mounts versioned routers. It maps all failures to a stable,
   privacy-safe public error contract while retaining correlated server diagnostics.
@@ -339,12 +342,17 @@ ai-note-taker/
 - `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
   Drive-backed content reversion, manual sync, extraction status/re-index controls,
   an operational summary, selected-source or workspace-grounded assistant and approval controls for an
-  authenticated workspace. Pending create and update proposals share checkbox selection, optional
+  authenticated workspace. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
+  `Show documents` open their respective lists in modals; the assistant `+` menu offers note selection separately
+  from attaching indexed documents.
+  Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals; each update-note group writes once with revision checks. The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
   idempotency key. Its Documents panel shows attachment indexing status and its `+` picker
   attaches indexed Drive documents to the next request.
+- `apps/mobile/src/components/workspace-library.ts` centralizes the labels used
+  by the notes panel and the separate indexed-document attachment action.
 - `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
   LlamaParse keys. Each secret is entered beside its Save action, encrypted through the typed
   API boundary, and represented in the workspace only by a configured/not-configured status.
@@ -459,6 +467,8 @@ flowchart TD
     BR -->|reviewed + selected IDs; single-use token| MCP
     MCP -->|stored decision IDs + token only| A
     M -->|workspace open or manual Sync| API
+    M -->|Show notes or + → Choose note| NL[Notes panel and selected-note editor]
+    M -->|Show documents or + → Attach indexed document| DL[Indexed documents panel]
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
     S --> K{Knowledge scope}

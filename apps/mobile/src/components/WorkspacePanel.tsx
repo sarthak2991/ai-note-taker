@@ -33,6 +33,7 @@ import { router } from 'expo-router';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
+import { workspaceLibraryLabels } from './workspace-library';
 
 type Props = {
   sessionToken: string;
@@ -61,6 +62,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
+  const [notesPanelOpen, setNotesPanelOpen] = useState(false);
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
@@ -142,6 +144,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   }, [reportError, sessionToken]);
 
   const openNote = async (note: Note) => {
+    setNotesPanelOpen(false);
     setBusy(true);
     try {
       const loaded = await getNote(sessionToken, note.id);
@@ -612,6 +615,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setDocumentsPanelOpen(true);
   };
 
+  const openNotes = () => {
+    setAttachmentMenuOpen(false);
+    setNotesPanelOpen(true);
+  };
+
   return (
     <View style={styles.panel}>
       <View style={styles.headingRow}>
@@ -624,31 +632,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
       <View style={styles.toolbar}>
         <SmallButton label="Sync Drive" onPress={sync} secondary />
         <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary />
+        <SmallButton label={workspaceLibraryLabels.showNotes} onPress={openNotes} secondary />
+        <SmallButton label={workspaceLibraryLabels.showDocuments} onPress={() => openDocuments(false)} secondary />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
-      <View style={styles.noteList}>
-        {notes.length === 0 && !busy ? <Text style={styles.empty}>No notes yet.</Text> : null}
-        {notes.map((note) => (
-          <Pressable key={note.id} onPress={() => void openNote(note)} style={styles.noteRow}>
-            <View style={styles.noteCopy}>
-              <Text style={styles.noteName}>{note.name}</Text>
-              <Text style={styles.noteMeta}>
-                {note.trashed
-                  ? 'In trash'
-                  : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
-              </Text>
-            </View>
-            {!note.trashed && note.extraction_status !== 'unsupported' ? (
-              <Pressable onPress={() => void reindex('note', note.id)} style={styles.textButton}>
-                <Text style={styles.textButtonLabel}>Re-index</Text>
-              </Pressable>
-            ) : null}
-            <Pressable onPress={() => void toggleTrash(note)} style={styles.textButton}>
-              <Text style={styles.textButtonLabel}>{note.trashed ? 'Restore' : 'Trash'}</Text>
-            </Pressable>
-          </Pressable>
-        ))}
-      </View>
 
       {selected ? (
         <View style={styles.editor}>
@@ -742,7 +729,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
           <SmallButton label="From notes" onPress={() => setAssistantResponseMode('notes')} secondary={assistantResponseMode !== 'notes'} />
           <SmallButton label="General" onPress={() => setAssistantResponseMode('general')} secondary={assistantResponseMode !== 'general'} />
           <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
-          <SmallButton label="Documents" onPress={() => openDocuments(false)} secondary />
         </View>
         {pendingNoteAction ? (
           <View style={styles.actionSelection}>
@@ -999,8 +985,51 @@ export function WorkspacePanel({ sessionToken }: Props) {
               <View style={styles.attachmentMenu}>
                 <Text style={styles.subheading}>Add to assistant</Text>
                 <SmallButton label="Upload image" onPress={() => void addImage()} secondary />
-                <SmallButton label="Attach indexed document" onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
+                <SmallButton label={workspaceLibraryLabels.chooseNote} onPress={openNotes} secondary />
+                <SmallButton label={workspaceLibraryLabels.attachIndexedDocument} onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
                 <SmallButton label="Cancel" onPress={() => setAttachmentMenuOpen(false)} secondary />
+              </View>
+            </View>
+          </Modal>
+        ) : null}
+        {notesPanelOpen ? (
+          <Modal
+            animationType="slide"
+            onRequestClose={() => setNotesPanelOpen(false)}
+            transparent
+            visible
+          >
+            <View style={styles.documentsBackdrop}>
+              <View style={styles.documentsPanel}>
+                <View style={styles.headingRow}>
+                  <Text style={styles.subheading}>Notes</Text>
+                  <Pressable accessibilityRole="button" onPress={() => setNotesPanelOpen(false)} style={styles.textButton}>
+                    <Text style={styles.textButtonLabel}>Close</Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.helper}>Choose a note to open it in the editor and use it as the assistant’s selected note.</Text>
+                <ScrollView contentContainerStyle={styles.documentsList}>
+                  {notes.length ? notes.map((note) => (
+                    <View key={note.id} style={styles.documentRow}>
+                      <Pressable accessibilityRole="button" onPress={() => void openNote(note)} style={styles.noteCopy}>
+                        <Text style={styles.noteName}>{note.name}</Text>
+                        <Text style={styles.noteMeta}>
+                          {note.trashed
+                            ? 'In trash'
+                            : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
+                        </Text>
+                      </Pressable>
+                      {!note.trashed && note.extraction_status !== 'unsupported' ? (
+                        <Pressable accessibilityRole="button" onPress={() => void reindex('note', note.id)} style={styles.textButton}>
+                          <Text style={styles.textButtonLabel}>Re-index</Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable accessibilityRole="button" onPress={() => void toggleTrash(note)} style={styles.textButton}>
+                        <Text style={styles.textButtonLabel}>{note.trashed ? 'Restore' : 'Trash'}</Text>
+                      </Pressable>
+                    </View>
+                  )) : <Text style={styles.empty}>No notes yet.</Text>}
+                </ScrollView>
               </View>
             </View>
           </Modal>
@@ -1213,7 +1242,6 @@ const styles = StyleSheet.create({
   smallButtonLabel: { color: colors.white, fontSize: 12, fontWeight: '800' },
   secondaryButtonLabel: { color: colors.ink },
   message: { color: colors.inkSoft, fontSize: 13 },
-  noteList: { gap: spacing.sm },
   noteRow: {
     alignItems: 'center',
     backgroundColor: colors.white,
