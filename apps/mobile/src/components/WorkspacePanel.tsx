@@ -7,7 +7,6 @@ import {
   decideApprovalGroup,
   editApprovalProposal,
   dismissInterruptedApproval,
-  getLlamaParseCredentialStatus,
   getOperationMetrics,
   getNote,
   listAttachments,
@@ -24,7 +23,6 @@ import {
   submitSelectedNoteUpdates,
   synchronizeNotes,
   uploadFile,
-  getProviderCredentialStatus,
   updateNote,
   type Approval,
   type Attachment,
@@ -87,8 +85,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [editProposalName, setEditProposalName] = useState('');
   const [savingProposalEdit, setSavingProposalEdit] = useState(false);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
-  const [configuredProviders, setConfiguredProviders] = useState<Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>>({ groq: false, gemini: false, nvidia_nim: false, openrouter: false });
-  const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [operationMetrics, setOperationMetrics] = useState<OperationMetrics | null>(null);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
@@ -98,13 +94,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextFolders, nextApprovals, providerStatuses, llamaParseCredential, metrics] = await Promise.all([
+      const [nextNotes, nextAttachments, nextFolders, nextApprovals, metrics] = await Promise.all([
         listNotes(sessionToken),
         listAttachments(sessionToken),
         listFolders(sessionToken),
         listApprovals(sessionToken),
-        Promise.all((['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const)),
-        getLlamaParseCredentialStatus(sessionToken),
         getOperationMetrics(sessionToken),
       ]);
       setNotes(nextNotes);
@@ -112,8 +106,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setFolders(nextFolders);
       setApprovals(nextApprovals);
       setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
-      setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
-      setHasLlamaParseCredential(llamaParseCredential.configured);
       setOperationMetrics(metrics);
       setMessage(null);
     } catch (error) {
@@ -130,19 +122,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
       listAttachments(sessionToken),
       listFolders(sessionToken),
       listApprovals(sessionToken),
-      Promise.all((['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const).map(async (provider) => [provider, await getProviderCredentialStatus(sessionToken, provider)] as const)),
-      getLlamaParseCredentialStatus(sessionToken),
       getOperationMetrics(sessionToken),
     ]))
-      .then(([nextNotes, nextAttachments, nextFolders, nextApprovals, providerStatuses, llamaParseCredential, metrics]) => {
+      .then(([nextNotes, nextAttachments, nextFolders, nextApprovals, metrics]) => {
         if (!active) return;
         setNotes(nextNotes);
         setAttachments(nextAttachments);
         setFolders(nextFolders);
         setApprovals(nextApprovals);
         setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
-        setConfiguredProviders(Object.fromEntries(providerStatuses.map(([provider, status]) => [provider, status.configured])) as Record<'groq' | 'gemini' | 'nvidia_nim' | 'openrouter', boolean>);
-        setHasLlamaParseCredential(llamaParseCredential.configured);
         setOperationMetrics(metrics);
         setMessage(null);
       })
@@ -790,11 +778,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
           <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
           <SmallButton label="Documents" onPress={() => openDocuments(false)} secondary />
         </View>
-        <Text style={styles.helper}>
-          {hasLlamaParseCredential
-            ? 'A personal LlamaParse key is active for your PDF extraction.'
-            : 'Add your personal LlamaParse key to extract PDFs.'}
-        </Text>
+        <Text style={styles.helper}>Configure your personal LlamaParse key from the Configure keys screen for PDF extraction.</Text>
         {pendingNoteAction ? (
           <View style={styles.actionSelection}>
             {pendingNoteAction.route === '/update' ? (
@@ -954,9 +938,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
             ))}
           </View>
         ) : null}
-        <Text style={styles.helper}>
-          Configured providers: {Object.entries(configuredProviders).filter(([, configured]) => configured).map(([provider]) => provider).join(', ') || 'none'}.
-        </Text>
         {assistantResult?.answer ? (
           <View style={styles.assistantResult}>
             <Text style={styles.helper}>

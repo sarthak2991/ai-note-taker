@@ -81,6 +81,24 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     }
   };
 
+  const refreshProviderStatus = async (provider: Provider) => {
+    try {
+      const status = await getProviderCredentialStatus(sessionToken, provider);
+      setConfiguredProviders((current) => ({ ...current, [provider]: status.configured }));
+    } catch (error) {
+      reportError(error, 'Refresh provider status');
+    }
+  };
+
+  const refreshLlamaParseStatus = async () => {
+    try {
+      const status = await getLlamaParseCredentialStatus(sessionToken);
+      setHasLlamaParseCredential(status.configured);
+    } catch (error) {
+      reportError(error, 'Refresh LlamaParse status');
+    }
+  };
+
   const saveProviderKey = (provider: Provider) => {
     const apiKey = providerKeys[provider].trim();
     if (!apiKey) return;
@@ -96,7 +114,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
             try {
               await saveProviderCredential(sessionToken, provider, apiKey);
               setProviderKeys((current) => ({ ...current, [provider]: '' }));
-              setConfiguredProviders((current) => ({ ...current, [provider]: true }));
+              await refreshProviderStatus(provider);
               setMessage(`${provider} key saved as encrypted credential.`);
               await refreshAiPreferences();
             } catch (error) {
@@ -114,7 +132,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await deleteProviderCredential(sessionToken, provider);
-      setConfiguredProviders((current) => ({ ...current, [provider]: false }));
+      await refreshProviderStatus(provider);
       setMessage(`${provider} key removed.`);
       await refreshAiPreferences();
     } catch (error) {
@@ -130,7 +148,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     try {
       await saveLlamaParseCredential(sessionToken, llamaParseApiKey.trim());
       setLlamaParseApiKey('');
-      setHasLlamaParseCredential(true);
+      await refreshLlamaParseStatus();
       setMessage('Personal LlamaParse key saved securely.');
       await refreshAiPreferences();
     } catch (error) {
@@ -144,7 +162,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     setBusy(true);
     try {
       await deleteLlamaParseCredential(sessionToken);
-      setHasLlamaParseCredential(false);
+      await refreshLlamaParseStatus();
       setMessage('Personal LlamaParse key removed.');
       await refreshAiPreferences();
     } catch (error) {
