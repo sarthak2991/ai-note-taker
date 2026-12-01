@@ -16,11 +16,7 @@ export default function RootLayout() {
             contentStyle: { backgroundColor: colors.paper },
             headerShown: false,
           }}
-        >
-          <Stack.Screen name="index" />
-          <Stack.Screen name="keys" />
-          <Stack.Screen name="oauth/google" />
-        </Stack>
+        />
       </NotificationProvider>
     </SafeAreaProvider>
   );
