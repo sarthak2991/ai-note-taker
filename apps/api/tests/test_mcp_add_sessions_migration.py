@@ -5,7 +5,12 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
 from ai_notes.core.config import get_settings
-from ai_notes.db.models import Base, McpAddSession, McpPersonalAccessToken
+from ai_notes.db.models import (
+    AssistantRequestReplay,
+    Base,
+    McpAddSession,
+    McpPersonalAccessToken,
+)
 from alembic import command
 
 
@@ -58,6 +63,49 @@ def test_mcp_add_sessions_migration_upgrades_and_downgrades(tmp_path, monkeypatc
     finally:
         for name, disabled in logger_states.items():
             logging.getLogger(name).disabled = disabled
+        get_settings.cache_clear()
+
+
+def test_assistant_request_replay_migration_upgrades_and_downgrades(tmp_path, monkeypatch) -> None:
+    """Exercise durable replay storage from the immediately preceding schema."""
+    database_path = tmp_path / "assistant-replay-migration.sqlite"
+    sync_url = f"sqlite:///{database_path}"
+    async_url = f"sqlite+aiosqlite:///{database_path}"
+    engine = create_engine(sync_url)
+    previous_tables = [
+        table
+        for table in Base.metadata.sorted_tables
+        if table.name != AssistantRequestReplay.__tablename__
+    ]
+    Base.metadata.create_all(engine, tables=previous_tables)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        connection.execute(
+            text("INSERT INTO alembic_version (version_num) VALUES ('20261130_0031')")
+        )
+    engine.dispose()
+
+    monkeypatch.setenv("AI_NOTES_DATABASE_URL", async_url)
+    get_settings.cache_clear()
+    try:
+        command.upgrade(_alembic_config(), "20261201_0032")
+        upgraded = create_engine(sync_url)
+        try:
+            columns = {
+                column["name"]
+                for column in inspect(upgraded).get_columns("assistant_request_replays")
+            }
+            assert {"idempotency_key_hash", "request_hash", "response_payload"} <= columns
+        finally:
+            upgraded.dispose()
+
+        command.downgrade(_alembic_config(), "20261130_0031")
+        downgraded = create_engine(sync_url)
+        try:
+            assert AssistantRequestReplay.__tablename__ not in inspect(downgraded).get_table_names()
+        finally:
+            downgraded.dispose()
+    finally:
         get_settings.cache_clear()
 
 

@@ -9,6 +9,7 @@ import {
   type OperationalLogFilters,
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
+import { useNotifications } from '../notifications';
 
 type Props = { sessionToken: string };
 type Window = '1h' | '24h' | '7d' | 'all';
@@ -28,13 +29,13 @@ export function InternalLogsPanel({ sessionToken }: Props) {
   const [busy, setBusy] = useState(true);
   const [refreshToken, setRefreshToken] = useState(0);
   const [unavailable, setUnavailable] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { reportError } = useNotifications();
 
   useEffect(() => {
     let active = true;
     const activeFilters = { ...filters, from_at: windowStart(window), limit: PAGE_SIZE, offset };
     void Promise.resolve().then(async () => {
-      if (active) { setBusy(true); setError(null); }
+      if (active) setBusy(true);
       try {
         const [nextEvents, nextOptions] = await Promise.all([
           listOperationalEvents(sessionToken, activeFilters),
@@ -45,13 +46,13 @@ export function InternalLogsPanel({ sessionToken }: Props) {
         if (!active) return;
         const message = reason instanceof Error ? reason.message : 'Could not load operational logs.';
         if (message === 'You do not have access to this action.') setUnavailable(true);
-        else setError(message);
+        else reportError(reason, 'Load operational logs');
       } finally {
         if (active) setBusy(false);
       }
     });
     return () => { active = false; };
-  }, [filters, offset, refreshToken, sessionToken, window]);
+  }, [filters, offset, refreshToken, reportError, sessionToken, window]);
   if (unavailable) return null;
 
   const update = (key: keyof OperationalLogFilters, value: string) => {
@@ -91,15 +92,14 @@ export function InternalLogsPanel({ sessionToken }: Props) {
         {options.actors.map((actor) => <FilterButton key={actor} label={actor} active={filters.actor_email === actor} onPress={() => update('actor_email', filters.actor_email === actor ? '' : actor)} />)}
       </ScrollView> : null}
       {busy ? <ActivityIndicator color={colors.ink} style={styles.loader} /> : null}
-      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
-      {!busy && !error && events.length === 0 ? <Text style={styles.empty}>No events match these filters.</Text> : null}
+      {!busy && events.length === 0 ? <Text style={styles.empty}>No events match these filters.</Text> : null}
       {events.map((event) => <View key={event.id} style={styles.event}>
         <View style={styles.eventTop}><Text style={[styles.level, event.level === 'ERROR' ? styles.errorLevel : event.level === 'WARNING' ? styles.warningLevel : null]}>{event.level}</Text><Text style={styles.time}>{new Date(event.created_at).toLocaleString()}</Text></View>
         <Text style={styles.eventTitle}>{event.method} {event.api_path} · {event.status_code} · {event.duration_ms}ms</Text>
         <Text style={styles.eventMessage}>{event.message}</Text>
         <Text style={styles.eventMeta}>{event.service} · {event.actor_email ?? 'anonymous'} · {event.request_id}</Text>
       </View>)}
-      {!busy && !error ? <View style={styles.pagination}>
+      {!busy ? <View style={styles.pagination}>
         <Pressable accessibilityRole="button" disabled={offset === 0} onPress={() => setOffset((current) => Math.max(0, current - PAGE_SIZE))} style={[styles.pageButton, offset === 0 && styles.pageButtonDisabled]}><Text style={styles.pageButtonText}>Previous</Text></Pressable>
         <Text style={styles.pageLabel}>Page {Math.floor(offset / PAGE_SIZE) + 1}</Text>
         <Pressable accessibilityRole="button" disabled={events.length < PAGE_SIZE} onPress={() => setOffset((current) => current + PAGE_SIZE)} style={[styles.pageButton, events.length < PAGE_SIZE && styles.pageButtonDisabled]}><Text style={styles.pageButtonText}>Next</Text></Pressable>

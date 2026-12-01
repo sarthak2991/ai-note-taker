@@ -305,26 +305,40 @@ ai-note-taker/
   from the official Expo template. `LICENSE` retains the template license.
 - `apps/mobile/src/app/_layout.tsx` is the Expo Router root and provides native
   safe-area context plus shared stack configuration.
-- `apps/mobile/src/app/index.tsx` is the current home route. It renders onboarding
-  and the connected workspace, deduplicates the page-load health check, and performs
-  a fresh health call only when the user selects Retry.
+- `apps/mobile/src/app/index.tsx` is the current home route. It renders the combined
+  signed-out login hero with the Drive CTA and workflow cards, replaces that surface with
+  the connected workspace and retained notification control after Drive setup succeeds,
+  deduplicates the page-load health check, and performs a fresh health call only when the user
+  selects Retry.
+- `apps/mobile/src/app/keys.tsx` is the authenticated key-management route opened beside
+  Sync Drive. It restores the session token from platform-secure storage and hosts the focused
+  provider, LlamaParse credential, model-selection, and OCR-tier preference screen.
 - `apps/mobile/src/api/client.ts` is the only network boundary. Feature code
   should use typed functions from this module instead of calling `fetch` directly;
-  it displays only approved public API error messages.
+  it returns typed, approved public API errors with their safe code and request ID.
+- `apps/mobile/src/notification-model.ts` maps safe public and transport errors to
+  approved user copy, and deduplicates persistent notifications without importing
+  any platform UI. `notifications.tsx` provides the shared web/mobile toast,
+  notification button, unread count, and accessible notification panel.
 - `apps/mobile/src/auth/use-google-onboarding.ts` runs Google authorization-code
   PKCE, exchanges the result through FastAPI, resumes sessions, and provisions
   the Drive root. `session-storage.ts` uses native secure storage and web
   session-only storage for the application token.
-- `apps/mobile/src/components/StatusCard.tsx` presents API availability with
-  accessible text and native controls shared by mobile and web.
+- `apps/mobile/src/components/StatusCard.tsx` presents API availability as a compact
+  status control with accessible text and a retry action when unavailable, shared by mobile and web.
 - `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
   Drive-backed content reversion, manual sync, extraction status/re-index controls,
-  an operational summary, and topic/tag controls plus full global/folder/note rule
-  management (operation targeting, edit, enable/disable, and deletion)
-  controls plus selected-source or workspace-grounded assistant and approval controls for an
+  an operational summary, selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
-  proposals; each update-note group writes once with revision checks.
+  proposals; each update-note group writes once with revision checks. The assistant composer
+  supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
+  idempotency key. Its Documents panel shows attachment indexing status and its `+` picker
+  attaches indexed Drive documents to the next request.
+- `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
+  LlamaParse keys. Each secret is entered beside its Save action, encrypted through the typed
+  API boundary, and represented in the workspace only by a configured/not-configured status.
+  It also owns enabled-model and OCR-tier preferences so all AI configuration stays together.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
@@ -380,11 +394,18 @@ proposal through an internal `merge_note` prompt that retains the original draft
 returns only its original chunk refs as citations. The ingestion worker keeps its polling
 process alive across database/session failures with correlated system logging and capped
 backoff, while the Docker-operation SSE stream emits a safe error event before closing when
-its event query cannot be completed.
+its event query cannot be completed. Assistant submissions carry an opaque idempotency key:
+the API persists the request fingerprint and response per workspace/user, returns a completed
+response for an exact retry, rejects an in-progress duplicate, and rejects key reuse with a
+different payload before a second model call or proposal can be created.
 
 ```mermaid
 flowchart TD
     U[User on iOS, Android, or web] --> M[Expo React Native client]
+    M -->|synchronous in-flight lock + opaque idempotency key| ID[Assistant request replay guard]
+    ID -->|first matching request| API
+    ID -->|completed exact retry: stored response| M
+    ID -->|in-progress or mismatched retry: conflict| EH
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
@@ -527,7 +548,8 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
     [*] --> ServiceCheck: one health call per page/app load
-    ServiceCheck --> SignIn: API available
+    ServiceCheck --> LoginSurface: API available; Drive CTA and workflow cards visible
+    LoginSurface --> SignIn: user connects Google Drive
     ServiceCheck --> Retry: API unavailable
     Retry --> ServiceCheck
     SignIn --> TokenExchange: authorization code + PKCE
@@ -536,11 +558,13 @@ stateDiagram-v2
     DriveSetup --> Reconcile: root created
     Conflict --> DriveSetup: user resolves name conflict
     Reconcile --> Library: current Drive tree and revisions checked
+    Library --> KeySettings: Configure keys beside Sync Drive
+    KeySettings --> Library: return to workspace; statuses remain masked
     Library --> EditNote: open existing note
     PersonalScope --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract
-    Library --> Organize: folder/topic/tag/link/rule
+    Library --> Organize: create folder/topic/tag/link/rule
     EditNote --> Sync: save as native Docs heading styles
     EditNote --> VersionHistory: prior Drive content revision available
     VersionHistory --> Revert: user selects earlier Drive version
@@ -569,12 +593,15 @@ stateDiagram-v2
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
     Library --> AskAI: ask questions, summaries, or task/deadline requests in Notes, General, or Combined mode
-    AskAI --> AssistantPending: press Enter; sent-to-API confirmation and processing state
+    AskAI --> AssistantPending: press Enter; synchronous client lock plus idempotency key
+    AssistantPending --> AssistantReplay: exact retry returns stored response; active duplicate is rejected
+    AssistantReplay --> Answer
     AssistantPending --> Answer: selected sources
     AssistantPending --> GeneralAnswer: explicit selected-draft context plus general response
     AssistantPending --> CombinedAnswer: synthesize cited notes with clearly labeled general context
-    AssistantPending --> AssistantError: API failure shown beside the request
-    AssistantError --> AskAI: user corrects configuration or retries
+    AssistantPending --> AssistantError: API failure creates toast and notification entry
+    AssistantError --> Notifications: panel retains safe error, action, and support reference
+    Notifications --> AskAI: user corrects a user-side issue or continues after service recovery
     AssistantPending --> QARerank: qa_hybrid RRF top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> AddToNote: select candidate note targets
@@ -594,8 +621,11 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
-    AskAI --> ProviderKeys: configure one or more encrypted personal provider keys
+    KeySettings --> ProviderKeys: save LlamaParse and provider credentials inline
+    KeySettings --> AiPreferences: configure enabled models and OCR tier
+    AskAI --> ProviderKeys: use configured encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
+    AiPreferences --> AskAI: use saved model and OCR preferences
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalRouter: /create supplies production-compatible document titles (filename + root heading) and section topics, then asks retrieval router for broad_document or topic_hybrid
     LocalRouter --> LocalBroad: broad_document ranks metadata-matched local cards

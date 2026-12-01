@@ -682,6 +682,28 @@ class AiRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class AssistantRequestReplay(Base):
+    """Durable owner-scoped replay record for a side-effecting assistant request."""
+
+    __tablename__ = "assistant_request_replays"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "requested_by_user_id", "idempotency_key_hash",
+            name="uq_assistant_request_replays_owner_key",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    requested_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(20), default="processing")
+    response_payload: Mapped[dict[str, object] | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class LlmAuditRecord(Base):
     """Encrypted, short-lived request/response evidence for internal LLM debugging."""
 

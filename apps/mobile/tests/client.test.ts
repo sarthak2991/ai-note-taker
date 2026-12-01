@@ -475,6 +475,7 @@ describe('API client', () => {
         response_mode: 'notes',
         grounding_scope: 'workspace',
       },
+      'assistant-request-1',
       fetcher,
     );
 
@@ -482,6 +483,7 @@ describe('API client', () => {
       'http://localhost:8000/api/v1/assistant/requests',
       expect.objectContaining({
         method: 'POST',
+        headers: expect.objectContaining({ 'Idempotency-Key': 'assistant-request-1' }),
         body: JSON.stringify({
           prompt: 'Summarize my selected notes.',
           note_ids: ['note-1'],
