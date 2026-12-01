@@ -44,8 +44,15 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     nvidia_nim: '',
     openrouter: '',
   });
+  const [visibleProviderKeys, setVisibleProviderKeys] = useState<Record<Provider, boolean>>({
+    groq: false,
+    gemini: false,
+    nvidia_nim: false,
+    openrouter: false,
+  });
   const [configuredProviders, setConfiguredProviders] = useState<ProviderStatus>(emptyProviderStatus);
   const [llamaParseApiKey, setLlamaParseApiKey] = useState('');
+  const [visibleLlamaParseKey, setVisibleLlamaParseKey] = useState(false);
   const [hasLlamaParseCredential, setHasLlamaParseCredential] = useState(false);
   const [aiPreferences, setAiPreferences] = useState<UserAiPreferences | null>(null);
   const [savingAiPreferences, setSavingAiPreferences] = useState(false);
@@ -266,8 +273,10 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
           onChangeText={setLlamaParseApiKey}
           onRemove={hasLlamaParseCredential ? () => void removePersonalLlamaParseKey() : undefined}
           onSave={() => void savePersonalLlamaParseKey()}
+          onToggleVisibility={() => setVisibleLlamaParseKey((visible) => !visible)}
           placeholder="Personal LlamaParse API key"
           saveLabel="Save key"
+          secureTextEntry={!visibleLlamaParseKey}
           value={llamaParseApiKey}
         />
       </View>
@@ -288,8 +297,10 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
               onChangeText={(value) => setProviderKeys((current) => ({ ...current, [provider]: value }))}
               onRemove={configuredProviders[provider] ? () => void removeProviderKey(provider) : undefined}
               onSave={() => saveProviderKey(provider)}
+              onToggleVisibility={() => setVisibleProviderKeys((current) => ({ ...current, [provider]: !current[provider] }))}
               placeholder={`${provider} API key`}
               saveLabel="Save key"
+              secureTextEntry={!visibleProviderKeys[provider]}
               value={providerKeys[provider]}
             />
           </View>
@@ -352,8 +363,10 @@ function KeyInputRow({
   onChangeText,
   onRemove,
   onSave,
+  onToggleVisibility,
   placeholder,
   saveLabel,
+  secureTextEntry,
   value,
 }: {
   accessibilityLabel: string;
@@ -361,8 +374,10 @@ function KeyInputRow({
   onChangeText: (value: string) => void;
   onRemove?: () => void;
   onSave: () => void;
+  onToggleVisibility: () => void;
   placeholder: string;
   saveLabel: string;
+  secureTextEntry: boolean;
   value: string;
 }) {
   return (
@@ -374,10 +389,19 @@ function KeyInputRow({
         editable={!disabled}
         onChangeText={onChangeText}
         placeholder={placeholder}
-        secureTextEntry
+        secureTextEntry={secureTextEntry}
         style={[styles.input, styles.keyInput, disabled && styles.disabledInput]}
         value={value}
       />
+      <Pressable
+        accessibilityLabel={`${secureTextEntry ? 'Show' : 'Hide'} ${accessibilityLabel}`}
+        accessibilityRole="button"
+        accessibilityState={{ selected: !secureTextEntry }}
+        onPress={onToggleVisibility}
+        style={styles.visibilityButton}
+      >
+        <Text style={styles.visibilityIcon}>👁</Text>
+      </Pressable>
       {onRemove ? <SmallButton label="Remove key" onPress={onRemove} secondary /> : null}
       <SmallButton disabled={disabled} label={saveLabel} onPress={onSave} secondary />
     </View>
@@ -429,6 +453,8 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   keyInput: { flex: 1, minWidth: 220 },
+  visibilityButton: { alignItems: 'center', borderColor: colors.line, borderRadius: radius.md, borderWidth: 1, justifyContent: 'center', minHeight: 46, paddingHorizontal: 12 },
+  visibilityIcon: { fontSize: 18 },
   disabledInput: { backgroundColor: colors.line, color: colors.inkSoft },
   modalBackdrop: {
     alignItems: 'center',
