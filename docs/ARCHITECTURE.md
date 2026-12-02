@@ -410,8 +410,8 @@ for current selected sources or workspace-wide indexed revisions. Workspace resu
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
 Create-note evidence batches use the smaller of the configured request target and the active
-chat adapter's context-window/per-minute-token capacity, preserving a 4,096-token draft
-reservation and a 512-token safety margin; multiple draft batches are merged into one cited
+chat adapter's context-window/per-minute-token capacity, reserving a default of 160 completion tokens per
+grounded source chunk and a 512-token safety margin; multiple draft batches are merged into one cited
 proposal through an internal `merge_note` prompt that retains the original draft content and
 returns only its original chunk refs as citations. The ingestion worker keeps its polling
 process alive across database/session failures with correlated system logging and capped
@@ -614,7 +614,8 @@ stateDiagram-v2
     UpdateEvidence --> UpdateMapper: 80% semantic + 20% lexical mapping; combined score ≥ 0.80
     UpdateMapper --> GroqJudge: paired target sections and document evidence remain cited sources
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
-    GroqJudge --> Approval: one independent update proposal per note
+    GroqJudge --> ActionBudget: 160 completion tokens per grounded source chunk
+    ActionBudget --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry

@@ -295,6 +295,8 @@ AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
 AI_NOTES_ASSISTANT_MODEL_CONTEXT_WINDOWS={"groq:openai/gpt-oss-20b":131072}
 AI_NOTES_QA_POST_RRF_COSINE_THRESHOLD=0.70
 AI_NOTES_CREATE_EVIDENCE_BATCH_CHARACTERS=40000
+# Create/update reserve 160 completion tokens per grounded source chunk by default.
+AI_NOTES_CREATE_RESERVED_COMPLETION_TOKENS=160
 ```
 
 New notes are native Google Docs. Markdown `#` through `######` headings are

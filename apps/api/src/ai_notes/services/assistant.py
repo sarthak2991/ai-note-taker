@@ -241,7 +241,7 @@ class AssistantService:
         rule_context_characters: int = 10_000,
         card_context_builder: CardContextBuilder | None = None,
         create_target_total_tokens: int = 50_000,
-        create_reserved_completion_tokens: int = 4_096,
+        create_reserved_completion_tokens: int = 160,
         create_safety_margin_tokens: int = 512,
         create_evidence_batch_characters: int | None = None,
         llm_audit: LlmAuditService | None = None,
@@ -706,6 +706,11 @@ class AssistantService:
                     conversation_context=conversation_context,
                     allow_general_knowledge=route == AssistantRoute.GENERAL_ANSWER,
                     images=images,
+                    max_completion_tokens=(
+                        self._action_completion_tokens(len(sources))
+                        if route == AssistantRoute.UPDATE_NOTE
+                        else None
+                    ),
                 )
             reply = await self._persist_result(
                 session,
@@ -810,6 +815,7 @@ class AssistantService:
                 api_key=api_key,
                 api_keys=api_keys or {},
                 conversation_context=conversation_context,
+                max_completion_tokens=self._action_completion_tokens(len(sources)),
                 include_default_create_guidance=include_default_create_guidance,
             )
         drafts: list[GeneratedProposal] = []
@@ -824,6 +830,7 @@ class AssistantService:
                 api_key=api_key,
                 api_keys=api_keys or {},
                 conversation_context=[],
+                max_completion_tokens=self._action_completion_tokens(len(batch)),
                 include_default_create_guidance=include_default_create_guidance,
             )
             if result.kind != "proposal" or result.proposal is None:
@@ -842,12 +849,19 @@ class AssistantService:
             )
             for index, draft in enumerate(drafts, start=1)
         ]
+        merge_prompt = (
+            f"Create one coherent note for this request: {prompt}\n"
+            "Merge the grounded drafts without adding unsupported facts. Cite the original "
+            "source refs embedded in draft content; Avoid citing batch refs."
+        )
+        merge_input_tokens = self._create_request_tokens(
+            merge_sources,
+            prompt=merge_prompt,
+            instructions=instructions,
+            conversation_context=conversation_context,
+        )
         merged = await provider.generate(
-            prompt=(
-                f"Create one coherent note for this request: {prompt}\n"
-                "Merge the grounded drafts without adding unsupported facts. Cite the original "
-                "source refs embedded in draft content; Avoid citing batch refs."
-            ),
+            prompt=merge_prompt,
             route=AssistantRoute.MERGE_NOTE,
             sources=merge_sources,
             instructions=instructions,
@@ -855,6 +869,10 @@ class AssistantService:
             api_key=api_key,
             api_keys=api_keys or {},
             conversation_context=conversation_context,
+            max_completion_tokens=min(
+                self._action_completion_tokens(len(merge_sources)),
+                max(1, merge_input_tokens // 2),
+            ),
         )
         if merged.kind != "proposal" or merged.proposal is None:
             raise GenerativeAiError("Groq did not return a merged create-note proposal.")
@@ -926,8 +944,7 @@ class AssistantService:
                     prompt=prompt,
                     instructions=instructions,
                     conversation_context=conversation_context,
-                )
-                > self._create_input_budget(provider)
+                ) > self._create_input_budget(provider, source_count=len(candidate))
             ):
                 batches.append(batch)
                 batch = []
@@ -937,7 +954,7 @@ class AssistantService:
                 prompt=prompt,
                 instructions=instructions,
                 conversation_context=conversation_context,
-            ) > self._create_input_budget(provider):
+            ) > self._create_input_budget(provider, source_count=len(batch)):
                 # A single source is kept intact for citation integrity; the provider
                 # receives a clear bounded error instead of silently truncating it.
                 raise AssistantContextLimitError(
@@ -947,7 +964,14 @@ class AssistantService:
             batches.append(batch)
         return batches
 
-    def _create_input_budget(self, provider: GenerativeAiProvider) -> int:
+    def _action_completion_tokens(self, source_count: int) -> int:
+        """Reserve the ingestion-sized completion budget per grounded source."""
+        # Match the provider setting's maximum completion-token contract.
+        return min(16_384, max(1, source_count) * self.create_reserved_completion_tokens)
+
+    def _create_input_budget(
+        self, provider: GenerativeAiProvider, *, source_count: int = 1
+    ) -> int:
         """Respect the configured cap plus an adapter's live request capacity.
 
         Providers may expose ``create_input_token_capacity`` after accounting for
@@ -957,7 +981,7 @@ class AssistantService:
         """
         configured_budget = (
             self.create_target_total_tokens
-            - self.create_reserved_completion_tokens
+            - self._action_completion_tokens(source_count)
             - self.create_safety_margin_tokens
         )
         provider_capacity = getattr(provider, "create_input_token_capacity", None)
@@ -966,7 +990,7 @@ class AssistantService:
                 configured_budget,
                 int(
                     provider_capacity(
-                        completion_tokens=self.create_reserved_completion_tokens,
+                        completion_tokens=self._action_completion_tokens(source_count),
                         safety_margin_tokens=self.create_safety_margin_tokens,
                     )
                 ),
