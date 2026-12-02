@@ -1,6 +1,6 @@
 import pytest
 
-from ai_notes.api.dependencies import _langchain_assistant_providers
+from ai_notes.api.dependencies import _ingestion_card_models, _langchain_assistant_providers
 from ai_notes.core.config import UNSUPPORTED_OPENROUTER_MODELS, Settings
 from ai_notes.integrations.langchain_models import LangChainModelConfig, LangChainModelFactory
 from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
@@ -70,6 +70,23 @@ def test_api_provider_configuration_contains_only_langchain_adapters() -> None:
 
     assert providers
     assert all(isinstance(provider, LangChainGenerativeAiProvider) for provider in providers)
+
+
+def test_ingestion_card_models_cover_all_sequential_provider_revisions() -> None:
+    settings = Settings(
+        _env_file=None,
+        gemini_ingestion_models=["gemini-card"],
+        nvidia_ingestion_models=["nvidia-card"],
+        openrouter_ingestion_models=["openrouter-card"],
+        groq_ingestion_models=["groq-card"],
+    )
+
+    assert _ingestion_card_models(settings) == (
+        "gemini-card",
+        "nvidia-card",
+        "openrouter-card",
+        "groq-card",
+    )
 
 
 def test_api_provider_configuration_uses_exact_model_context_windows() -> None:

@@ -39,6 +39,18 @@ from ai_notes.services.workspace import WorkspaceService
 bearer = HTTPBearer(auto_error=False)
 
 
+def _ingestion_card_models(settings: object) -> tuple[str, ...]:
+    """Return every model revision the sequential ingestion provider can persist."""
+
+    model_groups = (
+        getattr(settings, "gemini_ingestion_models", ()),
+        getattr(settings, "nvidia_ingestion_models", ()),
+        getattr(settings, "openrouter_ingestion_models", ()),
+        getattr(settings, "groq_ingestion_models", ()),
+    )
+    return tuple(dict.fromkeys(model for models in model_groups for model in models))
+
+
 @dataclass(frozen=True)
 class AuthContext:
     user: User
@@ -232,8 +244,10 @@ def get_assistant_service() -> AssistantService:
         qa_post_rrf_cosine_threshold=settings.qa_post_rrf_cosine_threshold,
         rule_context_characters=settings.assistant_rule_context_characters,
         card_context_builder=CardContextBuilder(
-            provider_name="groq",
-            model=settings.groq_models,
+            # The worker wraps all ingestion card providers in
+            # SequentialChunkCardProvider before persisting cards.
+            provider_name="sequential",
+            model=_ingestion_card_models(settings),
             reranker=CrossEncoderChunkReranker(settings.create_cross_encoder_model_path),
             rerank_retention_fraction=settings.create_rerank_retention_fraction,
             topic_reranker_max_ratio=settings.create_topic_reranker_max_ratio,

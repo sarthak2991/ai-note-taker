@@ -83,7 +83,9 @@ ai-note-taker/
   and the chunk heading path as section topic;
   description embeddings prefix that heading metadata before the generated description. It packs
   larger-provider batches to a 45K-token input target and falls back after quota or
-  provider failures; if no key is
+  provider failures. The worker persists the provider identity as `sequential` and records the
+  selected underlying model revision so API create retrieval can match every eligible card;
+  if no key is
   configured, imported-document ingestion fails with `missing_provider_key`; no shared server credential is used.
   `worker.py` is the separately
   deployed wakeable worker: PostgreSQL enqueue commits notify its dedicated listener,
@@ -399,9 +401,9 @@ permissions, audit records, and approvals.
 
 The current implementation indexes native text plus LlamaParse PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
-embeddings when the bundled local model is available, generates revision-scoped Groq GPT-OSS
-heading-aware cards from each chunk's scoped heading path and complete sections, dynamically packing
-Groq requests from their serialized prompt and configured quota with 400-character card descriptions
+embeddings when the bundled local model is available, generates revision-scoped heading-aware cards
+through the sequential Gemini/NVIDIA NIM/OpenRouter/Groq fallback from each chunk's scoped heading
+path and complete sections, dynamically packing requests from their serialized prompt and configured quota with 400-character card descriptions
 and a per-card completion cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
