@@ -83,8 +83,9 @@ ai-note-taker/
   and the chunk heading path as section topic;
   description embeddings prefix that heading metadata before the generated description. It packs
   larger-provider batches to a 45K-token input target and falls back after quota or
-  provider failures. The worker persists the provider identity as `sequential` and records the
-  selected underlying model revision so API create retrieval can match every eligible card;
+  provider failures. The fallback wrapper records the provider that actually produced each card
+  alongside the selected model revision; legacy cards use the wrapper identity `sequential` and
+  remain readable by API create retrieval;
   if no key is
   configured, imported-document ingestion fails with `missing_provider_key`; no shared server credential is used.
   `worker.py` is the separately
@@ -504,7 +505,7 @@ flowchart TD
     UP -->|request-scoped enabled-model filter| LCX
     S -->|snapshot Parse v2 tier; Re-index requeues with fresh attempts and committed worker wake| J
     W -->|source-owner key; snapshotted Parse v2 tier, default Fast| DL[LlamaParse]
-    DL -->|remove doc tags/layout whitespace; chunk, embed, and title cards as filename + root heading| PG
+    DL -->|remove doc tags/layout whitespace; chunk, embed, and attribute cards to selected provider + model| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]
@@ -541,7 +542,7 @@ flowchart TD
     TH --> RRF[Reciprocal-rank fusion]
     RRF --> RR[Cross-encoder threshold; max 10 chunks]
     TC -->|no| SQ[Normal create source path]
-    DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
+    DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback; persist selected provider + model]
     GC -->|quota unavailable| J
     SQ --> LQ[Selected grounded chunks]
     RA --> LQ

@@ -11,6 +11,11 @@ class SequentialChunkCardProvider:
     def __init__(self, providers: list[object]) -> None:
         self.providers = providers
         self.provider_name = "sequential"
+        self.model_names = (self.provider_name, *tuple(
+            str(getattr(provider, "provider_name", ""))
+            for provider in providers
+            if getattr(provider, "provider_name", None)
+        ))
         self.model = getattr(providers[0], "model", "unconfigured") if providers else "unconfigured"
         self.models = tuple(getattr(provider, "model", "unknown") for provider in providers)
 
@@ -40,7 +45,8 @@ class SequentialChunkCardProvider:
         for _, provider in sorted(eligible, key=lambda value: value[0]):
             estimate = provider.estimate_input_tokens(chunks=chunks)
             try:
-                return await provider.describe_chunks(chunks=chunks)
+                cards = await provider.describe_chunks(chunks=chunks)
+                return [{**card, "_provider": provider.provider_name} for card in cards]
             except ProviderAuthenticationError:
                 raise
             except (ChunkCardQuotaError, RuntimeError) as error:

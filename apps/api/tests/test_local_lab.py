@@ -1395,4 +1395,5 @@ async def test_local_lab_requires_approval_for_each_sequential_provider_call(
     )
 
     assert cards[0]["chunk_id"] == "one"
+    assert cards[0]["_provider"] == "fake_cards"
     assert approvals == ["y", "y"]
