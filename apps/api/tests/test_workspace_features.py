@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -724,6 +724,35 @@ async def test_drive_notification_triggers_reconciliation_once(db_session: Async
         channel_token="notification-token",
         resource_id="resource-1",
         message_number="2",
+    )
+
+
+@pytest.mark.anyio
+async def test_existing_drive_subscription_accepts_naive_sqlite_expiration(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    onboarding = FakeOnboarding(drive)
+    onboarding.settings.drive_notification_callback_url = "https://example.test/drive-events"
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    db_session.add(
+        DriveChangeSubscription(
+            workspace_id=workspace.id,
+            user_id=user.id,
+            channel_id="channel-naive",
+            resource_id="resource-naive",
+            channel_token="notification-token",
+            expiration_at=datetime.now() + timedelta(hours=2),
+        )
+    )
+    await db_session.commit()
+
+    assert await service.ensure_drive_change_subscription(
+        db_session, user=user, workspace=workspace
     )
 
 

@@ -835,10 +835,13 @@ class WorkspaceService:
             )
         )
         now = datetime.now(UTC)
+        expiration_at = existing.expiration_at if existing else None
+        if expiration_at is not None and expiration_at.tzinfo is None:
+            expiration_at = expiration_at.replace(tzinfo=UTC)
         if (
             existing
-            and existing.expiration_at
-            and existing.expiration_at > now + timedelta(hours=1)
+            and expiration_at
+            and expiration_at > now + timedelta(hours=1)
         ):
             return True
         token = await self.onboarding.get_drive_access_token(session, user=user)
