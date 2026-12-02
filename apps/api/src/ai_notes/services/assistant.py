@@ -652,6 +652,7 @@ class AssistantService:
                     sources = [
                         GroundingSource(
                             ref=f"chunk-{chunk.id}",
+                            note_id=None,
                             attachment_id=attachment_id,
                             source_type=source_type,
                             drive_file_id=selected_attachment_metadata[attachment_id].drive_file_id,
