@@ -237,6 +237,8 @@ ai-note-taker/
   separate filename/root-heading document-title candidates for topic-aware ranking.
   If no evidence qualifies, it suppresses the create proposal
   rather than sending unrelated evidence. Evidence is packed from the serialized create request into
+  the full set of selected attachment revisions, rather than the preliminary eight-result Q&A
+  retrieval, and then
   token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
   merging while multi-batch creates are merged into
   one cited proposal when a single call would exceed the configured batch budget; an unindexed
@@ -531,7 +533,7 @@ flowchart TD
     AS --> S
     S --> Q[Explicit command and response-mode resolver]
     Q -->|/create note| TC{Selected attachments?}
-    TC -->|yes| CR[Create router: broad document or topic/section]
+    TC -->|yes| CR[Create router: all selected attachment revisions; broad document or topic/section]
     CR --> BD[Broad-document card evidence]
     CR --> TH[Extract ≤5 topics; lexical topics top 20 + semantic top 20]
     TH --> RRF[Reciprocal-rank fusion]

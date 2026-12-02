@@ -612,13 +612,17 @@ class AssistantService:
                     )
                     selected_path = filters.pop("retrieval_path")
                     topics = filters.pop("topics")
+                    selected_attachment_revisions, selected_attachment_metadata = (
+                        await self._selected_attachment_context(
+                            session,
+                            user=user,
+                            workspace=workspace,
+                            attachment_ids=unique_attachment_ids,
+                        )
+                    )
                     context_arguments = {
                         "workspace_id": workspace.id,
-                        "attachment_revisions": {
-                            source.attachment_id: source.revision_id
-                            for source in sources
-                            if source.attachment_id and source.revision_id
-                        },
+                        "attachment_revisions": selected_attachment_revisions,
                         "instruction": prompt,
                         "query_vector": (
                             self.retrieval_service.encode_query(prompt)
@@ -645,22 +649,19 @@ class AssistantService:
                         strategy=RetrievalStrategy(selected_path),
                         candidate_count=len(selected_context.chunks),
                     )
-                    source_metadata = {
-                        source.attachment_id: source for source in sources if source.attachment_id
-                    }
                     sources = [
                         GroundingSource(
                             ref=f"chunk-{chunk.id}",
                             attachment_id=attachment_id,
                             source_type=source_type,
-                            drive_file_id=source_metadata[attachment_id].drive_file_id,
-                            name=source_metadata[attachment_id].name,
+                            drive_file_id=selected_attachment_metadata[attachment_id].drive_file_id,
+                            name=selected_attachment_metadata[attachment_id].name,
                             revision_id=revision_id,
                             content=f"Relevance card: {description}\n\nEvidence:\n{chunk.text}",
                             section_path=tuple(chunk.section_path or ()),
                             line_start=chunk.line_start,
                             line_end=chunk.line_end,
-                            parent_ids=source_metadata[attachment_id].parent_ids,
+                            parent_ids=selected_attachment_metadata[attachment_id].parent_ids,
                         )
                         for (
                             chunk,
@@ -1832,6 +1833,33 @@ class AssistantService:
         draft = content if isinstance(content, str) else preview
         return [f"SELECTED DRAFT ({approval.id}):\n{draft}"]
 
+    async def _selected_attachment_context(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_ids: list[str],
+    ) -> tuple[dict[str, str], dict[str, AttachmentView]]:
+        """Return every selected attachment revision and its metadata for create retrieval."""
+        selected: dict[str, AttachmentView] = {}
+        for attachment_id in attachment_ids:
+            attachment = await self.workspace_service.get_attachment(
+                session,
+                user=user,
+                workspace=workspace,
+                attachment_id=attachment_id,
+            )
+            selected[attachment_id] = attachment
+        return (
+            {
+                attachment_id: attachment.revision_id
+                for attachment_id, attachment in selected.items()
+                if attachment.revision_id
+            },
+            selected,
+        )
+
     async def _sources(
         self,
         session: AsyncSession,
@@ -2101,6 +2129,8 @@ class AssistantService:
                         parent_ids=attachment.parent_ids,
                     )
                 )
+            return sources
+        if route == AssistantRoute.CREATE_NOTE and self.card_context_builder and attachments:
             return sources
         if self.retrieval_service and (sources or attachments):
             retrieved = await self.retrieval_service.retrieve(

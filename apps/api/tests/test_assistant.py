@@ -170,6 +170,30 @@ class MissingPersonalGroqCredential:
         return None
 
 
+@pytest.mark.anyio
+async def test_selected_attachment_context_includes_all_selected_documents(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    revisions, metadata = await service._selected_attachment_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        attachment_ids=["document-one", "document-two"],
+    )
+
+    assert revisions == {
+        "document-one": "attachment-revision-1",
+        "document-two": "attachment-revision-1",
+    }
+    assert set(metadata) == {"document-one", "document-two"}
+
+
 class BatchedCreateProvider(FakeProvider):
     async def generate(self, **values: object) -> GeneratedResult:
         self.sources = values["sources"]  # type: ignore[assignment]
