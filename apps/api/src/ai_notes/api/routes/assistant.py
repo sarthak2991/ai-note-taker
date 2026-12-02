@@ -21,10 +21,16 @@ from ai_notes.integrations.generative_ai import (
 )
 from ai_notes.services.assistant import (
     AssistantConflictError,
+    AssistantCapacityError,
+    AssistantContextLimitError,
     AssistantError,
+    AssistantIndexingError,
     AssistantNotFoundError,
+    AssistantUnsupportedError,
     AssistantUnavailableError,
     Citation,
+    NoIndexedEvidenceError,
+    NoWorkspaceEvidenceError,
 )
 from ai_notes.services.user_ai_preferences import (
     UserAiPreferences,
@@ -257,6 +263,36 @@ def _raise_api_error(error: Exception) -> None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
     if isinstance(error, AssistantConflictError):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error
+    if isinstance(error, NoIndexedEvidenceError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "no_matching_evidence", "message": str(error)},
+        ) from error
+    if isinstance(error, NoWorkspaceEvidenceError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "no_workspace_evidence", "message": str(error)},
+        ) from error
+    if isinstance(error, AssistantIndexingError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "source_indexing", "message": str(error)},
+        ) from error
+    if isinstance(error, AssistantContextLimitError):
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail={"code": "assistant_context_too_large", "message": str(error)},
+        ) from error
+    if isinstance(error, AssistantCapacityError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "provider_capacity", "message": str(error)},
+        ) from error
+    if isinstance(error, AssistantUnsupportedError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "unsupported_action", "message": str(error)},
+        ) from error
     if isinstance(error, NoEnabledEligibleModelError):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

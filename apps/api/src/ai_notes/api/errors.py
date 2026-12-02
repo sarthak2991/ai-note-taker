@@ -35,6 +35,32 @@ _PUBLIC_ERRORS: dict[int, tuple[str, str]] = {
     ),
 }
 _UNEXPECTED_ERROR = ("internal_error", "Something went wrong. Please try again shortly.")
+_SAFE_CUSTOM_ERRORS: dict[str, tuple[str, str]] = {
+    "no_matching_evidence": (
+        "no_matching_evidence",
+        "No matching indexed evidence was found. Re-index the source or select different sources.",
+    ),
+    "no_workspace_evidence": (
+        "no_workspace_evidence",
+        "No indexed workspace evidence was found. Index a note or select a source first.",
+    ),
+    "source_indexing": (
+        "source_indexing",
+        "The selected source is still indexing. Wait for indexing to finish, then try again.",
+    ),
+    "assistant_context_too_large": (
+        "assistant_context_too_large",
+        "The selected evidence is too large for this request. Select fewer sources or narrow the request.",
+    ),
+    "provider_capacity": (
+        "provider_capacity",
+        "The configured AI providers cannot fit this request. Select fewer sources or try again with a shorter request.",
+    ),
+    "unsupported_action": (
+        "unsupported_action",
+        "That assistant action is not supported. Choose a supported action and try again.",
+    ),
+}
 
 
 def _request_id(request: Request) -> str:
@@ -56,6 +82,10 @@ def _response(request: Request, status_code: int, code: str, message: str) -> JS
 
 async def public_http_exception_handler(request: Request, error: HTTPException) -> JSONResponse:
     code, message = _PUBLIC_ERRORS.get(error.status_code, _UNEXPECTED_ERROR)
+    if isinstance(error.detail, dict):
+        custom_code = error.detail.get("code")
+        if isinstance(custom_code, str) and custom_code in _SAFE_CUSTOM_ERRORS:
+            code, message = _SAFE_CUSTOM_ERRORS[custom_code]
     logger.warning(
         "Request rejected safely scope=system request_id=%s status=%s code=%s",
         _request_id(request),

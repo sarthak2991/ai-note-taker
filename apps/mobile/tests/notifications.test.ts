@@ -73,5 +73,9 @@ describe('notifications', () => {
       title: 'Couldn’t load workspace',
       message: 'We couldn’t reach AI Notes while trying to load workspace. Check your connection and try again.',
     });
+    expect(notificationForError(new PublicApiError('server text', 'no_matching_evidence', 'req-2', 422), 'Assistant request')).toMatchObject({
+      title: 'No matching evidence',
+      message: 'No matching indexed evidence was found. Re-index the source or select different sources.',
+    });
   });
 });

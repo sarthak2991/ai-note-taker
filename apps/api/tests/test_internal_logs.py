@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+import json
 
 import pytest
 from fastapi import HTTPException, status
@@ -40,6 +41,30 @@ async def test_public_error_handler_exposes_a_safe_cause_for_operational_events(
     assert request.state.public_error_message == (
         "A connected service is unavailable. Try again shortly."
     )
+
+
+@pytest.mark.anyio
+async def test_public_error_handler_exposes_no_matching_evidence_message() -> None:
+    request = Request({"type": "http", "method": "POST", "headers": [], "path": "/"})
+    request.state.request_id = "request-no-evidence"
+
+    response = await public_http_exception_handler(
+        request,
+        HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "no_matching_evidence",
+                "message": "internal wording is replaced by the safe public message",
+            },
+        ),
+    )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert json.loads(response.body) == {
+        "code": "no_matching_evidence",
+        "message": "No matching indexed evidence was found. Re-index the source or select different sources.",
+        "request_id": "request-no-evidence",
+    }
 
 
 def test_assistant_provider_failure_keeps_a_bounded_internal_log_message() -> None:

@@ -109,6 +109,30 @@ class AssistantNotFoundError(AssistantError):
     pass
 
 
+class NoIndexedEvidenceError(AssistantError):
+    """The request is valid but selected sources have no indexed evidence."""
+
+
+class NoWorkspaceEvidenceError(AssistantError):
+    """The request is valid but the workspace has no indexed evidence."""
+
+
+class AssistantIndexingError(AssistantError):
+    """Selected source content is still being indexed."""
+
+
+class AssistantContextLimitError(AssistantError):
+    """The selected evidence exceeds the assistant context budget."""
+
+
+class AssistantCapacityError(AssistantError):
+    """No configured provider can fit the requested assistant operation."""
+
+
+class AssistantUnsupportedError(AssistantError):
+    """The requested assistant action or response mode is unsupported."""
+
+
 @dataclass
 class _AuditedProvider:
     provider: GenerativeAiProvider
@@ -351,7 +375,7 @@ class AssistantService:
                 )
                 if not attachment.mime_type.startswith("image/"):
                     if attachment.extraction_status != "indexed":
-                        raise AssistantError(
+                        raise AssistantIndexingError(
                             f"{attachment.name} is still indexing. "
                             "Wait for indexing to finish before using it in an update."
                         )
@@ -611,7 +635,7 @@ class AssistantService:
                         )
                     )
                     if selected_context is None or not selected_context.chunks:
-                        raise AssistantError(
+                        raise NoIndexedEvidenceError(
                             "No indexed evidence matched the selected-document retrieval filters. "
                             "Refine the request or select different sources."
                         )
@@ -746,7 +770,7 @@ class AssistantService:
                 json.loads(result.answer or "")
             )
         except (json.JSONDecodeError, ValueError) as error:
-            raise AssistantError("Create retrieval router returned invalid filters.") from error
+            raise GenerativeAiError("Create retrieval router returned invalid filters.") from error
         return {
             **decision.constraints.as_card_filters(),
             "retrieval_path": decision.strategy.value,
@@ -914,7 +938,9 @@ class AssistantService:
             ) > self._create_input_budget(provider):
                 # A single source is kept intact for citation integrity; the provider
                 # receives a clear bounded error instead of silently truncating it.
-                raise AssistantError("A create evidence chunk exceeds the model input budget.")
+                raise AssistantContextLimitError(
+                    "A create evidence chunk exceeds the model input budget."
+                )
         if batch:
             batches.append(batch)
         return batches
@@ -944,7 +970,9 @@ class AssistantService:
                 ),
             )
         if configured_budget < 1:
-            raise AssistantError("The active provider cannot fit the requested create-note output.")
+            raise AssistantCapacityError(
+                "The active provider cannot fit the requested create-note output."
+            )
         return configured_budget
 
     @staticmethod
@@ -1011,19 +1039,19 @@ class AssistantService:
                 try:
                     route = AssistantRoute(explicit_route)
                 except ValueError as error:
-                    raise AssistantError("This assistant action is not supported.") from error
+                    raise AssistantUnsupportedError("This assistant action is not supported.") from error
             if route in PROPOSAL_OPERATIONS:
                 default_prompt = DEFAULT_ACTION_PROMPTS.get(route)
                 return route, normalized_prompt or default_prompt or normalized_prompt, None
             if route not in READ_ROUTES:
-                raise AssistantError("This assistant action is not supported.")
+                raise AssistantUnsupportedError("This assistant action is not supported.")
             if response_mode is None:
                 return route, normalized_prompt, None
 
         if response_mode is not None:
             route = ANSWER_MODE_ROUTES.get(response_mode)
             if route is None:
-                raise AssistantError("Response mode is not supported.")
+                raise AssistantUnsupportedError("Response mode is not supported.")
             return route, normalized_prompt, response_mode
         return AssistantRoute.ANSWER_FROM_NOTES, normalized_prompt, "notes"
 
@@ -1862,7 +1890,7 @@ class AssistantService:
                     note.id,
                     note.extraction_status or "unknown",
                 )
-                raise AssistantError(
+                raise AssistantIndexingError(
                     f"{note.name} is still indexing. "
                     "Wait for indexing to finish before creating a note."
                 )
@@ -1871,7 +1899,7 @@ class AssistantService:
                 content = note.content or ""
                 total += len(content)
                 if total > self.max_context_characters:
-                    raise AssistantError(
+                    raise AssistantContextLimitError(
                         "Selected note content exceeds the assistant context limit."
                     )
                 sources.append(
@@ -1912,7 +1940,7 @@ class AssistantService:
                     unindexed_attachment.id,
                     unindexed_attachment.extraction_status or "unknown",
                 )
-                raise AssistantError(
+                raise AssistantIndexingError(
                     f"{unindexed_attachment.name} is still indexing. "
                     "Wait for indexing to finish before creating a note."
                 )
@@ -1933,7 +1961,7 @@ class AssistantService:
                 None,
             )
             if unindexed_attachment is not None:
-                raise AssistantError(
+                raise AssistantIndexingError(
                     f"{unindexed_attachment.name} is still indexing. "
                     "Wait for indexing to finish before using it in an update."
                 )
@@ -2011,7 +2039,7 @@ class AssistantService:
                     content = section or chunk.text
                     total += len(content)
                     if total > self.max_context_characters:
-                        raise AssistantError(
+                        raise AssistantContextLimitError(
                             "Relevant update sections exceed the assistant context limit."
                         )
                     sources.append(
@@ -2054,7 +2082,7 @@ class AssistantService:
                 content = f"{mapping_context}{card_context}Document evidence:\n{chunk.text}"
                 total += len(content)
                 if total > self.max_context_characters:
-                    raise AssistantError(
+                    raise AssistantContextLimitError(
                         "Relevant update sections exceed the assistant context limit."
                     )
                 sources.append(
@@ -2257,7 +2285,7 @@ class AssistantService:
                 )
             )
         if not sources:
-            raise AssistantError("No current indexed workspace content matches this request.")
+            raise NoWorkspaceEvidenceError("No current indexed workspace content matches this request.")
         return sources
 
     async def _combined_instructions(
@@ -2273,7 +2301,7 @@ class AssistantService:
             return instructions
         character_count = sum(len(instruction) for instruction in instructions)
         if character_count > self.rule_context_characters:
-            raise AssistantError("RULES.md exceeds the assistant context limit.")
+            raise AssistantContextLimitError("RULES.md exceeds the assistant context limit.")
         return instructions
 
     async def _rules_file(
@@ -2296,7 +2324,7 @@ class AssistantService:
             use_workspace_root=use_workspace_root,
         )
         if rules_file and len(rules_file) > self.rule_context_characters:
-            raise AssistantError("RULES.md exceeds the assistant context limit.")
+            raise AssistantContextLimitError("RULES.md exceeds the assistant context limit.")
         return rules_file
 
     async def _execute(

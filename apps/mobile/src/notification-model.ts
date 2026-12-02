@@ -39,6 +39,14 @@ const actionMessages: Record<string, Partial<Record<string, Pick<NotifyInput, 't
     validation_failed: { title: 'Check LlamaParse credential', message: 'This credential is invalid. Check the key, then try again.' },
     internal_error: { title: 'We couldn’t save your credential', message: 'We’re having a temporary problem saving your credential. No action is needed right now; we’re working on it.' },
   },
+  'Assistant request': {
+    no_matching_evidence: { title: 'No matching evidence', message: 'No matching indexed evidence was found. Re-index the source or select different sources.' },
+    no_workspace_evidence: { title: 'No indexed evidence', message: 'No indexed workspace evidence was found. Index a note or select a source first.' },
+    source_indexing: { title: 'Source still indexing', message: 'The selected source is still indexing. Wait for indexing to finish, then try again.' },
+    assistant_context_too_large: { title: 'Too much evidence', message: 'The selected evidence is too large for this request. Select fewer sources or narrow the request.' },
+    provider_capacity: { title: 'Request too large', message: 'The configured AI providers cannot fit this request. Select fewer sources or try again with a shorter request.' },
+    unsupported_action: { title: 'Unsupported assistant action', message: 'That assistant action is not supported. Choose a supported action and try again.' },
+  },
 };
 
 function featureName(action: string): string {
@@ -58,6 +66,24 @@ function genericPublicMessage(code: string, action: string, status?: number): Pi
   }
   if (code === 'invalid_request' || code === 'validation_failed') {
     return { title: `Check ${lowerFirst(feature)}`, message: `We couldn’t ${actionText}. Review ${lowerFirst(feature)} and try again.` };
+  }
+  if (code === 'no_matching_evidence') {
+    return { title: 'No matching evidence', message: 'No matching indexed evidence was found. Re-index the source or select different sources.' };
+  }
+  if (code === 'no_workspace_evidence') {
+    return { title: 'No indexed evidence', message: 'No indexed workspace evidence was found. Index a note or select a source first.' };
+  }
+  if (code === 'source_indexing') {
+    return { title: 'Source still indexing', message: 'The selected source is still indexing. Wait for indexing to finish, then try again.' };
+  }
+  if (code === 'assistant_context_too_large') {
+    return { title: 'Too much evidence', message: 'The selected evidence is too large for this request. Select fewer sources or narrow the request.' };
+  }
+  if (code === 'provider_capacity') {
+    return { title: 'Request too large', message: 'The configured AI providers cannot fit this request. Select fewer sources or try again with a shorter request.' };
+  }
+  if (code === 'unsupported_action') {
+    return { title: 'Unsupported assistant action', message: 'That assistant action is not supported. Choose a supported action and try again.' };
   }
   if (code === 'sign_in_required') return { title: `Sign in required for ${lowerFirst(feature)}`, message: `Sign in again, then ${actionText}.` };
   if (code === 'access_denied') return { title: `Access denied for ${lowerFirst(feature)}`, message: `You don’t have permission to ${actionText}.` };
