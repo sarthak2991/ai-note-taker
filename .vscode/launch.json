@@ -1,0 +1,40 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "AI Notes API (development env)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": [
+        "ai_notes.main:app",
+        "--app-dir",
+        "${workspaceFolder}/apps/api/src"
+      ],
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "envFile": "${workspaceFolder}/.env.debug",
+      "env": {
+        "AI_NOTES_DATABASE_URL": "sqlite+aiosqlite:///./ai_notes.db",
+        "AI_NOTES_AUTO_CREATE_SCHEMA": "true"
+      },
+      "justMyCode": true,
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "AI Notes ingestion worker (development env)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "ai_notes.worker",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "envFile": "${workspaceFolder}/.env.debug",
+      "env": {
+        "AI_NOTES_DATABASE_URL": "sqlite+aiosqlite:///./ai_notes.db",
+        "AI_NOTES_AUTO_CREATE_SCHEMA": "true"
+      },
+      "justMyCode": true,
+      "console": "integratedTerminal"
+    }
+  ]
+}

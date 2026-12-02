@@ -41,6 +41,16 @@ and database configuration:
 .venv/bin/python -m ai_notes.worker
 ```
 
+### Debug with VS Code
+
+The checked-in `.vscode/launch.json` profiles `AI Notes API (development env)`
+and `AI Notes ingestion worker (development env)` load `${workspaceFolder}/.env.debug`
+through the Python debugger's `envFile` support. This file is read as dotenv
+key/value data; it must not be run with `source`, and it must not contain shell
+commands or command substitution. Select either profile from Run and Debug and
+press F5. The worker profile runs `ai_notes.worker` with the same development
+database and provider configuration as the API.
+
 The API only enqueues extraction jobs. The worker claims them, downloads the
 current Drive revision with the stored backend credential, and runs extraction,
 chunking, and optional local embeddings. Run exactly one worker with SQLite;
@@ -353,14 +363,8 @@ personal LlamaParse key in the app; `AI_NOTES_LLAMA_PARSE_API_KEY` is local-lab-
 Source bytes are written only to a temporary file for the provider SDK and are never
 logged or persisted.
 
-For local PostgreSQL verification, start the repository service and run the
-migrations against it:
-
-```bash
-docker compose up -d postgres
-AI_NOTES_DATABASE_URL=postgresql+asyncpg://ai_notes:ai_notes_dev@localhost:5432/ai_notes \
-  .venv/bin/alembic -c apps/api/alembic.ini upgrade head
-```
+Local development uses SQLite at `ai_notes.db`; the VS Code profiles set
+`AI_NOTES_AUTO_CREATE_SCHEMA=true` and do not require Docker or PostgreSQL.
 
 ## Verify
 

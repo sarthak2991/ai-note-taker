@@ -16,7 +16,6 @@ ai-note-taker/
 │   └── PLANNING.md                # Product plan and delivery milestones
 ├── .editorconfig                  # Shared editor whitespace defaults
 ├── .gitignore                     # Generated and secret-file exclusions
-├── compose.yaml                   # Local PostgreSQL service
 └── README.md                      # Local setup and verification commands
 ```
 
@@ -377,8 +376,6 @@ ai-note-taker/
   guidance rather than shipped runtime code.
 - `.editorconfig` and `.gitignore` keep formatting consistent and exclude local
   environments, caches, build artifacts, and secrets.
-- `compose.yaml` provides a local PostgreSQL service for migration and deployment
-  parity checks; SQLite remains available for lightweight development and tests.
 - `README.md` contains the runnable local setup. `docs/PLANNING.md` defines the
   product scope and ordered milestones; this document maps implemented flow.
 - `docs/MCP_VM_TESTING.md` provides the staged deployment, Auth0 connection,

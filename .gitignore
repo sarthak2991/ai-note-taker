@@ -2,6 +2,8 @@
 .env
 .env.local
 .env.mcp
+.env.production
+.env.debug
 .venv/
 .local/
 __pycache__/
