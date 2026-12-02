@@ -76,7 +76,7 @@ class Settings(BaseSettings):
     groq_free_tokens_per_day: int = Field(default=200_000, ge=1)
     groq_free_requests_per_minute: int = Field(default=30, ge=1)
     groq_free_requests_per_day: int = Field(default=1_000, ge=1)
-    groq_ingestion_output_tokens_per_chunk: int = Field(default=120, ge=20, le=500)
+    groq_ingestion_output_tokens_per_chunk: int = Field(default=160, ge=20, le=500)
     gemini_ingestion_models: list[str] = Field(
         default_factory=lambda: ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
     )

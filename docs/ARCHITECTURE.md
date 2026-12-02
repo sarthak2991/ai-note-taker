@@ -514,7 +514,7 @@ flowchart TD
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
     LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
     LL -->|record card candidates and every local LLM request's content-free packing| LCP[.local/chunk_card_packing.json]
-    LA -->|approved request| LGC[Sequential cards: Gemini → NIM/OpenRouter reasoning off → Groq]
+    LA -->|approved request| LGC[Sequential cards: Gemini minimal thinking → NIM/OpenRouter reasoning off → Groq]
     LGC -->|immediately record raw reply and validation outcome| LAR[.local/llm_api_response.json + transcript]
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal with request-scoped configured keys]

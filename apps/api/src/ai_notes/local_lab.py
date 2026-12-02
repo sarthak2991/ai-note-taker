@@ -126,7 +126,7 @@ class LocalCachedChunkCardProvider:
 
     @property
     def output_tokens_per_chunk(self) -> int:
-        return int(getattr(self.provider, "output_tokens_per_chunk", 120))
+        return int(getattr(self.provider, "output_tokens_per_chunk", 160))
 
     @property
     def tokens_per_minute(self) -> int | None:
@@ -247,7 +247,7 @@ class LocalPersistedQuotaProvider:
 
     @property
     def output_tokens_per_chunk(self) -> int:
-        return int(getattr(self.provider, "output_tokens_per_chunk", 120))
+        return int(getattr(self.provider, "output_tokens_per_chunk", 160))
 
     @property
     def tokens_per_minute(self) -> int | None:
@@ -280,7 +280,7 @@ class LocalPersistedQuotaProvider:
         if now.date().isoformat() != record["day"]:
             record["day"], record["day_requests"] = now.date().isoformat(), 0
         reserved = estimated_input_tokens + chunk_count * int(
-            getattr(self.provider, "output_tokens_per_chunk", 120)
+            getattr(self.provider, "output_tokens_per_chunk", 160)
         )
         target = int(getattr(self.provider, "target_input_tokens", 45_000) or 45_000)
         available = int(getattr(self.provider, "tokens_per_minute", 0)) - int(
@@ -311,7 +311,7 @@ class LocalPersistedQuotaProvider:
             raise
         record = self._record()
         record["minute_tokens"] = int(record["minute_tokens"]) + estimate + len(chunks) * int(
-            getattr(self.provider, "output_tokens_per_chunk", 120)
+            getattr(self.provider, "output_tokens_per_chunk", 160)
         )
         record["minute_requests"] = int(record["minute_requests"]) + 1
         record["day_requests"] = int(record["day_requests"]) + 1
@@ -631,7 +631,7 @@ def _append_chunk_card_packing_event(
     accepted: bool,
 ) -> None:
     """Record local packing decisions without retaining source content or credentials."""
-    output_tokens_per_chunk = int(getattr(provider, "output_tokens_per_chunk", 120))
+    output_tokens_per_chunk = int(getattr(provider, "output_tokens_per_chunk", 160))
     target_input_tokens = getattr(provider, "target_input_tokens", None)
     tokens_per_minute = getattr(provider, "tokens_per_minute", None)
     event = {
@@ -732,7 +732,7 @@ def _chunk_card_packing_rejection_reasons(
     """Explain known local packing limits; preserve an explicit fallback for adapters."""
     if accepted:
         return []
-    output_tokens_per_chunk = int(getattr(provider, "output_tokens_per_chunk", 120))
+    output_tokens_per_chunk = int(getattr(provider, "output_tokens_per_chunk", 160))
     reserved = estimated_input_tokens + chunk_count * output_tokens_per_chunk
     target = getattr(provider, "target_input_tokens", None)
     reasons: list[str] = []

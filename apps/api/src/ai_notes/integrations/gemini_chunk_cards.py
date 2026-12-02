@@ -45,7 +45,7 @@ class GeminiChunkCardProvider:
         requests_per_minute: int = 15,
         requests_per_day: int = 500,
         target_input_tokens: int = 45_000,
-        output_tokens_per_chunk: int = 120,
+        output_tokens_per_chunk: int = 160,
         client: httpx.AsyncClient | None = None,
         before_request: Callable[[dict[str, object]], Awaitable[None]] | None = None,
     ) -> None:
@@ -119,6 +119,7 @@ class GeminiChunkCardProvider:
                             "temperature": 0,
                             "maxOutputTokens": payload["max_completion_tokens"],
                             "responseMimeType": "application/json",
+                            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
                         },
                     }
                     if self.before_request is not None:

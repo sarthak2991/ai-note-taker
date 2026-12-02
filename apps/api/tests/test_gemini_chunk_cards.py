@@ -64,6 +64,7 @@ async def test_gemini_cards_use_json_and_enforce_target_batch_budget() -> None:
     await client.aclose()
     assert cards[0]["chunk_id"] == "one"
     assert requests[0]["generationConfig"]["responseMimeType"] == "application/json"
+    assert requests[0]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
     assert request_urls == [
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent"
     ]
