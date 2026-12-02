@@ -67,10 +67,15 @@ def test_markdown_extraction_preserves_heading_and_line_locator() -> None:
 class FakeEmbeddingEncoder:
     def __init__(self) -> None:
         self.inputs: list[str] = []
+        self.batch_sizes: list[int] = []
 
     def encode(self, text: str) -> tuple[float, ...]:
         self.inputs.append(text)
         return (1.0, float(len(text)))
+
+    def encode_many(self, texts: list[str], *, batch_size: int = 8) -> tuple[tuple[float, ...], ...]:
+        self.batch_sizes.append(batch_size)
+        return tuple(self.encode(text) for text in texts)
 
 
 class FakeChunkCardProvider:
@@ -798,6 +803,7 @@ async def test_native_ingestion_is_idempotent_and_persists_citation_chunks(
     assert chunks[0].text == "Ship ingestion safely."
     assert chunks[0].search_text == "Ship ingestion safely."
     assert encoder.inputs == ["Ship ingestion safely."]
+    assert encoder.batch_sizes == [8]
     embedding = await db_session.scalar(
         select(ContentEmbedding).where(ContentEmbedding.content_chunk_id == chunks[0].id)
     )

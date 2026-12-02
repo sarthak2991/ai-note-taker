@@ -200,12 +200,17 @@ class ChunkEmbeddingService:
         encoder: EmbeddingEncoder,
         model_name: str,
         model_revision: str,
+        batch_size: int = 8,
     ) -> None:
+        if batch_size < 1:
+            raise ValueError("embedding_batch_size_must_be_positive")
         self.encoder = encoder
         self.model_name = model_name
         self.model_revision = model_revision
+        self.batch_size = batch_size
 
     async def index(self, session: AsyncSession, *, chunks: list[ContentChunk]) -> None:
+        pending: list[tuple[ContentChunk, ContentEmbedding]] = []
         for chunk in chunks:
             existing = await session.scalar(
                 select(ContentEmbedding).where(
@@ -226,14 +231,31 @@ class ChunkEmbeddingService:
                 status="embedding",
             )
             session.add(embedding)
+            pending.append((chunk, embedding))
+
+        for offset in range(0, len(pending), self.batch_size):
+            batch = pending[offset : offset + self.batch_size]
+            texts = [chunk.search_text for chunk, _ in batch]
             try:
-                embedding.vector_data = list(self.encoder.encode(chunk.search_text))
-                if not embedding.vector_data:
-                    raise ValueError("empty_embedding")
-                embedding.status = "indexed"
+                encode_many = getattr(self.encoder, "encode_many", None)
+                if callable(encode_many):
+                    vectors = encode_many(texts, batch_size=self.batch_size)
+                else:
+                    vectors = tuple(self.encoder.encode(text) for text in texts)
+                if len(vectors) != len(batch):
+                    raise ValueError("embedding_count_mismatch")
             except Exception:
-                embedding.status = "failed"
-                embedding.error_code = "embedding_failed"
+                for _, embedding in batch:
+                    embedding.status = "failed"
+                    embedding.error_code = "embedding_failed"
+                continue
+            for (_, embedding), vector in zip(batch, vectors, strict=True):
+                embedding.vector_data = list(vector)
+                if not embedding.vector_data:
+                    embedding.status = "failed"
+                    embedding.error_code = "embedding_failed"
+                    continue
+                embedding.status = "indexed"
         logger.info(
             "Chunk embeddings indexed scope=system operation=ingestion chunk_count=%s", len(chunks)
         )

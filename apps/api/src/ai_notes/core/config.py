@@ -145,6 +145,7 @@ class Settings(BaseSettings):
     content_embedding_model_path: str = ".local/models/huggingface/BAAI-bge-small-en-v1.5"
     content_embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     content_embedding_model_revision: str = "local-v1"
+    embedding_batch_size: int = Field(default=8, ge=1, le=64)
     content_retrieval_limit: int = 8
     qa_post_rrf_cosine_threshold: float = Field(default=0.70, ge=-1, le=1)
     create_cross_encoder_model_path: str = (

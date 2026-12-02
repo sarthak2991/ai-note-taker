@@ -595,6 +595,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
             encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
+            batch_size=settings.embedding_batch_size,
         )
     except (FileNotFoundError, RuntimeError):
         embeddings = None
