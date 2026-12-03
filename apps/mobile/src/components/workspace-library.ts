@@ -4,3 +4,9 @@ export const workspaceLibraryLabels = {
   chooseNote: 'Choose note',
   attachIndexedDocument: 'Attach indexed document',
 } as const;
+
+export const assistantFlowLabels = {
+  qa: 'Q&A',
+  create: 'Create',
+  update: 'Update',
+} as const;

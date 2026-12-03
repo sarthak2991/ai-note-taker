@@ -12,6 +12,7 @@ import {
   type SignInResult,
 } from '../api/client';
 import { clearSessionToken, getSessionToken, saveSessionToken } from './session-storage';
+import { PublicApiError } from '../notification-model';
 
 const discovery: AuthSession.DiscoveryDocument = {
   authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
@@ -27,6 +28,7 @@ const scopes = [
 ];
 
 type OnboardingState =
+  | { kind: 'restoring' }
   | { kind: 'idle' }
   | { kind: 'authorizing' }
   | { kind: 'provisioning' }
@@ -38,7 +40,7 @@ function getOAuthPlatform(): 'ios' | 'android' | 'web' | undefined {
 }
 
 export function useGoogleOnboarding(apiAvailable: boolean) {
-  const [state, setState] = useState<OnboardingState>({ kind: 'idle' });
+  const [state, setState] = useState<OnboardingState>({ kind: 'restoring' });
   const [signedIn, setSignedIn] = useState<SignInResult | null>(null);
   const [oauthConfig, setOauthConfig] = useState<GoogleOAuthPublicConfig | null>(null);
   const oauthPlatform = getOAuthPlatform();
@@ -82,12 +84,23 @@ export function useGoogleOnboarding(apiAvailable: boolean) {
     let isActive = true;
     void getSessionToken()
       .then(async (sessionToken) => {
-        if (!sessionToken) return;
+        if (!sessionToken) {
+          if (isActive) setState({ kind: 'idle' });
+          return;
+        }
         let current;
         try {
           current = await getCurrentSession(sessionToken);
-        } catch {
-          await clearSessionToken();
+        } catch (error) {
+          if (isUnauthorized(error)) {
+            await clearSessionToken();
+            if (isActive) setState({ kind: 'idle' });
+          } else if (isActive) {
+            setState({
+              kind: 'error',
+              message: error instanceof Error ? error.message : 'Session restoration failed.',
+            });
+          }
           return;
         }
         const restored: SignInResult = {
@@ -176,4 +189,8 @@ export function useGoogleOnboarding(apiAvailable: boolean) {
     clientConfigured: Boolean(oauthConfig),
     needsDriveRetry: Boolean(signedIn && state.kind === 'error'),
   };
+}
+
+function isUnauthorized(error: unknown): boolean {
+  return error instanceof PublicApiError && (error.status === 401 || error.code === 'sign_in_required');
 }

@@ -772,6 +772,35 @@ async def test_note_question_persists_audit_and_validated_citation(
 
 
 @pytest.mark.anyio
+async def test_add_to_note_answer_builds_the_update_prompt_on_the_backend(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = PerSelectedNoteUpdateProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="",
+        add_to_note_answer="The project plan is ready.",
+        note_ids=["note-1"],
+        explicit_route="/update",
+    )
+
+    assert provider.calls[0]["prompt"] == (
+        "Incorporate this assistant answer into the selected note where it improves the document. "
+        "Preserve accurate existing content and return a complete proposed revision.\n\n"
+        "ANSWER TO INCORPORATE:\nThe project plan is ready."
+    )
+
+
+@pytest.mark.anyio
 async def test_workspace_question_retrieves_ranked_current_chunks_without_selection(
     db_session: AsyncSession,
 ) -> None:

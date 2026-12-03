@@ -48,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 class AssistantRequest(BaseModel):
     prompt: str = Field(default="", max_length=20_000)
+    add_to_note_answer: str | None = Field(default=None, max_length=20_000)
     note_ids: list[str] = Field(default_factory=list, max_length=10)
     source_note_ids: list[str] = Field(default_factory=list, max_length=10)
     attachment_ids: list[str] = Field(default_factory=list, max_length=10)
@@ -397,6 +398,7 @@ async def submit_assistant_request(
             user=auth.user,
             workspace=auth.workspace,
             prompt=payload.prompt,
+            add_to_note_answer=payload.add_to_note_answer,
             note_ids=payload.note_ids,
             source_note_ids=payload.source_note_ids,
             attachment_ids=payload.attachment_ids,

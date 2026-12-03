@@ -795,6 +795,7 @@ export function submitAssistantRequest(
   sessionToken: string,
   payload: {
     prompt: string;
+    add_to_note_answer?: string;
     note_ids?: string[];
     source_note_ids?: string[];
     attachment_ids?: string[];
