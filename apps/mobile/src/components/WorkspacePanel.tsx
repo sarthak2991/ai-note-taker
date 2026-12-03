@@ -592,30 +592,39 @@ export function WorkspacePanel({ sessionToken }: Props) {
     const subject = group[0].operation === 'create_note'
       ? 'this new note'
       : group[0].operation === 'update_note' ? 'this note' : 'this change';
+    const confirmationMessage = `Approve ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`;
+    const applyDecision = () => {
+      void (async () => {
+        setBusy(true);
+        try {
+          await decideApprovalGroup(sessionToken, group.map((approval) => approval.id), selected);
+          notifySuccess(
+            'Apply proposal decision',
+            'Proposal decision applied',
+            `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
+          );
+          await refresh();
+        } catch (error) {
+          reportError(error, 'Apply proposal decision');
+          setBusy(false);
+        }
+      })();
+    };
+    // react-native-web currently provides a no-op Alert.alert implementation.
+    if (Platform.OS === 'web') {
+      if (typeof globalThis.confirm === 'function' && globalThis.confirm(confirmationMessage)) {
+        applyDecision();
+      }
+      return;
+    }
     Alert.alert(
       'Confirm proposal decision',
-      `Approve ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`,
+      confirmationMessage,
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Confirm',
-          onPress: () => {
-            void (async () => {
-              setBusy(true);
-              try {
-                await decideApprovalGroup(sessionToken, group.map((approval) => approval.id), selected);
-                notifySuccess(
-                  'Apply proposal decision',
-                  'Proposal decision applied',
-                  `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
-                );
-                await refresh();
-              } catch (error) {
-                reportError(error, 'Apply proposal decision');
-                setBusy(false);
-              }
-            })();
-          },
+          onPress: applyDecision,
         },
       ],
     );

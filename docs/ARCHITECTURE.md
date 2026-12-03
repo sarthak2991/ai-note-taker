@@ -473,6 +473,7 @@ flowchart TD
     M -->|workspace open or manual Sync| API
     M -->|Show notes or + → Choose note| NL[Notes panel and selected-note editor]
     M -->|Show documents or + → Attach indexed document| DL[Indexed documents panel]
+    M -->|Approve selected: platform confirmation, then grouped decision| A
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
     S --> K{Knowledge scope}
