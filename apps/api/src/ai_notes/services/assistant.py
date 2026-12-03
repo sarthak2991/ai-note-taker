@@ -86,6 +86,11 @@ DEFAULT_ACTION_PROMPTS = {
         "content and make only well-supported improvements."
     ),
 }
+ADD_TO_NOTE_PROMPT_PREFIX = (
+    "Incorporate this assistant answer into the selected note where it improves the document. "
+    "Preserve accurate existing content and return a complete proposed revision.\n\n"
+    "ANSWER TO INCORPORATE:\n"
+)
 ANSWER_MODE_ROUTES = {
     "notes": AssistantRoute.ANSWER_FROM_NOTES,
     "general": AssistantRoute.GENERAL_ANSWER,
@@ -311,6 +316,7 @@ class AssistantService:
         workspace: Workspace,
         prompt: str,
         note_ids: list[str],
+        add_to_note_answer: str | None = None,
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
@@ -330,6 +336,10 @@ class AssistantService:
         route, prompt, effective_response_mode = self._resolve_request(
             prompt=prompt, explicit_route=explicit_route, response_mode=response_mode
         )
+        if add_to_note_answer is not None:
+            if route != AssistantRoute.UPDATE_NOTE:
+                raise AssistantError("An answer can only be added to a note with an update action.")
+            prompt = self._build_add_to_note_prompt(add_to_note_answer)
         uses_default_create_request = (
             route == AssistantRoute.CREATE_NOTE
             and self._is_default_create_request(raw_prompt, explicit_route)
@@ -1038,6 +1048,13 @@ class AssistantService:
             "response_format": {"type": "json_object"},
         }
         return max(1, len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) // 4)
+
+    @staticmethod
+    def _build_add_to_note_prompt(answer: str) -> str:
+        normalized_answer = answer.strip()
+        if not normalized_answer:
+            raise AssistantError("The assistant answer is empty and cannot be added to a note.")
+        return f"{ADD_TO_NOTE_PROMPT_PREFIX}{normalized_answer}"
 
     @staticmethod
     def _is_default_create_request(raw_prompt: str, explicit_route: str | None) -> bool:

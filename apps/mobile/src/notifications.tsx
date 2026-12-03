@@ -78,11 +78,11 @@ export function NotificationButton() {
       <Text style={styles.bell}>●</Text><Text style={styles.buttonText}>Notifications</Text>{unread ? <Text style={styles.badge}>{unread}</Text> : null}
     </Pressable>
     <Modal animationType="fade" onRequestClose={() => setOpen(false)} transparent visible={open}>
-      <View style={styles.modalBackdrop}>
-        <View style={styles.modalPanel}>
+      <Pressable accessibilityLabel="Close notifications" onPress={() => setOpen(false)} style={styles.modalBackdrop}>
+        <View onStartShouldSetResponder={() => true} style={styles.modalPanel}>
           <NotificationPanel onClose={() => setOpen(false)} />
         </View>
-      </View>
+      </Pressable>
     </Modal>
   </View>;
 }

@@ -126,6 +126,7 @@ ai-note-taker/
   for editing, regeneration, cancellation, and proposal decisions, emits no-store/CSP/frame
   protections, and exposes no Drive-write action. The MCP adapter also publishes a small `ui://`
   review resource that renders the same checkbox/edit/confirmation flow when a host supports MCP Apps;
+  its proposal previews show readable Markdown and MathML text while the edit fields retain the source.
   the secure browser route remains the fallback. An explicit review action mints a hash-only,
   single-use confirmation token tied to the exact reviewed and selected approval IDs;
   `confirm_add_to_notes` consumes only that token and stored identifiers before delegating grouped
@@ -217,7 +218,8 @@ ai-note-taker/
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
   destinations stored with their approval. Otherwise the
-  client-selected Notes, General, or Combined response mode determines the answer path.
+  the mobile client defaults to Q&A for read-only requests; Create and Update are explicit command
+  flows selected from the composer.
   It loads selected Drive notes, reads the direct `RULES.md` for their folder (or the `AI Notes`
   root when selected sources span folders), and uses
   the best-fit configured provider with the requesting user's personal key to produce section patches, persists AI audit records, validates
@@ -355,16 +357,28 @@ ai-note-taker/
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals; each update-note group writes once with revision checks. The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
-  idempotency key. Its Documents panel shows attachment indexing status and its `+` picker
-  attaches indexed Drive documents to the next request.
+  idempotency key. Its Notes panel uses passive rows with explicit Open and Re-index actions, while
+  Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
+  next request. Q&A answers remain read-only in the composer; note changes use the explicit Update
+  flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
+  display Markdown as readable text; note and proposal editors retain the original Markdown.
+  Trash actions are not exposed in the workspace UI.
 - `apps/mobile/src/components/workspace-library.ts` centralizes the labels used
-  by the notes panel and the separate indexed-document attachment action.
+  by the notes panel and the separate indexed-document attachment action. The composer exposes
+  three flows: Q&A (the default), Create, and Update; legacy Notes, General, and Combined mode
+  controls are not rendered. The active flow is shown with the primary control styling; Create
+  uses the documents already attached in the composer rather than destination or source panels.
+  Update targets the currently selected note, and Create uses the backend default destination.
+  Selected documents appear as removable chips inside the composer above the prompt, and assistant
+  progress/completion copy is delivered through the shared notification surface.
 - `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
   LlamaParse keys. Each secret is entered beside its Save action, encrypted through the typed
   API boundary, and represented in the workspace only by a configured/not-configured status.
   It also owns enabled-model and OCR-tier preferences so all AI configuration stays together.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
-  attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
+  attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded readable chunk previews.
+- `apps/mobile/src/components/markdown-text.ts` provides the native-safe plain-text fallback;
+  `MarkdownText.tsx` uses react-markdown, remark-math, and rehype-katex on web for Markdown and LaTeX.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
   and allowlisted Docker maintenance behind mobile-friendly internal-tool tabs; each list uses
   bounded server-side pagination, including per-document ingestion chunks.
@@ -464,15 +478,22 @@ flowchart TD
     MCP -->|notes:propose + exact host content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
     ATN -->|opaque state + grouped reviewable proposals; no Drive write| H
-    H -->|MCP App checkbox/edit/confirm resource| MR[ui:// grouped review]
+    H -->|MCP App checkbox/edit/confirm; readable proposal previews| MR[ui:// grouped review]
     H -->|HTTPS fallback link| BR[CSRF-protected grouped review]
     MR -->|select, edit, confirm| ATN
     BR -->|select, edit, confirm; no direct execution| ATN
     BR -->|reviewed + selected IDs; single-use token| MCP
     MCP -->|stored decision IDs + token only| A
     M -->|workspace open or manual Sync| API
-    M -->|Show notes or + → Choose note| NL[Notes panel and selected-note editor]
-    M -->|Show documents or + → Attach indexed document| DL[Indexed documents panel]
+    M -->|Show notes| NL[Notes panel and selected-note editor]
+    M -->|read-only answers and proposals| RT[Markdown shown as readable text]
+    NE -->|edit original Markdown| M
+    M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
+    NL -->|explicit Open action; no row tap| NE[Selected-note editor]
+    NS -->|Select note| NL
+    M -->|Show documents| DL[Documents panel]
+    M -->|+ → Attach indexed document; Select only| DS[Indexed document selection panel]
+    DS -->|Select document| M
     M -->|Approve selected: platform confirmation, then grouped decision| A
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
@@ -580,10 +601,16 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
     [*] --> ServiceCheck: one health call per page/app load
-    ServiceCheck --> LoginSurface: API available; Drive CTA and workflow cards visible
-    LoginSurface --> SignIn: user connects Google Drive
+    ServiceCheck --> SessionRestore: API available; restore browser session before choosing a surface
+    SessionRestore --> Restoring: session token exists; validate identity and Drive root
+    SessionRestore --> LoginSurface: no session token
+    Restoring --> Library: session authorized; workspace restored
+    Restoring --> LoginSurface: session unauthorized; clear token
+    Restoring --> SessionError: temporary restoration failure; retain error context
+    SessionError --> Restoring: retry session validation
     ServiceCheck --> Retry: API unavailable
     Retry --> ServiceCheck
+    LoginSurface --> SignIn: user connects Google Drive
     SignIn --> TokenExchange: authorization code + PKCE
     TokenExchange --> DriveSetup: verified identity + encrypted connection
     DriveSetup --> Conflict: AI Notes folder already exists
@@ -592,7 +619,10 @@ stateDiagram-v2
     Reconcile --> Library: current Drive tree and revisions checked
     Library --> KeySettings: Configure keys beside Sync Drive
     KeySettings --> Library: return to workspace; statuses remain masked
-    Library --> EditNote: open existing note
+    Library --> NotesPanel: Show notes; rows are passive
+    NotesPanel --> EditNote: explicit Open action
+    Library --> NoteSelection: Choose note from the assistant add menu
+    NoteSelection --> EditNote: Select action
     PersonalScope --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract
@@ -608,7 +638,7 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: direct file text is selected; no resolution
-    UpdateSource[Command /update] --> CandidateSearch: query or Add-to-Note context retrieves note sections and selected indexed document chunks
+    UpdateSource[Explicit Update request] --> CandidateSearch: visible update prompt retrieves note sections and selected indexed document chunks
     CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
     ScopeFilter --> UpdateEvidence: current note sections plus source-document chunks
     ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
@@ -633,23 +663,19 @@ stateDiagram-v2
     Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current revisions
-    Library --> AskAI: ask questions, summaries, or task/deadline requests in Notes, General, or Combined mode
+    Library --> AskAI: Q&A by default, or choose Create or Update command flow
     AskAI --> AssistantPending: press Enter; synchronous client lock plus idempotency key
     AssistantPending --> AssistantReplay: exact retry returns stored response; active duplicate is rejected
     AssistantReplay --> Answer
     AssistantPending --> Answer: selected sources
-    AssistantPending --> GeneralAnswer: explicit selected-draft context plus general response
-    AssistantPending --> CombinedAnswer: synthesize cited notes with clearly labeled general context
     AssistantPending --> AssistantError: API failure creates toast and notification entry
     AssistantError --> Notifications: panel retains safe error, action, and support reference
     Notifications --> AskAI: user corrects a user-side issue or continues after service recovery
     AssistantPending --> QARerank: qa_hybrid RRF top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
-    Answer --> AddToNote: select candidate note targets
-    GeneralAnswer --> AddToNote
-    CombinedAnswer --> AddToNote
-    AddToNote --> RuleCombine: /update generates one proposal per selected note
+    Answer --> ActionSelection: choose explicit Create or Update flow for note changes
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
+    ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window

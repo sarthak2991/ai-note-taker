@@ -3,7 +3,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
-  createFolder,
   decideApprovalGroup,
   editApprovalProposal,
   dismissInterruptedApproval,
@@ -16,9 +15,7 @@ import {
   reindexNote,
   retrieveUpdateCandidates,
   revertNoteRevision,
-  setNoteTrashed,
   submitAssistantRequest,
-  submitSelectedNoteUpdates,
   synchronizeNotes,
   uploadFile,
   updateNote,
@@ -27,13 +24,14 @@ import {
   type AssistantResult,
   type Note,
   type NoteRevision,
-  type UpdateCandidate,
 } from '../api/client';
 import { router } from 'expo-router';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
-import { workspaceLibraryLabels } from './workspace-library';
+import { assistantFlowLabels, workspaceLibraryLabels } from './workspace-library';
+import { markdownText } from './markdown-text';
+import { MarkdownText } from './MarkdownText';
 
 type Props = {
   sessionToken: string;
@@ -41,14 +39,9 @@ type Props = {
 
 type PendingNoteAction = {
   route: '/create' | '/update';
-  prompt: string;
 };
 
-type AssistantRequestStatus =
-  | { kind: 'idle' }
-  | { kind: 'sending' }
-  | { kind: 'complete'; message: string }
-  | { kind: 'error'; message: string };
+type AssistantRequestStatus = { kind: 'idle' } | { kind: 'sending' };
 
 function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -66,6 +59,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [notesPanelOpen, setNotesPanelOpen] = useState(false);
+  const [notesSelectionMode, setNotesSelectionMode] = useState(false);
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
@@ -74,17 +68,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [name, setName] = useState('');
   const [content, setContent] = useState('');
   const [assistantPrompt, setAssistantPrompt] = useState('');
-  const [assistantResponseMode, setAssistantResponseMode] = useState<'notes' | 'general' | 'combined'>('notes');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [assistantRequestStatus, setAssistantRequestStatus] = useState<AssistantRequestStatus>({ kind: 'idle' });
   const [pendingNoteAction, setPendingNoteAction] = useState<PendingNoteAction | null>(null);
-  const [actionNoteIds, setActionNoteIds] = useState<string[]>([]);
-  const [actionSourceNoteIds, setActionSourceNoteIds] = useState<string[]>([]);
-  const [actionSourceAttachmentIds, setActionSourceAttachmentIds] = useState<string[]>([]);
-  const [updateCandidates, setUpdateCandidates] = useState<UpdateCandidate[]>([]);
-  const [selectedCandidateChunkIds, setSelectedCandidateChunkIds] = useState<string[]>([]);
-  const [actionDestination, setActionDestination] = useState<{ parentId?: string; knowledgeScope?: 'personal' | 'global' }>({ knowledgeScope: 'personal' });
-  const [newFolderName, setNewFolderName] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [selectedApprovalIds, setSelectedApprovalIds] = useState<Record<string, string[]>>({});
   const [editingApproval, setEditingApproval] = useState<Approval | null>(null);
@@ -167,6 +153,14 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
+  const selectNoteForAssistant = (note: Note) => {
+    setNotesPanelOpen(false);
+    setSelected(note);
+    setName(note.name);
+    setContent(note.content ?? '');
+    setNoteRevisions([]);
+  };
+
   const saveNote = async () => {
     if (!selected) return;
     setBusy(true);
@@ -208,18 +202,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
       await refresh();
     } catch (error) {
       reportError(error, 'Restore Drive version');
-      setBusy(false);
-    }
-  };
-
-  const toggleTrash = async (note: Note) => {
-    setBusy(true);
-    try {
-      await setNoteTrashed(sessionToken, note.id, !note.trashed);
-      if (selected?.id === note.id) setSelected(null);
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Change trash state');
       setBusy(false);
     }
   };
@@ -289,24 +271,31 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
   const askAssistant = async (
     route?: string,
-    responseMode?: 'notes' | 'general' | 'combined',
     promptOverride?: string,
     noteIds?: string[],
     sourceNoteIds?: string[],
     sourceAttachmentIds?: string[],
     selectedChunkIds?: string[],
     destination?: { parentId?: string; knowledgeScope?: 'personal' | 'global' },
+    addToNoteAnswer?: string,
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
-    if (!requestPrompt.trim() || assistantRequestStatus.kind === 'sending' || assistantRequestInFlight.current) return false;
+    const answerToAdd = addToNoteAnswer?.trim();
+    if ((!requestPrompt.trim() && !answerToAdd) || assistantRequestStatus.kind === 'sending' || assistantRequestInFlight.current) return false;
     // This changes synchronously, before React can render the disabled control.
     assistantRequestInFlight.current = true;
     setAssistantRequestStatus({ kind: 'sending' });
-    setMessage('Assistant request sent. Preparing your response…');
+    notify({
+      severity: 'success',
+      action: 'Assistant request',
+      title: 'Assistant request sent',
+      message: 'Preparing your response…',
+    });
     setBusy(true);
     try {
       const result = await submitAssistantRequest(sessionToken, {
         prompt: requestPrompt.trim(),
+        ...(answerToAdd ? { add_to_note_answer: answerToAdd } : {}),
         note_ids: noteIds ?? (selected ? [selected.id] : []),
         ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
         ...(selectedChunkIds ? { selected_chunk_ids: selectedChunkIds } : {}),
@@ -315,10 +304,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ...(destination?.knowledgeScope ? { knowledge_scope: destination.knowledgeScope } : {}),
         grounding_scope: 'selected',
         ...(route ? { route } : {}),
-        ...(responseMode ? { response_mode: responseMode } : {}),
         ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
       }, createIdempotencyKey());
       setAssistantResult(result);
+      setAssistantPrompt('');
       notifySuccess(
         'Assistant request',
         result.kind === 'proposal' ? 'Proposal ready' : 'Assistant response ready',
@@ -326,12 +315,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
           ? 'Review the assistant proposal before approving it.'
           : 'Assistant response completed.',
       );
-      setAssistantRequestStatus({
-        kind: 'complete',
-        message: result.kind === 'proposal'
-          ? 'API response received — review the proposal below.'
-          : 'API response received — your answer is shown below.',
-      });
+      setAssistantRequestStatus({ kind: 'idle' });
       await refresh();
       return true;
     } catch (error) {
@@ -344,58 +328,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const beginNoteAction = (route: PendingNoteAction['route'], promptOverride?: string) => {
-    const requestPrompt = promptOverride ?? assistantPrompt;
-    setActionNoteIds([]);
-    setUpdateCandidates([]);
-    setSelectedCandidateChunkIds([]);
-    setActionSourceNoteIds([]);
-    setActionSourceAttachmentIds(
-      route === '/create'
-        ? selectedAttachmentIds.filter(
-          (id) => attachments.find((attachment) => attachment.id === id)?.extraction_status !== 'unsupported',
-        )
-        : selectedAttachmentIds.filter((id) => {
-          const attachment = attachments.find((value) => value.id === id);
-          return Boolean(attachment?.mime_type.startsWith('image/') || attachment?.extraction_status === 'indexed');
-        }),
-    );
-    setActionDestination({ knowledgeScope: 'personal' });
-    setPendingNoteAction({ route, prompt: requestPrompt.trim() });
-    if (route === '/update' && requestPrompt.trim()) {
-      void retrieveUpdateCandidates(sessionToken, requestPrompt.trim())
-        .then((candidates) => {
-          setUpdateCandidates(candidates);
-          setSelectedCandidateChunkIds(candidates.map((candidate) => candidate.chunk_id));
-          setActionNoteIds([...new Set(candidates.map((candidate) => candidate.note_id))].slice(0, 10));
-        })
-        .catch((error) => reportError(error, 'Load update targets'));
-    }
+  const beginNoteAction = (route: PendingNoteAction['route']) => {
+    setPendingNoteAction({ route });
   };
-
-  const toggleActionNote = (noteId: string) => {
-    setActionNoteIds((ids) => {
-      if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
-      if (sourceCount(actionSourceNoteIds, actionSourceAttachmentIds) >= 10) {
-      notify({ severity: 'warning', action: 'Choose sources', title: 'Choose fewer sources', message: 'Select at most 10 sources for an action.' });
-        return ids;
-      }
-      return [...ids, noteId];
-    });
-  };
-
-  const toggleCandidateChunk = (candidate: UpdateCandidate) => {
-    setSelectedCandidateChunkIds((ids) => ids.includes(candidate.chunk_id)
-      ? ids.filter((id) => id !== candidate.chunk_id)
-      : [...ids, candidate.chunk_id]);
-  };
-
-  const sourceCount = (sourceNoteIds: string[], sourceAttachmentIds: string[]) => (
-    new Set([
-      ...(pendingNoteAction?.route === '/update' ? actionNoteIds : []),
-      ...sourceNoteIds,
-    ]).size + sourceAttachmentIds.length
-  );
 
   const queueSourceIndexing = async (
     source: Note | Attachment,
@@ -428,48 +363,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
-  const unindexedCreateSources = () => [
-    ...notes
-      .filter((note) => actionSourceNoteIds.includes(note.id) && note.extraction_status !== 'indexed')
-      .map((source) => ({ source, kind: 'note' as const })),
-    ...attachments
-      .filter((attachment) => actionSourceAttachmentIds.includes(attachment.id) && attachment.extraction_status !== 'indexed')
-      .map((source) => ({ source, kind: 'attachment' as const })),
-  ];
-
-  const toggleActionSourceNote = (noteId: string) => {
-    setActionSourceNoteIds((ids) => {
-      if (ids.includes(noteId)) return ids.filter((id) => id !== noteId);
-      if (sourceCount([...ids, noteId], actionSourceAttachmentIds) > 10) {
-        notify({ severity: 'warning', action: 'Choose sources', title: 'Choose fewer sources', message: 'Select at most 10 sources for an action.' });
-        return ids;
-      }
-      return [...ids, noteId];
-    });
-    const note = notes.find((value) => value.id === noteId);
-    if (note && !actionSourceNoteIds.includes(noteId)) {
-      void queueSourceIndexing(note, 'note');
-    }
-  };
-
-  const toggleActionSourceAttachment = (attachmentId: string) => {
-    setActionSourceAttachmentIds((ids) => {
-      if (ids.includes(attachmentId)) return ids.filter((id) => id !== attachmentId);
-      if (sourceCount(actionSourceNoteIds, [...ids, attachmentId]) > 10) {
-        notify({ severity: 'warning', action: 'Choose sources', title: 'Choose fewer sources', message: 'Select at most 10 sources for an action.' });
-        return ids;
-      }
-      return [...ids, attachmentId];
-    });
-    const attachment = attachments.find((value) => value.id === attachmentId);
-    if (attachment && !actionSourceAttachmentIds.includes(attachmentId) && pendingNoteAction?.route === '/create') {
-      void queueSourceIndexing(attachment, 'attachment');
-    }
-  };
-
   const submitNoteAction = async () => {
     if (!pendingNoteAction) return;
-    const unindexedSources = pendingNoteAction.route === '/create' ? unindexedCreateSources() : [];
+    const requestPrompt = assistantPrompt.trim();
+    if (!requestPrompt) return;
+    const unindexedSources = pendingNoteAction.route === '/create'
+      ? attachments
+        .filter((attachment) => selectedAttachmentIds.includes(attachment.id) && attachment.extraction_status !== 'indexed')
+        .map((source) => ({ source, kind: 'attachment' as const }))
+      : [];
     if (unindexedSources.length) {
       for (const { source, kind } of unindexedSources) {
         void queueSourceIndexing(source, kind);
@@ -479,68 +381,62 @@ export function WorkspacePanel({ sessionToken }: Props) {
       );
       return;
     }
-    if (pendingNoteAction.route === '/update' && actionNoteIds.length === 0) {
+    if (pendingNoteAction.route === '/update' && !selected) {
       notify({ severity: 'warning', action: 'Choose note', title: 'Choose a note', message: 'Select at least one note to update, then try again.' });
       return;
     }
-    if (pendingNoteAction.route === '/update' && actionNoteIds.length > 1) {
-      setBusy(true);
+    let selectedChunkIds: string[] | undefined;
+    if (pendingNoteAction.route === '/update') {
       try {
-        const result = await submitSelectedNoteUpdates(sessionToken, {
-          prompt: pendingNoteAction.prompt,
-          note_ids: actionNoteIds,
-          source_note_ids: actionSourceNoteIds,
-          attachment_ids: actionSourceAttachmentIds,
-          selected_chunk_ids: selectedCandidateChunkIds,
-        });
-        notifySuccess(
-          'Create update proposals',
-          'Update proposals ready',
-          `Review ${result.results.length} update proposals before approving them.`,
-        );
-        setPendingNoteAction(null);
-        await refresh();
+        const candidates = await retrieveUpdateCandidates(sessionToken, requestPrompt);
+        selectedChunkIds = candidates.map((candidate) => candidate.chunk_id);
       } catch (error) {
-        reportError(error, 'Create update proposals');
-        setBusy(false);
+        reportError(error, 'Load update targets');
+        return;
       }
-      return;
     }
     const submitted = await askAssistant(
       pendingNoteAction.route,
+      requestPrompt,
+      selected ? [selected.id] : undefined,
       undefined,
-      pendingNoteAction.prompt,
-      actionNoteIds,
-      actionSourceNoteIds,
-      actionSourceAttachmentIds,
-      pendingNoteAction.route === '/update' ? selectedCandidateChunkIds : undefined,
-      pendingNoteAction.route === '/create' ? actionDestination : undefined,
+      selectedAttachmentIds,
+      selectedChunkIds,
     );
     if (submitted) setPendingNoteAction(null);
   };
 
-  const createWorkspaceFolder = async () => {
-    if (!newFolderName.trim()) return;
-    setBusy(true);
-    try {
-      const folder = await createFolder(sessionToken, { name: newFolderName.trim() });
-      setNewFolderName('');
-      setActionDestination({ parentId: folder.drive_file_id });
-      notifySuccess('Create folder', 'Folder created', `Folder ${folder.name} created and selected.`);
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Create folder');
-      setBusy(false);
+  const sendAssistantRequest = () => {
+    if (pendingNoteAction) {
+      void submitNoteAction();
+      return;
     }
+    void askAssistant(
+      undefined,
+      assistantPrompt,
+      selected ? [selected.id] : [],
+      undefined,
+      selectedAttachmentIds,
+    );
   };
 
   const addAnswerToNote = () => {
     if (!assistantResult?.answer) return;
-    const enrichmentPrompt = `Incorporate this assistant answer into the selected note where it improves the document. `
-      + `Preserve accurate existing content and return a complete proposed revision.\n\n`
-      + `ANSWER TO INCORPORATE:\n${assistantResult.answer}`;
-    setAssistantPrompt(enrichmentPrompt);
-    beginNoteAction('/update', enrichmentPrompt);
+    if (!selected) {
+      notify({ severity: 'warning', action: 'Choose note', title: 'Choose a note', message: 'Select a note before adding the answer.' });
+      return;
+    }
+    setPendingNoteAction(null);
+    void askAssistant(
+      '/update',
+      '',
+      [selected.id],
+      undefined,
+      selectedAttachmentIds,
+      undefined,
+      undefined,
+      assistantResult.answer,
+    );
   };
 
   const proposalValue = (approval: Approval): Record<string, unknown> => approval.edited_proposal ?? approval.proposal;
@@ -651,8 +547,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setDocumentsPanelOpen(true);
   };
 
-  const openNotes = () => {
+  const openNotes = (selectionMode = false) => {
     setAttachmentMenuOpen(false);
+    setNotesSelectionMode(selectionMode);
     setNotesPanelOpen(true);
   };
 
@@ -668,7 +565,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       <View style={styles.toolbar}>
         <SmallButton label="Sync Drive" onPress={sync} secondary />
         <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary />
-        <SmallButton label={workspaceLibraryLabels.showNotes} onPress={openNotes} secondary />
+        <SmallButton label={workspaceLibraryLabels.showNotes} onPress={() => openNotes()} secondary />
         <SmallButton label={workspaceLibraryLabels.showDocuments} onPress={() => openDocuments(false)} secondary />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
@@ -719,24 +616,47 @@ export function WorkspacePanel({ sessionToken }: Props) {
               : 'Select a note or attachment for grounded answers and summaries.'}
         </Text>
         <View style={styles.assistantComposer}>
-          <TextInput
-            accessibilityLabel="Assistant request"
-            multiline
-            onChangeText={setAssistantPrompt}
-            onSubmitEditing={() => void askAssistant('answer_from_notes', assistantResponseMode)}
-            onKeyPress={Platform.OS === 'web' ? (event) => {
-              if (event.nativeEvent.key === 'Enter') {
-                event.preventDefault();
-                void askAssistant('answer_from_notes', assistantResponseMode);
-              }
-            } : undefined}
-            placeholder="Ask about the selected note, then press Enter to send…"
-            returnKeyType="send"
-            submitBehavior="submit"
-            style={[styles.input, styles.assistantInput]}
-            textAlignVertical="top"
-            value={assistantPrompt}
-          />
+          <View style={styles.assistantInputShell}>
+            {selectedAttachmentIds.length ? (
+              <View accessibilityLabel="Attached documents" style={styles.attachmentChips}>
+                {selectedAttachmentIds.map((attachmentId) => {
+                  const attachment = attachments.find((value) => value.id === attachmentId);
+                  if (!attachment) return null;
+                  return (
+                    <View key={attachment.id} style={styles.attachmentChip}>
+                      <Text numberOfLines={1} style={styles.attachmentChipText}>{attachment.name}</Text>
+                      <Pressable
+                        accessibilityLabel={`Remove ${attachment.name}`}
+                        accessibilityRole="button"
+                        onPress={() => setSelectedAttachmentIds((ids) => ids.filter((id) => id !== attachment.id))}
+                        style={styles.attachmentChipRemove}
+                      >
+                        <Text style={styles.attachmentChipRemoveText}>×</Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+            <TextInput
+              accessibilityLabel="Assistant request"
+              multiline
+              onChangeText={setAssistantPrompt}
+            onSubmitEditing={sendAssistantRequest}
+              onKeyPress={Platform.OS === 'web' ? (event) => {
+                if (event.nativeEvent.key === 'Enter') {
+                  event.preventDefault();
+                  sendAssistantRequest();
+                }
+              } : undefined}
+              placeholder="Ask about the selected note, then press Enter to send…"
+              returnKeyType="send"
+              submitBehavior="submit"
+              style={[styles.input, styles.assistantInput]}
+              textAlignVertical="top"
+              value={assistantPrompt}
+            />
+          </View>
           <Pressable
             accessibilityLabel="Add attachment"
             accessibilityRole="button"
@@ -750,171 +670,24 @@ export function WorkspacePanel({ sessionToken }: Props) {
             accessibilityLabel="Send assistant request"
             accessibilityRole="button"
             disabled={busy || assistantRequestStatus.kind === 'sending'}
-            onPress={() => void askAssistant('answer_from_notes', assistantResponseMode)}
+            onPress={sendAssistantRequest}
             style={[styles.composerButton, styles.sendButton, (busy || assistantRequestStatus.kind === 'sending') && styles.buttonDisabled]}
           >
             <Text style={styles.sendButtonText}>↵</Text>
           </Pressable>
         </View>
-        {assistantRequestStatus.kind !== 'idle' ? (
-          <Text accessibilityLiveRegion="polite" accessibilityRole="status" style={styles.assistantStatus}>
-            {assistantRequestStatus.kind === 'sending' ? 'Request sent to the API — the assistant is working…' : assistantRequestStatus.message}
-          </Text>
-        ) : null}
         <View style={styles.toolbar}>
-          <SmallButton label="From notes" onPress={() => setAssistantResponseMode('notes')} secondary={assistantResponseMode !== 'notes'} />
-          <SmallButton label="General" onPress={() => setAssistantResponseMode('general')} secondary={assistantResponseMode !== 'general'} />
-          <SmallButton label="Combined" onPress={() => setAssistantResponseMode('combined')} secondary={assistantResponseMode !== 'combined'} />
+          <SmallButton label={assistantFlowLabels.qa} onPress={() => setPendingNoteAction(null)} secondary={pendingNoteAction !== null} />
+          <SmallButton label={assistantFlowLabels.create} onPress={() => beginNoteAction('/create')} secondary={pendingNoteAction?.route !== '/create'} />
+          <SmallButton label={assistantFlowLabels.update} onPress={() => beginNoteAction('/update')} secondary={pendingNoteAction?.route !== '/update'} />
         </View>
-        {pendingNoteAction ? (
-          <View style={styles.actionSelection}>
-            {pendingNoteAction.route === '/update' ? (
-              <>
-                <Text style={styles.subheading}>Notes to update</Text>
-                <Text style={styles.helper}>
-                  Suggested notes are preselected. Select or deselect notes and matching sections before proposing.
-                </Text>
-                {updateCandidates.map((candidate) => (
-                  <Pressable
-                    accessibilityLabel={`Toggle suggested section ${candidate.name}`}
-                    key={candidate.chunk_id}
-                    onPress={() => toggleCandidateChunk(candidate)}
-                    style={styles.noteRow}
-                  >
-                    <View style={styles.noteCopy}>
-                      <Text style={styles.noteName}>{candidate.name} — {candidate.section_path.join(' > ') || 'Document'}</Text>
-                      <Text style={styles.noteMeta}>{selectedCandidateChunkIds.includes(candidate.chunk_id) ? 'Selected evidence section' : 'Excluded evidence section'} · {candidate.excerpt}</Text>
-                    </View>
-                  </Pressable>
-                ))}
-                {notes.length ? notes.filter((note) => !note.trashed).map((note) => {
-                  const selectedForAction = actionNoteIds.includes(note.id);
-                  return (
-                    <Pressable
-                      accessibilityLabel={`Select ${note.name} to update`}
-                      key={note.id}
-                      onPress={() => toggleActionNote(note.id)}
-                      style={styles.noteRow}
-                    >
-                      <View style={styles.noteCopy}>
-                        <Text style={styles.noteName}>{note.name}</Text>
-                        <Text style={styles.noteMeta}>{selectedForAction ? 'Selected for update' : 'Select to update'}</Text>
-                      </View>
-                    </Pressable>
-                  );
-                }) : <Text style={styles.empty}>No notes are available to update.</Text>}
-              </>
-            ) : null}
-            <Text style={styles.subheading}>Sources</Text>
-            <Text style={styles.helper}>
-              {pendingNoteAction.route === '/update'
-                ? 'Choose supporting indexed notes or documents. Update targets are included automatically; matching source sections can add new target sections.'
-                : 'Choose indexed supported attachments for the new-note proposal. Existing notes are not create sources.'}
-            </Text>
-            {pendingNoteAction.route === '/update' && notes.filter((note) => !note.trashed).map((note) => {
-              const selectedAsSource = actionSourceNoteIds.includes(note.id);
-              return (
-                <Pressable
-                  accessibilityLabel={`Use ${note.name} as a source`}
-                  key={`source-note-${note.id}`}
-                  onPress={() => toggleActionSourceNote(note.id)}
-                  style={styles.noteRow}
-                >
-                  <View style={styles.noteCopy}>
-                    <Text style={styles.noteName}>{note.name}</Text>
-                    <Text style={styles.noteMeta}>{selectedAsSource ? 'Selected source' : 'Use as source'}</Text>
-                  </View>
-                </Pressable>
-              );
-            })}
-            {pendingNoteAction.route === '/update' && attachments
-              .filter((attachment) => !attachment.trashed && (
-                attachment.mime_type.startsWith('image/') || attachment.extraction_status === 'indexed'
-              ))
-              .map((attachment) => {
-                const selectedAsSource = actionSourceAttachmentIds.includes(attachment.id);
-                const isImage = attachment.mime_type.startsWith('image/');
-                return (
-                  <Pressable
-                    accessibilityLabel={`Use ${attachment.name} as a source for update`}
-                    key={`update-attachment-${attachment.id}`}
-                    onPress={() => toggleActionSourceAttachment(attachment.id)}
-                    style={styles.noteRow}
-                  >
-                    <View style={styles.noteCopy}>
-                      <Text style={styles.noteName}>{attachment.name}</Text>
-                      <Text style={styles.noteMeta}>{selectedAsSource
-                        ? (isImage ? 'Selected image (vision model)' : 'Selected indexed document source')
-                        : (isImage ? 'Use image for update' : 'Use indexed document for update')}</Text>
-                    </View>
-                  </Pressable>
-                );
-              })}
-            {pendingNoteAction.route === '/create' && attachments
-              .filter((attachment) => !attachment.trashed && attachment.extraction_status !== 'unsupported')
-              .map((attachment) => {
-              const selectedAsSource = actionSourceAttachmentIds.includes(attachment.id);
-              return (
-                <Pressable
-                  accessibilityLabel={`Use ${attachment.name} as a source`}
-                  key={`source-attachment-${attachment.id}`}
-                  onPress={() => toggleActionSourceAttachment(attachment.id)}
-                  style={styles.noteRow}
-                >
-                  <View style={styles.noteCopy}>
-                    <Text style={styles.noteName}>{attachment.name}</Text>
-                    <Text style={styles.noteMeta}>{selectedAsSource ? 'Selected file source' : 'Use file as source'}</Text>
-                  </View>
-                </Pressable>
-              );
-            })}
-            {pendingNoteAction.route === '/update' && !notes.some((note) => !note.trashed) ? (
-              <Text style={styles.empty}>No notes are available to update or use as sources.</Text>
-            ) : null}
-            {pendingNoteAction.route === '/create' && !attachments.some((attachment) => !attachment.trashed && attachment.extraction_status !== 'unsupported') ? (
-              <Text style={styles.empty}>No supported attachments are available as sources.</Text>
-            ) : null}
-            {pendingNoteAction.route === '/create' ? (
-              <>
-                <Text style={styles.subheading}>Destination</Text>
-                <View style={styles.toolbar}>
-                  <SmallButton
-                    label="My Notes"
-                    onPress={() => setActionDestination({ knowledgeScope: 'personal' })}
-                    secondary={actionDestination.knowledgeScope !== 'personal' || Boolean(actionDestination.parentId)}
-                  />
-                  <SmallButton
-                    label="Global Knowledge"
-                    onPress={() => setActionDestination({ knowledgeScope: 'global' })}
-                    secondary={actionDestination.knowledgeScope !== 'global'}
-                  />
-                </View>
-                <TextInput
-                  accessibilityLabel="New folder name"
-                  onChangeText={setNewFolderName}
-                  placeholder="New folder name"
-                  style={styles.input}
-                  value={newFolderName}
-                />
-                <SmallButton label="Create and select folder" onPress={() => void createWorkspaceFolder()} secondary />
-              </>
-            ) : null}
-            <View style={styles.toolbar}>
-              <SmallButton
-                label={pendingNoteAction.route === '/update' ? 'Propose selected update' : 'Propose new note'}
-                onPress={() => void submitNoteAction()}
-              />
-              <SmallButton label="Cancel" onPress={() => setPendingNoteAction(null)} secondary />
-            </View>
-          </View>
-        ) : null}
         {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').length ? (
           <View>
             <Text style={styles.helper}>Optional draft context</Text>
             {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').map((approval) => (
               <SmallButton
                 key={approval.id}
-                label={selectedDraftApprovalId === approval.id ? 'Draft selected ✓' : String(approval.proposal.name ?? approval.proposal.preview ?? 'Use pending draft')}
+                label={selectedDraftApprovalId === approval.id ? 'Draft selected ✓' : markdownText(String(approval.proposal.name ?? approval.proposal.preview ?? 'Use pending draft'))}
                 onPress={() => setSelectedDraftApprovalId((current) => current === approval.id ? null : approval.id)}
                 secondary
               />
@@ -924,10 +697,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
         {assistantResult?.answer ? (
           <View style={styles.assistantResult}>
             <Text style={styles.helper}>
-              {assistantResult.response_mode === 'notes' ? 'From your notes' : assistantResult.response_mode === 'general' ? 'General AI answer' : 'Combined notes and general AI answer'}
+              {assistantResult.kind === 'proposal' ? 'Assistant proposal' : 'Q&A answer'}
             </Text>
-            <Text style={styles.resultText}>{assistantResult.answer}</Text>
-            <SmallButton label="Add to note" onPress={addAnswerToNote} secondary />
+            <MarkdownText value={assistantResult.answer} style={styles.resultText} />
+            {assistantResult.kind !== 'answer' ? <SmallButton label="Add to note" onPress={addAnswerToNote} secondary /> : null}
             {assistantResult.citations.length ? (
               <View>
                 <Text style={styles.helper}>Sources:</Text>
@@ -1017,15 +790,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ) : null}
         {attachmentMenuOpen ? (
           <Modal animationType="fade" onRequestClose={() => setAttachmentMenuOpen(false)} transparent visible>
-            <View style={styles.attachmentMenuBackdrop}>
-              <View style={styles.attachmentMenu}>
+            <Pressable onPress={() => setAttachmentMenuOpen(false)} style={styles.attachmentMenuBackdrop}>
+              <View onStartShouldSetResponder={() => true} style={styles.attachmentMenu}>
                 <Text style={styles.subheading}>Add to assistant</Text>
                 <SmallButton label="Upload image" onPress={() => void addImage()} secondary />
-                <SmallButton label={workspaceLibraryLabels.chooseNote} onPress={openNotes} secondary />
+                <SmallButton label={workspaceLibraryLabels.chooseNote} onPress={() => openNotes(true)} secondary />
                 <SmallButton label={workspaceLibraryLabels.attachIndexedDocument} onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
                 <SmallButton label="Cancel" onPress={() => setAttachmentMenuOpen(false)} secondary />
               </View>
-            </View>
+            </Pressable>
           </Modal>
         ) : null}
         {notesPanelOpen ? (
@@ -1035,8 +808,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
             transparent
             visible
           >
-            <View style={styles.documentsBackdrop}>
-              <View style={styles.documentsPanel}>
+            <Pressable onPress={() => setNotesPanelOpen(false)} style={styles.documentsBackdrop}>
+              <View onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
                 <View style={styles.headingRow}>
                   <Text style={styles.subheading}>Notes</Text>
                   <Pressable accessibilityRole="button" onPress={() => setNotesPanelOpen(false)} style={styles.textButton}>
@@ -1047,27 +820,51 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 <ScrollView contentContainerStyle={styles.documentsList}>
                   {notes.length ? notes.map((note) => (
                     <View key={note.id} style={styles.documentRow}>
-                      <Pressable accessibilityRole="button" onPress={() => void openNote(note)} style={styles.noteCopy}>
-                        <Text style={styles.noteName}>{note.name}</Text>
-                        <Text style={styles.noteMeta}>
-                          {note.trashed
-                            ? 'In trash'
-                            : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
-                        </Text>
-                      </Pressable>
-                      {!note.trashed && note.extraction_status !== 'unsupported' ? (
-                        <Pressable accessibilityRole="button" onPress={() => void reindex('note', note.id)} style={styles.textButton}>
-                          <Text style={styles.textButtonLabel}>Re-index</Text>
-                        </Pressable>
+                      {notesSelectionMode ? (
+                        <View style={styles.noteCopy}>
+                          <Text style={styles.noteName}>{note.name}</Text>
+                          <Text style={styles.noteMeta}>
+                            {note.trashed
+                              ? 'In trash'
+                              : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
+                          </Text>
+                        </View>
+                      ) : (
+                        <View style={styles.noteCopy}>
+                          <Text style={styles.noteName}>{note.name}</Text>
+                          <Text style={styles.noteMeta}>
+                            {note.trashed
+                              ? 'In trash'
+                              : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
+                          </Text>
+                        </View>
+                      )}
+                      {notesSelectionMode ? (
+                        !note.trashed ? (
+                          <Pressable
+                            accessibilityLabel={`Select ${note.name}`}
+                            accessibilityRole="button"
+                            onPress={() => selectNoteForAssistant(note)}
+                            style={styles.textButton}
+                          >
+                            <Text style={styles.textButtonLabel}>Select</Text>
+                          </Pressable>
+                        ) : null
+                      ) : !note.trashed && note.extraction_status !== 'unsupported' ? (
+                        <View style={styles.toolbar}>
+                          <Pressable accessibilityLabel={`Open ${note.name}`} accessibilityRole="button" onPress={() => void openNote(note)} style={styles.textButton}>
+                            <Text style={styles.textButtonLabel}>Open</Text>
+                          </Pressable>
+                          <Pressable accessibilityRole="button" onPress={() => void reindex('note', note.id)} style={styles.textButton}>
+                            <Text style={styles.textButtonLabel}>Re-index</Text>
+                          </Pressable>
+                        </View>
                       ) : null}
-                      <Pressable accessibilityRole="button" onPress={() => void toggleTrash(note)} style={styles.textButton}>
-                        <Text style={styles.textButtonLabel}>{note.trashed ? 'Restore' : 'Trash'}</Text>
-                      </Pressable>
                     </View>
                   )) : <Text style={styles.empty}>No notes yet.</Text>}
                 </ScrollView>
               </View>
-            </View>
+            </Pressable>
           </Modal>
         ) : null}
         {documentsPanelOpen ? (
@@ -1077,8 +874,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
             transparent
             visible
           >
-            <View style={styles.documentsBackdrop}>
-              <View style={styles.documentsPanel}>
+            <Pressable onPress={() => setDocumentsPanelOpen(false)} style={styles.documentsBackdrop}>
+              <View onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
                 <View style={styles.headingRow}>
                   <Text style={styles.subheading}>Documents</Text>
                   <Pressable accessibilityRole="button" onPress={() => setDocumentsPanelOpen(false)} style={styles.textButton}>
@@ -1103,14 +900,18 @@ export function WorkspacePanel({ sessionToken }: Props) {
                         </View>
                         {documentsSelectionMode && indexed ? (
                           <Pressable
-                            accessibilityLabel={`${selectedForAssistant ? 'Remove' : 'Attach'} ${attachment.name}`}
+                            accessibilityLabel={`${selectedForAssistant ? 'Remove' : 'Select'} ${attachment.name}`}
                             accessibilityRole="button"
-                            onPress={() => setSelectedAttachmentIds((ids) => ids.includes(attachment.id) ? ids.filter((id) => id !== attachment.id) : [...ids, attachment.id])}
+                            onPress={() => {
+                              setSelectedAttachmentIds((ids) => ids.includes(attachment.id) ? ids.filter((id) => id !== attachment.id) : [...ids, attachment.id]);
+                              setDocumentsPanelOpen(false);
+                            }}
                             style={styles.textButton}
                           >
-                            <Text style={styles.textButtonLabel}>{selectedForAssistant ? 'Attached' : 'Attach'}</Text>
+                            <Text style={styles.textButtonLabel}>{selectedForAssistant ? 'Selected' : 'Select'}</Text>
                           </Pressable>
-                        ) : !indexed && status !== 'unsupported' ? (
+                        ) : null}
+                        {!documentsSelectionMode && status !== 'unsupported' ? (
                           <Pressable accessibilityRole="button" onPress={() => void reindex('attachment', attachment.id)} style={styles.textButton}>
                             <Text style={styles.textButtonLabel}>Re-index</Text>
                           </Pressable>
@@ -1120,7 +921,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                   }) : <Text style={styles.empty}>No documents have been added yet.</Text>}
                 </ScrollView>
               </View>
-            </View>
+            </Pressable>
           </Modal>
         ) : null}
       </View>
@@ -1217,9 +1018,9 @@ function ProposalSelectionRow({
       </Pressable>
       <View style={styles.proposalCopy}>
         <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
-        <Text style={styles.helper}>{textValue(proposal.preview) ?? 'Review this proposed change.'}</Text>
-        <Text style={styles.comparisonBody}>{currentContent ? `Current: ${currentContent}` : 'Current: no content'} </Text>
-        <Text style={styles.comparisonBody}>Proposed: {proposedContent}</Text>
+        <MarkdownText value={textValue(proposal.preview) ?? 'Review this proposed change.'} style={styles.helper} />
+        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Current: </Text>{currentContent ? <MarkdownText value={currentContent} style={styles.comparisonBody} /> : <Text style={styles.comparisonBody}>no content</Text>}</View>
+        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Proposed: </Text><MarkdownText value={proposedContent} style={styles.comparisonBody} /></View>
       </View>
       {editable ? <SmallButton label="Edit" onPress={onEdit} secondary /> : null}
     </View>
@@ -1320,7 +1121,13 @@ const styles = StyleSheet.create({
   },
   disabledRow: { opacity: 0.55 },
   assistantComposer: { position: 'relative' },
-  assistantInput: { minHeight: 96, paddingBottom: 48, paddingLeft: 48, paddingRight: 48 },
+  assistantInputShell: { backgroundColor: colors.paper, borderColor: colors.line, borderRadius: radius.md, borderWidth: 1, minHeight: 96, paddingTop: spacing.xs },
+  assistantInput: { backgroundColor: 'transparent', borderWidth: 0, minHeight: 68, paddingBottom: 48, paddingLeft: 48, paddingRight: 48, paddingTop: 8 },
+  attachmentChips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, paddingHorizontal: 48 },
+  attachmentChip: { alignItems: 'center', backgroundColor: colors.white, borderColor: colors.line, borderRadius: radius.pill, borderWidth: 1, flexDirection: 'row', maxWidth: '100%', paddingLeft: spacing.sm },
+  attachmentChipText: { color: colors.ink, flexShrink: 1, fontSize: 11, fontWeight: '700', paddingVertical: 6 },
+  attachmentChipRemove: { paddingHorizontal: 8, paddingVertical: 4 },
+  attachmentChipRemoveText: { color: colors.inkMuted, fontSize: 18, lineHeight: 18 },
   composerButton: { alignItems: 'center', borderRadius: radius.pill, bottom: 10, height: 34, justifyContent: 'center', position: 'absolute', width: 34 },
   addImageButton: { backgroundColor: colors.white, borderColor: colors.line, borderWidth: 1, left: 10 },
   sendButton: { backgroundColor: colors.ink, right: 10 },

@@ -75,7 +75,7 @@ export default function App() {
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style={google.state.kind === 'complete' ? 'dark' : 'light'} />
       <ScrollView contentContainerStyle={styles.page}>
-        {google.state.kind !== 'complete' ? (
+        {(state.kind === 'error' || (google.state.kind !== 'complete' && google.state.kind !== 'restoring')) ? (
           <View style={styles.hero}>
           <View style={styles.brandRow}>
             <View style={styles.brandMark}>
@@ -154,7 +154,7 @@ export default function App() {
         ) : null}
 
         <View style={styles.content}>
-          {state.kind === 'loading' ? (
+          {state.kind === 'loading' || google.state.kind === 'restoring' ? (
             <View style={styles.loadingCard}>
               <ActivityIndicator color={colors.ink} />
               <Text style={styles.loadingText}>Checking your workspace…</Text>

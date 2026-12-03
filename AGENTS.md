@@ -51,6 +51,10 @@ Typical subtask breakdown:
 
 For coding tasks, add tests that cover the basic functionality of the change.
 
+For UI creation, changes, and removal (CRUD), create, update, or delete the corresponding Playwright UI tests first. Run the tests against the Expo app running on port 8081 on my machine not your sandbox, and halt after writing them so the expected behavior can be reviewed before implementing the UI. Once UI implementation is authorized and completed, always run the relevant Playwright tests against the externally managed Expo app on port 8081; if they fail, correct the UI and rerun until they pass or a blocker is identified. Preserve approved page designs unless a change is explicitly requested.
+
+Stop and handoff: after writing the UI tests, run them, record expected failures and setup issues, and stop before implementing the UI. Hand off the results for review and await authorization to proceed.
+
 Testing expectations:
 - prefer focused tests close to the changed behavior,
 - cover the main success path first,
