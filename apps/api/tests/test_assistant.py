@@ -1060,23 +1060,24 @@ async def test_update_drafting_uses_indexed_content_without_a_drive_read(
 ) -> None:
     user, workspace = await context(db_session)
     workspace_service = FakeWorkspaceService()
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content="# Updated plan",
+                tag_ids=(),
+                preview="Update the plan.",
+                reason="Requested update.",
+                source_refs=("source-1",),
+            ),
+        )
+    )
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
-        provider=FakeProvider(
-            GeneratedResult(
-                kind="proposal",
-                proposal=GeneratedProposal(
-                    operation="update_note",
-                    target_id="note-1",
-                    name=None,
-                    content="# Updated plan",
-                    tag_ids=(),
-                    preview="Update the plan.",
-                    reason="Requested update.",
-                    source_refs=("source-1",),
-                ),
-            )
-        ),
+        provider=provider,
         retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
@@ -1091,6 +1092,7 @@ async def test_update_drafting_uses_indexed_content_without_a_drive_read(
 
     assert workspace_service.update_grounding_calls == ["note-1", "note-1"]
     assert workspace_service.get_note_calls == []
+    assert provider.calls[0]["max_completion_tokens"] == 160
 
 
 @pytest.mark.anyio
@@ -1914,8 +1916,15 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
     assert result.proposal.source_refs == ("chunk-1", "chunk-2")
     assert result.metadata["create_evidence_batches"] == 2
     merge_call = provider.calls[-1]
-    assert "max_completion_tokens" not in merge_call
+    assert [call["max_completion_tokens"] for call in provider.calls] == [1, 1, 2]
     assert merge_call["route"] == AssistantRoute.MERGE_NOTE
+    merge_input_tokens = service._create_request_tokens(
+        merge_call["sources"],  # type: ignore[arg-type]
+        prompt=merge_call["prompt"],  # type: ignore[arg-type]
+        instructions=merge_call["instructions"],  # type: ignore[arg-type]
+        conversation_context=merge_call["conversation_context"],  # type: ignore[arg-type]
+    )
+    assert merge_call["max_completion_tokens"] <= max(1, merge_input_tokens // 2)
     assert [source.ref for source in merge_call["sources"]] == ["batch-1", "batch-2"]
     assert all("SOURCE REFS (" not in source.content for source in merge_call["sources"])
     assert [source.content for source in merge_call["sources"]] == [

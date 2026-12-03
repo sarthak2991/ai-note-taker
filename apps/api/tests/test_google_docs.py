@@ -59,6 +59,12 @@ class RevisionGoogleGateway(GoogleDriveGateway):
         return httpx.Response(200, json=payload, request=httpx.Request(method, url))
 
 
+class BlankDocumentGoogleGateway(RecordingGoogleGateway):
+    def __init__(self) -> None:
+        super().__init__()
+        self.responses[1] = {"body": {"content": [{"endIndex": 2}]}}
+
+
 def test_markdown_headings_become_google_docs_outline_styles() -> None:
     rendered, headings = _markdown_for_google_docs("# Overview\nIntro\n## Details")
 
@@ -114,6 +120,21 @@ async def test_native_google_doc_creation_applies_outline_heading_styles() -> No
         }
     ]
     assert gateway.calls[0][1] == DRIVE_FILES_ENDPOINT
+
+
+@pytest.mark.anyio
+async def test_native_google_doc_creation_does_not_delete_blank_document_body() -> None:
+    gateway = BlankDocumentGoogleGateway()
+
+    await gateway.create_google_document(
+        "access-token", parent_id="root", name="Plan", content="# Overview"
+    )
+
+    batch_payload = gateway.calls[2][2]["json"]
+    assert isinstance(batch_payload, dict)
+    assert batch_payload["requests"][0] == {
+        "insertText": {"location": {"index": 1}, "text": "Overview\n"}
+    }
 
 
 @pytest.mark.anyio

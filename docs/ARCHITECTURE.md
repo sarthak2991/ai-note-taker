@@ -83,8 +83,9 @@ ai-note-taker/
   and the chunk heading path as section topic;
   description embeddings prefix that heading metadata before the generated description. It packs
   larger-provider batches to a 45K-token input target and falls back after quota or
-  provider failures. The worker persists the provider identity as `sequential` and records the
-  selected underlying model revision so API create retrieval can match every eligible card;
+  provider failures. The fallback wrapper records the provider that actually produced each card
+  alongside the selected model revision; legacy cards use the wrapper identity `sequential` and
+  remain readable by API create retrieval;
   if no key is
   configured, imported-document ingestion fails with `missing_provider_key`; no shared server credential is used.
   `worker.py` is the separately
@@ -409,8 +410,8 @@ for current selected sources or workspace-wide indexed revisions. Workspace resu
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
 Create-note evidence batches use the smaller of the configured request target and the active
-chat adapter's context-window/per-minute-token capacity, preserving a 4,096-token draft
-reservation and a 512-token safety margin; multiple draft batches are merged into one cited
+chat adapter's context-window/per-minute-token capacity, reserving a default of 160 completion tokens per
+grounded source chunk and a 512-token safety margin; multiple draft batches are merged into one cited
 proposal through an internal `merge_note` prompt that retains the original draft content and
 returns only its original chunk refs as citations. The ingestion worker keeps its polling
 process alive across database/session failures with correlated system logging and capped
@@ -472,6 +473,7 @@ flowchart TD
     M -->|workspace open or manual Sync| API
     M -->|Show notes or + → Choose note| NL[Notes panel and selected-note editor]
     M -->|Show documents or + → Attach indexed document| DL[Indexed documents panel]
+    M -->|Approve selected: platform confirmation, then grouped decision| A
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
     S --> K{Knowledge scope}
@@ -504,7 +506,7 @@ flowchart TD
     UP -->|request-scoped enabled-model filter| LCX
     S -->|snapshot Parse v2 tier; Re-index requeues with fresh attempts and committed worker wake| J
     W -->|source-owner key; snapshotted Parse v2 tier, default Fast| DL[LlamaParse]
-    DL -->|remove doc tags/layout whitespace; chunk, embed, and title cards as filename + root heading| PG
+    DL -->|remove doc tags/layout whitespace; chunk, embed, and attribute cards to selected provider + model| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]
@@ -541,7 +543,7 @@ flowchart TD
     TH --> RRF[Reciprocal-rank fusion]
     RRF --> RR[Cross-encoder threshold; max 10 chunks]
     TC -->|no| SQ[Normal create source path]
-    DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback]
+    DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback; persist selected provider + model]
     GC -->|quota unavailable| J
     SQ --> LQ[Selected grounded chunks]
     RA --> LQ
@@ -613,7 +615,8 @@ stateDiagram-v2
     UpdateEvidence --> UpdateMapper: 80% semantic + 20% lexical mapping; combined score ≥ 0.80
     UpdateMapper --> GroqJudge: paired target sections and document evidence remain cited sources
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
-    GroqJudge --> Approval: one independent update proposal per note
+    GroqJudge --> ActionBudget: 160 completion tokens per grounded source chunk
+    ActionBudget --> Approval: one independent update proposal per note
     EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry

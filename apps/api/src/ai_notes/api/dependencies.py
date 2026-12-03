@@ -244,9 +244,9 @@ def get_assistant_service() -> AssistantService:
         qa_post_rrf_cosine_threshold=settings.qa_post_rrf_cosine_threshold,
         rule_context_characters=settings.assistant_rule_context_characters,
         card_context_builder=CardContextBuilder(
-            # The worker wraps all ingestion card providers in
-            # SequentialChunkCardProvider before persisting cards.
-            provider_name="sequential",
+            # Include sequential for cards written before provider attribution
+            # was persisted, plus the actual providers used by new cards.
+            provider_name=("sequential", "gemini", "nvidia_nim", "openrouter", "groq"),
             model=_ingestion_card_models(settings),
             reranker=CrossEncoderChunkReranker(settings.create_cross_encoder_model_path),
             rerank_retention_fraction=settings.create_rerank_retention_fraction,

@@ -76,6 +76,7 @@ class ChunkCardData:
     has_equation: bool = False
     has_table: bool = False
     model_revision: str | None = None
+    provider_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,13 +163,14 @@ async def _describe_batch(
         if card is None:
             raise ValueError("missing_chunk_card")
         cards[chunk_id] = ChunkCardData(
-            str(card["description"]),
-            str(card["importance"]),
-            tuple(str(role) for role in card["coverage_roles"]),
-            tuple(str(topic) for topic in card.get("topics", [])[:5]),
-            bool(card.get("has_equation", False)),
-            bool(card.get("has_table", False)),
-            str(card.get("_model")) if card.get("_model") else None,
+            description=str(card["description"]),
+            importance=str(card["importance"]),
+            coverage_roles=tuple(str(role) for role in card["coverage_roles"]),
+            topics=tuple(str(topic) for topic in card.get("topics", [])[:5]),
+            has_equation=bool(card.get("has_equation", False)),
+            has_table=bool(card.get("has_table", False)),
+            model_revision=str(card.get("_model")) if card.get("_model") else None,
+            provider_name=str(card.get("_provider")) if card.get("_provider") else None,
         )
     if on_batch is not None:
         await on_batch({str(chunk["chunk_id"]): cards[str(chunk["chunk_id"])] for chunk in batch})
@@ -234,11 +236,14 @@ class ChunkCardService:
             dict.fromkeys(value for value in (filename_title, root_heading) if value)
         )
         model_revisions = tuple(getattr(self.provider, "models", (self.provider.model,)))
+        model_names = tuple(
+            getattr(self.provider, "model_names", (self.provider.provider_name,))
+        )
         for chunk in chunks:
             exists = await session.scalar(
                 select(ChunkCard).where(
                     ChunkCard.content_chunk_id == chunk.id,
-                    ChunkCard.model_name == self.provider.provider_name,
+                    ChunkCard.model_name.in_(model_names),
                     ChunkCard.model_revision.in_(model_revisions),
                     ChunkCard.input_checksum == chunk.content_checksum,
                 )
@@ -254,7 +259,7 @@ class ChunkCardService:
                     ChunkCard(
                         workspace_id=chunk.workspace_id,
                         content_chunk_id=chunk.id,
-                        model_name=self.provider.provider_name,
+                        model_name=card.provider_name or self.provider.provider_name,
                         model_revision=card.model_revision or self.provider.model,
                         input_checksum=chunk.content_checksum,
                         description=card.description,
@@ -291,7 +296,7 @@ class CardContextBuilder:
     def __init__(
         self,
         *,
-        provider_name: str,
+        provider_name: str | tuple[str, ...],
         model: str | tuple[str, ...],
         reranker: ChunkReranker | None = None,
         rerank_retention_fraction: float = 1.0,
@@ -299,7 +304,7 @@ class CardContextBuilder:
     ) -> None:
         if not 0 < rerank_retention_fraction <= 1:
             raise ValueError("rerank_retention_fraction_must_be_between_zero_and_one")
-        self.provider_name = provider_name
+        self.provider_names = (provider_name,) if isinstance(provider_name, str) else provider_name
         self.models = (model,) if isinstance(model, str) else model
         self.reranker = reranker
         self.rerank_retention_fraction = rerank_retention_fraction
@@ -478,7 +483,7 @@ class CardContextBuilder:
     ):
         base = [
             ChunkCard.workspace_id == workspace_id,
-            ChunkCard.model_name == self.provider_name,
+            ChunkCard.model_name.in_(self.provider_names),
             ChunkCard.model_revision.in_(self.models),
         ]
         result = []

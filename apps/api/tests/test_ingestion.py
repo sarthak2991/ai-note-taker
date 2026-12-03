@@ -38,6 +38,7 @@ from ai_notes.services.ingestion import (
     extract_native_text,
     extract_pdf_document,
 )
+from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 from ai_notes.integrations.groq_chunk_cards import ProviderAuthenticationError
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
 from ai_notes.worker import ExtractionWorker
@@ -81,6 +82,12 @@ class FakeEmbeddingEncoder:
 class FakeChunkCardProvider:
     provider_name = "fake_cards"
     model = "test-cards"
+
+    def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
+        return max(1, len(chunks))
+
+    def can_accept(self, *, estimated_input_tokens: int, chunk_count: int) -> bool:
+        return True
 
     async def describe_chunks(self, *, chunks: list[dict[str, object]]) -> list[dict[str, object]]:
         return [
@@ -348,7 +355,7 @@ async def test_worker_generates_imported_document_cards_with_source_owner_provid
         session: AsyncSession, user: User, workspace_id: str
     ) -> ChunkCardService:
         factory_calls.append((user.email, workspace_id))
-        return ChunkCardService(provider=provider)
+        return ChunkCardService(provider=SequentialChunkCardProvider([provider]))
 
     worker = ExtractionWorker(
         sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
@@ -363,6 +370,7 @@ async def test_worker_generates_imported_document_cards_with_source_owner_provid
     assert factory_calls == [("worker@example.com", job.workspace_id)]
     assert len(provider.batches) == 1
     assert len(cards) == 1
+    assert cards[0].model_name == "fake_cards"
 
 
 @pytest.mark.anyio

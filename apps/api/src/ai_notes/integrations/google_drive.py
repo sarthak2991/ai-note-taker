@@ -489,7 +489,10 @@ class GoogleDriveGateway:
         )
         rendered, headings = _markdown_for_google_docs(content)
         requests: list[dict[str, object]] = []
-        if end_index > 1:
+        # A blank Google Doc has only its required trailing newline (endIndex=2).
+        # Deleting the range [1, 1] is invalid, so only clear documents with
+        # editable content before inserting the replacement text.
+        if end_index > 2:
             requests.append(
                 {
                     "deleteContentRange": {
