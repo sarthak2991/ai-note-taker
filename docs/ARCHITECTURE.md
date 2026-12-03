@@ -126,6 +126,7 @@ ai-note-taker/
   for editing, regeneration, cancellation, and proposal decisions, emits no-store/CSP/frame
   protections, and exposes no Drive-write action. The MCP adapter also publishes a small `ui://`
   review resource that renders the same checkbox/edit/confirmation flow when a host supports MCP Apps;
+  its proposal previews show readable Markdown and MathML text while the edit fields retain the source.
   the secure browser route remains the fallback. An explicit review action mints a hash-only,
   single-use confirmation token tied to the exact reviewed and selected approval IDs;
   `confirm_add_to_notes` consumes only that token and stored identifiers before delegating grouped
@@ -359,7 +360,8 @@ ai-note-taker/
   idempotency key. Its Notes panel uses passive rows with explicit Open and Re-index actions, while
   Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
   next request. Q&A answers remain read-only in the composer; note changes use the explicit Update
-  flow and its visible prompt.
+  flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
+  display Markdown as readable text; note and proposal editors retain the original Markdown.
   Trash actions are not exposed in the workspace UI.
 - `apps/mobile/src/components/workspace-library.ts` centralizes the labels used
   by the notes panel and the separate indexed-document attachment action. The composer exposes
@@ -374,7 +376,9 @@ ai-note-taker/
   API boundary, and represented in the workspace only by a configured/not-configured status.
   It also owns enabled-model and OCR-tier preferences so all AI configuration stays together.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
-  attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded chunk previews.
+  attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded readable chunk previews.
+- `apps/mobile/src/components/markdown-text.ts` provides the native-safe plain-text fallback;
+  `MarkdownText.tsx` uses react-markdown, remark-math, and rehype-katex on web for Markdown and LaTeX.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
   and allowlisted Docker maintenance behind mobile-friendly internal-tool tabs; each list uses
   bounded server-side pagination, including per-document ingestion chunks.
@@ -474,7 +478,7 @@ flowchart TD
     MCP -->|notes:propose + exact host content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
     ATN -->|opaque state + grouped reviewable proposals; no Drive write| H
-    H -->|MCP App checkbox/edit/confirm resource| MR[ui:// grouped review]
+    H -->|MCP App checkbox/edit/confirm; readable proposal previews| MR[ui:// grouped review]
     H -->|HTTPS fallback link| BR[CSRF-protected grouped review]
     MR -->|select, edit, confirm| ATN
     BR -->|select, edit, confirm; no direct execution| ATN
@@ -482,6 +486,8 @@ flowchart TD
     MCP -->|stored decision IDs + token only| A
     M -->|workspace open or manual Sync| API
     M -->|Show notes| NL[Notes panel and selected-note editor]
+    M -->|read-only answers and proposals| RT[Markdown shown as readable text]
+    NE -->|edit original Markdown| M
     M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
     NL -->|explicit Open action; no row tap| NE[Selected-note editor]
     NS -->|Select note| NL

@@ -30,6 +30,8 @@ import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
 import { assistantFlowLabels, workspaceLibraryLabels } from './workspace-library';
+import { markdownText } from './markdown-text';
+import { MarkdownText } from './MarkdownText';
 
 type Props = {
   sessionToken: string;
@@ -685,7 +687,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').map((approval) => (
               <SmallButton
                 key={approval.id}
-                label={selectedDraftApprovalId === approval.id ? 'Draft selected ✓' : String(approval.proposal.name ?? approval.proposal.preview ?? 'Use pending draft')}
+                label={selectedDraftApprovalId === approval.id ? 'Draft selected ✓' : markdownText(String(approval.proposal.name ?? approval.proposal.preview ?? 'Use pending draft'))}
                 onPress={() => setSelectedDraftApprovalId((current) => current === approval.id ? null : approval.id)}
                 secondary
               />
@@ -697,7 +699,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <Text style={styles.helper}>
               {assistantResult.kind === 'proposal' ? 'Assistant proposal' : 'Q&A answer'}
             </Text>
-            <Text style={styles.resultText}>{assistantResult.answer}</Text>
+            <MarkdownText value={assistantResult.answer} style={styles.resultText} />
             {assistantResult.kind !== 'answer' ? <SmallButton label="Add to note" onPress={addAnswerToNote} secondary /> : null}
             {assistantResult.citations.length ? (
               <View>
@@ -1016,9 +1018,9 @@ function ProposalSelectionRow({
       </Pressable>
       <View style={styles.proposalCopy}>
         <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
-        <Text style={styles.helper}>{textValue(proposal.preview) ?? 'Review this proposed change.'}</Text>
-        <Text style={styles.comparisonBody}>{currentContent ? `Current: ${currentContent}` : 'Current: no content'} </Text>
-        <Text style={styles.comparisonBody}>Proposed: {proposedContent}</Text>
+        <MarkdownText value={textValue(proposal.preview) ?? 'Review this proposed change.'} style={styles.helper} />
+        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Current: </Text>{currentContent ? <MarkdownText value={currentContent} style={styles.comparisonBody} /> : <Text style={styles.comparisonBody}>no content</Text>}</View>
+        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Proposed: </Text><MarkdownText value={proposedContent} style={styles.comparisonBody} /></View>
       </View>
       {editable ? <SmallButton label="Edit" onPress={onEdit} secondary /> : null}
     </View>

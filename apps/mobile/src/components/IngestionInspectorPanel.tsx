@@ -9,6 +9,7 @@ import {
 } from '../api/client';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
+import { MarkdownText } from './MarkdownText';
 
 type Props = { sessionToken: string };
 const PAGE_SIZE = 10;
@@ -103,7 +104,7 @@ function Detail({ document, chunkOffset, detailBusy, onPrevious, onNext }: { doc
       <Text style={styles.chunkTitle}>#{chunk.ordinal} · {chunk.character_count} chars</Text>
       <Text selectable style={styles.meta}>ID: {chunk.id}</Text>
       <Text style={styles.meta}>section: {chunk.section_path.join(' › ') || '—'} · lines: {display(chunk.line_start)}–{display(chunk.line_end)} · pages: {display(chunk.page_start)}–{display(chunk.page_end)}</Text>
-      <Text style={styles.preview}>{chunk.text_preview || 'No text'}</Text>
+      <MarkdownText value={chunk.text_preview || 'No text'} style={styles.preview} />
       <Text style={styles.meta}>{chunk.embedding ? `embedding: ${chunk.embedding.status}, ${display(chunk.embedding.vector_dimensions)} dimensions, ${chunk.embedding.model_name}@${chunk.embedding.model_revision}` : 'embedding: not persisted'}</Text>
       {chunk.embedding?.error_code ? <Text style={styles.error}>embedding error: {chunk.embedding.error_code}</Text> : null}
     </View>)}

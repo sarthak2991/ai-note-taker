@@ -306,6 +306,84 @@ test.describe('workspace UI contract', () => {
     });
   });
 
+  test('renders assistant Markdown as readable text', async ({ page }) => {
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      await json(route, {
+        kind: 'answer',
+        answer: '# Project summary\n\n**Ready** for *review*.\n\n- First task\n- [Documentation](https://example.com)',
+        citations: [],
+      });
+    });
+
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Summarize the project.');
+    await input.press('Enter');
+
+    await expect(page.getByText(/Project summary/)).toBeVisible();
+    await expect(page.getByText(/Ready.*for.*review/)).toBeVisible();
+    await expect(page.getByText(/First task/)).toBeVisible();
+    await expect(page.getByText(/Documentation/)).toBeVisible();
+    await expect(page.getByText(/\*\*Ready\*\*|# Project summary|\[Documentation\]\(/)).toHaveCount(0);
+  });
+
+  test('renders inline and display mathematics in assistant answers', async ({ page }) => {
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      await json(route, {
+        kind: 'answer',
+        answer: 'Energy is $E=mc^2$.\n\n$$\\frac{a}{b}$$',
+        citations: [],
+      });
+    });
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Explain the formulas.');
+    await input.press('Enter');
+
+    const formulas = page.locator('math');
+    await expect(formulas).toHaveCount(2);
+    await expect(formulas.nth(0)).toContainText('E');
+    await expect(formulas.nth(0).locator('msup')).toHaveCount(1);
+    await expect(formulas.nth(1).locator('mfrac')).toHaveCount(1);
+  });
+
+  test('renders proposal mathematics and preserves its source in the editor', async ({ page }) => {
+    const markdown = 'Result: $x^2$ and $$\\frac{a}{b}$$';
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [{ ...pendingApproval, proposal: {
+        ...pendingApproval.proposal,
+        patches: [{ operation: 'replace', section: 'Summary', content: markdown }],
+      } }]);
+    });
+    await page.reload();
+
+    await expect(page.getByText('Changes for Project plan', { exact: true })).toBeVisible();
+    await expect(page.locator('math msup')).toHaveCount(1);
+    await expect(page.locator('math mfrac')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue(markdown);
+  });
+
+  test('renders proposal comparisons while retaining Markdown in the editor', async ({ page }) => {
+    const markdown = '## Updated summary\n\n**Ready** for review.';
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [{
+        ...pendingApproval,
+        proposal: {
+          ...pendingApproval.proposal,
+          before: { name: 'Project plan', content: '**Current** plan' },
+          patches: [{ operation: 'replace', section: 'Summary', content: markdown }],
+          preview: '*Review* this change.',
+        },
+      }]);
+    });
+    await page.reload();
+
+    await expect(page.getByText(/Current:.*Current.*plan/)).toBeVisible();
+    await expect(page.getByText(/Updated summary/)).toBeVisible();
+    await expect(page.getByText(/\*\*Current\*\*|## Updated summary|\*Review\*/)).toHaveCount(0);
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue(markdown);
+  });
+
   test('does not expose an add-to-note action for a Q&A answer', async ({ page }) => {
     const requests: Record<string, unknown>[] = [];
     await page.route('**/api/v1/assistant/requests', async (route) => {
