@@ -33,6 +33,8 @@ class ReviewContentItem(BaseModel):
     content: str = Field(max_length=20_000)
     role: str = Field(max_length=100)
     origin: str = Field(max_length=255)
+    question: str | None = Field(default=None, max_length=20_000)
+    answer: str | None = Field(default=None, max_length=20_000)
 
 
 class ReviewProposalRequest(BaseModel):

@@ -207,6 +207,8 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
         description=(
             "Create reviewable, non-writing note-update proposals from exact host-supplied "
             "content after the user has selected and confirmed the conversation items. "
+            "For conversation selections, send each item with source_label, question, answer, "
+            "content, role, and origin fields. "
             "The server filters out content originating from ai_notes.ask_knowledge "
             "then continues with the remaining eligible items."
         ),

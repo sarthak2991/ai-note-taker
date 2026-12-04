@@ -41,6 +41,8 @@ class SelectedContent:
     role: str
     origin: str
     answer_id: str | None = None
+    question: str | None = None
+    answer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -316,6 +318,10 @@ class McpAddSessionService:
             }
             if value.answer_id is not None:
                 item["answer_id"] = value.answer_id
+            if value.question is not None:
+                item["question"] = value.question
+            if value.answer is not None:
+                item["answer"] = value.answer
             normalized.append(item)
         if total > MAX_TOTAL_CHARACTERS:
             raise McpSessionError("selected_content_total_too_large")
