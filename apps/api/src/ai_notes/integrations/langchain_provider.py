@@ -21,6 +21,7 @@ from ai_notes.integrations.langchain_models import LangChainModelConfig, LangCha
 from ai_notes.services.assistant_outputs import (
     EvaluationRouterBatchOutput,
     RetrievalFilterOutput,
+    UpdateTargetExtractionOutput,
     route_output_schema,
 )
 from ai_notes.services.assistant_prompts import build_legacy_messages
@@ -154,7 +155,7 @@ class LangChainGenerativeAiProvider:
             if status_code in {401, 403}:
                 raise GenerativeAiAuthenticationError(self.provider_name, status_code) from error
             raise GenerativeAiError(f"{self.provider_name} request failed{diagnostic}.") from error
-        if isinstance(output, (RetrievalFilterOutput, EvaluationRouterBatchOutput)):
+        if isinstance(output, (RetrievalFilterOutput, EvaluationRouterBatchOutput, UpdateTargetExtractionOutput)):
             return GeneratedResult(kind="answer", answer=output.model_dump_json(), metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model} | ({"finish_reason": finish_reason} if isinstance(finish_reason, str) else {}))
         proposal = None
         if getattr(output, "proposal", None):

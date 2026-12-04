@@ -16,12 +16,11 @@ import {
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 
-const providers = ['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const;
+const providers = ['gemini', 'nvidia_nim', 'openrouter'] as const;
 type Provider = (typeof providers)[number];
 type ProviderStatus = Record<Provider, boolean>;
 
 const emptyProviderStatus: ProviderStatus = {
-  groq: false,
   gemini: false,
   nvidia_nim: false,
   openrouter: false,
@@ -33,19 +32,17 @@ type Props = {
 
 type PendingProviderSave = {
   apiKey: string;
-  provider: Provider;
+  provider: Provider | 'llamaparse';
 };
 
 export function KeyConfigurationPanel({ sessionToken }: Props) {
   const { notify, reportError } = useNotifications();
   const [providerKeys, setProviderKeys] = useState<Record<Provider, string>>({
-    groq: '',
     gemini: '',
     nvidia_nim: '',
     openrouter: '',
   });
   const [visibleProviderKeys, setVisibleProviderKeys] = useState<Record<Provider, boolean>>({
-    groq: false,
     gemini: false,
     nvidia_nim: false,
     openrouter: false,
@@ -118,25 +115,6 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     setPendingProviderSave({ apiKey, provider });
   };
 
-  const confirmProviderKeySave = async () => {
-    if (!pendingProviderSave) return;
-    const { apiKey, provider } = pendingProviderSave;
-    setPendingProviderSave(null);
-    setBusy(true);
-    try {
-      await saveProviderCredential(sessionToken, provider, apiKey);
-      setProviderKeys((current) => ({ ...current, [provider]: '' }));
-      await refreshProviderStatus(provider);
-      setMessage(`${provider} key saved as encrypted credential.`);
-      notify({ severity: 'success', action: 'Save provider credential', title: 'Key saved', message: `${provider} key saved securely.` });
-      await refreshAiPreferences();
-    } catch (error) {
-      reportError(error, 'Save provider credential');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const removeProviderKey = async (provider: Provider) => {
     setBusy(true);
     try {
@@ -154,9 +132,13 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
 
   const savePersonalLlamaParseKey = async () => {
     if (!llamaParseApiKey.trim()) return;
+    setPendingProviderSave({ apiKey: llamaParseApiKey.trim(), provider: 'llamaparse' });
+  };
+
+  const confirmLlamaParseKeySave = async (apiKey: string) => {
     setBusy(true);
     try {
-      await saveLlamaParseCredential(sessionToken, llamaParseApiKey.trim());
+      await saveLlamaParseCredential(sessionToken, apiKey);
       setLlamaParseApiKey('');
       await refreshLlamaParseStatus();
       setMessage('Personal LlamaParse key saved securely.');
@@ -164,6 +146,29 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       await refreshAiPreferences();
     } catch (error) {
       reportError(error, 'Save LlamaParse credential');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmProviderKeySave = async () => {
+    if (!pendingProviderSave) return;
+    const { apiKey, provider } = pendingProviderSave;
+    setPendingProviderSave(null);
+    if (provider === 'llamaparse') {
+      await confirmLlamaParseKeySave(apiKey);
+      return;
+    }
+    setBusy(true);
+    try {
+      await saveProviderCredential(sessionToken, provider, apiKey);
+      setProviderKeys((current) => ({ ...current, [provider]: '' }));
+      await refreshProviderStatus(provider);
+      setMessage(`${provider} key saved as encrypted credential.`);
+      notify({ severity: 'success', action: 'Save provider credential', title: 'Key saved', message: `${provider} key saved securely.` });
+      await refreshAiPreferences();
+    } catch (error) {
+      reportError(error, 'Save provider credential');
     } finally {
       setBusy(false);
     }
@@ -226,6 +231,10 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     );
   };
 
+  const visibleModels = aiPreferences?.available_models.filter(
+    (item) => item.provider !== 'groq' && item.configured,
+  ) ?? [];
+
   return (
     <View style={styles.panel}>
       <View style={styles.headingRow}>
@@ -250,7 +259,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
           <View style={styles.confirmationCard}>
             <Text style={styles.confirmationTitle}>Encrypt and save key?</Text>
             <Text style={styles.helper}>
-              Your {pendingProviderSave?.provider ?? 'provider'} key will be encrypted before storage and cannot be displayed again.
+              Your {pendingProviderSave?.provider === 'llamaparse' ? 'LlamaParse' : pendingProviderSave?.provider ?? 'provider'} key will be encrypted before storage and cannot be displayed again.
             </Text>
             <View style={styles.toolbar}>
               <SmallButton label="Cancel" onPress={() => setPendingProviderSave(null)} secondary />
@@ -313,7 +322,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
           <Text style={styles.helper}>
             Enable only models with a configured personal credential. The server still enforces capability and quota rules.
           </Text>
-          {aiPreferences.available_models.map((item) => {
+          {visibleModels.map((item) => {
             const providerSelection = aiPreferences.llm.enabled_models[item.provider];
             const enabled = providerSelection === undefined || providerSelection.includes(item.model);
             return (
@@ -421,6 +430,7 @@ function SmallButton({
 }) {
   return (
     <Pressable
+      accessibilityRole="button"
       disabled={disabled}
       onPress={onPress}
       style={[styles.smallButton, secondary && styles.secondaryButton, disabled && styles.disabledButton]}

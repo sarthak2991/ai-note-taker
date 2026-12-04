@@ -12,4 +12,5 @@ class AssistantRoute(StrEnum):
     EVALUATION_RETRIEVAL_ROUTER = "evaluation_retrieval_router"
     MERGE_NOTE = "merge_note"
     UPDATE_NOTE = "update_note"
+    EXTRACT_UPDATE_TARGETS = "extract_update_targets"
     TRASH_NOTE = "trash_note"

@@ -1,6 +1,8 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
 from ai_notes.db.models import ChunkCard
 from ai_notes.services.retrieval import (
     RetrievalService,
@@ -71,7 +73,7 @@ def test_qa_reranker_keeps_tied_scores() -> None:
     assert [candidate.chunk_id for candidate in selected] == ["one", "two"]
 
 
-def test_update_mapper_weights_semantic_similarity_above_lexical_similarity() -> None:
+def test_update_mapper_uses_equal_semantic_and_lexical_similarity() -> None:
     document = RetrievedChunk(
         chunk_id="document-1",
         note_id=None,
@@ -117,12 +119,27 @@ def test_update_mapper_weights_semantic_similarity_above_lexical_similarity() ->
         embedding=(0.0, 1.0),
     )
 
-    mappings = map_update_chunks([document], [semantic_match, lexical_match])
+    mappings = map_update_chunks([document], [semantic_match, lexical_match], minimum_score=0.4)
 
+    assert {mapping.note_chunk.chunk_id for mapping in mappings} == {
+        "note-semantic",
+        "note-lexical",
+    }
+    assert all(mapping.score == pytest.approx(0.5) for mapping in mappings)
+
+
+def test_update_mapper_requires_combined_score_of_seven_tenths() -> None:
+    document = replace(_chunk("document", "launch"), embedding=(1.0, 0.0))
+    target = replace(
+        _chunk("target", "launch"),
+        note_id="note-1",
+        attachment_id=None,
+        source_type="note",
+        embedding=(0.5, 0.8660254),
+    )
+    mappings = map_update_chunks([document], [target], minimum_score=0.7)
     assert len(mappings) == 1
-    assert mappings[0].note_chunk.chunk_id == "note-semantic"
-    assert mappings[0].semantic_score == 1.0
-    assert mappings[0].score == 0.8
+    assert mappings[0].score == pytest.approx(0.75, abs=0.001)
 
 
 def test_update_mapper_keeps_every_target_section_above_the_threshold() -> None:
@@ -144,7 +161,7 @@ def test_update_mapper_keeps_every_target_section_above_the_threshold() -> None:
         section_path=("Second",),
     )
 
-    mappings = map_update_chunks([document], [first_match, second_match])
+    mappings = map_update_chunks([document], [first_match, second_match], minimum_score=0.4)
 
     assert [mapping.note_chunk.section_path for mapping in mappings] == [("Second",), ("First",)]
 

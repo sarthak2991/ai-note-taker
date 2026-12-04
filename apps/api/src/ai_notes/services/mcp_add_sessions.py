@@ -40,6 +40,9 @@ class SelectedContent:
     content: str
     role: str
     origin: str
+    answer_id: str | None = None
+    question: str | None = None
+    answer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -300,19 +303,30 @@ class McpAddSessionService:
         normalized: list[dict[str, str]] = []
         total = 0
         for value in values:
+            if not value.origin.strip():
+                raise McpSessionError("origin_required")
+            if (value.question is None) != (value.answer is None):
+                raise McpSessionError("question_answer_must_be_provided_together")
             if value.origin == "ai_notes.ask_knowledge":
                 raise McpSessionError("ask_knowledge_origin_rejected")
+            if value.answer_id is not None:
+                raise McpSessionError("assistant_answer_origin_rejected")
             if len(value.content) > MAX_ITEM_CHARACTERS:
                 raise McpSessionError("selected_content_item_too_large")
             total += len(value.content)
-            normalized.append(
-                {
-                    "source_label": value.source_label,
-                    "content": value.content,
-                    "role": value.role,
-                    "origin": value.origin,
-                }
-            )
+            item = {
+                "source_label": value.source_label,
+                "content": value.content,
+                "role": value.role,
+                "origin": value.origin,
+            }
+            if value.answer_id is not None:
+                item["answer_id"] = value.answer_id
+            if value.question is not None:
+                item["question"] = value.question
+            if value.answer is not None:
+                item["answer"] = value.answer
+            normalized.append(item)
         if total > MAX_TOTAL_CHARACTERS:
             raise McpSessionError("selected_content_total_too_large")
         return json.dumps(normalized, ensure_ascii=False, separators=(",", ":")), len(values), total

@@ -59,12 +59,11 @@ ai-note-taker/
   resolves their personal workspace, and provides onboarding/workspace services.
   `routes/auth.py` serves platform-specific public OAuth configuration from API
   settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows.
-- `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note CRUD,
-  content-only Drive revision history and conflict-safe reversion, raw file upload,
-  trash/restore, manual synchronization, current extraction status, explicit re-index
+- `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note creation and update,
+  raw file upload, trash, manual synchronization, current extraction status, explicit re-index
   controls, and workspace-scoped operational metrics.
   `organization.py`
-  exposes folder and link/backlink operations; `assistant.py`
+  exposes read-only folder listing and link/backlink operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus LlamaParse PDF-to-Markdown extraction. Before chunks or embeddings are created,
@@ -101,7 +100,8 @@ ai-note-taker/
   card generation, and PDF conversion.
   `services/retrieval.py`
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
-  with a post-RRF cosine gate for note-grounded Q&A and a SQLite-safe lexical fallback
+  with equal-weight combined-score sorting, a post-hybrid cosine gate for note-grounded Q&A, and
+  a SQLite-safe lexical fallback
   for lightweight development and tests. `services/retrieval_strategy.py` validates
   retrieval metadata constraints and selects broad-document, topic-hybrid, or Q&A-hybrid paths without
   duplicating retrieval, authorization, revision, or ranking behavior.
@@ -109,7 +109,9 @@ ai-note-taker/
   notes-only answer boundary. It invokes the existing assistant/provider path and returns a
   deterministic no-evidence result if verified citations are unavailable. `mcp_add_sessions.py`
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
-  expiring session. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
+  expiring session. The MCP answer-marker service records owner/workspace-scoped markers and
+  content digests for grounded answers so Add-to-Notes can reject them; the MCP host can ask the
+  user which eligible conversation items to select before calling Add-to-Notes. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
   host-selected data, and delegates proposal creation to the existing update path; it exposes no
   Drive write or approval-decision path. The MCP adapter is its only public entry point.
 - `apps/api/src/ai_notes/mcp/server.py` is the Streamable HTTP adapter, enabled only by
@@ -118,7 +120,8 @@ ai-note-taker/
   hash-only personal tokens, maps an Auth0 Action's namespaced verified email to an existing user/workspace, and never accepts
   user or workspace identity from a tool argument. It exposes grounded `ask_knowledge` plus
   proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
-  host-supplied content, and never executes a Drive write. `main.py` runs the mounted FastMCP session
+  host-supplied content, filters Q&A-origin content and known grounded-answer digests,
+  and never executes a Drive write. `main.py` runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
   is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
@@ -176,7 +179,7 @@ ai-note-taker/
   JSON/transcript, and records
   retrieval precision/recall, the actual `retrieval_pipeline_taken`, plus router accuracy without
   changing the gold CSV. Its QA-hybrid, broad-document, and topic-hybrid evaluation paths use
-  the production cross-encoder reranker where configured; QA reranks its RRF top-8 candidates with
+  the production cross-encoder reranker where configured; QA reranks its combined-score top-8 candidates with
   card metadata and a knee-gap cutoff. Broad-document retrieval reranks all metadata-matched
   non-boilerplate candidates without the create-evidence retention fraction cap.
   It reuses one LlamaParse client across its sequential PDF sources, and its
@@ -212,9 +215,11 @@ ai-note-taker/
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI has users select up to ten sources before an
   action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
-  the direct query or Add-to-Note context, then users select targets and evidence sections.
-  Semantic retrieval maps matching target chunks back to their Markdown heading sections rather
-  than sending whole selected notes to Groq. Image-bearing updates are bounded and routed to Groq vision;
+  the direct query or Add-to-Note context, then resolves one or more target notes. Semantic and
+  lexical scores are combined equally, sorted directly, and note retrieval is capped at eight
+  chunks. Source chunks map to target chunks at a combined score of at least `0.70`, while
+  section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
+  updates are rejected;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
   destinations stored with their approval. Otherwise the
@@ -228,16 +233,17 @@ ai-note-taker/
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
-  `/update` accepts indexed supported attachments as supporting document sources, retrieves their
-  current chunks alongside selected note sections, and lets the model add unmatched source-backed
-  sections to the selected target note. Its update mapper relates document chunks to target-note
-  chunks with 80% semantic and 20% lexical similarity, requiring a combined score of at least
-  `0.80`, enriching document text with persisted
-  chunk-card descriptions and topics before sending the paired evidence to the provider; images
-  remain a bounded vision input. All requests extract up to five topics or section names. Broad-document retrieval uses those
+  `/update` accepts indexed non-image documents as supporting sources, retrieves their
+  current chunks alongside selected note sections, and packs mapped update objects into bounded
+  provider calls. Unmapped source chunks are grouped as shared update context; when no suitable
+  target exists they update or propose the shared `General` note. Its update mapper enriches
+  document text with persisted chunk-card descriptions and topics before sending the paired
+  evidence to the provider. Add-to-Notes accepts mandatory origins, balanced question/answer
+  items, and an optional instruction; a typed extraction call resolves multiple note targets and
+  actionable content from both the instruction and supplied content. All requests extract up to five topics or section names. Broad-document retrieval uses those
   values as a soft lexical filter over card topics, section topics, and document-title candidates.
   The experimental topic path takes the top 20 generated-card-topic lexical matches and
-  top 20 semantic matches, merges them with reciprocal-rank fusion, cross-encoder thresholding,
+  top 20 semantic matches, combines semantic and lexical scores, applies cross-encoder thresholding,
   and sends at most 10 chunks. Chunk cards persist up to five answerable topics each and
   separate filename/root-heading document-title candidates for topic-aware ranking.
   If no evidence qualifies, it suppresses the create proposal
@@ -346,8 +352,8 @@ ai-note-taker/
   session-only storage for the application token.
 - `apps/mobile/src/components/StatusCard.tsx` presents API availability as a compact
   status control with accessible text and a retry action when unavailable, shared by mobile and web.
-- `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
-  Drive-backed content reversion, manual sync, extraction status/re-index controls,
+- `apps/mobile/src/components/WorkspacePanel.tsx` provides note selection for assistant grounding,
+  manual sync, extraction status/re-index controls,
   an operational summary, selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Completed workspace actions use the shared top-right success toast, while
   progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
@@ -357,12 +363,13 @@ ai-note-taker/
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals; each update-note group writes once with revision checks. The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
-  idempotency key. Its Notes panel uses passive rows with explicit Open and Re-index actions, while
+  idempotency key. Its Notes panel uses passive rows with explicit Select and Re-index actions, while
   Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
   next request. Q&A answers remain read-only in the composer; note changes use the explicit Update
   flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
-  display Markdown as readable text; note and proposal editors retain the original Markdown.
-  Trash actions are not exposed in the workspace UI.
+  display Markdown as readable text; proposal editors retain the original Markdown.
+  Trash actions are not exposed in the workspace UI. Drive revision history/revert and
+  trashed-note restore are not part of the product surface.
 - `apps/mobile/src/components/workspace-library.ts` centralizes the labels used
   by the notes panel and the separate indexed-document attachment action. The composer exposes
   three flows: Q&A (the default), Create, and Update; legacy Notes, General, and Combined mode
@@ -406,10 +413,12 @@ The Expo client is a replaceable delivery layer. FastAPI owns validation and
 orchestration; application services own business rules; PostgreSQL owns
 application data and encrypted connections; Google Drive remains canonical for
 user-visible content and Drive metadata. The application does not maintain a
-local Drive file/folder mirror. It stores only stable IDs and policy metadata for
-managed personal, folder, and global scopes. Provider-specific Google code stays
-behind gateway contracts. Shared model transport and embedding primitives come
-from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
+local Drive file/folder mirror: it stores stable IDs, policy metadata, and a
+small cached display/reconciliation snapshot for notes and attachments. Workspace
+open/refresh reads that snapshot without a Drive call; explicit Sync Drive,
+Drive change notifications, and write paths refresh it. Provider-specific Google
+code stays behind gateway contracts. Shared model transport and embedding
+primitives come from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
 permissions, audit records, and approvals.
 
 ## Application State Flow
@@ -484,13 +493,12 @@ flowchart TD
     BR -->|select, edit, confirm; no direct execution| ATN
     BR -->|reviewed + selected IDs; single-use token| MCP
     MCP -->|stored decision IDs + token only| A
-    M -->|workspace open or manual Sync| API
-    M -->|Show notes| NL[Notes panel and selected-note editor]
+    M -->|workspace open/refresh: cached notes and attachments| API
+    M -->|Sync Drive: reconcile then reload cached lists| API
+    M -->|Show notes| NL[Notes panel and selected-note sources]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
-    NE -->|edit original Markdown| M
     M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
-    NL -->|explicit Open action; no row tap| NE[Selected-note editor]
-    NS -->|Select note| NL
+    NS -->|Select note| M
     M -->|Show documents| DL[Documents panel]
     M -->|+ → Attach indexed document; Select only| DS[Indexed document selection panel]
     DS -->|Select document| M
@@ -498,7 +506,7 @@ flowchart TD
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
     S --> K{Knowledge scope}
-    K -->|default| P[Personal Drive folder]
+    K -->|default: reuse one exact-match folder, otherwise create once| P[Personal Drive folder]
     K -->|selected folder| F[Shared folder scope]
     K -->|editor approved| G[Global Knowledge folder]
     P --> D
@@ -507,8 +515,14 @@ flowchart TD
     S -->|native Docs with outline headings; files and folders| D
     D -->|current revisions| S
     S --> R[Read one direct RULES.md]
-    R --> C[Groq policy-bearing update proposal]
-    C -->|cited section patches| A
+    R --> UC[Extract target notes and actionable content]
+    UC --> MAP[Equal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
+    MAP --> PACK[Pack mapped objects and shared unmapped context]
+    PACK --> C[Provider update proposal]
+    C -->|cited section patches + source provenance| A
+    C -->|no suitable target| GN[Update or propose shared General note]
+    GN --> A
+    S -->|persist section source refs with note revision| PG
     S -->|enqueue job| J[(Idempotent extraction job)]
     S -->|renew changes watch when configured| D
     J --> PG
@@ -535,7 +549,7 @@ flowchart TD
     LL -->|extract, chunk, embed, generate cards| LR[Local HTML/CSV report: chunk cards and timings]
     LR -->|knowledge-base.json| LL
     LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval/router evaluator]
-    LE -->|create: topic hybrid; Q&A: bounded hybrid RRF with optional pre/post-fusion cosine gate| ER[CSV: router/pipeline retrieval metrics]
+    LE -->|create: topic hybrid; Q&A: bounded hybrid with optional cosine gate| ER[CSV: router/pipeline retrieval metrics]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive retrieval debugger HTML]
     LE -->|approval-gated LLM router batches| LA
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
@@ -552,7 +566,7 @@ flowchart TD
     MV -->|read-only cross-encoder reranking| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Permission/scope-filtered FTS/cosine hybrid retrieval; Q&A post-RRF cosine ≥ 0.70]
+    PG --> H[Permission/scope-filtered equal-weight FTS/cosine retrieval; Q&A post-hybrid cosine ≥ 0.70]
     H -->|chunk evidence and candidate notes| UC[Update candidate retrieval: note sections + selected indexed document chunks]
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
@@ -561,8 +575,7 @@ flowchart TD
     TC -->|yes| CR[Create router: all selected attachment revisions; broad document or topic/section]
     CR --> BD[Broad-document card evidence]
     CR --> TH[Extract ≤5 topics; lexical topics top 20 + semantic top 20]
-    TH --> RRF[Reciprocal-rank fusion]
-    RRF --> RR[Cross-encoder threshold; max 10 chunks]
+    TH --> RR[Combined-score sort; cross-encoder threshold; max 10 chunks]
     TC -->|no| SQ[Normal create source path]
     DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback; persist selected provider + model]
     GC -->|quota unavailable| J
@@ -592,6 +605,11 @@ flowchart TD
     Q -->|General: bounded conversation context| PP
     Q -->|Combined: grounded and general drafts, then cited synthesis| PP
     S -->|answer, citations, or preview| M
+    M -->|show eligible conversation items; user selects and confirms| CS[Host selection step]
+    CS -->|selected content| CF[Server provenance filter]
+    CF -->|eligible user/host content| MCPADD[MCP Add-to-Notes proposal]
+    CF -->|app Q&A content removed| M
+    MCPADD -->|review required; no direct write| A
     M -->|select proposals; confirm unchecked rejection| A[Approval service]
     A -->|atomically claim group; one Docs write per selected note patches| S
 ```
@@ -618,21 +636,21 @@ stateDiagram-v2
     Conflict --> DriveSetup: user resolves name conflict
     Reconcile --> Library: current Drive tree and revisions checked
     Library --> KeySettings: Configure keys beside Sync Drive
-    KeySettings --> Library: return to workspace; statuses remain masked
+    KeySettings --> ProviderSetup: open key configuration page
+    ProviderSetup --> Library: return to workspace; statuses remain masked
     Library --> NotesPanel: Show notes; rows are passive
-    NotesPanel --> EditNote: explicit Open action
+    NotesPanel --> NoteSelection: explicit Select action
     Library --> NoteSelection: Choose note from the assistant add menu
-    NoteSelection --> EditNote: Select action
-    PersonalScope --> Extract
+    NoteSelection --> AskAI: selected note grounds assistant requests
+    PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}
+    ExistingPersonalFolder -->|yes| PersonalFolder[Reuse and register folder]
+    ExistingPersonalFolder -->|no| PersonalFolderCreate[Create and register folder]
+    PersonalFolder --> Extract
+    PersonalFolderCreate --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract
-    Library --> Organize: create folder/link
-    EditNote --> Sync: save as native Docs heading styles
-    EditNote --> VersionHistory: prior Drive content revision available
-    VersionHistory --> Revert: user selects earlier Drive version
-    Revert --> Sync: current revision check, restore content as new revision
-    Revert --> VersionHistory: note changed; refresh before retrying
-    Organize --> Sync: persist relation or Drive folder
+    Library --> Organize: manage note links
+    Organize --> Sync: persist note relation
     Library --> RuleSetup: edit direct RULES.md in Drive
     Library --> DeploymentQueue: allowlisted operator queues build or recreate
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
@@ -647,7 +665,6 @@ stateDiagram-v2
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
     GroqJudge --> ActionBudget: 160 completion tokens per grounded source chunk
     ActionBudget --> Approval: one independent update proposal per note
-    EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
@@ -671,9 +688,13 @@ stateDiagram-v2
     AssistantPending --> AssistantError: API failure creates toast and notification entry
     AssistantError --> Notifications: panel retains safe error, action, and support reference
     Notifications --> AskAI: user corrects a user-side issue or continues after service recovery
-    AssistantPending --> QARerank: qa_hybrid RRF top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
+    AssistantPending --> QARerank: qa_hybrid combined-score top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
+    Answer --> McpSelection: MCP host shows eligible conversation items; user selects and confirms
+    McpSelection --> McpAdd: host submits selected content to add_to_notes
+    McpAdd --> McpFilter: server filters ask_knowledge provenance, answer IDs, and known answer digests
+    McpFilter --> Approval: remaining eligible content becomes a proposal; Q&A is not inserted or re-indexed
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
@@ -683,13 +704,14 @@ stateDiagram-v2
     ActionSelection --> TopicSelect: /create router selects broad document or topic/section evidence
     TopicSelect --> CrossEncoder: broad document metadata filter and full rerank
     TopicSelect --> TopicRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
-    TopicRank --> CrossEncoder: RRF fusion, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
+    TopicRank --> CrossEncoder: Combined-score ranking, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
     CrossEncoder --> RuleCombine: token-bounded evidence batches
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
-    KeySettings --> ProviderKeys: save LlamaParse and provider credentials inline
-    KeySettings --> AiPreferences: configure enabled models and OCR tier
+    ProviderSetup --> CredentialConfirm: confirm encrypted LlamaParse/provider save
+    CredentialConfirm --> ProviderSetup: persist encrypted personal credential; refresh masked status
+    ProviderSetup --> AiPreferences: show only configured non-Groq provider models; keep empty when none configured
     AskAI --> ProviderKeys: use configured encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     AiPreferences --> AskAI: use saved model and OCR preferences
@@ -719,7 +741,7 @@ stateDiagram-v2
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
     BatchByNote --> Recovery: uncertain cross-system outcome is recovery_required; do not automatically retry
-    Sync --> Reconcile: workspace open or manual sync
+    Sync --> Reconcile: manual Sync Drive or Drive change notification
     Reconcile --> Extract: changed current revision
     Library --> Recovery: interrupted approval detected
     Recovery --> Library: safely dismiss, then submit again if desired

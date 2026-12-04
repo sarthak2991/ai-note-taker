@@ -7,6 +7,14 @@ const user = {
   display_name: 'Playwright User',
 };
 const workspace = { id: 'workspace-1', name: 'Playwright Workspace' };
+const groqModels = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'];
+const geminiModels = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
+const nvidiaModels = [
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+];
+const openrouterModels = ['nvidia/nemotron-3.5-super-vl:free'];
 const notes = [
   {
     id: 'note-1',
@@ -39,13 +47,6 @@ const attachments = [
     extraction_error_code: null,
   },
 ];
-const revisions = [
-  {
-    id: 'revision-history-1',
-    modified_at: '2026-01-02T00:00:00Z',
-    expected_revision_id: 'revision-1',
-  },
-];
 const pendingApproval = {
   id: 'approval-1',
   status: 'pending',
@@ -73,19 +74,19 @@ test.describe('workspace UI contract', () => {
       window.sessionStorage.setItem('ai-notes-session-token', token);
     }, sessionToken);
     await page.goto('/');
-    await expect(page.getByText('Notes workspace')).toBeVisible();
+    await expect(page.getByText('Notes workspace')).toBeVisible({ timeout: 15_000 });
   });
 
   test('opens the choose-note panel with notes and Select controls only', async ({ page }) => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
 
-    const panel = page.getByText('Choose a note to open it in the editor and use it as the assistant’s selected note.').locator('..');
+    const panel = page.getByText('Choose a note to use as the assistant’s selected source.').locator('..');
     await expect(page.getByText('Notes', { exact: true })).toBeVisible();
     await expect(page.getByText('Project plan', { exact: true })).toBeVisible();
     await expect(panel.getByRole('button', { name: /Select/ })).toBeVisible();
     await expect(panel.getByRole('button', { name: /Re-index/ })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Project plan' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Project plan', exact: true })).toHaveCount(0);
   });
 
   test('selects a note through Select without tapping the note row', async ({ page }) => {
@@ -97,15 +98,15 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
   });
 
-  test('keeps notes in the Show notes panel non-clickable', async ({ page }) => {
+  test('does not expose a note editor from the Show notes panel', async ({ page }) => {
     await page.getByRole('button', { name: 'Show notes' }).click();
 
-    await expect(page.getByRole('button', { name: 'Project plan' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Project plan', exact: true })).toHaveCount(0);
     await page.getByText('Project plan', { exact: true }).click();
     await expect(page.getByRole('textbox', { name: 'Note name' })).toHaveCount(0);
     await expect(page.getByText('Notes', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
-    await expect(page.getByRole('textbox', { name: 'Note name' })).toHaveValue('Project plan');
+    await expect(page.getByRole('button', { name: 'Open Project plan' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Select Project plan' })).toBeVisible();
   });
 
   test('opens the indexed-document panel with Select controls only', async ({ page }) => {
@@ -172,7 +173,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
 
     const chips = page.getByLabel('Attached documents');
-    const input = page.getByLabel('Assistant request');
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
     const chipBox = await chips.boundingBox();
     const inputBox = await input.boundingBox();
     expect(chipBox).not.toBeNull();
@@ -204,38 +205,115 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('button', { name: 'Connect Google Drive' })).toBeVisible();
   });
 
-  test('keeps Configure keys available and renders conditional key states', async ({ page }) => {
+  test('redirects to Configure keys and keeps setup available before any provider is configured', async ({ page }) => {
     await page.getByRole('button', { name: 'Configure keys' }).click();
-    await expect(page.getByText('Configure keys', { exact: true })).toBeVisible();
-    await expect(page.getByText('groq: no credential configured', { exact: true })).toBeVisible();
-    await expect(page.getByText('Credential required', { exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\/keys$/);
+    await expect(page.getByText('Configure keys', { exact: true }).last()).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'groq API key' })).toHaveCount(0);
+    await expect(page.getByText(/^groq:/, { exact: false })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'gemini API key' })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'nvidia_nim API key' })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'openrouter API key' })).toBeVisible();
+    await expect(page.getByText('AI preferences', { exact: true })).toBeVisible();
+    for (const model of [...groqModels, ...geminiModels, ...nvidiaModels, ...openrouterModels]) {
+      await expect(page.getByText(new RegExp(`^(?:groq|gemini|nvidia_nim|openrouter): ${escapeRegExp(model)}$`))).toHaveCount(0);
+    }
+    await expect(page.getByText('Credential required', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('LlamaParse', { exact: true })).toBeVisible();
   });
 
-  test('opens a note, edits it, and saves the changed content', async ({ page }) => {
-    let savedPayload: { name?: string; content?: string } | null = null;
-    await page.route('**/api/v1/notes/note-1', async (route) => {
-      if (route.request().method() === 'PATCH') {
-        savedPayload = JSON.parse(route.request().postData() ?? '{}') as { name?: string; content?: string };
-        await json(route, { ...notes[0], name: savedPayload.name, content: savedPayload.content });
+  test('shows only configured provider models and locks configured key inputs', async ({ page }) => {
+    await page.route('**/api/v1/assistant/credentials/gemini', async (route) => {
+      await json(route, { configured: true });
+    });
+    await page.route('**/api/v1/assistant/user/ai-preferences', async (route) => {
+      await json(route, {
+        schema_version: 1,
+        revision: 1,
+        llm: { enabled_models: {} },
+        ocr: { tier: 'fast' },
+        available_models: [
+          ...groqModels.map((model) => ({ provider: 'groq', model, supports_vision: model === 'qwen/qwen3.8-27b', configured: false, enabled: false })),
+          ...geminiModels.map((model) => ({ provider: 'gemini', model, supports_vision: false, configured: true, enabled: true })),
+          ...nvidiaModels.map((model) => ({ provider: 'nvidia_nim', model, supports_vision: false, configured: false, enabled: false })),
+          ...openrouterModels.map((model) => ({ provider: 'openrouter', model, supports_vision: false, configured: false, enabled: false })),
+        ],
+      });
+    });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await expect(page.getByText('gemini: encrypted credential configured', { exact: true })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'gemini API key' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Remove key' })).toBeVisible();
+    for (const model of geminiModels) {
+      await expect(page.getByText(`gemini: ${model}`, { exact: true })).toBeVisible();
+    }
+    for (const [provider, models] of Object.entries({ groq: groqModels, nvidia_nim: nvidiaModels, openrouter: openrouterModels })) {
+      for (const model of models) {
+        await expect(page.getByText(`${provider}: ${model}`, { exact: true })).toHaveCount(0);
+      }
+    }
+    await expect(page.getByRole('textbox', { name: 'groq API key' })).toHaveCount(0);
+  });
+
+  test('locks a provider after encrypted save and refreshes its model preferences', async ({ page }) => {
+    let configured = false;
+    await page.route('**/api/v1/assistant/credentials/gemini', async (route) => {
+      if (route.request().method() === 'PUT') {
+        configured = true;
+        await route.fulfill({ status: 204 });
         return;
       }
-      await json(route, { ...notes[0], content: 'Current project plan' });
+      await json(route, { configured });
+    });
+    await page.route('**/api/v1/assistant/user/ai-preferences', async (route) => {
+      await json(route, {
+        schema_version: 1,
+        revision: configured ? 2 : 1,
+        llm: { enabled_models: {} },
+        ocr: { tier: 'fast' },
+        available_models: [
+          ...geminiModels.map((model) => ({ provider: 'gemini', model, supports_vision: false, configured, enabled: configured })),
+        ],
+      });
     });
 
-    await page.getByRole('button', { name: 'Show notes' }).click();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
-    await expect(page.getByRole('textbox', { name: 'Note name' })).toHaveValue('Project plan');
-    await expect(page.getByRole('textbox', { name: 'Note content' })).toHaveValue('Current project plan');
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    const geminiInput = page.getByRole('textbox', { name: 'gemini API key' });
+    await geminiInput.fill('personal-gemini-key');
+    await geminiInput.locator('..').getByRole('button', { name: 'Save key' }).click();
+    await page.getByRole('button', { name: 'Save encrypted key' }).click();
 
-    await page.getByRole('textbox', { name: 'Note name' }).fill('Updated project plan');
-    await page.getByRole('textbox', { name: 'Note content' }).fill('Saved project plan content');
-    await page.getByRole('button', { name: 'Save to Drive' }).click();
+    await expect(page.getByText('gemini key saved as encrypted credential.', { exact: true })).toBeVisible();
+    await expect(geminiInput).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Remove key' })).toBeVisible();
+    for (const model of geminiModels) {
+      await expect(page.getByText(`gemini: ${model}`, { exact: true })).toBeVisible();
+    }
+  });
 
-    await expect(page.getByText('Note saved', { exact: true })).toBeVisible();
-    await expect.poll(() => savedPayload).toEqual({
-      name: 'Updated project plan',
-      content: 'Saved project plan content',
+  test('requires encrypted save confirmation before saving a LlamaParse key', async ({ page }) => {
+    let saveCalled = false;
+    await page.route('**/api/v1/assistant/credentials/llamaparse', async (route) => {
+      if (route.request().method() === 'PUT') {
+        saveCalled = true;
+        await route.fulfill({ status: 204 });
+        return;
+      }
+      await json(route, { configured: false });
     });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    const llamaParseInput = page.getByRole('textbox', { name: 'Personal LlamaParse API key' });
+    await llamaParseInput.fill('personal-llamaparse-key');
+    await llamaParseInput.locator('..').getByRole('button', { name: 'Save key' }).click();
+
+    await expect(page.getByText('Encrypt and save key?', { exact: true })).toBeVisible();
+    await expect(page.getByText(/LlamaParse key will be encrypted before storage/)).toBeVisible();
+    expect(saveCalled).toBe(false);
+
+    await page.getByRole('button', { name: 'Save encrypted key' }).click();
+    await expect.poll(() => saveCalled).toBe(true);
   });
 
   test('synchronizes Drive and reports the refresh result', async ({ page }) => {
@@ -253,28 +331,44 @@ test.describe('workspace UI contract', () => {
 
     await page.getByRole('button', { name: 'Sync Drive' }).click();
     await expect(page.getByText('Drive synced', { exact: true })).toBeVisible();
-    await expect.poll(() => syncRequests).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => syncRequests).toBe(1);
   });
 
-  test('restores an earlier note revision', async ({ page }) => {
-    let restored = false;
-    await page.route('**/api/v1/notes/note-1', async (route) => {
-      await json(route, { ...notes[0], content: restored ? 'Restored project plan' : 'Current project plan' });
+  test('loads cached workspace records without synchronizing Drive', async ({ page }) => {
+    let syncRequests = 0;
+    await page.route('**/api/v1/notes/sync/manual', async (route) => {
+      syncRequests += 1;
+      await json(route, {
+        notes_added: 0,
+        attachments_added: 0,
+        notes_updated: 0,
+        attachments_updated: 0,
+        items_seen: 0,
+      });
     });
-    await page.route('**/api/v1/notes/note-1/revisions', async (route) => {
-      await json(route, revisions);
-    });
-    await page.route('**/api/v1/notes/note-1/revisions/revision-history-1/revert', async (route) => {
-      restored = true;
-      await json(route, { ...notes[0], revision_id: 'revision-restored', content: 'Restored project plan' });
-    });
+
+    await page.reload();
 
     await page.getByRole('button', { name: 'Show notes' }).click();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
-    await page.getByRole('button', { name: /Revert to/ }).click();
+    await expect(page.getByText('Project plan', { exact: true })).toBeVisible();
+    await expect.poll(() => syncRequests).toBe(0);
+  });
 
-    await expect(page.getByText('Note restored', { exact: true })).toBeVisible();
-    await expect(page.getByRole('textbox', { name: 'Note content' })).toHaveValue('Restored project plan');
+  test('does not expose Drive revision history or revert actions', async ({ page }) => {
+    let revisionRequests = 0;
+    await page.route('**/api/v1/notes/note-1/revisions', async (route) => {
+      revisionRequests += 1;
+      await route.fulfill({ status: 410, contentType: 'application/json', body: JSON.stringify({ detail: 'Removed' }) });
+    });
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      await json(route, { ...notes[0], content: 'Current project plan' });
+    });
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await page.getByRole('button', { name: 'Select Project plan' }).click();
+
+    await expect(page.getByText('Drive version history', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Revert to/ })).toHaveCount(0);
+    expect(revisionRequests).toBe(0);
   });
 
   test('submits Q&A without exposing an add-to-note action', async ({ page }) => {
@@ -445,15 +539,15 @@ test.describe('workspace UI contract', () => {
     });
 
     await page.getByRole('button', { name: 'Create' }).click();
-    await page.getByLabel('Assistant request').fill('Create a project brief.');
-    await page.getByLabel('Assistant request').press('Enter');
+    await page.getByRole('textbox', { name: 'Assistant request' }).fill('Create a project brief.');
+    await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
     await expect.poll(() => requests.length).toBe(1);
 
     await page.getByRole('button', { name: 'Show notes' }).click();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
+    await page.getByRole('button', { name: 'Select Project plan' }).click();
     await page.getByRole('button', { name: 'Update' }).click();
-    await page.getByLabel('Assistant request').fill('Update the summary.');
-    await page.getByLabel('Assistant request').press('Enter');
+    await page.getByRole('textbox', { name: 'Assistant request' }).fill('Update the summary.');
+    await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
     await expect.poll(() => requests.length).toBe(2);
     expect(requests[0]).toMatchObject({ route: '/create', prompt: 'Create a project brief.' });
     expect(requests[1]).toMatchObject({
@@ -495,7 +589,7 @@ test.describe('workspace UI contract', () => {
     await (await chooser).setFiles('assets/favicon.png');
 
     await expect(page.getByText('Image added', { exact: true })).toBeVisible();
-    await expect(page.getByText('favicon.png', { exact: true })).toBeVisible();
+    await expect(page.getByRole('alert')).toContainText('Image added favicon.png added to the assistant.');
   });
 
   test('edits an approval proposal and approves the selected change', async ({ page }) => {
@@ -539,7 +633,6 @@ async function installApiFixture(page: Page): Promise<void> {
     if (path === '/api/v1/drive/root') return json(route, { drive_file_id: 'drive-root', name: 'AI Notes', status: 'existing' });
     if (path === '/api/v1/notes') return json(route, notes);
     if (path === '/api/v1/notes/note-1') return json(route, { ...notes[0], content: 'Current project plan' });
-    if (path === '/api/v1/notes/note-1/revisions') return json(route, revisions);
     if (path === '/api/v1/notes/sync/manual') return json(route, {
       notes_added: 0,
       attachments_added: 0,
@@ -557,7 +650,12 @@ async function installApiFixture(page: Page): Promise<void> {
         revision: 1,
         llm: { enabled_models: {} },
         ocr: { tier: 'fast' },
-        available_models: [{ provider: 'groq', model: 'test-model', supports_vision: false, configured: false, enabled: false }],
+        available_models: [
+          ...groqModels.map((model) => ({ provider: 'groq', model, supports_vision: model === 'qwen/qwen3.8-27b', configured: false, enabled: false })),
+          ...geminiModels.map((model) => ({ provider: 'gemini', model, supports_vision: false, configured: false, enabled: false })),
+          ...nvidiaModels.map((model) => ({ provider: 'nvidia_nim', model, supports_vision: false, configured: false, enabled: false })),
+          ...openrouterModels.map((model) => ({ provider: 'openrouter', model, supports_vision: false, configured: false, enabled: false })),
+        ],
       });
     }
     if (path === '/api/v1/internal/logs') return json(route, []);
@@ -568,4 +666,8 @@ async function installApiFixture(page: Page): Promise<void> {
 
 async function json(route: Route, body: unknown): Promise<void> {
   await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from ai_notes.core.security import TokenCipher
+from ai_notes.core.security import InvalidSessionTokenError, TokenCipher
 from ai_notes.api.dependencies import AuthContext
 from ai_notes.api.routes.assistant import (
     AssistantRequest,
@@ -731,6 +731,8 @@ async def test_personal_llamaparse_key_is_encrypted_and_isolated_from_groq(
     assert len(credentials) == 1
     assert credentials[0].provider == "llamaparse"
     assert credentials[0].encrypted_api_key != "personal-llamaparse-key"
+    with pytest.raises(InvalidSessionTokenError):
+        TokenCipher(Fernet.generate_key().decode()).decrypt(credentials[0].encrypted_api_key)
     assert await service.llama_parse_key(db_session, user=user) == "personal-llamaparse-key"
     assert await service.groq_key(db_session, user=user) is None
 
@@ -958,7 +960,7 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
                 tag_ids=(),
                 preview="Add source-backed details.",
                 reason="The selected document contains new information.",
-                source_refs=("source-1", "chunk-attachment-chunk-attachment-1"),
+                source_refs=("source-1", "global-update-context"),
                 patches=(SectionPatch("Decisions", "add", "Approve the launch."),),
             ),
         )
@@ -981,12 +983,10 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
     )
 
     assert result.kind == "proposal"
-    attachment_sources = [source for source in provider.sources if source.attachment_id]
-    assert len(attachment_sources) == 1
-    assert attachment_sources[0].name == "Meeting notes"
-    assert "Mapped target note section: Plan" in attachment_sources[0].content
-    assert "semantic=1.000" in attachment_sources[0].content
-    assert "Source document evidence" in attachment_sources[0].content
+    global_sources = [source for source in provider.sources if source.ref == "global-update-context"]
+    assert len(global_sources) == 1
+    assert global_sources[0].name == "Unmapped update source context"
+    assert "Source document evidence" in global_sources[0].content
 
 
 @pytest.mark.anyio
@@ -1676,7 +1676,7 @@ async def test_update_rejects_images_when_vision_is_not_configured(db_session: A
         provider=provider,
     )
 
-    with pytest.raises(AssistantError, match="Image updates are unavailable"):
+    with pytest.raises(AssistantError, match="Images cannot be used"):
         await service.submit(
             db_session,
             user=user,
@@ -1903,7 +1903,6 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
         prompt="Create a note",
         note_ids=[],
         attachment_ids=["attachment-1"],
-        create_parent_id="folder-1",
         explicit_route="create_note",
     )
 
@@ -1911,7 +1910,7 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
     assert result.approval_id is not None
     assert provider.sources == []
     approval = await db_session.get(ApprovalRequest, result.approval_id)
-    assert approval is not None and approval.proposal["parent_id"] == "folder-1"
+    assert approval is not None
     assert workspace_service.executed == []
 
 

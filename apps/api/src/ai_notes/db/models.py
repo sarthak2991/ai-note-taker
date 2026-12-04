@@ -257,7 +257,7 @@ class DriveChangeSubscription(Base):
 
 
 class Note(Base):
-    """App-owned state for a note whose content and metadata live in Drive."""
+    """App-owned note reference plus cached metadata refreshed by Drive reconciliation."""
 
     __tablename__ = "notes"
     __table_args__ = (
@@ -275,6 +275,14 @@ class Note(Base):
     is_app_created: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     knowledge_scope: Mapped[str] = mapped_column(String(20), default="personal", index=True)
     scope_folder_id: Mapped[str | None] = mapped_column(String(255), index=True)
+    drive_name: Mapped[str | None] = mapped_column(String(255))
+    drive_mime_type: Mapped[str | None] = mapped_column(String(255))
+    drive_parent_ids: Mapped[list[str]] = mapped_column(
+        JSON, default=list, server_default="[]", nullable=False
+    )
+    drive_trashed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    drive_modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    drive_revision_id: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -295,12 +303,13 @@ class NoteVersion(Base):
     note_id: Mapped[str] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
     drive_revision_id: Mapped[str] = mapped_column(String(255))
     content_checksum: Mapped[str | None] = mapped_column(String(128))
+    section_sources: Mapped[dict[str, list[str]] | None] = mapped_column(JSON)
     extraction_status: Mapped[str] = mapped_column(String(30), default="pending")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class Attachment(Base):
-    """Stable reference to an attachment stored canonically in Drive."""
+    """Stable Drive attachment reference plus cached metadata refreshed by reconciliation."""
 
     __tablename__ = "attachments"
     __table_args__ = (
@@ -322,6 +331,14 @@ class Attachment(Base):
     created_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     knowledge_scope: Mapped[str] = mapped_column(String(20), default="personal", index=True)
     scope_folder_id: Mapped[str | None] = mapped_column(String(255), index=True)
+    drive_name: Mapped[str | None] = mapped_column(String(255))
+    drive_mime_type: Mapped[str | None] = mapped_column(String(255))
+    drive_parent_ids: Mapped[list[str]] = mapped_column(
+        JSON, default=list, server_default="[]", nullable=False
+    )
+    drive_trashed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    drive_modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    drive_revision_id: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -673,6 +690,30 @@ class McpAddSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class McpKnowledgeAnswerMarker(Base):
+    """Owner-scoped marker used to reject one grounded MCP answer from note writes."""
+
+    __tablename__ = "mcp_knowledge_answer_markers"
+    __table_args__ = (
+        Index("ix_mcp_knowledge_answer_markers_expiry", "status", "expires_at"),
+        UniqueConstraint("answer_id", name="uq_mcp_knowledge_answer_markers_answer"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    requested_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    answer_id: Mapped[str] = mapped_column(String(36))
+    question_digest: Mapped[str] = mapped_column(String(64))
+    answer_digest: Mapped[str] = mapped_column(String(64))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class McpPersonalAccessToken(Base):

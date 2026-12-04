@@ -55,11 +55,6 @@ export type Note = {
   extraction_status: string | null;
   extraction_error_code: string | null;
 };
-export type NoteRevision = {
-  id: string;
-  modified_at: string | null;
-  expected_revision_id: string;
-};
 export type Attachment = {
   id: string;
   drive_file_id: string;
@@ -505,8 +500,7 @@ export function createNote(
   payload: {
     name: string;
     content: string;
-    parent_id?: string;
-    knowledge_scope?: 'personal' | 'folder' | 'global';
+    knowledge_scope?: 'personal' | 'global';
   },
   fetcher: Fetcher = fetch,
 ): Promise<Note> {
@@ -517,54 +511,15 @@ export function createNote(
   );
 }
 
-export function getNote(
-  sessionToken: string,
-  noteId: string,
-  fetcher: Fetcher = fetch,
-): Promise<Note> {
-  return requestJson<Note>(
-    `/api/v1/notes/${noteId}`,
-    authorizedJson('GET', sessionToken),
-    fetcher,
-  );
-}
-
 export function updateNote(
   sessionToken: string,
   noteId: string,
-  payload: { name?: string; content?: string; parent_id?: string },
+  payload: { name?: string; content?: string },
   fetcher: Fetcher = fetch,
 ): Promise<Note> {
   return requestJson<Note>(
     `/api/v1/notes/${noteId}`,
     authorizedJson('PATCH', sessionToken, payload),
-    fetcher,
-  );
-}
-
-export function listNoteRevisions(
-  sessionToken: string,
-  noteId: string,
-  fetcher: Fetcher = fetch,
-): Promise<NoteRevision[]> {
-  return requestJson<NoteRevision[]>(
-    `/api/v1/notes/${noteId}/revisions`,
-    authorizedJson('GET', sessionToken),
-    fetcher,
-  );
-}
-
-export function revertNoteRevision(
-  sessionToken: string,
-  noteId: string,
-  revision: NoteRevision,
-  fetcher: Fetcher = fetch,
-): Promise<Note> {
-  return requestJson<Note>(
-    `/api/v1/notes/${noteId}/revisions/${revision.id}/revert`,
-    authorizedJson('POST', sessionToken, {
-      expected_revision_id: revision.expected_revision_id,
-    }),
     fetcher,
   );
 }
@@ -596,12 +551,11 @@ export function reindexAttachment(
 export function setNoteTrashed(
   sessionToken: string,
   noteId: string,
-  trashed: boolean,
   fetcher: Fetcher = fetch,
 ): Promise<Note> {
   return requestJson<Note>(
-    trashed ? `/api/v1/notes/${noteId}` : `/api/v1/notes/${noteId}/restore`,
-    authorizedJson(trashed ? 'DELETE' : 'POST', sessionToken),
+    `/api/v1/notes/${noteId}`,
+    authorizedJson('DELETE', sessionToken),
     fetcher,
   );
 }
@@ -635,13 +589,11 @@ export function uploadFile(
     name: string;
     mimeType: string;
     content: ArrayBuffer;
-    parentId?: string;
-    knowledgeScope?: 'personal' | 'folder' | 'global';
+    knowledgeScope?: 'personal' | 'global';
   },
   fetcher: Fetcher = fetch,
 ): Promise<UploadedFile> {
   const parameters = new URLSearchParams();
-  if (file.parentId) parameters.set('parent_id', file.parentId);
   if (file.knowledgeScope) parameters.set('knowledge_scope', file.knowledgeScope);
   const query = parameters.size ? `?${parameters.toString()}` : '';
   return requestJson<UploadedFile>(
@@ -663,8 +615,7 @@ export function importDriveFile(
   sessionToken: string,
   file: {
     driveFileId: string;
-    parentId?: string;
-    knowledgeScope?: 'personal' | 'folder' | 'global';
+    knowledgeScope?: 'personal' | 'global';
   },
   fetcher: Fetcher = fetch,
 ): Promise<Attachment> {
@@ -672,34 +623,8 @@ export function importDriveFile(
     '/api/v1/notes/files/import',
     authorizedJson('POST', sessionToken, {
       drive_file_id: file.driveFileId,
-      parent_id: file.parentId,
       knowledge_scope: file.knowledgeScope,
     }),
-    fetcher,
-  );
-}
-
-export function createFolder(
-  sessionToken: string,
-  payload: { name: string; parent_id?: string },
-  fetcher: Fetcher = fetch,
-): Promise<DriveFolder> {
-  return requestJson<DriveFolder>(
-    '/api/v1/folders',
-    authorizedJson('POST', sessionToken, payload),
-    fetcher,
-  );
-}
-
-export function updateFolder(
-  sessionToken: string,
-  folderId: string,
-  payload: { name?: string; parent_id?: string; trashed?: boolean },
-  fetcher: Fetcher = fetch,
-): Promise<DriveFolder> {
-  return requestJson<DriveFolder>(
-    `/api/v1/folders/${folderId}`,
-    authorizedJson('PATCH', sessionToken, payload),
     fetcher,
   );
 }
@@ -800,7 +725,6 @@ export function submitAssistantRequest(
     source_note_ids?: string[];
     attachment_ids?: string[];
     selected_chunk_ids?: string[];
-    parent_id?: string;
     knowledge_scope?: 'personal' | 'global';
     grounding_scope?: 'selected' | 'workspace';
     route?: string;

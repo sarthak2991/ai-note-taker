@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_notes.services import assistant_prompts
 from ai_notes.services.assistant_outputs import (
     EvaluationRouterBatchOutput,
+    UpdateTargetExtractionOutput,
     parse_route_output,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
@@ -110,6 +111,7 @@ class SectionPatch:
     section: str
     operation: str
     content: str
+    source_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,7 @@ class _SectionPatchOutput(BaseModel):
     section: str = Field(min_length=1)
     operation: str = Field(pattern="^(add|replace|remove)$")
     content: str = ""
+    source_refs: list[str] = Field(default_factory=list)
 
 
 class _AssistantOutput(BaseModel):
@@ -316,7 +319,12 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
                 reason=output.proposal.reason,
                 source_refs=tuple(output.proposal.source_refs),
                 patches=tuple(
-                    SectionPatch(value.section, value.operation, value.content)
+                    SectionPatch(
+                        value.section,
+                        value.operation,
+                        value.content,
+                        tuple(value.source_refs),
+                    )
                     for value in output.proposal.patches
                 ),
             )
@@ -341,7 +349,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             self._quota_tokens_used += total_tokens
         answer = (
             output.model_dump_json()
-            if isinstance(output, EvaluationRouterBatchOutput)
+            if isinstance(output, (EvaluationRouterBatchOutput, UpdateTargetExtractionOutput))
             else output.answer
         )
         return GeneratedResult(

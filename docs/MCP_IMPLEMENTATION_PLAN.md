@@ -344,7 +344,9 @@ Initial-call input schema:
       "source_label": "Deployment authentication suggestion",
       "content": "Exact bounded content supplied by the host",
       "role": "assistant",
-      "origin": "host_conversation"
+      "origin": "host_conversation",
+      "question": null,
+      "answer": null
     }
   ],
   "instruction": "Add the selected decisions under the appropriate sections",
@@ -355,6 +357,10 @@ Initial-call input schema:
 Rules:
 
 - Reject supplied content explicitly marked `ai_notes.ask_knowledge`.
+- Require a non-empty `origin` on every selected item. `question` and `answer` must either both
+  be supplied or both be omitted.
+- `instruction` is optional; the host should pass the instruction from the prompt that triggered
+  the tool call when one exists.
 - Enforce per-item, item-count, and total-character limits before persistence.
 - Store exact supplied content so the preview cannot silently change after receipt.
 - Do not display a host-conversation chooser or permit the App to retrieve host transcript context.
@@ -362,6 +368,12 @@ Rules:
 - Resolve accessible notes and candidate sections internally; do not expose `list_notes` or
   `find_update_candidates` as public MCP tools.
 - Support multiple selected destination notes.
+- Use typed target/content extraction to resolve multiple notes mentioned in the instruction and
+  to extract actionable content from both the instruction and supplied content.
+- Use equal-weight semantic and lexical scores, sorted by combined score, with an 8-note-chunk
+  retrieval cap and a 0.70 mapping threshold. Exclude source chunks already recorded in section
+  provenance; group unmapped chunks as shared context and use the shared `General` note when no
+  suitable target is found.
 - Generate independently approvable section patches using the existing update path.
 - Return no Drive success claim. The result is a session or proposal preview only.
 
@@ -452,7 +464,7 @@ question
   -> extract explicit document/section/table/equation constraints
   -> explicit constraints present?
        yes: broad document filter -> hybrid rank -> cross-encoder rerank
-       no:  permission-scoped Q&A hybrid retrieval -> post-RRF cosine gate
+       no:  permission-scoped Q&A hybrid retrieval -> equal-weight combined-score sort
   -> Drive-backed access and current-revision verification
   -> grounded Q&A generation
   -> validated citations

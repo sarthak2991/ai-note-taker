@@ -86,14 +86,6 @@ class DriveItem:
 
 
 @dataclass(frozen=True)
-class DriveRevision:
-    """A content revision made available by Drive for an editable file."""
-
-    id: str
-    modified_at: datetime | None
-
-
-@dataclass(frozen=True)
 class DriveChangeWatch:
     channel_id: str
     resource_id: str
@@ -373,58 +365,6 @@ class GoogleDriveGateway:
         )
         return response.content
 
-    async def list_revisions(self, access_token: str, file_id: str) -> list[DriveRevision]:
-        """List Drive's available content revisions, newest first."""
-        response = await self._request(
-            "GET",
-            f"{DRIVE_FILES_ENDPOINT}/{file_id}/revisions",
-            access_token,
-            params={"fields": "revisions(id,modifiedTime)", "pageSize": 1000},
-        )
-        revisions: list[DriveRevision] = []
-        revisions_payload = _json_object(response, operation="revision list")
-        raw_revisions = _object_list(
-            revisions_payload, key="revisions", operation="revision list"
-        )
-        for value in raw_revisions:
-            if not value.get("id"):
-                raise GoogleDriveError("Google Drive returned malformed revision list data.")
-            modified = value.get("modifiedTime")
-            revisions.append(
-                DriveRevision(
-                    id=str(value["id"]),
-                    modified_at=_timestamp(modified, operation="revision") if modified else None,
-                )
-            )
-        return sorted(
-            revisions,
-            key=lambda revision: revision.modified_at or datetime.min.replace(tzinfo=UTC),
-            reverse=True,
-        )
-
-    async def download_revision(
-        self, access_token: str, file_id: str, revision_id: str, *, mime_type: str
-    ) -> bytes:
-        """Fetch a historical editable revision without storing a second copy in the app."""
-        revision_url = f"{DRIVE_FILES_ENDPOINT}/{file_id}/revisions/{revision_id}"
-        if mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
-            metadata = await self._request(
-                "GET",
-                revision_url,
-                access_token,
-                params={"fields": "exportLinks"},
-            )
-            export_links = metadata.json().get("exportLinks", {})
-            export_url = (
-                export_links.get("text/markdown") if isinstance(export_links, dict) else None
-            )
-            if not export_url:
-                raise GoogleDriveError("This Drive revision cannot be exported as editable text.")
-            response = await self._request("GET", str(export_url), access_token)
-            return response.content
-        response = await self._request("GET", revision_url, access_token, params={"alt": "media"})
-        return response.content
-
     async def create_file(
         self,
         access_token: str,
@@ -546,8 +486,6 @@ class GoogleDriveGateway:
         file_id: str,
         *,
         name: str | None = None,
-        parent_id: str | None = None,
-        previous_parent_ids: tuple[str, ...] = (),
         trashed: bool | None = None,
     ) -> DriveItem:
         body: dict[str, object] = {}
@@ -556,10 +494,6 @@ class GoogleDriveGateway:
         if trashed is not None:
             body["trashed"] = trashed
         params: dict[str, str] = {"fields": ITEM_FIELDS}
-        if parent_id is not None:
-            params["addParents"] = parent_id
-            if previous_parent_ids:
-                params["removeParents"] = ",".join(previous_parent_ids)
         response = await self._request(
             "PATCH",
             f"{DRIVE_FILES_ENDPOINT}/{file_id}",

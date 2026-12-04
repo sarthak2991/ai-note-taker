@@ -77,7 +77,7 @@ async def test_unhandled_errors_use_the_safe_public_error_contract() -> None:
 
 
 def test_workspace_feature_routes_are_registered() -> None:
-    paths = set(app.openapi()["paths"])
+    paths = app.openapi()["paths"]
 
     assert {
         "/api/v1/notes",
@@ -91,7 +91,13 @@ def test_workspace_feature_routes_are_registered() -> None:
         "/api/v1/internal/logs/filters",
         "/api/v1/internal/ingestion/documents",
         "/api/v1/internal/ingestion/jobs/{job_id}",
-    } <= paths
+    } <= set(paths)
+    assert "get" not in paths["/api/v1/notes/{note_id}"]
+    assert "post" not in paths["/api/v1/folders"]
+    if "/api/v1/folders/{folder_id}" in paths:
+        assert "patch" not in paths["/api/v1/folders/{folder_id}"]
+    assert "/api/v1/notes/{note_id}/revisions" not in paths
+    assert "/api/v1/notes/{note_id}/restore" not in paths
 
 
 @pytest.mark.anyio
