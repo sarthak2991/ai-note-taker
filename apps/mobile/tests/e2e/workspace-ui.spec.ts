@@ -7,6 +7,14 @@ const user = {
   display_name: 'Playwright User',
 };
 const workspace = { id: 'workspace-1', name: 'Playwright Workspace' };
+const groqModels = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'];
+const geminiModels = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
+const nvidiaModels = [
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+];
+const openrouterModels = ['nvidia/nemotron-3.5-super-vl:free'];
 const notes = [
   {
     id: 'note-1',
@@ -197,11 +205,91 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('button', { name: 'Connect Google Drive' })).toBeVisible();
   });
 
-  test('keeps Configure keys available and renders conditional key states', async ({ page }) => {
+  test('redirects to Configure keys and keeps setup available before any provider is configured', async ({ page }) => {
     await page.getByRole('button', { name: 'Configure keys' }).click();
+    await expect(page).toHaveURL(/\/keys$/);
     await expect(page.getByText('Configure keys', { exact: true }).last()).toBeVisible();
-    await expect(page.getByText('groq: no credential configured', { exact: true })).toBeVisible();
-    await expect(page.getByText('Credential required', { exact: true })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'groq API key' })).toHaveCount(0);
+    await expect(page.getByText(/^groq:/, { exact: false })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'gemini API key' })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'nvidia_nim API key' })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'openrouter API key' })).toBeVisible();
+    await expect(page.getByText('AI preferences', { exact: true })).toBeVisible();
+    for (const model of [...groqModels, ...geminiModels, ...nvidiaModels, ...openrouterModels]) {
+      await expect(page.getByText(new RegExp(`^(?:groq|gemini|nvidia_nim|openrouter): ${escapeRegExp(model)}$`))).toHaveCount(0);
+    }
+    await expect(page.getByText('Credential required', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('LlamaParse', { exact: true })).toBeVisible();
+  });
+
+  test('shows only configured provider models and locks configured key inputs', async ({ page }) => {
+    await page.route('**/api/v1/assistant/credentials/gemini', async (route) => {
+      await json(route, { configured: true });
+    });
+    await page.route('**/api/v1/assistant/user/ai-preferences', async (route) => {
+      await json(route, {
+        schema_version: 1,
+        revision: 1,
+        llm: { enabled_models: {} },
+        ocr: { tier: 'fast' },
+        available_models: [
+          ...groqModels.map((model) => ({ provider: 'groq', model, supports_vision: model === 'qwen/qwen3.8-27b', configured: false, enabled: false })),
+          ...geminiModels.map((model) => ({ provider: 'gemini', model, supports_vision: false, configured: true, enabled: true })),
+          ...nvidiaModels.map((model) => ({ provider: 'nvidia_nim', model, supports_vision: false, configured: false, enabled: false })),
+          ...openrouterModels.map((model) => ({ provider: 'openrouter', model, supports_vision: false, configured: false, enabled: false })),
+        ],
+      });
+    });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await expect(page.getByText('gemini: encrypted credential configured', { exact: true })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'gemini API key' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Remove key' })).toBeVisible();
+    for (const model of geminiModels) {
+      await expect(page.getByText(`gemini: ${model}`, { exact: true })).toBeVisible();
+    }
+    for (const [provider, models] of Object.entries({ groq: groqModels, nvidia_nim: nvidiaModels, openrouter: openrouterModels })) {
+      for (const model of models) {
+        await expect(page.getByText(`${provider}: ${model}`, { exact: true })).toHaveCount(0);
+      }
+    }
+    await expect(page.getByRole('textbox', { name: 'groq API key' })).toHaveCount(0);
+  });
+
+  test('locks a provider after encrypted save and refreshes its model preferences', async ({ page }) => {
+    let configured = false;
+    await page.route('**/api/v1/assistant/credentials/gemini', async (route) => {
+      if (route.request().method() === 'PUT') {
+        configured = true;
+        await route.fulfill({ status: 204 });
+        return;
+      }
+      await json(route, { configured });
+    });
+    await page.route('**/api/v1/assistant/user/ai-preferences', async (route) => {
+      await json(route, {
+        schema_version: 1,
+        revision: configured ? 2 : 1,
+        llm: { enabled_models: {} },
+        ocr: { tier: 'fast' },
+        available_models: [
+          ...geminiModels.map((model) => ({ provider: 'gemini', model, supports_vision: false, configured, enabled: configured })),
+        ],
+      });
+    });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    const geminiInput = page.getByRole('textbox', { name: 'gemini API key' });
+    await geminiInput.fill('personal-gemini-key');
+    await geminiInput.locator('..').getByRole('button', { name: 'Save key' }).click();
+    await page.getByRole('button', { name: 'Save encrypted key' }).click();
+
+    await expect(page.getByText('gemini key saved as encrypted credential.', { exact: true })).toBeVisible();
+    await expect(geminiInput).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Remove key' })).toBeVisible();
+    for (const model of geminiModels) {
+      await expect(page.getByText(`gemini: ${model}`, { exact: true })).toBeVisible();
+    }
   });
 
   test('requires encrypted save confirmation before saving a LlamaParse key', async ({ page }) => {
@@ -562,7 +650,12 @@ async function installApiFixture(page: Page): Promise<void> {
         revision: 1,
         llm: { enabled_models: {} },
         ocr: { tier: 'fast' },
-        available_models: [{ provider: 'groq', model: 'test-model', supports_vision: false, configured: false, enabled: false }],
+        available_models: [
+          ...groqModels.map((model) => ({ provider: 'groq', model, supports_vision: model === 'qwen/qwen3.8-27b', configured: false, enabled: false })),
+          ...geminiModels.map((model) => ({ provider: 'gemini', model, supports_vision: false, configured: false, enabled: false })),
+          ...nvidiaModels.map((model) => ({ provider: 'nvidia_nim', model, supports_vision: false, configured: false, enabled: false })),
+          ...openrouterModels.map((model) => ({ provider: 'openrouter', model, supports_vision: false, configured: false, enabled: false })),
+        ],
       });
     }
     if (path === '/api/v1/internal/logs') return json(route, []);
@@ -573,4 +666,8 @@ async function installApiFixture(page: Page): Promise<void> {
 
 async function json(route: Route, body: unknown): Promise<void> {
   await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

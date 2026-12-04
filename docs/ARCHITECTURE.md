@@ -636,7 +636,8 @@ stateDiagram-v2
     Conflict --> DriveSetup: user resolves name conflict
     Reconcile --> Library: current Drive tree and revisions checked
     Library --> KeySettings: Configure keys beside Sync Drive
-    KeySettings --> Library: return to workspace; statuses remain masked
+    KeySettings --> ProviderSetup: open key configuration page
+    ProviderSetup --> Library: return to workspace; statuses remain masked
     Library --> NotesPanel: Show notes; rows are passive
     NotesPanel --> NoteSelection: explicit Select action
     Library --> NoteSelection: Choose note from the assistant add menu
@@ -708,9 +709,9 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
-    KeySettings --> CredentialConfirm: confirm encrypted LlamaParse/provider save
-    CredentialConfirm --> ProviderKeys: persist encrypted personal credential
-    KeySettings --> AiPreferences: configure enabled models and OCR tier
+    ProviderSetup --> CredentialConfirm: confirm encrypted LlamaParse/provider save
+    CredentialConfirm --> ProviderSetup: persist encrypted personal credential; refresh masked status
+    ProviderSetup --> AiPreferences: show only configured non-Groq provider models; keep empty when none configured
     AskAI --> ProviderKeys: use configured encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
     AiPreferences --> AskAI: use saved model and OCR preferences

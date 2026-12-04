@@ -16,12 +16,11 @@ import {
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 
-const providers = ['groq', 'gemini', 'nvidia_nim', 'openrouter'] as const;
+const providers = ['gemini', 'nvidia_nim', 'openrouter'] as const;
 type Provider = (typeof providers)[number];
 type ProviderStatus = Record<Provider, boolean>;
 
 const emptyProviderStatus: ProviderStatus = {
-  groq: false,
   gemini: false,
   nvidia_nim: false,
   openrouter: false,
@@ -39,13 +38,11 @@ type PendingProviderSave = {
 export function KeyConfigurationPanel({ sessionToken }: Props) {
   const { notify, reportError } = useNotifications();
   const [providerKeys, setProviderKeys] = useState<Record<Provider, string>>({
-    groq: '',
     gemini: '',
     nvidia_nim: '',
     openrouter: '',
   });
   const [visibleProviderKeys, setVisibleProviderKeys] = useState<Record<Provider, boolean>>({
-    groq: false,
     gemini: false,
     nvidia_nim: false,
     openrouter: false,
@@ -234,6 +231,10 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
     );
   };
 
+  const visibleModels = aiPreferences?.available_models.filter(
+    (item) => item.provider !== 'groq' && item.configured,
+  ) ?? [];
+
   return (
     <View style={styles.panel}>
       <View style={styles.headingRow}>
@@ -321,7 +322,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
           <Text style={styles.helper}>
             Enable only models with a configured personal credential. The server still enforces capability and quota rules.
           </Text>
-          {aiPreferences.available_models.map((item) => {
+          {visibleModels.map((item) => {
             const providerSelection = aiPreferences.llm.enabled_models[item.provider];
             const enabled = providerSelection === undefined || providerSelection.includes(item.model);
             return (
