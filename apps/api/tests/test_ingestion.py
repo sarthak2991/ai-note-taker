@@ -250,14 +250,16 @@ class FakeWorkerDrive:
         self,
         *,
         raw: bytes,
-        revision_id: str = "revision-1",
+        revision_id: str | None = "revision-1",
         fails: bool = False,
         mime_type: str = "text/markdown",
+        modified_at: datetime | None = None,
     ) -> None:
         self.raw = raw
         self.revision_id = revision_id
         self.fails = fails
         self.mime_type = mime_type
+        self.modified_at = modified_at
         self.item_reads = 0
         self.download_reads = 0
 
@@ -271,7 +273,7 @@ class FakeWorkerDrive:
             mime_type=self.mime_type,
             parent_ids=(),
             trashed=False,
-            modified_at=None,
+            modified_at=self.modified_at,
             revision_id=self.revision_id,
         )
 
@@ -403,6 +405,35 @@ async def test_worker_skips_duplicate_current_revision_without_drive_fetch(
     assert job.status == "indexed"
     assert drive.item_reads == 1
     assert extraction_count == 1
+
+
+@pytest.mark.anyio
+async def test_worker_uses_modified_time_when_drive_revision_is_missing(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    modified_at = datetime(2026, 12, 5, 10, 30, tzinfo=UTC)
+    revision = modified_at.isoformat()
+    version = await db_session.get(NoteVersion, job.note_version_id)
+    assert version is not None
+    version.drive_revision_id = revision
+    job.source_revision_id = revision
+    await db_session.commit()
+
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=FakeWorkerDrive(
+            raw=b"# Worker\n\nUses modified time.",
+            revision_id=None,
+            modified_at=modified_at,
+        ),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    assert job.status == "indexed"
 
 
 @pytest.mark.anyio
