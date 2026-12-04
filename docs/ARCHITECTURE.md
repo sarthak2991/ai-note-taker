@@ -498,7 +498,7 @@ flowchart TD
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
     S --> K{Knowledge scope}
-    K -->|default| P[Personal Drive folder]
+    K -->|default: reuse one exact-match folder, otherwise create once| P[Personal Drive folder]
     K -->|selected folder| F[Shared folder scope]
     K -->|editor approved| G[Global Knowledge folder]
     P --> D
@@ -623,7 +623,11 @@ stateDiagram-v2
     NotesPanel --> EditNote: explicit Open action
     Library --> NoteSelection: Choose note from the assistant add menu
     NoteSelection --> EditNote: Select action
-    PersonalScope --> Extract
+    PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}
+    ExistingPersonalFolder -->|yes| PersonalFolder[Reuse and register folder]
+    ExistingPersonalFolder -->|no| PersonalFolderCreate[Create and register folder]
+    PersonalFolder --> Extract
+    PersonalFolderCreate --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract
     Library --> Organize: create folder/link
@@ -688,7 +692,8 @@ stateDiagram-v2
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
-    KeySettings --> ProviderKeys: save LlamaParse and provider credentials inline
+    KeySettings --> CredentialConfirm: confirm encrypted LlamaParse/provider save
+    CredentialConfirm --> ProviderKeys: persist encrypted personal credential
     KeySettings --> AiPreferences: configure enabled models and OCR tier
     AskAI --> ProviderKeys: use configured encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from ai_notes.core.security import TokenCipher
+from ai_notes.core.security import InvalidSessionTokenError, TokenCipher
 from ai_notes.api.dependencies import AuthContext
 from ai_notes.api.routes.assistant import (
     AssistantRequest,
@@ -731,6 +731,8 @@ async def test_personal_llamaparse_key_is_encrypted_and_isolated_from_groq(
     assert len(credentials) == 1
     assert credentials[0].provider == "llamaparse"
     assert credentials[0].encrypted_api_key != "personal-llamaparse-key"
+    with pytest.raises(InvalidSessionTokenError):
+        TokenCipher(Fernet.generate_key().decode()).decrypt(credentials[0].encrypted_api_key)
     assert await service.llama_parse_key(db_session, user=user) == "personal-llamaparse-key"
     assert await service.groq_key(db_session, user=user) is None
 

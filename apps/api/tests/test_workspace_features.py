@@ -499,6 +499,32 @@ async def test_default_content_is_personal_and_hidden_from_other_members(
 
 
 @pytest.mark.anyio
+async def test_default_personal_scope_reuses_existing_my_notes_folder(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    existing_folder = await drive.create_folder("drive-token", parent_id="root", name="My Notes")
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Recovered.md", content="Recovered"
+    )
+
+    assert note.parent_ids == (existing_folder.id,)
+    assert len(
+        [
+            item
+            for item in drive.items.values()
+            if item.parent_ids == ("root",) and item.name == "My Notes" and item.is_folder
+        ]
+    ) == 1
+
+
+@pytest.mark.anyio
 async def test_folder_and_global_notes_record_their_update_scope(
     db_session: AsyncSession,
 ) -> None:

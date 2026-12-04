@@ -1205,6 +1205,11 @@ class WorkspaceService:
             key, owner_id, name = "global", None, "Global Knowledge"
         else:
             key, owner_id, name = f"personal:{user.id}", user.id, "My Notes"
+        # Approval requests can execute concurrently. Serialize the check/create pair across
+        # API workers so two approvals cannot both create the same managed scope folder.
+        await session.scalar(
+            select(Workspace.id).where(Workspace.id == workspace.id).with_for_update()
+        )
         existing = await session.scalar(
             select(KnowledgeScopeFolder).where(
                 KnowledgeScopeFolder.workspace_id == workspace.id,
@@ -1213,6 +1218,29 @@ class WorkspaceService:
         )
         if existing is not None:
             return existing.drive_folder_id, scope
+        matching_folders = [
+            item
+            for item in await self.drive.list_children(token, root.drive_file_id)
+            if item.is_folder and item.name == name and not item.trashed
+        ]
+        if len(matching_folders) > 1:
+            raise WorkspaceConflictError(
+                f"Multiple '{name}' folders exist in this workspace. Rename one before continuing."
+            )
+        if matching_folders:
+            folder = matching_folders[0]
+            session.add(
+                KnowledgeScopeFolder(
+                    workspace_id=workspace.id,
+                    scope_key=key,
+                    scope_type=scope,
+                    drive_folder_id=folder.id,
+                    owner_user_id=owner_id,
+                )
+            )
+            await session.flush()
+            self._log("Knowledge scope folder reused", workspace, user, folder.id)
+            return folder.id, scope
         folder = await self.drive.create_folder(
             token, parent_id=root.drive_file_id, name=name
         )

@@ -211,6 +211,30 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText('Credential required', { exact: true })).toBeVisible();
   });
 
+  test('requires encrypted save confirmation before saving a LlamaParse key', async ({ page }) => {
+    let saveCalled = false;
+    await page.route('**/api/v1/assistant/credentials/llamaparse', async (route) => {
+      if (route.request().method() === 'PUT') {
+        saveCalled = true;
+        await route.fulfill({ status: 204 });
+        return;
+      }
+      await json(route, { configured: false });
+    });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    const llamaParseInput = page.getByRole('textbox', { name: 'Personal LlamaParse API key' });
+    await llamaParseInput.fill('personal-llamaparse-key');
+    await llamaParseInput.locator('..').getByRole('button', { name: 'Save key' }).click();
+
+    await expect(page.getByText('Encrypt and save key?', { exact: true })).toBeVisible();
+    await expect(page.getByText(/LlamaParse key will be encrypted before storage/)).toBeVisible();
+    expect(saveCalled).toBe(false);
+
+    await page.getByRole('button', { name: 'Save encrypted key' }).click();
+    await expect.poll(() => saveCalled).toBe(true);
+  });
+
   test('opens a note, edits it, and saves the changed content', async ({ page }) => {
     let savedPayload: { name?: string; content?: string } | null = null;
     await page.route('**/api/v1/notes/note-1', async (route) => {
