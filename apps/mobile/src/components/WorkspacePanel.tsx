@@ -708,12 +708,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
                       </View>
                       {!note.trashed ? (
                         <Pressable
-                          accessibilityLabel={`Select ${note.name}`}
                           accessibilityRole="button"
-                          onPress={() => selectNoteForAssistant(note)}
+                          onPress={() => void reindex('note', note.id)}
                           style={styles.textButton}
                         >
-                          <Text style={styles.textButtonLabel}>Select</Text>
+                          <Text style={styles.textButtonLabel}>Re-index</Text>
                         </Pressable>
                       ) : null}
                     </View>

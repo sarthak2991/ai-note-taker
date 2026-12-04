@@ -357,13 +357,13 @@ ai-note-taker/
   an operational summary, selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Completed workspace actions use the shared top-right success toast, while
   progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
-  `Show documents` open their respective lists in modals; the assistant `+` menu offers note selection separately
-  from attaching indexed documents.
+  `Show documents` open their respective lists in modals; `Show notes` exposes note re-index controls, while the assistant `+` menu
+  offers note selection separately from attaching indexed documents.
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals; each update-note group writes once with revision checks. The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
-  idempotency key. Its Notes panel uses passive rows with explicit Select and Re-index actions, while
+  idempotency key. Its Notes panel uses passive rows with an explicit Re-index action, while
   Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
   next request. Q&A answers remain read-only in the composer; note changes use the explicit Update
   flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
@@ -495,10 +495,11 @@ flowchart TD
     MCP -->|stored decision IDs + token only| A
     M -->|workspace open/refresh: cached notes and attachments| API
     M -->|Sync Drive: reconcile then reload cached lists| API
-    M -->|Show notes| NL[Notes panel and selected-note sources]
+    M -->|Show notes| NL[Notes panel and note re-index controls]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
     M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
     NS -->|Select note| M
+    NL -->|Re-index note| API
     M -->|Show documents| DL[Documents panel]
     M -->|+ → Attach indexed document; Select only| DS[Indexed document selection panel]
     DS -->|Select document| M
@@ -638,8 +639,9 @@ stateDiagram-v2
     Library --> KeySettings: Configure keys beside Sync Drive
     KeySettings --> ProviderSetup: open key configuration page
     ProviderSetup --> Library: return to workspace; statuses remain masked
-    Library --> NotesPanel: Show notes; rows are passive
-    NotesPanel --> NoteSelection: explicit Select action
+    Library --> NotesPanel: Show notes; rows are passive with Re-index
+    NotesPanel --> Reindex: explicit Re-index action
+    Reindex --> NotesPanel: queued; refresh note status
     Library --> NoteSelection: Choose note from the assistant add menu
     NoteSelection --> AskAI: selected note grounds assistant requests
     PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}

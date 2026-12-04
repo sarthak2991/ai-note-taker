@@ -98,7 +98,13 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
   });
 
-  test('does not expose a note editor from the Show notes panel', async ({ page }) => {
+  test('shows Re-index instead of Select from the Show notes panel', async ({ page }) => {
+    let reindexRequested = false;
+    await page.route('**/api/v1/notes/note-1/reindex', async (route) => {
+      reindexRequested = true;
+      await json(route, { ...notes[0], extraction_status: 'pending' });
+    });
+
     await page.getByRole('button', { name: 'Show notes' }).click();
 
     await expect(page.getByRole('button', { name: 'Project plan', exact: true })).toHaveCount(0);
@@ -106,7 +112,10 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('textbox', { name: 'Note name' })).toHaveCount(0);
     await expect(page.getByText('Notes', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Open Project plan' })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Select Project plan' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Select Project plan' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Re-index' })).toBeVisible();
+    await page.getByRole('button', { name: 'Re-index' }).click();
+    await expect.poll(() => reindexRequested).toBe(true);
   });
 
   test('opens the indexed-document panel with Select controls only', async ({ page }) => {
@@ -363,7 +372,8 @@ test.describe('workspace UI contract', () => {
     await page.route('**/api/v1/notes/note-1', async (route) => {
       await json(route, { ...notes[0], content: 'Current project plan' });
     });
-    await page.getByRole('button', { name: 'Show notes' }).click();
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
 
     await expect(page.getByText('Drive version history', { exact: true })).toHaveCount(0);
@@ -543,7 +553,8 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
     await expect.poll(() => requests.length).toBe(1);
 
-    await page.getByRole('button', { name: 'Show notes' }).click();
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
     await page.getByRole('button', { name: 'Update' }).click();
     await page.getByRole('textbox', { name: 'Assistant request' }).fill('Update the summary.');
