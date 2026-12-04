@@ -54,19 +54,26 @@ async def test_add_to_notes_uses_encrypted_session_content_as_data_and_never_exe
 
 
 @pytest.mark.anyio
-async def test_add_to_notes_requires_instruction_and_targets() -> None:
+async def test_add_to_notes_allows_missing_instruction() -> None:
     service = AddToNotesService(
-        sessions=McpAddSessionService(cipher=TokenCipher(Fernet.generate_key().decode())),
+        sessions=FakeSessions(),  # type: ignore[arg-type]
         assistant=FakeAssistant(),  # type: ignore[arg-type]
     )
     user = User(id="user", google_subject="subject", email="owner@example.test")
     workspace = Workspace(id="workspace", name="Workspace")
-    with pytest.raises(ValueError, match="add_to_notes_instruction_required"):
-        await service.propose(
-            None,  # type: ignore[arg-type]
-            workspace=workspace,
-            user=user,
-            session_id="session-1",
-            instruction=" ",
-            target_note_ids=["note-1"],
+    result = await service.propose(
+        None,  # type: ignore[arg-type]
+        workspace=workspace,
+        user=user,
+        session_id="session-1",
+        instruction=None,
+        target_note_ids=["note-1"],
+    )
+    assert result.proposals
+
+
+def test_selected_content_requires_origin_and_balanced_question_answer() -> None:
+    with pytest.raises(Exception):
+        McpAddSessionService._validate(  # type: ignore[arg-type]
+            [SelectedContent("label", "content", "user", "", question="q")]
         )

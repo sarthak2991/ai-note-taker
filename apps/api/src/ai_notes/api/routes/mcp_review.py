@@ -38,8 +38,8 @@ class ReviewContentItem(BaseModel):
 
 
 class ReviewProposalRequest(BaseModel):
-    instruction: str = Field(min_length=1, max_length=20_000)
-    target_note_ids: list[str] = Field(min_length=1, max_length=10)
+    instruction: str | None = Field(default=None, max_length=20_000)
+    target_note_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
 class ReviewContentRequest(BaseModel):

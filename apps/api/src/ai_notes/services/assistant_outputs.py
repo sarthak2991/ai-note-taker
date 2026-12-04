@@ -21,6 +21,7 @@ class SectionPatchOutput(BaseModel):
     section: str = Field(min_length=1, max_length=500)
     operation: Literal["add", "replace", "remove"]
     content: str = Field(default="", max_length=200_000)
+    source_refs: list[str] = Field(default_factory=list, max_length=500)
 
 
 class ProposalOutput(BaseModel):
@@ -113,6 +114,17 @@ class EvaluationRouterBatchOutput(BaseModel):
     decisions: list[EvaluationRouterDecisionOutput] = Field(min_length=1, max_length=100)
 
 
+class UpdateTargetExtractionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["answer"]
+    answer: None = None
+    citations: list[CitationOutput] = Field(default_factory=list, max_length=1)
+    proposal: None = None
+    target_note_ids: list[str] = Field(default_factory=list, max_length=20)
+    content: str = Field(default="", max_length=100_000)
+
+
 class RuleCombinationOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -149,6 +161,7 @@ RouteOutput = (
     | UpdateNoteOutput
     | RetrievalFilterOutput
     | EvaluationRouterBatchOutput
+    | UpdateTargetExtractionOutput
 )
 
 
@@ -164,6 +177,8 @@ def route_output_schema(route: AssistantRoute) -> type[BaseModel]:
         return RetrievalFilterOutput
     if route == AssistantRoute.EVALUATION_RETRIEVAL_ROUTER:
         return EvaluationRouterBatchOutput
+    if route == AssistantRoute.EXTRACT_UPDATE_TARGETS:
+        return UpdateTargetExtractionOutput
     if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.MERGE_NOTE}:
         return CreateNoteOutput
     if route == AssistantRoute.UPDATE_NOTE:

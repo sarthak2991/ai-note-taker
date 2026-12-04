@@ -303,6 +303,7 @@ class NoteVersion(Base):
     note_id: Mapped[str] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
     drive_revision_id: Mapped[str] = mapped_column(String(255))
     content_checksum: Mapped[str | None] = mapped_column(String(128))
+    section_sources: Mapped[dict[str, list[str]] | None] = mapped_column(JSON)
     extraction_status: Mapped[str] = mapped_column(String(30), default="pending")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

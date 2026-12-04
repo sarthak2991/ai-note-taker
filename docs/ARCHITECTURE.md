@@ -100,7 +100,8 @@ ai-note-taker/
   card generation, and PDF conversion.
   `services/retrieval.py`
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
-  with a post-RRF cosine gate for note-grounded Q&A and a SQLite-safe lexical fallback
+  with equal-weight combined-score sorting, a post-hybrid cosine gate for note-grounded Q&A, and
+  a SQLite-safe lexical fallback
   for lightweight development and tests. `services/retrieval_strategy.py` validates
   retrieval metadata constraints and selects broad-document, topic-hybrid, or Q&A-hybrid paths without
   duplicating retrieval, authorization, revision, or ranking behavior.
@@ -178,7 +179,7 @@ ai-note-taker/
   JSON/transcript, and records
   retrieval precision/recall, the actual `retrieval_pipeline_taken`, plus router accuracy without
   changing the gold CSV. Its QA-hybrid, broad-document, and topic-hybrid evaluation paths use
-  the production cross-encoder reranker where configured; QA reranks its RRF top-8 candidates with
+  the production cross-encoder reranker where configured; QA reranks its combined-score top-8 candidates with
   card metadata and a knee-gap cutoff. Broad-document retrieval reranks all metadata-matched
   non-boilerplate candidates without the create-evidence retention fraction cap.
   It reuses one LlamaParse client across its sequential PDF sources, and its
@@ -214,9 +215,11 @@ ai-note-taker/
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI has users select up to ten sources before an
   action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
-  the direct query or Add-to-Note context, then users select targets and evidence sections.
-  Semantic retrieval maps matching target chunks back to their Markdown heading sections rather
-  than sending whole selected notes to Groq. Image-bearing updates are bounded and routed to Groq vision;
+  the direct query or Add-to-Note context, then resolves one or more target notes. Semantic and
+  lexical scores are combined equally, sorted directly, and note retrieval is capped at eight
+  chunks. Source chunks map to target chunks at a combined score of at least `0.70`, while
+  section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
+  updates are rejected;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
   destinations stored with their approval. Otherwise the
@@ -230,16 +233,17 @@ ai-note-taker/
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
-  `/update` accepts indexed supported attachments as supporting document sources, retrieves their
-  current chunks alongside selected note sections, and lets the model add unmatched source-backed
-  sections to the selected target note. Its update mapper relates document chunks to target-note
-  chunks with 80% semantic and 20% lexical similarity, requiring a combined score of at least
-  `0.80`, enriching document text with persisted
-  chunk-card descriptions and topics before sending the paired evidence to the provider; images
-  remain a bounded vision input. All requests extract up to five topics or section names. Broad-document retrieval uses those
+  `/update` accepts indexed non-image documents as supporting sources, retrieves their
+  current chunks alongside selected note sections, and packs mapped update objects into bounded
+  provider calls. Unmapped source chunks are grouped as shared update context; when no suitable
+  target exists they update or propose the shared `General` note. Its update mapper enriches
+  document text with persisted chunk-card descriptions and topics before sending the paired
+  evidence to the provider. Add-to-Notes accepts mandatory origins, balanced question/answer
+  items, and an optional instruction; a typed extraction call resolves multiple note targets and
+  actionable content from both the instruction and supplied content. All requests extract up to five topics or section names. Broad-document retrieval uses those
   values as a soft lexical filter over card topics, section topics, and document-title candidates.
   The experimental topic path takes the top 20 generated-card-topic lexical matches and
-  top 20 semantic matches, merges them with reciprocal-rank fusion, cross-encoder thresholding,
+  top 20 semantic matches, combines semantic and lexical scores, applies cross-encoder thresholding,
   and sends at most 10 chunks. Chunk cards persist up to five answerable topics each and
   separate filename/root-heading document-title candidates for topic-aware ranking.
   If no evidence qualifies, it suppresses the create proposal
@@ -511,8 +515,14 @@ flowchart TD
     S -->|native Docs with outline headings; files and folders| D
     D -->|current revisions| S
     S --> R[Read one direct RULES.md]
-    R --> C[Groq policy-bearing update proposal]
-    C -->|cited section patches| A
+    R --> UC[Extract target notes and actionable content]
+    UC --> MAP[Equal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
+    MAP --> PACK[Pack mapped objects and shared unmapped context]
+    PACK --> C[Provider update proposal]
+    C -->|cited section patches + source provenance| A
+    C -->|no suitable target| GN[Update or propose shared General note]
+    GN --> A
+    S -->|persist section source refs with note revision| PG
     S -->|enqueue job| J[(Idempotent extraction job)]
     S -->|renew changes watch when configured| D
     J --> PG
@@ -539,7 +549,7 @@ flowchart TD
     LL -->|extract, chunk, embed, generate cards| LR[Local HTML/CSV report: chunk cards and timings]
     LR -->|knowledge-base.json| LL
     LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval/router evaluator]
-    LE -->|create: topic hybrid; Q&A: bounded hybrid RRF with optional pre/post-fusion cosine gate| ER[CSV: router/pipeline retrieval metrics]
+    LE -->|create: topic hybrid; Q&A: bounded hybrid with optional cosine gate| ER[CSV: router/pipeline retrieval metrics]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive retrieval debugger HTML]
     LE -->|approval-gated LLM router batches| LA
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
@@ -556,7 +566,7 @@ flowchart TD
     MV -->|read-only cross-encoder reranking| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Permission/scope-filtered FTS/cosine hybrid retrieval; Q&A post-RRF cosine ≥ 0.70]
+    PG --> H[Permission/scope-filtered equal-weight FTS/cosine retrieval; Q&A post-hybrid cosine ≥ 0.70]
     H -->|chunk evidence and candidate notes| UC[Update candidate retrieval: note sections + selected indexed document chunks]
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
@@ -565,8 +575,7 @@ flowchart TD
     TC -->|yes| CR[Create router: all selected attachment revisions; broad document or topic/section]
     CR --> BD[Broad-document card evidence]
     CR --> TH[Extract ≤5 topics; lexical topics top 20 + semantic top 20]
-    TH --> RRF[Reciprocal-rank fusion]
-    RRF --> RR[Cross-encoder threshold; max 10 chunks]
+    TH --> RR[Combined-score sort; cross-encoder threshold; max 10 chunks]
     TC -->|no| SQ[Normal create source path]
     DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback; persist selected provider + model]
     GC -->|quota unavailable| J
@@ -678,7 +687,7 @@ stateDiagram-v2
     AssistantPending --> AssistantError: API failure creates toast and notification entry
     AssistantError --> Notifications: panel retains safe error, action, and support reference
     Notifications --> AskAI: user corrects a user-side issue or continues after service recovery
-    AssistantPending --> QARerank: qa_hybrid RRF top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
+    AssistantPending --> QARerank: qa_hybrid combined-score top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
     Answer --> McpSelection: MCP host shows eligible conversation items; user selects and confirms
@@ -694,7 +703,7 @@ stateDiagram-v2
     ActionSelection --> TopicSelect: /create router selects broad document or topic/section evidence
     TopicSelect --> CrossEncoder: broad document metadata filter and full rerank
     TopicSelect --> TopicRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
-    TopicRank --> CrossEncoder: RRF fusion, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
+    TopicRank --> CrossEncoder: Combined-score ranking, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
     CrossEncoder --> RuleCombine: token-bounded evidence batches
     RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh

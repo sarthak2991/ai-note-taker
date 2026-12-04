@@ -26,7 +26,6 @@ from ai_notes.db.models import (
 from ai_notes.services.chunk_cards import ChunkReranker
 
 logger = logging.getLogger(__name__)
-RRF_K = 60
 
 
 @dataclass(frozen=True)
@@ -64,9 +63,9 @@ def map_update_chunks(
     document_chunks: list[RetrievedChunk],
     note_chunks: list[RetrievedChunk],
     *,
-    minimum_score: float = 0.8,
+    minimum_score: float = 0.7,
 ) -> list[UpdateChunkMapping]:
-    """Map selected document evidence to target-note chunks with an 80/20 score.
+    """Map selected document evidence to target-note chunks with a 50/50 score.
 
     Document card descriptions and topics enrich the lexical representation. When
     a card description embedding is available it is preferred for the document's
@@ -74,27 +73,29 @@ def map_update_chunks(
     """
     if not 0 <= minimum_score <= 1:
         raise ValueError("minimum_score_must_be_between_zero_and_one")
+    note_texts = [_mapping_text(note_chunk) for note_chunk in note_chunks]
     mappings: list[UpdateChunkMapping] = []
     for document_chunk in document_chunks:
+        lexical_scores = _bm25_scores(_mapping_text(document_chunk), note_texts)
         scored = sorted(
             (
                 UpdateChunkMapping(
                     document_chunk=document_chunk,
                     note_chunk=note_chunk,
                     semantic_score=_mapping_semantic_score(document_chunk, note_chunk),
-                    lexical_score=_mapping_lexical_score(document_chunk, note_chunk),
+                    lexical_score=lexical_scores[note_index],
                     score=0.0,
                 )
-                for note_chunk in note_chunks
+                for note_index, note_chunk in enumerate(note_chunks)
             ),
             key=lambda mapping: (
-                0.8 * mapping.semantic_score + 0.2 * mapping.lexical_score,
+                0.5 * mapping.semantic_score + 0.5 * mapping.lexical_score,
                 mapping.note_chunk.chunk_id,
             ),
             reverse=True,
         )
         for mapping in scored:
-            score = 0.8 * mapping.semantic_score + 0.2 * mapping.lexical_score
+            score = 0.5 * mapping.semantic_score + 0.5 * mapping.lexical_score
             if score < minimum_score:
                 continue
             mappings.append(
@@ -122,28 +123,50 @@ def _mapping_semantic_score(document_chunk: RetrievedChunk, note_chunk: Retrieve
     return 0.0
 
 
-def _mapping_lexical_score(document_chunk: RetrievedChunk, note_chunk: RetrievedChunk) -> float:
-    document_terms = _mapping_terms(
-        document_chunk.text,
-        document_chunk.section_path,
-        document_chunk.card_description,
-        document_chunk.card_topics,
-        document_chunk.card_section_topic,
+def _mapping_text(chunk: RetrievedChunk) -> str:
+    return " ".join(
+        str(value)
+        for value in (
+            chunk.text,
+            chunk.section_path,
+            chunk.card_description,
+            chunk.card_topics,
+            chunk.card_section_topic,
+        )
+        if value
     )
-    note_terms = _mapping_terms(
-        note_chunk.text,
-        note_chunk.section_path,
-        note_chunk.card_description,
-        note_chunk.card_topics,
-        note_chunk.card_section_topic,
-    )
-    if not document_terms or not note_terms:
-        return 0.0
-    return 2 * len(document_terms & note_terms) / (len(document_terms) + len(note_terms))
 
 
-def _mapping_terms(*values: object) -> set[str]:
-    return set(re.findall(r"[\w]+", " ".join(str(value) for value in values).casefold()))
+def _retrieval_text(chunk: ContentChunk) -> str:
+    """Include indexed section headings in the lexical retrieval document."""
+    heading = " > ".join(chunk.section_path or ())
+    return f"{heading}\n{chunk.search_text}" if heading else chunk.search_text
+
+
+def _bm25_scores(query: str, texts: list[str]) -> list[float]:
+    query_terms = re.findall(r"[\w]+", query.casefold())
+    documents = [re.findall(r"[\w]+", text.casefold()) for text in texts]
+    if not query_terms or not documents:
+        return [0.0] * len(texts)
+    average_length = sum(len(document) for document in documents) / len(documents)
+    if average_length == 0:
+        return [0.0] * len(texts)
+    scores: list[float] = []
+    for document in documents:
+        score = 0.0
+        for term in set(query_terms):
+            document_frequency = sum(term in candidate for candidate in documents)
+            inverse_frequency = math.log(
+                1 + (len(documents) - document_frequency + 0.5) / (document_frequency + 0.5)
+            )
+            frequency = document.count(term)
+            denominator = frequency + 1.2 * (
+                1 - 0.75 + 0.75 * len(document) / average_length
+            )
+            score += inverse_frequency * frequency * 2.2 / denominator if denominator else 0.0
+        scores.append(score)
+    maximum = max(scores, default=0.0)
+    return [score / maximum if maximum else 0.0 for score in scores]
 
 
 def rank_local_hybrid_candidates[RankedValue](
@@ -153,32 +176,39 @@ def rank_local_hybrid_candidates[RankedValue](
     encoder: EmbeddingEncoder,
     limit: int,
 ) -> list[RankedValue]:
-    """Apply the SQLite lexical/cosine reciprocal-rank workflow to in-memory chunks.
+    """Apply equal-weight lexical/cosine ranking to in-memory chunks.
 
     This is intentionally database-independent so local evaluation uses the same
     fallback ranking policy as production SQLite development and test runs.
     """
-    query_terms = set(re.findall(r"[\w]+", prompt.casefold()))
-    lexical = sorted(
-        candidates,
-        key=lambda candidate: len(query_terms & set(re.findall(r"[\w]+", candidate[1].casefold()))),
-        reverse=True,
-    )[:50]
     try:
         query_vector = tuple(encoder.encode(prompt))
     except Exception:
         query_vector = ()
-    semantic = sorted(
-        candidates,
-        key=lambda candidate: _cosine(query_vector, candidate[2]),
-        reverse=True,
-    )[:50]
-    ranks: dict[str, float] = {}
-    for ranked in (lexical, semantic):
-        for rank, candidate in enumerate(ranked, start=1):
-            ranks[candidate[0]] = ranks.get(candidate[0], 0) + 1 / (RRF_K + rank)
     by_id = {candidate[0]: candidate[3] for candidate in candidates}
-    selected_ids = sorted(ranks, key=ranks.__getitem__, reverse=True)[:limit]
+    lexical_scores = dict(
+        zip(
+            (candidate[0] for candidate in candidates),
+            _bm25_scores(prompt, [candidate[1] for candidate in candidates]),
+            strict=True,
+        )
+    )
+    selected_ids = sorted(
+        by_id,
+        key=lambda candidate_id: (
+            0.5 * lexical_scores[candidate_id]
+            + 0.5
+            * max(
+                0.0,
+                _cosine(
+                    query_vector,
+                    next(candidate[2] for candidate in candidates if candidate[0] == candidate_id),
+                ),
+            ),
+            candidate_id,
+        ),
+        reverse=True,
+    )[:limit]
     return [by_id[candidate_id] for candidate_id in selected_ids]
 
 
@@ -517,36 +547,39 @@ class RetrievalService:
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
-        lexical_ids = await self._postgres_lexical_ids(session, rows=rows, prompt=prompt)
-        if lexical_ids is None:
-            query_terms = set(re.findall(r"[\w]+", prompt.casefold()))
-            lexical = sorted(
-                rows,
-                key=lambda row: len(
-                    query_terms & set(re.findall(r"[\w]+", row[1].search_text.casefold()))
-                ),
-                reverse=True,
-            )[:50]
-        else:
-            by_id = {row[1].id: row for row in rows}
-            lexical = [by_id[chunk_id] for chunk_id in lexical_ids if chunk_id in by_id]
         try:
             query_vector = self.encoder.encode(prompt)
         except Exception:
             query_vector = ()
-        semantic = sorted(
-            rows,
-            key=lambda row: (
-                self._cosine(query_vector, tuple(row[2].vector_data or ())) if row[2] else -1.0
-            ),
-            reverse=True,
-        )
-        ranks: dict[str, float] = {}
-        for candidates in (lexical[:50], semantic[:50]):
-            for rank, row in enumerate(candidates, start=1):
-                ranks[row[1].id] = ranks.get(row[1].id, 0) + 1 / (RRF_K + rank)
         by_id = {row[1].id: row for row in rows}
-        selected = sorted(ranks, key=ranks.__getitem__, reverse=True)[:limit]
+        selected = [
+            chunk_id
+            for chunk_id, _ in sorted(
+                (
+                    (
+                        row[1].id,
+                        0.5 * lexical_score
+                        + 0.5
+                        * max(
+                            0.0,
+                            self._cosine(
+                                query_vector,
+                                tuple(row[2].vector_data or ()),
+                            )
+                            if row[2]
+                            else 0.0,
+                        ),
+                    )
+                    for row, lexical_score in zip(
+                        rows,
+                        _bm25_scores(prompt, [_retrieval_text(row[1]) for row in rows]),
+                        strict=True,
+                    )
+                ),
+                key=lambda item: (item[1], item[0]),
+                reverse=True,
+            )[:limit]
+        ]
         if post_rrf_cosine_threshold is not None:
             if query_vector:
                 selected = [
@@ -559,14 +592,14 @@ class RetrievalService:
                     >= post_rrf_cosine_threshold
                 ]
                 logger.info(
-                    "Post-RRF chunks filtered scope=system operation_id=retrieval_rerank "
+                    "Post-hybrid chunks filtered scope=system operation_id=retrieval_rerank "
                     "threshold=%s retained_count=%s",
                     post_rrf_cosine_threshold,
                     len(selected),
                 )
             else:
                 logger.info(
-                    "Post-RRF filtering skipped scope=system operation_id=retrieval_rerank "
+                    "Post-hybrid filtering skipped scope=system operation_id=retrieval_rerank "
                     "reason=query_vector_unavailable"
                 )
         result: list[RetrievedChunk] = []

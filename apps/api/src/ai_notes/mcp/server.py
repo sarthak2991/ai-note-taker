@@ -14,6 +14,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field, model_validator
 
 from ai_notes.api.dependencies import get_assistant_service
 from ai_notes.services.assistant import AssistantConflictError, AssistantUnavailableError
@@ -37,6 +38,23 @@ from ai_notes.services.mcp_knowledge import McpKnowledgeService
 from ai_notes.services.retrieval_strategy import RetrievalStrategy
 
 logger = logging.getLogger(__name__)
+
+
+class AddToNotesContentItem(BaseModel):
+    """Structured conversation/document content accepted by add_to_notes."""
+
+    source_label: str = Field(max_length=255)
+    content: str = Field(max_length=20_000)
+    role: str = Field(max_length=100)
+    origin: str = Field(min_length=1, max_length=255)
+    question: str | None = Field(default=None, max_length=20_000)
+    answer: str | None = Field(default=None, max_length=20_000)
+
+    @model_validator(mode="after")
+    def validate_question_answer_pair(self) -> "AddToNotesContentItem":
+        if (self.question is None) != (self.answer is None):
+            raise ValueError("question_and_answer_must_be_provided_together")
+        return self
 
 
 class McpTokenVerifier:
@@ -208,7 +226,9 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
             "Create reviewable, non-writing note-update proposals from exact host-supplied "
             "content after the user has selected and confirmed the conversation items. "
             "For conversation selections, send each item with source_label, question, answer, "
-            "content, role, and origin fields. "
+            "content, role, and mandatory origin fields. question and answer must be supplied "
+            "together or omitted together. instruction is optional; when available, pass the "
+            "instruction from the host prompt that triggered this tool call. "
             "The server filters out content originating from ai_notes.ask_knowledge "
             "then continues with the remaining eligible items."
         ),
@@ -220,9 +240,9 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
         ),
     )
     async def add_to_notes(
-        selected_content: list[dict[str, str]],
-        instruction: str,
-        target_note_ids: list[str],
+        selected_content: list[AddToNotesContentItem],
+        instruction: str | None = None,
+        target_note_ids: list[str] | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Translate the public tool call; proposal generation remains in application services."""
@@ -232,7 +252,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
         if "notes:propose" not in access_token.scopes:
             return {"status": "authorization_required", "origin": "ai_notes.add_to_notes"}
         try:
-            supplied = [SelectedContent(**item) for item in selected_content]
+            supplied = [SelectedContent(**item.model_dump()) for item in selected_content]
             encryption_key = (
                 settings.token_encryption_key.get_secret_value()
                 if settings.token_encryption_key else None

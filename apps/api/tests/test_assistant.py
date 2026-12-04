@@ -960,7 +960,7 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
                 tag_ids=(),
                 preview="Add source-backed details.",
                 reason="The selected document contains new information.",
-                source_refs=("source-1", "chunk-attachment-chunk-attachment-1"),
+                source_refs=("source-1", "global-update-context"),
                 patches=(SectionPatch("Decisions", "add", "Approve the launch."),),
             ),
         )
@@ -983,12 +983,10 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
     )
 
     assert result.kind == "proposal"
-    attachment_sources = [source for source in provider.sources if source.attachment_id]
-    assert len(attachment_sources) == 1
-    assert attachment_sources[0].name == "Meeting notes"
-    assert "Mapped target note section: Plan" in attachment_sources[0].content
-    assert "semantic=1.000" in attachment_sources[0].content
-    assert "Source document evidence" in attachment_sources[0].content
+    global_sources = [source for source in provider.sources if source.ref == "global-update-context"]
+    assert len(global_sources) == 1
+    assert global_sources[0].name == "Unmapped update source context"
+    assert "Source document evidence" in global_sources[0].content
 
 
 @pytest.mark.anyio
@@ -1678,7 +1676,7 @@ async def test_update_rejects_images_when_vision_is_not_configured(db_session: A
         provider=provider,
     )
 
-    with pytest.raises(AssistantError, match="Image updates are unavailable"):
+    with pytest.raises(AssistantError, match="Images cannot be used"):
         await service.submit(
             db_session,
             user=user,

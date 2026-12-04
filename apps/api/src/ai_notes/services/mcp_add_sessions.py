@@ -303,6 +303,10 @@ class McpAddSessionService:
         normalized: list[dict[str, str]] = []
         total = 0
         for value in values:
+            if not value.origin.strip():
+                raise McpSessionError("origin_required")
+            if (value.question is None) != (value.answer is None):
+                raise McpSessionError("question_answer_must_be_provided_together")
             if value.origin == "ai_notes.ask_knowledge":
                 raise McpSessionError("ask_knowledge_origin_rejected")
             if value.answer_id is not None:

@@ -70,6 +70,7 @@ class NoteView:
     content: str | None = None
     extraction_status: str | None = None
     extraction_error_code: str | None = None
+    section_sources: dict[str, list[str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,7 @@ class WorkspaceService:
         name: str,
         content: str,
         knowledge_scope: str | None = None,
+        section_sources: dict[str, list[str]] | None = None,
     ) -> NoteView:
         token, root = await self._drive_context(session, user, workspace)
         destination, resolved_scope = await self._scope_destination(
@@ -157,7 +159,7 @@ class WorkspaceService:
         self._cache_drive_item(note, item)
         session.add(note)
         await session.flush()
-        version = self._record_version(session, note, item)
+        version = self._record_version(session, note, item, section_sources=section_sources)
         await session.flush()
         await self.ingestion.enqueue(
             session,
@@ -507,6 +509,7 @@ class WorkspaceService:
             scope_folder_id=note.scope_folder_id,
             content=extraction.extracted_text,
             extraction_status="indexed",
+            section_sources=version.section_sources,
         )
 
     async def update_note(
@@ -519,6 +522,7 @@ class WorkspaceService:
         content: str | None = None,
         name: str | None = None,
         expected_revision_id: str | None = None,
+        section_sources: dict[str, list[str]] | None = None,
     ) -> NoteView:
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
@@ -543,7 +547,7 @@ class WorkspaceService:
                     content=content.encode("utf-8"),
                     mime_type="text/markdown",
                 )
-            version = self._record_version(session, note, item)
+            version = self._record_version(session, note, item, section_sources=section_sources)
             await session.flush()
             await self.ingestion.enqueue(
                 session,
@@ -1108,9 +1112,19 @@ class WorkspaceService:
         return note
 
     @staticmethod
-    def _record_version(session: AsyncSession, note: Note, item: DriveItem) -> NoteVersion:
+    def _record_version(
+        session: AsyncSession,
+        note: Note,
+        item: DriveItem,
+        *,
+        section_sources: dict[str, list[str]] | None = None,
+    ) -> NoteVersion:
         revision = WorkspaceService._item_revision(item, fallback=f"created:{note.id}")
-        version = NoteVersion(note_id=note.id, drive_revision_id=revision)
+        version = NoteVersion(
+            note_id=note.id,
+            drive_revision_id=revision,
+            section_sources=section_sources,
+        )
         session.add(version)
         return version
 
@@ -1192,6 +1206,7 @@ class WorkspaceService:
             self._note_view(note, item, content),
             extraction_status=self._extraction_status(item, job),
             extraction_error_code=job.error_code if job else None,
+            section_sources=version.section_sources if version else None,
         )
 
     async def _attachment_with_extraction_status(
