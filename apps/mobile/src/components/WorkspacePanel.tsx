@@ -73,43 +73,34 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [message, setMessage] = useState<string | null>(null);
   const assistantRequestInFlight = useRef(false);
 
+  const loadWorkspaceRecords = useCallback(async () => {
+    const [nextNotes, nextAttachments, nextApprovals] = await Promise.all([
+      listNotes(sessionToken),
+      listAttachments(sessionToken),
+      listApprovals(sessionToken),
+    ]);
+    setNotes(nextNotes);
+    setAttachments(nextAttachments);
+    setApprovals(nextApprovals);
+    setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
+    setMessage(null);
+  }, [sessionToken]);
+
   const refresh = useCallback(async () => {
-    await Promise.resolve();
     setBusy(true);
     try {
-      await synchronizeNotes(sessionToken);
-      const [nextNotes, nextAttachments, nextApprovals] = await Promise.all([
-        listNotes(sessionToken),
-        listAttachments(sessionToken),
-        listApprovals(sessionToken),
-      ]);
-      setNotes(nextNotes);
-      setAttachments(nextAttachments);
-      setApprovals(nextApprovals);
-      setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
-      setMessage(null);
+      await loadWorkspaceRecords();
     } catch (error) {
       reportError(error, 'Load workspace');
     } finally {
       setBusy(false);
     }
-  }, [reportError, sessionToken]);
+  }, [loadWorkspaceRecords, reportError]);
 
   useEffect(() => {
     let active = true;
-    void synchronizeNotes(sessionToken).then(() => Promise.all([
-      listNotes(sessionToken),
-      listAttachments(sessionToken),
-      listApprovals(sessionToken),
-    ]))
-      .then(([nextNotes, nextAttachments, nextApprovals]) => {
-        if (!active) return;
-        setNotes(nextNotes);
-        setAttachments(nextAttachments);
-        setApprovals(nextApprovals);
-        setSelectedApprovalIds((current) => pruneSelection(current, nextApprovals));
-        setMessage(null);
-      })
+    void Promise.resolve()
+      .then(() => loadWorkspaceRecords())
       .catch((error: unknown) => {
         if (active) {
           reportError(error, 'Load workspace');
@@ -121,7 +112,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     return () => {
       active = false;
     };
-  }, [reportError, sessionToken]);
+  }, [loadWorkspaceRecords, reportError]);
 
   const selectNoteForAssistant = (note: Note) => {
     setNotesPanelOpen(false);
@@ -178,13 +169,14 @@ export function WorkspacePanel({ sessionToken }: Props) {
         content: await response.arrayBuffer(),
         knowledgeScope: 'personal',
       });
-      await sync();
       const latestAttachments = await listAttachments(sessionToken);
+      setAttachments(latestAttachments);
       const uploadedAttachment = latestAttachments.find((attachment) => attachment.drive_file_id === uploaded.drive_file_id);
       if (uploadedAttachment) {
         setSelectedAttachmentIds((ids) => ids.includes(uploadedAttachment.id) ? ids : [...ids, uploadedAttachment.id]);
       }
       notifySuccess('Add image', 'Image added', `${asset.name} added to the assistant.`);
+      setBusy(false);
     } catch (error) {
       reportError(error, 'Add image');
       setBusy(false);

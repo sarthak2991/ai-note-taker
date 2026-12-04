@@ -165,7 +165,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
 
     const chips = page.getByLabel('Attached documents');
-    const input = page.getByLabel('Assistant request');
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
     const chipBox = await chips.boundingBox();
     const inputBox = await input.boundingBox();
     expect(chipBox).not.toBeNull();
@@ -199,7 +199,7 @@ test.describe('workspace UI contract', () => {
 
   test('keeps Configure keys available and renders conditional key states', async ({ page }) => {
     await page.getByRole('button', { name: 'Configure keys' }).click();
-    await expect(page.getByText('Configure keys', { exact: true })).toBeVisible();
+    await expect(page.getByText('Configure keys', { exact: true }).last()).toBeVisible();
     await expect(page.getByText('groq: no credential configured', { exact: true })).toBeVisible();
     await expect(page.getByText('Credential required', { exact: true })).toBeVisible();
   });
@@ -243,7 +243,27 @@ test.describe('workspace UI contract', () => {
 
     await page.getByRole('button', { name: 'Sync Drive' }).click();
     await expect(page.getByText('Drive synced', { exact: true })).toBeVisible();
-    await expect.poll(() => syncRequests).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => syncRequests).toBe(1);
+  });
+
+  test('loads cached workspace records without synchronizing Drive', async ({ page }) => {
+    let syncRequests = 0;
+    await page.route('**/api/v1/notes/sync/manual', async (route) => {
+      syncRequests += 1;
+      await json(route, {
+        notes_added: 0,
+        attachments_added: 0,
+        notes_updated: 0,
+        attachments_updated: 0,
+        items_seen: 0,
+      });
+    });
+
+    await page.reload();
+
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await expect(page.getByText('Project plan', { exact: true })).toBeVisible();
+    await expect.poll(() => syncRequests).toBe(0);
   });
 
   test('does not expose Drive revision history or revert actions', async ({ page }) => {
@@ -431,15 +451,15 @@ test.describe('workspace UI contract', () => {
     });
 
     await page.getByRole('button', { name: 'Create' }).click();
-    await page.getByLabel('Assistant request').fill('Create a project brief.');
-    await page.getByLabel('Assistant request').press('Enter');
+    await page.getByRole('textbox', { name: 'Assistant request' }).fill('Create a project brief.');
+    await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
     await expect.poll(() => requests.length).toBe(1);
 
     await page.getByRole('button', { name: 'Show notes' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
     await page.getByRole('button', { name: 'Update' }).click();
-    await page.getByLabel('Assistant request').fill('Update the summary.');
-    await page.getByLabel('Assistant request').press('Enter');
+    await page.getByRole('textbox', { name: 'Assistant request' }).fill('Update the summary.');
+    await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
     await expect.poll(() => requests.length).toBe(2);
     expect(requests[0]).toMatchObject({ route: '/create', prompt: 'Create a project brief.' });
     expect(requests[1]).toMatchObject({
@@ -481,7 +501,7 @@ test.describe('workspace UI contract', () => {
     await (await chooser).setFiles('assets/favicon.png');
 
     await expect(page.getByText('Image added', { exact: true })).toBeVisible();
-    await expect(page.getByText('favicon.png', { exact: true })).toBeVisible();
+    await expect(page.getByRole('alert')).toContainText('Image added favicon.png added to the assistant.');
   });
 
   test('edits an approval proposal and approves the selected change', async ({ page }) => {

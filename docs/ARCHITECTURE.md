@@ -406,10 +406,12 @@ The Expo client is a replaceable delivery layer. FastAPI owns validation and
 orchestration; application services own business rules; PostgreSQL owns
 application data and encrypted connections; Google Drive remains canonical for
 user-visible content and Drive metadata. The application does not maintain a
-local Drive file/folder mirror. It stores only stable IDs and policy metadata for
-managed personal, folder, and global scopes. Provider-specific Google code stays
-behind gateway contracts. Shared model transport and embedding primitives come
-from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
+local Drive file/folder mirror: it stores stable IDs, policy metadata, and a
+small cached display/reconciliation snapshot for notes and attachments. Workspace
+open/refresh reads that snapshot without a Drive call; explicit Sync Drive,
+Drive change notifications, and write paths refresh it. Provider-specific Google
+code stays behind gateway contracts. Shared model transport and embedding
+primitives come from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
 permissions, audit records, and approvals.
 
 ## Application State Flow
@@ -484,7 +486,8 @@ flowchart TD
     BR -->|select, edit, confirm; no direct execution| ATN
     BR -->|reviewed + selected IDs; single-use token| MCP
     MCP -->|stored decision IDs + token only| A
-    M -->|workspace open or manual Sync| API
+    M -->|workspace open/refresh: cached notes and attachments| API
+    M -->|Sync Drive: reconcile then reload cached lists| API
     M -->|Show notes| NL[Notes panel and selected-note sources]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
     M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
@@ -716,7 +719,7 @@ stateDiagram-v2
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
     BatchByNote --> Recovery: uncertain cross-system outcome is recovery_required; do not automatically retry
-    Sync --> Reconcile: workspace open or manual sync
+    Sync --> Reconcile: manual Sync Drive or Drive change notification
     Reconcile --> Extract: changed current revision
     Library --> Recovery: interrupted approval detected
     Recovery --> Library: safely dismiss, then submit again if desired

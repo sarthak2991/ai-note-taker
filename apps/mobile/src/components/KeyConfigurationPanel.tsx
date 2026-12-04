@@ -429,6 +429,7 @@ function SmallButton({
 }) {
   return (
     <Pressable
+      accessibilityRole="button"
       disabled={disabled}
       onPress={onPress}
       style={[styles.smallButton, secondary && styles.secondaryButton, disabled && styles.disabledButton]}

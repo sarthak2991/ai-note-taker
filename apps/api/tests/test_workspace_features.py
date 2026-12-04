@@ -45,6 +45,7 @@ class FakeOnboarding:
 class FakeDrive:
     def __init__(self) -> None:
         self.counter = 0
+        self.get_item_calls = 0
         self.items: dict[str, DriveItem] = {
             "root": self._item("root", "AI Notes", FOLDER_MIME_TYPE, ()),
         }
@@ -119,6 +120,7 @@ class FakeDrive:
         return item
 
     async def get_item(self, _: str, file_id: str) -> DriveItem:
+        self.get_item_calls += 1
         return self.items[file_id]
 
     async def download(self, _: str, file_id: str) -> bytes:
@@ -396,6 +398,7 @@ async def test_default_content_is_personal_and_hidden_from_other_members(
             KnowledgeScopeFolder.scope_key == f"personal:{user.id}",
         )
     )
+
     assert stored_note is not None and stored_note.knowledge_scope == "personal"
     assert scope_folder is not None
     assert note.parent_ids == (scope_folder.drive_folder_id,)
@@ -405,6 +408,47 @@ async def test_default_content_is_personal_and_hidden_from_other_members(
         await service.get_note(
             db_session, user=other, workspace=workspace, note_id=note.id
         )
+
+
+@pytest.mark.anyio
+async def test_list_workspace_items_uses_cached_drive_metadata(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Cached.md", content="Cached"
+    )
+    attachment = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Cached.pdf",
+        mime_type="application/pdf",
+        content=b"cached attachment",
+    )
+    drive.get_item_calls = 0
+
+    notes = await service.list_notes(db_session, user=user, workspace=workspace)
+    attachments = await service.list_attachments(
+        db_session, user=user, workspace=workspace
+    )
+
+    assert drive.get_item_calls == 0
+    assert [(item.id, item.name, item.mime_type) for item in notes] == [
+        (note.id, "Cached", "application/vnd.google-apps.document")
+    ]
+    assert len(attachments) == 1
+    assert attachments[0].drive_file_id == attachment.id
+    assert (attachments[0].name, attachments[0].mime_type) == (
+        "Cached.pdf",
+        "application/pdf",
+    )
 
 
 @pytest.mark.anyio

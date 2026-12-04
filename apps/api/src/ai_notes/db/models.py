@@ -257,7 +257,7 @@ class DriveChangeSubscription(Base):
 
 
 class Note(Base):
-    """App-owned state for a note whose content and metadata live in Drive."""
+    """App-owned note reference plus cached metadata refreshed by Drive reconciliation."""
 
     __tablename__ = "notes"
     __table_args__ = (
@@ -275,6 +275,14 @@ class Note(Base):
     is_app_created: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     knowledge_scope: Mapped[str] = mapped_column(String(20), default="personal", index=True)
     scope_folder_id: Mapped[str | None] = mapped_column(String(255), index=True)
+    drive_name: Mapped[str | None] = mapped_column(String(255))
+    drive_mime_type: Mapped[str | None] = mapped_column(String(255))
+    drive_parent_ids: Mapped[list[str]] = mapped_column(
+        JSON, default=list, server_default="[]", nullable=False
+    )
+    drive_trashed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    drive_modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    drive_revision_id: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -300,7 +308,7 @@ class NoteVersion(Base):
 
 
 class Attachment(Base):
-    """Stable reference to an attachment stored canonically in Drive."""
+    """Stable Drive attachment reference plus cached metadata refreshed by reconciliation."""
 
     __tablename__ = "attachments"
     __table_args__ = (
@@ -322,6 +330,14 @@ class Attachment(Base):
     created_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     knowledge_scope: Mapped[str] = mapped_column(String(20), default="personal", index=True)
     scope_folder_id: Mapped[str | None] = mapped_column(String(255), index=True)
+    drive_name: Mapped[str | None] = mapped_column(String(255))
+    drive_mime_type: Mapped[str | None] = mapped_column(String(255))
+    drive_parent_ids: Mapped[list[str]] = mapped_column(
+        JSON, default=list, server_default="[]", nullable=False
+    )
+    drive_trashed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    drive_modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    drive_revision_id: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

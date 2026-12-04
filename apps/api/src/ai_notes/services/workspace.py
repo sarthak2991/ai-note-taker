@@ -154,6 +154,7 @@ class WorkspaceService:
             knowledge_scope=resolved_scope,
             scope_folder_id=destination,
         )
+        self._cache_drive_item(note, item)
         session.add(note)
         await session.flush()
         version = self._record_version(session, note, item)
@@ -213,6 +214,7 @@ class WorkspaceService:
             knowledge_scope=resolved_scope,
             scope_folder_id=destination,
         )
+        self._cache_drive_item(attachment, item)
         session.add(attachment)
         await session.flush()
         await self.ingestion.enqueue(
@@ -275,6 +277,7 @@ class WorkspaceService:
             raise WorkspaceItemNotFoundError(
                 "Drive file is not available in your personal knowledge."
             )
+        self._cache_drive_item(attachment, item)
 
         if await self._attachment_revision_is_new(session, attachment, item):
             await self.ingestion.enqueue(
@@ -298,7 +301,6 @@ class WorkspaceService:
         workspace: Workspace,
         include_trashed: bool = False,
     ) -> list[NoteView]:
-        token, _ = await self._drive_context(session, user, workspace)
         notes = list(
             await session.scalars(
                 select(Note)
@@ -311,11 +313,9 @@ class WorkspaceService:
         )
         result: list[NoteView] = []
         for note in notes:
-            item = await self.drive.get_item(token, note.drive_file_id)
-            note.deleted_at = datetime.now(UTC) if item.trashed else None
+            item = self._cached_drive_item(note, default_mime_type="text/markdown")
             if include_trashed or not item.trashed:
                 result.append(await self._note_with_extraction_status(session, note, item))
-        await session.commit()
         return result
 
     async def list_attachments(
@@ -326,7 +326,6 @@ class WorkspaceService:
         workspace: Workspace,
         include_trashed: bool = False,
     ) -> list[AttachmentView]:
-        token, _ = await self._drive_context(session, user, workspace)
         attachments = list(
             await session.scalars(
                 select(Attachment)
@@ -342,13 +341,13 @@ class WorkspaceService:
         )
         result: list[AttachmentView] = []
         for attachment in attachments:
-            item = await self.drive.get_item(token, attachment.drive_file_id)
-            attachment.deleted_at = datetime.now(UTC) if item.trashed else None
+            item = self._cached_drive_item(
+                attachment, default_mime_type="application/octet-stream"
+            )
             if include_trashed or not item.trashed:
                 result.append(
                     await self._attachment_with_extraction_status(session, attachment, item)
                 )
-        await session.commit()
         return result
 
     async def get_attachment(
@@ -373,7 +372,7 @@ class WorkspaceService:
             raise WorkspaceItemNotFoundError("Attachment not found.")
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, attachment.drive_file_id)
-        attachment.deleted_at = datetime.now(UTC) if item.trashed else None
+        self._cache_drive_item(attachment, item)
         await session.commit()
         if item.trashed:
             raise WorkspaceItemNotFoundError("Attachment is trashed.")
@@ -494,6 +493,7 @@ class WorkspaceService:
         )
         if extraction is None or extraction.extracted_text is None:
             raise WorkspaceContentError("This note has not been indexed yet.")
+        item = self._cached_drive_item(note, default_mime_type="text/markdown")
         return NoteView(
             id=note.id,
             drive_file_id=note.drive_file_id,
@@ -554,6 +554,7 @@ class WorkspaceService:
                 mime_type=item.mime_type,
                 ocr_tier=_user_ocr_tier(user),
             )
+        self._cache_drive_item(note, item)
         note.updated_at = datetime.now(UTC)
         await session.commit()
         self._log("Note update completed", workspace, user, note.id)
@@ -570,7 +571,7 @@ class WorkspaceService:
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.update_metadata(token, note.drive_file_id, trashed=True)
-        note.deleted_at = datetime.now(UTC)
+        self._cache_drive_item(note, item)
         await session.commit()
         self._log("Note trash state changed", workspace, user, note.id)
         return self._note_view(note, item)
@@ -636,14 +637,17 @@ class WorkspaceService:
                 if item.name == RULES_FILE_NAME:
                     existing_note = known_notes.get(item.id)
                     if existing_note is not None:
+                        self._cache_drive_item(existing_note, item)
                         existing_note.deleted_at = datetime.now(UTC)
                     existing_attachment = known_attachments.get(item.id)
                     if existing_attachment is not None:
+                        self._cache_drive_item(existing_attachment, item)
                         existing_attachment.deleted_at = datetime.now(UTC)
                 continue
             existing_note = known_notes.get(item.id)
             if existing_note is not None:
                 scope, folder_id, _ = item_scopes[item.id]
+                self._cache_drive_item(existing_note, item)
                 existing_note.knowledge_scope = scope
                 existing_note.scope_folder_id = folder_id
                 existing_note.deleted_at = datetime.now(UTC) if item.trashed else None
@@ -658,6 +662,7 @@ class WorkspaceService:
             existing_attachment = known_attachments.get(item.id)
             if existing_attachment is not None:
                 scope, folder_id, _ = item_scopes[item.id]
+                self._cache_drive_item(existing_attachment, item)
                 existing_attachment.knowledge_scope = scope
                 existing_attachment.scope_folder_id = folder_id
                 existing_attachment.deleted_at = datetime.now(UTC) if item.trashed else None
@@ -678,6 +683,7 @@ class WorkspaceService:
                     scope_folder_id=folder_id,
                     deleted_at=datetime.now(UTC) if item.trashed else None,
                 )
+                self._cache_drive_item(note, item)
                 session.add(note)
                 if not item.trashed:
                     notes_to_index.append((note, item, None))
@@ -692,6 +698,7 @@ class WorkspaceService:
                     scope_folder_id=folder_id,
                     deleted_at=datetime.now(UTC) if item.trashed else None,
                 )
+                self._cache_drive_item(attachment, item)
                 session.add(attachment)
                 if not item.trashed:
                     attachments_to_index.append((attachment, item))
@@ -832,6 +839,7 @@ class WorkspaceService:
             raise WorkspaceItemNotFoundError("Note is trashed.")
         if not supports_ingestion_mime_type(item.mime_type):
             raise WorkspaceContentError("This note type does not support extraction.")
+        self._cache_drive_item(note, item)
         version = await self._note_version(session, note, item)
         if version is None:
             version = self._record_version(session, note, item)
@@ -871,6 +879,7 @@ class WorkspaceService:
             raise WorkspaceItemNotFoundError("Attachment is trashed.")
         if not supports_ingestion_mime_type(item.mime_type):
             raise WorkspaceContentError("This attachment type does not support extraction.")
+        self._cache_drive_item(attachment, item)
         job = await self.ingestion.enqueue(
             session,
             workspace_id=workspace.id,
@@ -1108,6 +1117,30 @@ class WorkspaceService:
     @staticmethod
     def _item_revision(item: DriveItem, *, fallback: str) -> str:
         return item.revision_id or (item.modified_at.isoformat() if item.modified_at else fallback)
+
+    @staticmethod
+    def _cache_drive_item(note_or_attachment: Note | Attachment, item: DriveItem) -> None:
+        note_or_attachment.drive_name = item.name
+        note_or_attachment.drive_mime_type = item.mime_type
+        note_or_attachment.drive_parent_ids = list(item.parent_ids)
+        note_or_attachment.drive_trashed = item.trashed
+        note_or_attachment.drive_modified_at = item.modified_at
+        note_or_attachment.drive_revision_id = item.revision_id
+        note_or_attachment.deleted_at = datetime.now(UTC) if item.trashed else None
+
+    @staticmethod
+    def _cached_drive_item(
+        note_or_attachment: Note | Attachment, *, default_mime_type: str
+    ) -> DriveItem:
+        return DriveItem(
+            id=note_or_attachment.drive_file_id,
+            name=note_or_attachment.drive_name or note_or_attachment.drive_file_id,
+            mime_type=note_or_attachment.drive_mime_type or default_mime_type,
+            parent_ids=tuple(note_or_attachment.drive_parent_ids or ()),
+            trashed=bool(note_or_attachment.drive_trashed or note_or_attachment.deleted_at),
+            modified_at=note_or_attachment.drive_modified_at,
+            revision_id=note_or_attachment.drive_revision_id,
+        )
 
     async def _note_version(
         self, session: AsyncSession, note: Note, item: DriveItem
