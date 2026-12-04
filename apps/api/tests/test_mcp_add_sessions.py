@@ -94,6 +94,22 @@ async def test_session_rejects_knowledge_origin_limits_and_cross_workspace_reads
             selected_content=_content(origin="ai_notes.ask_knowledge"),
             idempotency_key="rejected",
         )
+    with pytest.raises(McpSessionError, match="assistant_answer_origin_rejected"):
+        await service.create(
+            db_session,
+            workspace=workspace,
+            user=user,
+            selected_content=[
+                SelectedContent(
+                    "Conversation answer",
+                    "Private host-selected content",
+                    "assistant",
+                    "host_conversation",
+                    "answer-1",
+                )
+            ],
+            idempotency_key="answer-id-rejected",
+        )
     with pytest.raises(McpSessionError, match="selected_content_item_limit"):
         await service.create(
             db_session,

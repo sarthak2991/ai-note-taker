@@ -108,7 +108,9 @@ ai-note-taker/
   notes-only answer boundary. It invokes the existing assistant/provider path and returns a
   deterministic no-evidence result if verified citations are unavailable. `mcp_add_sessions.py`
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
-  expiring session. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
+  expiring session. The MCP answer-marker service records owner/workspace-scoped markers and
+  content digests for grounded answers so Add-to-Notes can reject them; the MCP host can ask the
+  user which eligible conversation items to select before calling Add-to-Notes. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
   host-selected data, and delegates proposal creation to the existing update path; it exposes no
   Drive write or approval-decision path. The MCP adapter is its only public entry point.
 - `apps/api/src/ai_notes/mcp/server.py` is the Streamable HTTP adapter, enabled only by
@@ -117,7 +119,8 @@ ai-note-taker/
   hash-only personal tokens, maps an Auth0 Action's namespaced verified email to an existing user/workspace, and never accepts
   user or workspace identity from a tool argument. It exposes grounded `ask_knowledge` plus
   proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
-  host-supplied content, and never executes a Drive write. `main.py` runs the mounted FastMCP session
+  host-supplied content, filters Q&A-origin content and known grounded-answer digests,
+  and never executes a Drive write. `main.py` runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
   is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
@@ -593,6 +596,11 @@ flowchart TD
     Q -->|General: bounded conversation context| PP
     Q -->|Combined: grounded and general drafts, then cited synthesis| PP
     S -->|answer, citations, or preview| M
+    M -->|show eligible conversation items; user selects and confirms| CS[Host selection step]
+    CS -->|selected content| CF[Server provenance filter]
+    CF -->|eligible user/host content| MCPADD[MCP Add-to-Notes proposal]
+    CF -->|app Q&A content removed| M
+    MCPADD -->|review required; no direct write| A
     M -->|select proposals; confirm unchecked rejection| A[Approval service]
     A -->|atomically claim group; one Docs write per selected note patches| S
 ```
@@ -673,6 +681,10 @@ stateDiagram-v2
     AssistantPending --> QARerank: qa_hybrid RRF top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
+    Answer --> McpSelection: MCP host shows eligible conversation items; user selects and confirms
+    McpSelection --> McpAdd: host submits selected content to add_to_notes
+    McpAdd --> McpFilter: server filters ask_knowledge provenance, answer IDs, and known answer digests
+    McpFilter --> Approval: remaining eligible content becomes a proposal; Q&A is not inserted or re-indexed
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion

@@ -691,6 +691,30 @@ class McpAddSession(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class McpKnowledgeAnswerMarker(Base):
+    """Owner-scoped marker used to reject one grounded MCP answer from note writes."""
+
+    __tablename__ = "mcp_knowledge_answer_markers"
+    __table_args__ = (
+        Index("ix_mcp_knowledge_answer_markers_expiry", "status", "expires_at"),
+        UniqueConstraint("answer_id", name="uq_mcp_knowledge_answer_markers_answer"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    requested_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    answer_id: Mapped[str] = mapped_column(String(36))
+    question_digest: Mapped[str] = mapped_column(String(64))
+    answer_digest: Mapped[str] = mapped_column(String(64))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class McpPersonalAccessToken(Base):
     """Revocable, hash-only token for hosts without OAuth support."""
 

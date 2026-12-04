@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_notes.db.models import User, Workspace
 from ai_notes.services.assistant import AssistantReply, AssistantService, Citation
 from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.mcp_knowledge_promotions import McpKnowledgeAnswerMarkerService
 from ai_notes.services.retrieval_strategy import RetrievalStrategy
 
 logger = logging.getLogger(__name__)
@@ -29,8 +30,14 @@ class KnowledgeAnswer:
 class McpKnowledgeService:
     """Request grounded answers only; this service never enables general knowledge."""
 
-    def __init__(self, *, assistant: AssistantService) -> None:
+    def __init__(
+        self,
+        *,
+        assistant: AssistantService,
+        answer_markers: McpKnowledgeAnswerMarkerService | None = None,
+    ) -> None:
         self._assistant = assistant
+        self._answer_markers = answer_markers
 
     async def answer(
         self,
@@ -73,10 +80,20 @@ class McpKnowledgeService:
                 retrieval_strategy=retrieval_strategy,
                 status="no_evidence",
             )
+        answer_id = str(uuid4())
+        if self._answer_markers is not None:
+            await self._answer_markers.record_answer(
+                session,
+                workspace=workspace,
+                user=user,
+                answer_id=answer_id,
+                question=question,
+                answer=reply.answer,
+            )
         self._log("MCP knowledge answer grounded", workspace, user, retrieval_strategy)
         return KnowledgeAnswer(
             origin="ai_notes.ask_knowledge",
-            answer_id=str(uuid4()),
+            answer_id=answer_id,
             answer=reply.answer,
             citations=citations,
             retrieval_strategy=retrieval_strategy,

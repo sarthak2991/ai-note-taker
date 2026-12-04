@@ -27,6 +27,7 @@ from ai_notes.services.mcp_add_sessions import (
     McpSessionError,
     SelectedContent,
 )
+from ai_notes.services.mcp_knowledge_promotions import McpKnowledgeAnswerMarkerService
 from ai_notes.services.mcp_auth import (
     Auth0JwksVerifier,
     McpAuthenticationError,
@@ -144,7 +145,9 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
 
     @server.tool(
         description=(
-            "Answer a question using only authorized AI Notes evidence and verified citations."
+            "Answer a question using only authorized AI Notes evidence and verified citations. "
+            "The host may show the question and answer as conversation context, but this "
+            "pair is not eligible for ai_notes.add_to_notes tool calls."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=True,
@@ -171,7 +174,10 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                 principal = await principals.from_personal_token(session, access_token.token)
             else:
                 principal = await principals.from_auth0_claims(session, access_token.claims or {})
-            answer = await McpKnowledgeService(assistant=get_assistant_service()).answer(
+            answer = await McpKnowledgeService(
+                assistant=get_assistant_service(),
+                answer_markers=McpKnowledgeAnswerMarkerService(),
+            ).answer(
                 session,
                 user=principal.user,
                 workspace=principal.workspace,
@@ -180,21 +186,29 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                 attachment_ids=attachment_ids,
                 retrieval_strategy=retrieval_strategy,
             )
+            await session.commit()
         return {
             "status": answer.status,
             "origin": answer.origin,
+            "tool": "ai_notes.ask_knowledge",
+            "question": question,
             "answer_id": answer.answer_id,
             "answer": answer.answer,
             "retrieval_strategy": answer.retrieval_strategy,
             "citations": [citation.__dict__ for citation in answer.citations],
+            "provenance": {
+                "tool": "ai_notes.ask_knowledge",
+                "answer_id": answer.answer_id,
+            },
             "request_id": ctx.request_id if ctx else None,
         }
 
     @server.tool(
         description=(
             "Create reviewable, non-writing note-update proposals from exact host-supplied "
-            "content. "
-            "Do not supply content originating from ai_notes.ask_knowledge."
+            "content after the user has selected and confirmed the conversation items. "
+            "The server filters out content originating from ai_notes.ask_knowledge "
+            "then continues with the remaining eligible items."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
@@ -222,6 +236,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                 if settings.token_encryption_key else None
             )
             sessions = McpAddSessionService(cipher=TokenCipher(encryption_key))
+            answer_markers = McpKnowledgeAnswerMarkerService()
             async with session_factory() as session:
                 principals = McpPrincipalService(settings=settings)
                 principal = (
@@ -229,6 +244,20 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                     if access_token.claims and access_token.claims.get("auth_type") == "personal"
                     else await principals.from_auth0_claims(session, access_token.claims or {})
                 )
+                supplied, filtered_count = await answer_markers.filter_selected_content(
+                    session,
+                    workspace=principal.workspace,
+                    user=principal.user,
+                    selected_content=supplied,
+                )
+                if not supplied:
+                    return {
+                        "status": "no_eligible_content",
+                        "origin": "ai_notes.add_to_notes",
+                        "filtered_content_count": filtered_count,
+                        "approval_required": False,
+                        "request_id": ctx.request_id if ctx else None,
+                    }
                 created = await sessions.create(
                     session,
                     workspace=principal.workspace,
@@ -254,6 +283,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                 "origin": "ai_notes.add_to_notes",
                 "session_id": result.session_id,
                 "approval_required": True,
+                "filtered_content_count": filtered_count,
                 "review": {
                     "resource_uri": "ui://ai-notes/add-to-notes-review.html",
                     "browser_url": (
