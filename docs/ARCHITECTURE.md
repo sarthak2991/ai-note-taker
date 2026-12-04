@@ -59,12 +59,11 @@ ai-note-taker/
   resolves their personal workspace, and provides onboarding/workspace services.
   `routes/auth.py` serves platform-specific public OAuth configuration from API
   settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows.
-- `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note CRUD,
-  content-only Drive revision history and conflict-safe reversion, raw file upload,
-  trash/restore, manual synchronization, current extraction status, explicit re-index
+- `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note creation and update,
+  raw file upload, trash, manual synchronization, current extraction status, explicit re-index
   controls, and workspace-scoped operational metrics.
   `organization.py`
-  exposes folder and link/backlink operations; `assistant.py`
+  exposes read-only folder listing and link/backlink operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus LlamaParse PDF-to-Markdown extraction. Before chunks or embeddings are created,
@@ -346,8 +345,8 @@ ai-note-taker/
   session-only storage for the application token.
 - `apps/mobile/src/components/StatusCard.tsx` presents API availability as a compact
   status control with accessible text and a retry action when unavailable, shared by mobile and web.
-- `apps/mobile/src/components/WorkspacePanel.tsx` provides note editing and
-  Drive-backed content reversion, manual sync, extraction status/re-index controls,
+- `apps/mobile/src/components/WorkspacePanel.tsx` provides note selection for assistant grounding,
+  manual sync, extraction status/re-index controls,
   an operational summary, selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Completed workspace actions use the shared top-right success toast, while
   progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
@@ -357,12 +356,13 @@ ai-note-taker/
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals; each update-note group writes once with revision checks. The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
-  idempotency key. Its Notes panel uses passive rows with explicit Open and Re-index actions, while
+  idempotency key. Its Notes panel uses passive rows with explicit Select and Re-index actions, while
   Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
   next request. Q&A answers remain read-only in the composer; note changes use the explicit Update
   flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
-  display Markdown as readable text; note and proposal editors retain the original Markdown.
-  Trash actions are not exposed in the workspace UI.
+  display Markdown as readable text; proposal editors retain the original Markdown.
+  Trash actions are not exposed in the workspace UI. Drive revision history/revert and
+  trashed-note restore are not part of the product surface.
 - `apps/mobile/src/components/workspace-library.ts` centralizes the labels used
   by the notes panel and the separate indexed-document attachment action. The composer exposes
   three flows: Q&A (the default), Create, and Update; legacy Notes, General, and Combined mode
@@ -485,12 +485,10 @@ flowchart TD
     BR -->|reviewed + selected IDs; single-use token| MCP
     MCP -->|stored decision IDs + token only| A
     M -->|workspace open or manual Sync| API
-    M -->|Show notes| NL[Notes panel and selected-note editor]
+    M -->|Show notes| NL[Notes panel and selected-note sources]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
-    NE -->|edit original Markdown| M
     M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
-    NL -->|explicit Open action; no row tap| NE[Selected-note editor]
-    NS -->|Select note| NL
+    NS -->|Select note| M
     M -->|Show documents| DL[Documents panel]
     M -->|+ → Attach indexed document; Select only| DS[Indexed document selection panel]
     DS -->|Select document| M
@@ -620,9 +618,9 @@ stateDiagram-v2
     Library --> KeySettings: Configure keys beside Sync Drive
     KeySettings --> Library: return to workspace; statuses remain masked
     Library --> NotesPanel: Show notes; rows are passive
-    NotesPanel --> EditNote: explicit Open action
+    NotesPanel --> NoteSelection: explicit Select action
     Library --> NoteSelection: Choose note from the assistant add menu
-    NoteSelection --> EditNote: Select action
+    NoteSelection --> AskAI: selected note grounds assistant requests
     PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}
     ExistingPersonalFolder -->|yes| PersonalFolder[Reuse and register folder]
     ExistingPersonalFolder -->|no| PersonalFolderCreate[Create and register folder]
@@ -630,13 +628,8 @@ stateDiagram-v2
     PersonalFolderCreate --> Extract
     FolderScope --> Extract
     GlobalScope --> Extract
-    Library --> Organize: create folder/link
-    EditNote --> Sync: save as native Docs heading styles
-    EditNote --> VersionHistory: prior Drive content revision available
-    VersionHistory --> Revert: user selects earlier Drive version
-    Revert --> Sync: current revision check, restore content as new revision
-    Revert --> VersionHistory: note changed; refresh before retrying
-    Organize --> Sync: persist relation or Drive folder
+    Library --> Organize: manage note links
+    Organize --> Sync: persist note relation
     Library --> RuleSetup: edit direct RULES.md in Drive
     Library --> DeploymentQueue: allowlisted operator queues build or recreate
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
@@ -651,7 +644,6 @@ stateDiagram-v2
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
     GroqJudge --> ActionBudget: 160 completion tokens per grounded source chunk
     ActionBudget --> Approval: one independent update proposal per note
-    EditNote --> Extract: changed revision job
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded

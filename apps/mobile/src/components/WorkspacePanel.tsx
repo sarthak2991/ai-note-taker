@@ -6,24 +6,19 @@ import {
   decideApprovalGroup,
   editApprovalProposal,
   dismissInterruptedApproval,
-  getNote,
   listAttachments,
   listApprovals,
   listNotes,
-  listNoteRevisions,
   reindexAttachment,
   reindexNote,
   retrieveUpdateCandidates,
-  revertNoteRevision,
   submitAssistantRequest,
   synchronizeNotes,
   uploadFile,
-  updateNote,
   type Approval,
   type Attachment,
   type AssistantResult,
   type Note,
-  type NoteRevision,
 } from '../api/client';
 import { router } from 'expo-router';
 import { colors, radius, spacing } from '../theme';
@@ -59,14 +54,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [notesPanelOpen, setNotesPanelOpen] = useState(false);
-  const [notesSelectionMode, setNotesSelectionMode] = useState(false);
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [selected, setSelected] = useState<Note | null>(null);
-  const [noteRevisions, setNoteRevisions] = useState<NoteRevision[]>([]);
-  const [name, setName] = useState('');
-  const [content, setContent] = useState('');
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [assistantRequestStatus, setAssistantRequestStatus] = useState<AssistantRequestStatus>({ kind: 'idle' });
@@ -132,78 +123,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
     };
   }, [reportError, sessionToken]);
 
-  const openNote = async (note: Note) => {
-    setNotesPanelOpen(false);
-    setBusy(true);
-    try {
-      const loaded = await getNote(sessionToken, note.id);
-      setSelected(loaded);
-      setName(loaded.name);
-      setContent(loaded.content ?? '');
-      try {
-        setNoteRevisions(await listNoteRevisions(sessionToken, note.id));
-      } catch {
-        // History is optional: Drive may not expose a prior readable revision.
-        setNoteRevisions([]);
-      }
-    } catch (error) {
-      reportError(error, 'Open note');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const selectNoteForAssistant = (note: Note) => {
     setNotesPanelOpen(false);
     setSelected(note);
-    setName(note.name);
-    setContent(note.content ?? '');
-    setNoteRevisions([]);
-  };
-
-  const saveNote = async () => {
-    if (!selected) return;
-    setBusy(true);
-    try {
-      const note = await updateNote(sessionToken, selected.id, { name, content });
-      setSelected({ ...note, content });
-      try {
-        setNoteRevisions(await listNoteRevisions(sessionToken, selected.id));
-      } catch {
-        setNoteRevisions([]);
-      }
-      notifySuccess('Save note', 'Note saved', 'Saved to Google Drive.');
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Save note');
-      setBusy(false);
-    }
-  };
-
-  const revertNote = async (revision: NoteRevision) => {
-    if (!selected) return;
-    setBusy(true);
-    try {
-      const note = await revertNoteRevision(sessionToken, selected.id, revision);
-      const restored = await getNote(sessionToken, selected.id);
-      setSelected(restored);
-      setName(restored.name);
-      setContent(restored.content ?? '');
-      try {
-        setNoteRevisions(await listNoteRevisions(sessionToken, selected.id));
-      } catch {
-        setNoteRevisions([]);
-      }
-      notifySuccess(
-        'Restore Drive version',
-        'Note restored',
-        `Restored Drive version ${note.revision_id ?? revision.id}.`,
-      );
-      await refresh();
-    } catch (error) {
-      reportError(error, 'Restore Drive version');
-      setBusy(false);
-    }
   };
 
   const sync = async () => {
@@ -276,7 +198,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
     sourceNoteIds?: string[],
     sourceAttachmentIds?: string[],
     selectedChunkIds?: string[],
-    destination?: { parentId?: string; knowledgeScope?: 'personal' | 'global' },
     addToNoteAnswer?: string,
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
@@ -300,8 +221,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
         ...(selectedChunkIds ? { selected_chunk_ids: selectedChunkIds } : {}),
         attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
-        ...(destination?.parentId ? { parent_id: destination.parentId } : {}),
-        ...(destination?.knowledgeScope ? { knowledge_scope: destination.knowledgeScope } : {}),
         grounding_scope: 'selected',
         ...(route ? { route } : {}),
         ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
@@ -434,7 +353,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
       undefined,
       selectedAttachmentIds,
       undefined,
-      undefined,
       assistantResult.answer,
     );
   };
@@ -547,9 +465,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setDocumentsPanelOpen(true);
   };
 
-  const openNotes = (selectionMode = false) => {
+  const openNotes = () => {
     setAttachmentMenuOpen(false);
-    setNotesSelectionMode(selectionMode);
     setNotesPanelOpen(true);
   };
 
@@ -569,42 +486,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
         <SmallButton label={workspaceLibraryLabels.showDocuments} onPress={() => openDocuments(false)} secondary />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
-
-      {selected ? (
-        <View style={styles.editor}>
-          <Text style={styles.subheading}>Edit note</Text>
-          <TextInput
-            accessibilityLabel="Note name"
-            onChangeText={setName}
-            placeholder="Note name"
-            style={styles.input}
-            value={name}
-          />
-          <TextInput
-            accessibilityLabel="Note content"
-            multiline
-            onChangeText={setContent}
-            placeholder="Start writing…"
-            style={[styles.input, styles.bodyInput]}
-            textAlignVertical="top"
-            value={content}
-          />
-          <SmallButton label="Save to Drive" onPress={saveNote} />
-          {noteRevisions.length ? (
-            <View style={styles.versionHistory}>
-              <Text style={styles.helper}>Drive version history</Text>
-              {noteRevisions.map((revision) => (
-                <SmallButton
-                  key={revision.id}
-                  label={`Revert to ${revision.modified_at ? new Date(revision.modified_at).toLocaleString() : 'earlier version'}`}
-                  onPress={() => void revertNote(revision)}
-                  secondary
-                />
-              ))}
-            </View>
-          ) : null}
-        </View>
-      ) : null}
 
       <View style={styles.assistant}>
         <Text style={styles.subheading}>Assistant</Text>
@@ -794,7 +675,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
               <View onStartShouldSetResponder={() => true} style={styles.attachmentMenu}>
                 <Text style={styles.subheading}>Add to assistant</Text>
                 <SmallButton label="Upload image" onPress={() => void addImage()} secondary />
-                <SmallButton label={workspaceLibraryLabels.chooseNote} onPress={() => openNotes(true)} secondary />
+                <SmallButton label={workspaceLibraryLabels.chooseNote} onPress={openNotes} secondary />
                 <SmallButton label={workspaceLibraryLabels.attachIndexedDocument} onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
                 <SmallButton label="Cancel" onPress={() => setAttachmentMenuOpen(false)} secondary />
               </View>
@@ -809,56 +690,39 @@ export function WorkspacePanel({ sessionToken }: Props) {
             visible
           >
             <Pressable onPress={() => setNotesPanelOpen(false)} style={styles.documentsBackdrop}>
-              <View onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
+              <View
+                onStartShouldSetResponder={() => true}
+                onClick={(event) => event.stopPropagation()}
+                onTouchEnd={(event) => event.stopPropagation()}
+                style={styles.documentsPanel}
+              >
                 <View style={styles.headingRow}>
                   <Text style={styles.subheading}>Notes</Text>
                   <Pressable accessibilityRole="button" onPress={() => setNotesPanelOpen(false)} style={styles.textButton}>
                     <Text style={styles.textButtonLabel}>Close</Text>
                   </Pressable>
                 </View>
-                <Text style={styles.helper}>Choose a note to open it in the editor and use it as the assistant’s selected note.</Text>
+                <Text style={styles.helper}>Choose a note to use as the assistant’s selected source.</Text>
                 <ScrollView contentContainerStyle={styles.documentsList}>
                   {notes.length ? notes.map((note) => (
                     <View key={note.id} style={styles.documentRow}>
-                      {notesSelectionMode ? (
-                        <View style={styles.noteCopy}>
-                          <Text style={styles.noteName}>{note.name}</Text>
-                          <Text style={styles.noteMeta}>
-                            {note.trashed
-                              ? 'In trash'
-                              : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
-                          </Text>
-                        </View>
-                      ) : (
-                        <View style={styles.noteCopy}>
-                          <Text style={styles.noteName}>{note.name}</Text>
-                          <Text style={styles.noteMeta}>
-                            {note.trashed
-                              ? 'In trash'
-                              : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
-                          </Text>
-                        </View>
-                      )}
-                      {notesSelectionMode ? (
-                        !note.trashed ? (
-                          <Pressable
-                            accessibilityLabel={`Select ${note.name}`}
-                            accessibilityRole="button"
-                            onPress={() => selectNoteForAssistant(note)}
-                            style={styles.textButton}
-                          >
-                            <Text style={styles.textButtonLabel}>Select</Text>
-                          </Pressable>
-                        ) : null
-                      ) : !note.trashed && note.extraction_status !== 'unsupported' ? (
-                        <View style={styles.toolbar}>
-                          <Pressable accessibilityLabel={`Open ${note.name}`} accessibilityRole="button" onPress={() => void openNote(note)} style={styles.textButton}>
-                            <Text style={styles.textButtonLabel}>Open</Text>
-                          </Pressable>
-                          <Pressable accessibilityRole="button" onPress={() => void reindex('note', note.id)} style={styles.textButton}>
-                            <Text style={styles.textButtonLabel}>Re-index</Text>
-                          </Pressable>
-                        </View>
+                      <View style={styles.noteCopy}>
+                        <Text style={styles.noteName}>{note.name}</Text>
+                        <Text style={styles.noteMeta}>
+                          {note.trashed
+                            ? 'In trash'
+                            : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
+                        </Text>
+                      </View>
+                      {!note.trashed ? (
+                        <Pressable
+                          accessibilityLabel={`Select ${note.name}`}
+                          accessibilityRole="button"
+                          onPress={() => selectNoteForAssistant(note)}
+                          style={styles.textButton}
+                        >
+                          <Text style={styles.textButtonLabel}>Select</Text>
+                        </Pressable>
                       ) : null}
                     </View>
                   )) : <Text style={styles.empty}>No notes yet.</Text>}
@@ -1112,7 +976,6 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   bodyInput: { minHeight: 180 },
-  versionHistory: { gap: spacing.sm },
   assistant: {
     borderTopColor: colors.line,
     borderTopWidth: 1,

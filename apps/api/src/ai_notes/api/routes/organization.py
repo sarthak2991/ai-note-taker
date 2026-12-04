@@ -10,17 +10,6 @@ from ai_notes.db.models import NoteLink
 router = APIRouter(tags=["organization"])
 
 
-class FolderCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
-    parent_id: str | None = Field(default=None, max_length=255)
-
-
-class FolderUpdateRequest(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=255)
-    parent_id: str | None = Field(default=None, max_length=255)
-    trashed: bool | None = None
-
-
 class LinkRequest(BaseModel):
     target_note_id: str
     link_type: str = Field(default="related", min_length=1, max_length=30)
@@ -87,51 +76,6 @@ async def list_folders(
                 session, user=auth.user, workspace=auth.workspace
             )
         ]
-    except Exception as error:
-        _raise_api_error(error)
-
-
-@router.post("/folders", response_model=FileResponse, status_code=status.HTTP_201_CREATED)
-async def create_folder(
-    payload: FolderCreateRequest,
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    operations: WorkspaceOperations,
-) -> FileResponse:
-    try:
-        return _file_response(
-            await operations.create_folder(
-                session,
-                user=auth.user,
-                workspace=auth.workspace,
-                name=payload.name,
-                parent_id=payload.parent_id,
-            )
-        )
-    except Exception as error:
-        _raise_api_error(error)
-
-
-@router.patch("/folders/{folder_id}", response_model=FileResponse)
-async def update_folder(
-    folder_id: str,
-    payload: FolderUpdateRequest,
-    auth: CurrentAuth,
-    session: DatabaseSession,
-    operations: WorkspaceOperations,
-) -> FileResponse:
-    try:
-        return _file_response(
-            await operations.update_folder(
-                session,
-                user=auth.user,
-                workspace=auth.workspace,
-                folder_id=folder_id,
-                name=payload.name,
-                parent_id=payload.parent_id,
-                trashed=payload.trashed,
-            )
-        )
     except Exception as error:
         _raise_api_error(error)
 

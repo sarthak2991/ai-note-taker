@@ -65,7 +65,7 @@ Each panel entry should contain:
 | Google sign-in cancelled/failed | Google sign-in didn’t finish | We couldn’t complete Google sign-in. Try again when you’re ready. | `Connect Google Drive`; `Try again`. A deliberate cancellation should create no error notification. |
 | Google Drive root setup/provisioning failed | Google Drive setup failed | We signed you in, but couldn’t finish setting up your AI Notes folder. Retry setup. | `Set up Google Drive`; `Retry setup`. |
 | Google Drive picker unavailable/failed | File picker unavailable | We couldn’t open Google Drive to choose files. Try again. | `Choose files`; `Try again`. |
-| Save, restore, move, trash, create, or sync action fails | Changes weren’t saved | We couldn’t save your changes to Google Drive. Your last confirmed version is unchanged. | Specific action and item name where safe; `Retry`. Use “sync” rather than “save” for manual sync. |
+| Save, trash, create, or sync action fails | Changes weren’t saved | We couldn’t save your changes to Google Drive. Your last confirmed version is unchanged. | Specific action and item name where safe; `Retry`. Use “sync” rather than “save” for manual sync. |
 | Upload or indexing queue fails | File couldn’t be prepared | We couldn’t prepare this file for indexing. Try again shortly. | File name and action; `Retry`. |
 | Unsupported source type | File type not supported | This file type can’t be indexed. Choose a supported file and try again. | File name and supported-type link/help when available; no retry. |
 | Indexing still in progress | File is still indexing | This file is still being indexed. You can use it when indexing finishes. | File name; informational entry only, not error severity. |

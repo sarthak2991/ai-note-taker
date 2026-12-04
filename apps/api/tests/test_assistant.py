@@ -1905,7 +1905,6 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
         prompt="Create a note",
         note_ids=[],
         attachment_ids=["attachment-1"],
-        create_parent_id="folder-1",
         explicit_route="create_note",
     )
 
@@ -1913,7 +1912,7 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
     assert result.approval_id is not None
     assert provider.sources == []
     approval = await db_session.get(ApprovalRequest, result.approval_id)
-    assert approval is not None and approval.proposal["parent_id"] == "folder-1"
+    assert approval is not None
     assert workspace_service.executed == []
 
 

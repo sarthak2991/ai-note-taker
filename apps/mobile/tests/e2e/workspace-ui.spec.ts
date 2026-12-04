@@ -39,13 +39,6 @@ const attachments = [
     extraction_error_code: null,
   },
 ];
-const revisions = [
-  {
-    id: 'revision-history-1',
-    modified_at: '2026-01-02T00:00:00Z',
-    expected_revision_id: 'revision-1',
-  },
-];
 const pendingApproval = {
   id: 'approval-1',
   status: 'pending',
@@ -73,19 +66,19 @@ test.describe('workspace UI contract', () => {
       window.sessionStorage.setItem('ai-notes-session-token', token);
     }, sessionToken);
     await page.goto('/');
-    await expect(page.getByText('Notes workspace')).toBeVisible();
+    await expect(page.getByText('Notes workspace')).toBeVisible({ timeout: 15_000 });
   });
 
   test('opens the choose-note panel with notes and Select controls only', async ({ page }) => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
 
-    const panel = page.getByText('Choose a note to open it in the editor and use it as the assistant’s selected note.').locator('..');
+    const panel = page.getByText('Choose a note to use as the assistant’s selected source.').locator('..');
     await expect(page.getByText('Notes', { exact: true })).toBeVisible();
     await expect(page.getByText('Project plan', { exact: true })).toBeVisible();
     await expect(panel.getByRole('button', { name: /Select/ })).toBeVisible();
     await expect(panel.getByRole('button', { name: /Re-index/ })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Project plan' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Project plan', exact: true })).toHaveCount(0);
   });
 
   test('selects a note through Select without tapping the note row', async ({ page }) => {
@@ -97,15 +90,15 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
   });
 
-  test('keeps notes in the Show notes panel non-clickable', async ({ page }) => {
+  test('does not expose a note editor from the Show notes panel', async ({ page }) => {
     await page.getByRole('button', { name: 'Show notes' }).click();
 
-    await expect(page.getByRole('button', { name: 'Project plan' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Project plan', exact: true })).toHaveCount(0);
     await page.getByText('Project plan', { exact: true }).click();
     await expect(page.getByRole('textbox', { name: 'Note name' })).toHaveCount(0);
     await expect(page.getByText('Notes', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
-    await expect(page.getByRole('textbox', { name: 'Note name' })).toHaveValue('Project plan');
+    await expect(page.getByRole('button', { name: 'Open Project plan' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Select Project plan' })).toBeVisible();
   });
 
   test('opens the indexed-document panel with Select controls only', async ({ page }) => {
@@ -235,33 +228,6 @@ test.describe('workspace UI contract', () => {
     await expect.poll(() => saveCalled).toBe(true);
   });
 
-  test('opens a note, edits it, and saves the changed content', async ({ page }) => {
-    let savedPayload: { name?: string; content?: string } | null = null;
-    await page.route('**/api/v1/notes/note-1', async (route) => {
-      if (route.request().method() === 'PATCH') {
-        savedPayload = JSON.parse(route.request().postData() ?? '{}') as { name?: string; content?: string };
-        await json(route, { ...notes[0], name: savedPayload.name, content: savedPayload.content });
-        return;
-      }
-      await json(route, { ...notes[0], content: 'Current project plan' });
-    });
-
-    await page.getByRole('button', { name: 'Show notes' }).click();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
-    await expect(page.getByRole('textbox', { name: 'Note name' })).toHaveValue('Project plan');
-    await expect(page.getByRole('textbox', { name: 'Note content' })).toHaveValue('Current project plan');
-
-    await page.getByRole('textbox', { name: 'Note name' }).fill('Updated project plan');
-    await page.getByRole('textbox', { name: 'Note content' }).fill('Saved project plan content');
-    await page.getByRole('button', { name: 'Save to Drive' }).click();
-
-    await expect(page.getByText('Note saved', { exact: true })).toBeVisible();
-    await expect.poll(() => savedPayload).toEqual({
-      name: 'Updated project plan',
-      content: 'Saved project plan content',
-    });
-  });
-
   test('synchronizes Drive and reports the refresh result', async ({ page }) => {
     let syncRequests = 0;
     await page.route('**/api/v1/notes/sync/manual', async (route) => {
@@ -280,25 +246,21 @@ test.describe('workspace UI contract', () => {
     await expect.poll(() => syncRequests).toBeGreaterThanOrEqual(2);
   });
 
-  test('restores an earlier note revision', async ({ page }) => {
-    let restored = false;
-    await page.route('**/api/v1/notes/note-1', async (route) => {
-      await json(route, { ...notes[0], content: restored ? 'Restored project plan' : 'Current project plan' });
-    });
+  test('does not expose Drive revision history or revert actions', async ({ page }) => {
+    let revisionRequests = 0;
     await page.route('**/api/v1/notes/note-1/revisions', async (route) => {
-      await json(route, revisions);
+      revisionRequests += 1;
+      await route.fulfill({ status: 410, contentType: 'application/json', body: JSON.stringify({ detail: 'Removed' }) });
     });
-    await page.route('**/api/v1/notes/note-1/revisions/revision-history-1/revert', async (route) => {
-      restored = true;
-      await json(route, { ...notes[0], revision_id: 'revision-restored', content: 'Restored project plan' });
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      await json(route, { ...notes[0], content: 'Current project plan' });
     });
-
     await page.getByRole('button', { name: 'Show notes' }).click();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
-    await page.getByRole('button', { name: /Revert to/ }).click();
+    await page.getByRole('button', { name: 'Select Project plan' }).click();
 
-    await expect(page.getByText('Note restored', { exact: true })).toBeVisible();
-    await expect(page.getByRole('textbox', { name: 'Note content' })).toHaveValue('Restored project plan');
+    await expect(page.getByText('Drive version history', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Revert to/ })).toHaveCount(0);
+    expect(revisionRequests).toBe(0);
   });
 
   test('submits Q&A without exposing an add-to-note action', async ({ page }) => {
@@ -474,7 +436,7 @@ test.describe('workspace UI contract', () => {
     await expect.poll(() => requests.length).toBe(1);
 
     await page.getByRole('button', { name: 'Show notes' }).click();
-    await page.getByRole('button', { name: 'Open Project plan' }).click();
+    await page.getByRole('button', { name: 'Select Project plan' }).click();
     await page.getByRole('button', { name: 'Update' }).click();
     await page.getByLabel('Assistant request').fill('Update the summary.');
     await page.getByLabel('Assistant request').press('Enter');
@@ -563,7 +525,6 @@ async function installApiFixture(page: Page): Promise<void> {
     if (path === '/api/v1/drive/root') return json(route, { drive_file_id: 'drive-root', name: 'AI Notes', status: 'existing' });
     if (path === '/api/v1/notes') return json(route, notes);
     if (path === '/api/v1/notes/note-1') return json(route, { ...notes[0], content: 'Current project plan' });
-    if (path === '/api/v1/notes/note-1/revisions') return json(route, revisions);
     if (path === '/api/v1/notes/sync/manual') return json(route, {
       notes_added: 0,
       attachments_added: 0,

@@ -40,25 +40,6 @@ class RecordingGoogleGateway(GoogleDriveGateway):
         )
 
 
-class RevisionGoogleGateway(GoogleDriveGateway):
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str, dict[str, object]]] = []
-        self.responses = [
-            {"revisions": [{"id": "revision-1", "modifiedTime": "2026-10-24T00:00:00Z"}]},
-            {"exportLinks": {"text/markdown": "https://download.example/revision-1"}},
-            b"# Earlier version\n",
-        ]
-
-    async def _request(  # type: ignore[override]
-        self, method: str, url: str, _: str, **kwargs: object
-    ) -> httpx.Response:
-        self.calls.append((method, url, kwargs))
-        payload = self.responses.pop(0)
-        if isinstance(payload, bytes):
-            return httpx.Response(200, content=payload, request=httpx.Request(method, url))
-        return httpx.Response(200, json=payload, request=httpx.Request(method, url))
-
-
 class BlankDocumentGoogleGateway(RecordingGoogleGateway):
     def __init__(self) -> None:
         super().__init__()
@@ -120,8 +101,6 @@ async def test_native_google_doc_creation_applies_outline_heading_styles() -> No
         }
     ]
     assert gateway.calls[0][1] == DRIVE_FILES_ENDPOINT
-
-
 @pytest.mark.anyio
 async def test_native_google_doc_creation_does_not_delete_blank_document_body() -> None:
     gateway = BlankDocumentGoogleGateway()
@@ -135,18 +114,3 @@ async def test_native_google_doc_creation_does_not_delete_blank_document_body() 
     assert batch_payload["requests"][0] == {
         "insertText": {"location": {"index": 1}, "text": "Overview\n"}
     }
-
-
-@pytest.mark.anyio
-async def test_google_doc_revision_history_uses_drive_markdown_export() -> None:
-    gateway = RevisionGoogleGateway()
-
-    revisions = await gateway.list_revisions("access-token", "doc-1")
-    content = await gateway.download_revision(
-        "access-token", "doc-1", "revision-1", mime_type=GOOGLE_DOCUMENT_MIME_TYPE
-    )
-
-    assert [revision.id for revision in revisions] == ["revision-1"]
-    assert content == b"# Earlier version\n"
-    assert gateway.calls[0][1] == f"{DRIVE_FILES_ENDPOINT}/doc-1/revisions"
-    assert gateway.calls[1][2]["params"] == {"fields": "exportLinks"}

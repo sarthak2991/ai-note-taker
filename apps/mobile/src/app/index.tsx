@@ -130,7 +130,7 @@ export default function App() {
               <FeatureCard
                 number="01"
                 title="Write in your Drive"
-                body="Create, edit, move, trash, restore, and synchronize notes you own."
+                body="Create, edit, trash, and synchronize notes you own."
               />
               <FeatureCard
                 number="02"

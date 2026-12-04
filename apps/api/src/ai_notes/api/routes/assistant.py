@@ -53,7 +53,6 @@ class AssistantRequest(BaseModel):
     source_note_ids: list[str] = Field(default_factory=list, max_length=10)
     attachment_ids: list[str] = Field(default_factory=list, max_length=10)
     selected_chunk_ids: list[str] = Field(default_factory=list, max_length=24)
-    parent_id: str | None = Field(default=None, max_length=255)
     knowledge_scope: str | None = Field(default=None, pattern="^(personal|global)$")
     grounding_scope: str = Field(default="selected", pattern="^(selected|workspace)$")
     response_mode: str | None = Field(default=None, pattern="^(notes|general|combined)$")
@@ -403,7 +402,6 @@ async def submit_assistant_request(
             source_note_ids=payload.source_note_ids,
             attachment_ids=payload.attachment_ids,
             selected_chunk_ids=payload.selected_chunk_ids,
-            create_parent_id=payload.parent_id,
             create_knowledge_scope=payload.knowledge_scope,
             grounding_scope=payload.grounding_scope,
             explicit_route=payload.route,

@@ -320,7 +320,6 @@ class AssistantService:
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
-        create_parent_id: str | None = None,
         create_knowledge_scope: str | None = None,
         grounding_scope: str = "selected",
         explicit_route: str | None = None,
@@ -356,7 +355,7 @@ class AssistantService:
                 else DEFAULT_ACTION_PROMPTS[AssistantRoute.CREATE_NOTE]
             )
         if (
-            create_parent_id is not None or create_knowledge_scope is not None
+            create_knowledge_scope is not None
         ) and route != AssistantRoute.CREATE_NOTE:
             raise AssistantError("A destination can only be selected when creating a note.")
         active_provider = provider or self.provider
@@ -732,7 +731,6 @@ class AssistantService:
                 sources=sources,
                 generated=generated,
                 allow_no_change=allow_no_change,
-                create_parent_id=create_parent_id,
                 create_knowledge_scope=create_knowledge_scope,
                 response_mode=effective_response_mode
                 or (
@@ -1450,11 +1448,6 @@ class AssistantService:
                     workspace=workspace,
                     proposal=proposal,
                     expected_revision_id=approval.expected_drive_revision_id,
-                    create_parent_id=(
-                        source.get("parent_id")
-                        if isinstance(source.get("parent_id"), str)
-                        else None
-                    ),
                     create_knowledge_scope=(
                         source.get("knowledge_scope")
                         if source.get("knowledge_scope") in {"personal", "global"}
@@ -1603,7 +1596,6 @@ class AssistantService:
         generated: GeneratedResult,
         response_mode: str = "notes",
         allow_no_change: bool = False,
-        create_parent_id: str | None = None,
         create_knowledge_scope: str | None = None,
     ) -> AssistantReply:
         run.status = "completed"
@@ -1732,8 +1724,6 @@ class AssistantService:
         for individual_proposal in proposals:
             stored = self._proposal_dict(individual_proposal)
             if individual_proposal.operation == "create_note":
-                if create_parent_id is not None:
-                    stored["parent_id"] = create_parent_id
                 if create_knowledge_scope is not None:
                     stored["knowledge_scope"] = create_knowledge_scope
             if source:
@@ -2407,7 +2397,6 @@ class AssistantService:
         workspace: Workspace,
         proposal: GeneratedProposal,
         expected_revision_id: str | None = None,
-        create_parent_id: str | None = None,
         create_knowledge_scope: str | None = None,
     ) -> None:
         if proposal.operation == "create_note":
@@ -2417,7 +2406,6 @@ class AssistantService:
                 workspace=workspace,
                 name=proposal.name or "Untitled.md",
                 content=proposal.content or "",
-                parent_id=create_parent_id,
                 knowledge_scope=create_knowledge_scope,
             )
         elif proposal.operation == "update_note" and proposal.target_id:
@@ -2442,7 +2430,6 @@ class AssistantService:
                 user=user,
                 workspace=workspace,
                 note_id=proposal.target_id,
-                trashed=True,
             )
         else:
             raise AssistantError("The approved proposal is not executable.")
