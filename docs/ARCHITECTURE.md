@@ -283,7 +283,9 @@ ai-note-taker/
 - `apps/api/src/ai_notes/integrations/google_oauth.py` and `google_drive.py` are
   the Google provider adapters. New app-created notes are native Google Docs;
   Markdown headings are mapped to Docs heading styles so the Docs outline is available,
-  then reconstructed as Markdown for the existing editor and ingestion boundary.
+  generated `Sources: chunk-*` citation lines are removed from app-created note bodies
+  before the Drive write while structured source provenance is retained, then documents
+  are reconstructed as Markdown for the existing editor and ingestion boundary.
   `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
   assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini.
   `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
@@ -519,6 +521,8 @@ flowchart TD
     F --> D
     G --> D
     S -->|native Docs with outline headings; files and folders| D
+    S -->|app-created note body: remove generated source-ID citation lines| CLEAN[Sanitized Google Docs body]
+    CLEAN -->|write without source IDs; retain provenance in note version| D
     D -->|current revisions| S
     S --> R[Read one direct RULES.md]
     R --> UC[Extract target notes and actionable content]
@@ -751,7 +755,8 @@ stateDiagram-v2
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
     Decision --> BatchByNote: group decision claims selected and unchecked IDs atomically
     BatchByNote --> Rejected: confirmed unchecked proposals become rejected
-    BatchByNote --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards
+    BatchByNote --> NoteWrite: sanitize generated source-ID lines; preserve structured provenance
+    NoteWrite --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards
     Approval --> ApprovalConflict: stale full-document or overlapping section change
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel

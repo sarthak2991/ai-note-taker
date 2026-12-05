@@ -1,4 +1,5 @@
 import logging
+import re
 import secrets
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -37,10 +38,20 @@ logger = logging.getLogger(__name__)
 TEXT_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown", GOOGLE_DOCUMENT_MIME_TYPE}
 KNOWLEDGE_SCOPES = {"personal", "folder", "global"}
 RULES_FILE_NAME = "RULES.md"
+_GENERATED_SOURCE_CITATION = re.compile(
+    r"(?i)(?<![\w])Sources:[ \t]*"
+    r"chunk-[a-z0-9_-]+(?:[ \t]*,[ \t]*chunk-[a-z0-9_-]+)*[ \t]*(?=\n|$)"
+)
 
 
 def _user_ocr_tier(user: User) -> str:
     return parse_user_ai_preferences(user.ai_preferences).ocr.tier or DEFAULT_OCR_TIER
+
+
+def _strip_generated_source_citations(content: str) -> str:
+    """Keep source provenance out of the user-visible Google Doc body."""
+    cleaned = _GENERATED_SOURCE_CITATION.sub("", content)
+    return re.sub(r"[ \t]+(?=\n|$)", "", cleaned)
 
 
 class WorkspaceContentError(RuntimeError):
@@ -142,6 +153,7 @@ class WorkspaceService:
             workspace=workspace,
             requested_scope=knowledge_scope,
         )
+        content = _strip_generated_source_citations(content)
         item = await self.drive.create_google_document(
             token,
             parent_id=destination,
@@ -537,14 +549,19 @@ class WorkspaceService:
                 item.id,
                 name=self._clean_name(name, item.name) if name is not None else None,
             )
+        persisted_content = content
         if content is not None:
+            if note.is_app_created and item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
+                persisted_content = _strip_generated_source_citations(content)
             if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
-                item = await self.drive.update_google_document(token, item.id, content=content)
+                item = await self.drive.update_google_document(
+                    token, item.id, content=persisted_content
+                )
             else:
                 item = await self.drive.update_content(
                     token,
                     item.id,
-                    content=content.encode("utf-8"),
+                    content=persisted_content.encode("utf-8"),
                     mime_type="text/markdown",
                 )
             version = self._record_version(session, note, item, section_sources=section_sources)
@@ -562,7 +579,7 @@ class WorkspaceService:
         note.updated_at = datetime.now(UTC)
         await session.commit()
         self._log("Note update completed", workspace, user, note.id)
-        return self._note_view(note, item, content)
+        return self._note_view(note, item, persisted_content)
 
     async def set_note_trashed(
         self,

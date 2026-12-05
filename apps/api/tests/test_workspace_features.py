@@ -265,6 +265,51 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
 
 
 @pytest.mark.anyio
+async def test_app_created_google_notes_strip_source_ids_but_keep_provenance(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    created = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="ResNet.md",
+        content=(
+            "# Summary\n"
+            "Residual learning improves optimization. Sources: "
+            "chunk-source-1, chunk-source-2\n"
+        ),
+        section_sources={"__all__": ["chunk-source-1", "chunk-source-2"]},
+    )
+
+    assert created.content == "# Summary\nResidual learning improves optimization.\n"
+    assert drive.content[created.drive_file_id].decode("utf-8") == created.content
+    version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == created.id)
+    )
+    assert version is not None
+    assert version.section_sources == {"__all__": ["chunk-source-1", "chunk-source-2"]}
+
+    updated = await service.update_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        note_id=created.id,
+        content="# Summary\nUpdated evidence. Sources: chunk-source-3\n",
+        section_sources={"__all__": ["chunk-source-3"]},
+    )
+
+    assert updated.content == "# Summary\nUpdated evidence.\n"
+    assert drive.content[created.drive_file_id].decode("utf-8") == updated.content
+
+
+@pytest.mark.anyio
 async def test_selected_drive_file_is_registered_and_queued_for_ingestion(
     db_session: AsyncSession,
 ) -> None:
