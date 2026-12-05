@@ -114,6 +114,45 @@ class EvaluationRouterBatchOutput(BaseModel):
     decisions: list[EvaluationRouterDecisionOutput] = Field(min_length=1, max_length=100)
 
 
+class EvaluationUpdateActionOutput(BaseModel):
+    """One grouped action for document chunks left unmapped during update evaluation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_chunk_ids: list[str] = Field(default_factory=list, max_length=100)
+    action: Literal[
+        "new_section",
+        "discard",
+        "discard_duplicate",
+        "remap_to_existing_section",
+        "new_note",
+    ]
+
+
+class EvaluationUpdateDecisionOutput(BaseModel):
+    """One provider decision for a frozen update-flow evaluation case."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=80)
+    new_note_creation: bool
+    unmapped_actions: list[EvaluationUpdateActionOutput] = Field(
+        default_factory=list, max_length=100
+    )
+
+
+class EvaluationUpdateBatchOutput(BaseModel):
+    """Typed batch response used by the local update evaluation harness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["answer"]
+    answer: str | None = None
+    citations: list[CitationOutput] = Field(default_factory=list, max_length=1)
+    proposal: None = None
+    decisions: list[EvaluationUpdateDecisionOutput] = Field(min_length=1, max_length=100)
+
+
 class UpdateTargetExtractionOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -161,6 +200,7 @@ RouteOutput = (
     | UpdateNoteOutput
     | RetrievalFilterOutput
     | EvaluationRouterBatchOutput
+    | EvaluationUpdateBatchOutput
     | UpdateTargetExtractionOutput
 )
 
@@ -177,6 +217,8 @@ def route_output_schema(route: AssistantRoute) -> type[BaseModel]:
         return RetrievalFilterOutput
     if route == AssistantRoute.EVALUATION_RETRIEVAL_ROUTER:
         return EvaluationRouterBatchOutput
+    if route == AssistantRoute.EVALUATION_UPDATE:
+        return EvaluationUpdateBatchOutput
     if route == AssistantRoute.EXTRACT_UPDATE_TARGETS:
         return UpdateTargetExtractionOutput
     if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.MERGE_NOTE}:

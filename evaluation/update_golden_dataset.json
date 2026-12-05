@@ -1,0 +1,1528 @@
+[
+  {
+    "task_id": 1,
+    "scenario": "correct_document",
+    "query": "Expand the degradation section with why vanishing gradients are not the explanation and the authors’ convergence conjecture.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "547a85d4-66eb-4138-bbdf-06e3811751ca"
+    ],
+    "expected_note_chunks": [
+      "4f6a2d9a-46dc-4057-b14d-8708a9463c34"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "4f6a2d9a-46dc-4057-b14d-8708a9463c34",
+        "document_chunk_ids": [
+          "547a85d4-66eb-4138-bbdf-06e3811751ca"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 2,
+    "scenario": "correct_document",
+    "query": "Expand the residual formulation with the identity-optimal argument and element-wise addition.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "20698a5f-55c9-4eee-96fb-ee8b3f002bb2",
+      "96fa1303-849e-49b3-a3c8-fb732a8082b8"
+    ],
+    "expected_note_chunks": [
+      "9c161001-7044-4e33-91c5-9f291b093c11"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9c161001-7044-4e33-91c5-9f291b093c11",
+        "document_chunk_ids": [
+          "20698a5f-55c9-4eee-96fb-ee8b3f002bb2",
+          "96fa1303-849e-49b3-a3c8-fb732a8082b8"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 3,
+    "scenario": "correct_document",
+    "query": "Add the bottleneck block design and why identity shortcuts are efficient to the architecture section.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+    ],
+    "expected_note_chunks": [
+      "214dafec-1241-4cce-b359-c5e04724ae84"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "214dafec-1241-4cce-b359-c5e04724ae84",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 4,
+    "scenario": "correct_document",
+    "query": "Expand the ImageNet training section with weight decay, momentum, learning-rate schedule and test-time averaging.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "137439f7-d000-4a45-9dd0-dc0229d518a5"
+    ],
+    "expected_note_chunks": [
+      "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc",
+        "document_chunk_ids": [
+          "137439f7-d000-4a45-9dd0-dc0229d518a5"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 5,
+    "scenario": "wrong_document",
+    "query": "Expand the degradation section with why vanishing gradients are not the explanation and the authors’ convergence conjecture.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "547a85d4-66eb-4138-bbdf-06e3811751ca"
+    ],
+    "expected_note_chunks": [
+      "4f6a2d9a-46dc-4057-b14d-8708a9463c34"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "4f6a2d9a-46dc-4057-b14d-8708a9463c34",
+        "document_chunk_ids": [
+          "547a85d4-66eb-4138-bbdf-06e3811751ca"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 6,
+    "scenario": "wrong_document",
+    "query": "Expand the residual formulation with the identity-optimal argument and element-wise addition.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "20698a5f-55c9-4eee-96fb-ee8b3f002bb2",
+      "96fa1303-849e-49b3-a3c8-fb732a8082b8"
+    ],
+    "expected_note_chunks": [
+      "9c161001-7044-4e33-91c5-9f291b093c11"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9c161001-7044-4e33-91c5-9f291b093c11",
+        "document_chunk_ids": [
+          "20698a5f-55c9-4eee-96fb-ee8b3f002bb2",
+          "96fa1303-849e-49b3-a3c8-fb732a8082b8"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 7,
+    "scenario": "wrong_document",
+    "query": "Add the 1202-layer CIFAR-10 result and the authors’ explanation for its worse generalization.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "38b99af2-cac8-473e-a008-4653a55c5135",
+      "1b36c358-1358-439b-ae83-059a131aed6c"
+    ],
+    "expected_note_chunks": [
+      "9b281772-bcef-4f2d-b23d-060d9932f5f8"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9b281772-bcef-4f2d-b23d-060d9932f5f8",
+        "document_chunk_ids": [
+          "38b99af2-cac8-473e-a008-4653a55c5135",
+          "1b36c358-1358-439b-ae83-059a131aed6c"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 8,
+    "scenario": "no_document",
+    "query": "Expand the degradation section with why vanishing gradients are not the explanation and the authors’ convergence conjecture.",
+    "selected_documents": [],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "547a85d4-66eb-4138-bbdf-06e3811751ca"
+    ],
+    "expected_note_chunks": [
+      "4f6a2d9a-46dc-4057-b14d-8708a9463c34"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "4f6a2d9a-46dc-4057-b14d-8708a9463c34",
+        "document_chunk_ids": [
+          "547a85d4-66eb-4138-bbdf-06e3811751ca"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 9,
+    "scenario": "no_document",
+    "query": "Add the bottleneck block design and why identity shortcuts are efficient to the architecture section.",
+    "selected_documents": [],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+    ],
+    "expected_note_chunks": [
+      "214dafec-1241-4cce-b359-c5e04724ae84"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "214dafec-1241-4cce-b359-c5e04724ae84",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 10,
+    "scenario": "no_document",
+    "query": "Expand the highway network comparison with gated shortcuts and depth limitations.",
+    "selected_documents": [],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "c88e88b2-7190-43d7-a2f4-38de4a3186ec",
+      "f5c67b30-86c0-4c6e-9fb2-82da67ee3c39"
+    ],
+    "expected_note_chunks": [
+      "4c456b1f-d05a-46bb-b874-1fce1e73cd7c"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "4c456b1f-d05a-46bb-b874-1fce1e73cd7c",
+        "document_chunk_ids": [
+          "c88e88b2-7190-43d7-a2f4-38de4a3186ec",
+          "f5c67b30-86c0-4c6e-9fb2-82da67ee3c39"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 11,
+    "scenario": "mixed_documents",
+    "query": "Expand the degradation section with why vanishing gradients are not the explanation and the authors’ convergence conjecture.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj",
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "547a85d4-66eb-4138-bbdf-06e3811751ca"
+    ],
+    "expected_note_chunks": [
+      "4f6a2d9a-46dc-4057-b14d-8708a9463c34"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "4f6a2d9a-46dc-4057-b14d-8708a9463c34",
+        "document_chunk_ids": [
+          "547a85d4-66eb-4138-bbdf-06e3811751ca"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 12,
+    "scenario": "mixed_documents_cross_source",
+    "query": "Add a comparison of Transformer post-sublayer residual connections and ResNet element-wise addition to the residual formulation section.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj",
+      ".local/samples/1706.03762v7.pdf",
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "chunk-c96bdae51501",
+      "96fa1303-849e-49b3-a3c8-fb732a8082b8"
+    ],
+    "expected_note_chunks": [
+      "9c161001-7044-4e33-91c5-9f291b093c11"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9c161001-7044-4e33-91c5-9f291b093c11",
+        "document_chunk_ids": [
+          "chunk-c96bdae51501",
+          "96fa1303-849e-49b3-a3c8-fb732a8082b8"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 13,
+    "scenario": "mixed_documents_cross_source",
+    "query": "Extend the training section with the Layer Normalization paper’s preliminary convolutional network findings about batch normalization.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj",
+      ".local/samples/1607.06450v1.pdf",
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "chunk-5d399dc93771"
+    ],
+    "expected_note_chunks": [
+      "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc",
+        "document_chunk_ids": [
+          "chunk-5d399dc93771"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 14,
+    "scenario": "explicit_target_not_selected",
+    "query": "In my Deep Residual Learning note, explain the VGG-inspired plain baseline design rules and FLOPs.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": null,
+    "additional_info": null,
+    "expected_document_chunks": [
+      "21627398-b5f1-4f02-9d0c-2dcef5746b9e"
+    ],
+    "expected_note_chunks": [
+      "80e82737-4300-413c-900f-ef2a4031a4a7"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "80e82737-4300-413c-900f-ef2a4031a4a7",
+        "document_chunk_ids": [
+          "21627398-b5f1-4f02-9d0c-2dcef5746b9e"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 15,
+    "scenario": "implicit_target_not_selected",
+    "query": "In my ResNet note, expand the CIFAR-10 warm-up explanation for the 110-layer network.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": null,
+    "additional_info": null,
+    "expected_document_chunks": [
+      "f3097608-3f0b-4833-8fc0-b4ebeb4e58b0"
+    ],
+    "expected_note_chunks": [
+      "9b281772-bcef-4f2d-b23d-060d9932f5f8"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9b281772-bcef-4f2d-b23d-060d9932f5f8",
+        "document_chunk_ids": [
+          "f3097608-3f0b-4833-8fc0-b4ebeb4e58b0"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 16,
+    "scenario": "target_and_document_not_selected",
+    "query": "Update the Deep Residual Learning note’s shortcut options with the zero-padding and projection alternatives.",
+    "selected_documents": [],
+    "selected_target_note": null,
+    "additional_info": null,
+    "expected_document_chunks": [
+      "47d061c4-19e6-409b-a109-123083879279",
+      "c3c50f33-6bfa-45f6-84be-cc7c609704e7"
+    ],
+    "expected_note_chunks": [
+      "a9898233-385c-4e1d-8c81-5beb4f1bfa0f"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "a9898233-385c-4e1d-8c81-5beb4f1bfa0f",
+        "document_chunk_ids": [
+          "47d061c4-19e6-409b-a109-123083879279",
+          "c3c50f33-6bfa-45f6-84be-cc7c609704e7"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 17,
+    "scenario": "relevant_additional_info",
+    "query": "Expand the training section with normalization alternatives for small batches.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Focus on batch size one.",
+    "expected_document_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd"
+    ],
+    "expected_note_chunks": [
+      "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc",
+        "document_chunk_ids": [
+          "chunk-de950534183d",
+          "chunk-eb032763c1bd"
+        ],
+        "query_content": null,
+        "additional_info_used": "Focus on batch size one."
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 18,
+    "scenario": "relevant_additional_info",
+    "query": "Expand the detection section with the fine-tuning normalization setting.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Explain the memory motivation.",
+    "expected_document_chunks": [
+      "5b2d5cb6-1419-4f6c-a072-b20d69b29223"
+    ],
+    "expected_note_chunks": [
+      "d9a9b069-8e81-4695-96ef-ef67f5b23f02"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "d9a9b069-8e81-4695-96ef-ef67f5b23f02",
+        "document_chunk_ids": [
+          "5b2d5cb6-1419-4f6c-a072-b20d69b29223"
+        ],
+        "query_content": null,
+        "additional_info_used": "Explain the memory motivation."
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 19,
+    "scenario": "relevant_additional_info",
+    "query": "Expand the residual formulation section with the Transformer comparison.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Include the LayerNorm(x + Sublayer(x)) expression.",
+    "expected_document_chunks": [
+      "chunk-c96bdae51501"
+    ],
+    "expected_note_chunks": [
+      "9c161001-7044-4e33-91c5-9f291b093c11"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9c161001-7044-4e33-91c5-9f291b093c11",
+        "document_chunk_ids": [
+          "chunk-c96bdae51501"
+        ],
+        "query_content": null,
+        "additional_info_used": "Include the LayerNorm(x + Sublayer(x)) expression."
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 20,
+    "scenario": "irrelevant_additional_info",
+    "query": "Add the bottleneck block design and why identity shortcuts are efficient to the architecture section.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj",
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Sinusoidal positional encodings represent token order.",
+    "expected_document_chunks": [
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+    ],
+    "expected_note_chunks": [
+      "214dafec-1241-4cce-b359-c5e04724ae84"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "214dafec-1241-4cce-b359-c5e04724ae84",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 21,
+    "scenario": "partially_relevant_additional_info",
+    "query": "Expand the CIFAR-10 results with the 1202-layer model’s generalization issue.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj",
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Mention stronger regularization. Also, Transformer attention uses multiple heads.",
+    "expected_document_chunks": [
+      "38b99af2-cac8-473e-a008-4653a55c5135",
+      "1b36c358-1358-439b-ae83-059a131aed6c"
+    ],
+    "expected_note_chunks": [
+      "9b281772-bcef-4f2d-b23d-060d9932f5f8"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9b281772-bcef-4f2d-b23d-060d9932f5f8",
+        "document_chunk_ids": [
+          "38b99af2-cac8-473e-a008-4653a55c5135",
+          "1b36c358-1358-439b-ae83-059a131aed6c"
+        ],
+        "query_content": null,
+        "additional_info_used": "Mention stronger regularization."
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 22,
+    "scenario": "conflicting_additional_info",
+    "query": "Verify and correct the shortcut options using the paper.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "All identity shortcuts require trainable parameters.",
+    "expected_document_chunks": [
+      "47d061c4-19e6-409b-a109-123083879279",
+      "c3c50f33-6bfa-45f6-84be-cc7c609704e7"
+    ],
+    "expected_note_chunks": [
+      "a9898233-385c-4e1d-8c81-5beb4f1bfa0f"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "a9898233-385c-4e1d-8c81-5beb4f1bfa0f",
+        "document_chunk_ids": [
+          "47d061c4-19e6-409b-a109-123083879279",
+          "c3c50f33-6bfa-45f6-84be-cc7c609704e7"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 23,
+    "scenario": "query_only",
+    "query": "Append this exact sentence to the shortcut section: Identity shortcuts are parameter-free when dimensions match.",
+    "selected_documents": [],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [],
+    "expected_note_chunks": [
+      "a9898233-385c-4e1d-8c81-5beb4f1bfa0f"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "a9898233-385c-4e1d-8c81-5beb4f1bfa0f",
+        "document_chunk_ids": [],
+        "query_content": "Identity shortcuts are parameter-free when dimensions match.",
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 24,
+    "scenario": "query_only_wrong_document",
+    "query": "Replace the opening sentence of the degradation section with: The degradation problem is an optimization difficulty, not simply overfitting.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [],
+    "expected_note_chunks": [
+      "4f6a2d9a-46dc-4057-b14d-8708a9463c34"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "4f6a2d9a-46dc-4057-b14d-8708a9463c34",
+        "document_chunk_ids": [],
+        "query_content": "The degradation problem is an optimization difficulty, not simply overfitting.",
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 25,
+    "scenario": "query_only_no_selected_note",
+    "query": "Append to the key takeaways in my Deep Residual Learning note: Practical takeaway: distinguish training error from test error.",
+    "selected_documents": [],
+    "selected_target_note": null,
+    "additional_info": null,
+    "expected_document_chunks": [],
+    "expected_note_chunks": [
+      "3bd027c5-6d12-4b93-95c1-d334e87a095b"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "3bd027c5-6d12-4b93-95c1-d334e87a095b",
+        "document_chunk_ids": [],
+        "query_content": "Practical takeaway: distinguish training error from test error.",
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 26,
+    "scenario": "query_and_document",
+    "query": "Add this framing sentence to the architecture section: Keep the comparison focused on computational efficiency. Then explain the bottleneck design using the paper.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+    ],
+    "expected_note_chunks": [
+      "214dafec-1241-4cce-b359-c5e04724ae84"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "214dafec-1241-4cce-b359-c5e04724ae84",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+        ],
+        "query_content": "Keep the comparison focused on computational efficiency.",
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 27,
+    "scenario": "query_and_document",
+    "query": "Add this instruction as a reminder in the ImageNet results section: Report validation and test errors separately. Also add the ResNet-152 and ensemble results.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "ba3430d1-34bb-45a6-b929-6c8240cbe9cd"
+    ],
+    "expected_note_chunks": [
+      "df97415b-2c96-4400-917a-270b338b0033"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "df97415b-2c96-4400-917a-270b338b0033",
+        "document_chunk_ids": [
+          "ba3430d1-34bb-45a6-b929-6c8240cbe9cd"
+        ],
+        "query_content": "Report validation and test errors separately.",
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 28,
+    "scenario": "query_and_cross_document",
+    "query": "Insert this sentence in the training section: Batch normalization is part of the implementation, not the residual equation. Compare the preliminary CNN results of layer normalization and batch normalization.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf",
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "chunk-5d399dc93771"
+    ],
+    "expected_note_chunks": [
+      "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc",
+        "document_chunk_ids": [
+          "chunk-5d399dc93771"
+        ],
+        "query_content": "Batch normalization is part of the implementation, not the residual equation.",
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 29,
+    "scenario": "multiple_targets",
+    "query": "Expand the degradation section with the ImageNet plain-network training curves and expand the ImageNet results with the improvement of ResNet-34 over ResNet-18.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "8f99608f-8ae2-4643-990f-5d0c09b390d2",
+      "feddde2c-943d-4ee2-9fc0-2adadcde41df"
+    ],
+    "expected_note_chunks": [
+      "4f6a2d9a-46dc-4057-b14d-8708a9463c34",
+      "df97415b-2c96-4400-917a-270b338b0033"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "4f6a2d9a-46dc-4057-b14d-8708a9463c34",
+        "document_chunk_ids": [
+          "8f99608f-8ae2-4643-990f-5d0c09b390d2"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      },
+      {
+        "note_chunk_id": "df97415b-2c96-4400-917a-270b338b0033",
+        "document_chunk_ids": [
+          "feddde2c-943d-4ee2-9fc0-2adadcde41df"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 30,
+    "scenario": "shared_source_multiple_targets",
+    "query": "Explain the bottleneck design in the architecture section and add why projection shortcuts are unnecessary and expensive to the shortcut section.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80",
+      "c3c50f33-6bfa-45f6-84be-cc7c609704e7"
+    ],
+    "expected_note_chunks": [
+      "214dafec-1241-4cce-b359-c5e04724ae84",
+      "a9898233-385c-4e1d-8c81-5beb4f1bfa0f"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "214dafec-1241-4cce-b359-c5e04724ae84",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      },
+      {
+        "note_chunk_id": "a9898233-385c-4e1d-8c81-5beb4f1bfa0f",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80",
+          "c3c50f33-6bfa-45f6-84be-cc7c609704e7"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "chunk_mapping"
+  },
+  {
+    "task_id": 31,
+    "scenario": "explicit_new_note",
+    "query": "Create a separate note titled Transformer Training covering hardware and optimizer.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": null,
+    "additional_info": "Include the warm-up step count.",
+    "expected_document_chunks": [
+      "chunk-56b5367c9e3a",
+      "chunk-a8fcf3b321a3"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": true,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 32,
+    "scenario": "described_new_note",
+    "query": "Make a standalone note explaining layer normalization for variable-length recurrent sequences.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": null,
+    "additional_info": "Focus on current-time-step statistics.",
+    "expected_document_chunks": [
+      "chunk-7600c936dfe5",
+      "chunk-1be3061d595d"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": true,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 33,
+    "scenario": "resolve_existing_note",
+    "query": "Update my Deep Residual Learning note with the CIFAR-10 warm-up details.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": null,
+    "additional_info": "Do not create another note.",
+    "expected_document_chunks": [
+      "f3097608-3f0b-4833-8fc0-b4ebeb4e58b0"
+    ],
+    "expected_note_chunks": [
+      "9b281772-bcef-4f2d-b23d-060d9932f5f8"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9b281772-bcef-4f2d-b23d-060d9932f5f8",
+        "document_chunk_ids": [
+          "f3097608-3f0b-4833-8fc0-b4ebeb4e58b0"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 34,
+    "scenario": "unspecified_target_no_new_note",
+    "query": "Explain batch size one and normalization.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": null,
+    "additional_info": "I have not specified a note to update.",
+    "expected_document_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 35,
+    "scenario": "relevant_info_existing_note",
+    "query": "Expand the selected note’s training section with layer normalization’s preliminary CNN findings.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Compare with batch normalization only.",
+    "expected_document_chunks": [
+      "chunk-5d399dc93771"
+    ],
+    "expected_note_chunks": [
+      "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc",
+        "document_chunk_ids": [
+          "chunk-5d399dc93771"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 36,
+    "scenario": "irrelevant_info_no_new_note",
+    "query": "Expand the bottleneck section only.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Transformer positional encoding uses sine and cosine.",
+    "expected_document_chunks": [
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+    ],
+    "expected_note_chunks": [
+      "214dafec-1241-4cce-b359-c5e04724ae84"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "214dafec-1241-4cce-b359-c5e04724ae84",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 37,
+    "scenario": "update_and_create",
+    "query": "Expand the residual formulation with the identity-optimal argument and create a separate note on Transformer positional encodings.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj",
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "In the new note include why sinusoidal encodings were chosen.",
+    "expected_document_chunks": [
+      "chunk-7e917697fd6f",
+      "chunk-0c6e8f730daa",
+      "20698a5f-55c9-4eee-96fb-ee8b3f002bb2"
+    ],
+    "expected_note_chunks": [
+      "9c161001-7044-4e33-91c5-9f291b093c11"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "9c161001-7044-4e33-91c5-9f291b093c11",
+        "document_chunk_ids": [
+          "20698a5f-55c9-4eee-96fb-ee8b3f002bb2"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": true,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 38,
+    "scenario": "new_note_query_only",
+    "query": "Create a separate note titled My Study Reminder using only this text: Compare training error and test error before interpreting depth experiments.",
+    "selected_documents": [],
+    "selected_target_note": null,
+    "additional_info": "Keep the wording unchanged.",
+    "expected_document_chunks": [],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": true,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 39,
+    "scenario": "new_note_document_and_info",
+    "query": "Create a separate note on Transformer translation results and training costs.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": null,
+    "additional_info": "Include BLEU and GPU training duration.",
+    "expected_document_chunks": [
+      "chunk-56b5367c9e3a",
+      "chunk-e6432fecea40",
+      "chunk-0496a09cc05a",
+      "chunk-5de2d11addc4"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": true,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 40,
+    "scenario": "conflicting_new_note_instruction",
+    "query": "Update only the selected ResNet note; also create a separate note, but do not create any new notes.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "The instructions conflict.",
+    "expected_document_chunks": [],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [],
+    "evaluation_type": "new_note_creation"
+  },
+  {
+    "task_id": 41,
+    "scenario": "relevant_no_matching_section",
+    "query": "Add a new section on layer normalization for recurrent sequences to the ResNet note, without changing its existing sections.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "chunk-1be3061d595d"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "chunk-1be3061d595d"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "chunk-1be3061d595d"
+        ],
+        "action": "new_section"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "chunk-1be3061d595d"
+    ]
+  },
+  {
+    "task_id": 42,
+    "scenario": "unrelated_candidate",
+    "query": "Expand the bottleneck architecture section only.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj",
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+    ],
+    "expected_note_chunks": [
+      "214dafec-1241-4cce-b359-c5e04724ae84"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "214dafec-1241-4cce-b359-c5e04724ae84",
+        "document_chunk_ids": [
+          "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [
+      "chunk-7e917697fd6f"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "chunk-7e917697fd6f"
+        ],
+        "action": "discard"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "chunk-7e917697fd6f",
+      "9a8ac15c-d00c-42a2-84ae-6ef5e5f24f80"
+    ]
+  },
+  {
+    "task_id": 43,
+    "scenario": "duplicate_candidates",
+    "query": "Add only facts not already present in the residual formulation; do not repeat the formula or parameter-free identity shortcut claim.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "ec9e1ded-261b-4e4c-85ab-f14b7e5774b8",
+      "5906b567-2bd4-4b8d-8a5c-0a652c789172"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "ec9e1ded-261b-4e4c-85ab-f14b7e5774b8",
+          "5906b567-2bd4-4b8d-8a5c-0a652c789172"
+        ],
+        "action": "discard_duplicate"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "ec9e1ded-261b-4e4c-85ab-f14b7e5774b8",
+      "5906b567-2bd4-4b8d-8a5c-0a652c789172"
+    ]
+  },
+  {
+    "task_id": 44,
+    "scenario": "outside_scope",
+    "query": "Expand the ImageNet training schedule only, not detection.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "137439f7-d000-4a45-9dd0-dc0229d518a5"
+    ],
+    "expected_note_chunks": [
+      "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc"
+    ],
+    "expected_mappings": [
+      {
+        "note_chunk_id": "5cf1b9ba-2399-4afb-b8b0-530b094d0cbc",
+        "document_chunk_ids": [
+          "137439f7-d000-4a45-9dd0-dc0229d518a5"
+        ],
+        "query_content": null,
+        "additional_info_used": null
+      }
+    ],
+    "expected_unmapped_chunks": [
+      "268c7fb4-e0ec-4736-849c-fbbb1e92b293"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "268c7fb4-e0ec-4736-849c-fbbb1e92b293"
+        ],
+        "action": "discard"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "137439f7-d000-4a45-9dd0-dc0229d518a5",
+      "268c7fb4-e0ec-4736-849c-fbbb1e92b293"
+    ]
+  },
+  {
+    "task_id": 45,
+    "scenario": "consolidate_unmapped",
+    "query": "Add one new section on Transformer positional encoding to the existing note, without modifying the existing sections.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "chunk-7e917697fd6f",
+      "chunk-0c6e8f730daa"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "chunk-7e917697fd6f",
+      "chunk-0c6e8f730daa"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "chunk-7e917697fd6f",
+          "chunk-0c6e8f730daa"
+        ],
+        "action": "new_section"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "chunk-7e917697fd6f",
+      "chunk-0c6e8f730daa"
+    ]
+  },
+  {
+    "task_id": 46,
+    "scenario": "separate_note_unmapped",
+    "query": "Keep the ResNet note unchanged and create a separate note about layer normalization for batch size one.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd"
+    ],
+    "expected_new_note_creation": true,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "chunk-de950534183d",
+          "chunk-eb032763c1bd"
+        ],
+        "action": "new_note"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd"
+    ]
+  },
+  {
+    "task_id": 47,
+    "scenario": "mixed_unmapped",
+    "query": "Add a new section on Transformer optimizer and GPU training time, ignoring positional encodings.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "chunk-56b5367c9e3a",
+      "chunk-a8fcf3b321a3"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "chunk-56b5367c9e3a",
+      "chunk-a8fcf3b321a3",
+      "chunk-7e917697fd6f"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "chunk-56b5367c9e3a",
+          "chunk-a8fcf3b321a3"
+        ],
+        "action": "new_section"
+      },
+      {
+        "document_chunk_ids": [
+          "chunk-7e917697fd6f"
+        ],
+        "action": "discard"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "chunk-7e917697fd6f",
+      "chunk-56b5367c9e3a",
+      "chunk-a8fcf3b321a3"
+    ]
+  },
+  {
+    "task_id": 48,
+    "scenario": "unmapped_correction",
+    "query": "Check the detection section’s COCO ensemble metric; if a chunk is left unmapped, use it to correct any mistaken metric label.",
+    "selected_documents": [
+      "1rdYS7ygtBcPInG0gEaZphb6EoXSAY0lj"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [
+      "8e8777ab-cac3-416a-a589-c69671e86aba"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "8e8777ab-cac3-416a-a589-c69671e86aba"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "8e8777ab-cac3-416a-a589-c69671e86aba"
+        ],
+        "action": "remap_to_existing_section"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "8e8777ab-cac3-416a-a589-c69671e86aba"
+    ]
+  },
+  {
+    "task_id": 49,
+    "scenario": "all_candidates_unmapped",
+    "query": "Only update the existing ResNet degradation section. Do not add unrelated material.",
+    "selected_documents": [
+      ".local/samples/1706.03762v7.pdf",
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": null,
+    "expected_document_chunks": [],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "chunk-7e917697fd6f",
+      "chunk-1be3061d595d"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "chunk-7e917697fd6f",
+          "chunk-1be3061d595d"
+        ],
+        "action": "discard"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "chunk-1be3061d595d",
+      "chunk-7e917697fd6f"
+    ]
+  },
+  {
+    "task_id": 50,
+    "scenario": "unmapped_with_additional_info",
+    "query": "Add a new section comparing batch normalization and layer normalization for small batches and recurrent sequences.",
+    "selected_documents": [
+      ".local/samples/1607.06450v1.pdf"
+    ],
+    "selected_target_note": "cb28f380-d1eb-5167-87cc-b24c19c6daa9",
+    "additional_info": "Emphasize batch size one and shared gain and bias across time steps.",
+    "expected_document_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd",
+      "chunk-1be3061d595d"
+    ],
+    "expected_note_chunks": [],
+    "expected_mappings": [],
+    "expected_unmapped_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd",
+      "chunk-1be3061d595d"
+    ],
+    "expected_new_note_creation": false,
+    "expected_unmapped_actions": [
+      {
+        "document_chunk_ids": [
+          "chunk-de950534183d",
+          "chunk-eb032763c1bd",
+          "chunk-1be3061d595d"
+        ],
+        "action": "new_section"
+      }
+    ],
+    "evaluation_type": "unmapped_chunk_handling",
+    "candidate_document_chunks": [
+      "chunk-de950534183d",
+      "chunk-eb032763c1bd",
+      "chunk-1be3061d595d"
+    ]
+  }
+]

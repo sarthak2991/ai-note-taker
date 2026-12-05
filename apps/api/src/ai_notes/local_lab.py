@@ -1955,7 +1955,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run AI Notes ingestion locally without Drive or a DB."
     )
-    parser.add_argument("action", choices=("inspect", "create", "update", "evaluate"))
+    parser.add_argument(
+        "action", choices=("inspect", "create", "update", "evaluate", "evaluate-update")
+    )
     parser.add_argument("sources", nargs="*", type=Path, help="Files or folders to ingest.")
     parser.add_argument(
         "--knowledge-base",
@@ -1998,7 +2000,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chunk-catalog",
         type=Path,
-        help="Chunk CSV used to validate expected IDs for the evaluate action.",
+        help="Document chunk CSV used by evaluate or evaluate-update.",
+    )
+    parser.add_argument(
+        "--note-chunk-catalog",
+        type=Path,
+        help="Target-note chunk CSV used by the evaluate-update action.",
     )
     parser.add_argument(
         "--evaluation-output",
@@ -2019,14 +2026,19 @@ def _parser() -> argparse.ArgumentParser:
         "--router-batch-size",
         type=int,
         default=12,
-        help="Evaluation cases included in each LLM router request.",
+        help="Evaluation cases included in each batched LLM evaluation request.",
+    )
+    parser.add_argument(
+        "--update-case-limit",
+        type=int,
+        help="Evaluate only the first N update-golden cases.",
     )
     parser.add_argument(
         "--router-response-file",
         type=Path,
         help=(
-            "Replay router decisions from a saved llm_api_response.json or "
-            "llm_api_transcript.jsonl without calling a provider."
+            "Replay router or update-evaluation decisions from a saved "
+            "llm_api_response.json or llm_api_transcript.jsonl without calling a provider."
         ),
     )
     parser.add_argument(
@@ -2120,6 +2132,57 @@ async def _main_async(args: argparse.Namespace) -> int:
         print(
             f"Wrote local retrieval/router evaluation: {args.evaluation_output} "
             f"(router accuracy {router_matches}/{len(results)})"
+        )
+        return 0
+    if args.action == "evaluate-update":
+        if not args.knowledge_base:
+            raise ValueError("local_evaluate_update_requires_knowledge_base")
+        if not args.dataset or not args.chunk_catalog or not args.note_chunk_catalog:
+            raise ValueError("local_evaluate_update_requires_dataset_catalogs")
+        if not args.evaluation_output:
+            raise ValueError("local_evaluate_update_requires_output")
+        if args.router_batch_size < 1:
+            raise ValueError("local_update_evaluation_batch_size_must_be_positive")
+        if args.update_case_limit is not None and args.update_case_limit < 1:
+            raise ValueError("local_update_case_limit_must_be_positive")
+        from evaluation.update_evaluation import dataset_requires_llm, evaluate_dataset
+
+        encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
+        provider: GenerativeAiProvider | None = None
+        if dataset_requires_llm(args.dataset, limit=args.update_case_limit):
+            if args.router_response_file:
+                from evaluation.update_evaluation import load_replay_provider
+
+                provider = load_replay_provider(args.router_response_file)
+            else:
+                settings = Settings(_env_file=args.env_file)
+                _, raw_provider = _lab_providers(args, settings)
+                provider = LocalApprovedGenerativeAiProvider(
+                    raw_provider,
+                    Path(".local/llm_api_content.json"),
+                    api_keys=_configured_provider_keys(settings),
+                )
+        results = await evaluate_dataset(
+            dataset_path=args.dataset,
+            document_catalog_path=args.chunk_catalog,
+            note_catalog_path=args.note_chunk_catalog,
+            knowledge_base_path=args.knowledge_base,
+            output_path=args.evaluation_output,
+            encoder=encoder,
+            provider=provider,
+            batch_size=args.router_batch_size,
+            case_limit=args.update_case_limit,
+        )
+        mapping_matches = sum(bool(row["mapping_match"]) for row in results)
+        llm_results = [row for row in results if row["new_note_creation_match"] is not None]
+        llm_matches = sum(
+            bool(row["new_note_creation_match"] and row["unmapped_actions_match"])
+            for row in llm_results
+        )
+        print(
+            f"Wrote local update evaluation: {args.evaluation_output} "
+            f"(mapping matches {mapping_matches}/{len(results)}, "
+            f"LLM decisions {llm_matches}/{len(llm_results)})"
         )
         return 0
     settings = Settings(_env_file=args.env_file)

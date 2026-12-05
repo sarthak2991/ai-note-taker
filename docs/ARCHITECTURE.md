@@ -182,6 +182,11 @@ ai-note-taker/
   the production cross-encoder reranker where configured; QA reranks its combined-score top-8 candidates with
   card metadata and a knee-gap cutoff. Broad-document retrieval reranks all metadata-matched
   non-boilerplate candidates without the create-evidence retention fraction cap.
+  `evaluation/update_evaluation.py` evaluates the update golden JSON through the local lab:
+  `chunk_mapping` cases run production `map_update_chunks` deterministically, while new-note and
+  unmapped-chunk cases use approval-gated batches of up to twelve typed LLM decisions. Saved
+  response JSON or transcript JSONL can replay those decisions without provider calls; results are
+  written separately from the immutable gold dataset.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders ranked candidate chunks and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
@@ -551,6 +556,9 @@ flowchart TD
     LR -->|knowledge-base.json| LL
     LR -->|knowledge-base.json and frozen golden CSV| LE[Local retrieval/router evaluator]
     LE -->|create: topic hybrid; Q&A: bounded hybrid with optional cosine gate| ER[CSV: router/pipeline retrieval metrics]
+    LL -->|update-golden JSON plus document and note chunk catalogs| UE[Local update-flow evaluator]
+    UE -->|cases 1-30: deterministic mapping; later cases: batched decisions| UER[JSON: update mapping and action metrics]
+    UE -->|optional replay of saved response/transcript| UERP[Replay update decisions]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive retrieval debugger HTML]
     LE -->|approval-gated LLM router batches| LA
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
@@ -726,6 +734,11 @@ stateDiagram-v2
     LocalLab --> LocalUpdate: /update evaluates SQLite-style hybrid retrieval over selected local Markdown
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
     LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus route-specific reranked and missing chunk IDs; broad and topic-hybrid keep all filtered reranked candidates while other create paths may retain a configured fraction
+    LocalLab --> LocalUpdateEval: evaluate-update reads update golden JSON and chunk catalogs
+    LocalUpdateEval --> LocalMapping: cases 1-30 run deterministic map_update_chunks checks
+    LocalUpdateEval --> LocalDecision: later cases use approval-gated batches of up to 12 decisions
+    LocalDecision --> LocalUpdateOutput: JSON contains mapping, unmapped, new-note, and action metrics
+    LocalDecision --> LocalReplay: saved response/transcript replay avoids provider calls
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalLab --> LocalPacking: record card candidates plus every Q&A/create/update/merge request's provider/model and content-free packing limits in .local/chunk_card_packing.json
     LocalApproval --> LocalResponse: retain every provider attempt with raw reply and validation judgment

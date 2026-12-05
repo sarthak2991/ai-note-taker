@@ -10,6 +10,7 @@ class AssistantRoute(StrEnum):
     CREATE_NOTE = "create_note"
     CREATE_RETRIEVAL_FILTER = "create_retrieval_filter"
     EVALUATION_RETRIEVAL_ROUTER = "evaluation_retrieval_router"
+    EVALUATION_UPDATE = "evaluation_update"
     MERGE_NOTE = "merge_note"
     UPDATE_NOTE = "update_note"
     EXTRACT_UPDATE_TARGETS = "extract_update_targets"

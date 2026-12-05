@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_notes.services import assistant_prompts
 from ai_notes.services.assistant_outputs import (
     EvaluationRouterBatchOutput,
+    EvaluationUpdateBatchOutput,
     UpdateTargetExtractionOutput,
     parse_route_output,
 )
@@ -349,7 +350,14 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             self._quota_tokens_used += total_tokens
         answer = (
             output.model_dump_json()
-            if isinstance(output, (EvaluationRouterBatchOutput, UpdateTargetExtractionOutput))
+            if isinstance(
+                output,
+                (
+                    EvaluationRouterBatchOutput,
+                    EvaluationUpdateBatchOutput,
+                    UpdateTargetExtractionOutput,
+                ),
+            )
             else output.answer
         )
         return GeneratedResult(
