@@ -516,7 +516,10 @@ proposal through an internal `merge_note` prompt that retains the original draft
 returns only its original chunk refs as citations. Conversation transcript content is written
 only to marked per-note Drive companion files; PostgreSQL retains opaque conversation/provenance
 metadata and does not store prompts or replies. Completed idempotency retries are rejected rather
-than replaying a response stored in PostgreSQL. The ingestion worker keeps its polling
+rather than replaying a response stored in PostgreSQL. Approval decisions additionally persist a
+durable execution identity before any Drive write; Drive markers and intended post-state are
+reconciled before recovery retries, so a confirmed write is finalized without a second write and
+an ambiguous write remains blocked. The ingestion worker keeps its polling
 process alive across database/session failures with correlated system logging and capped
 backoff, while the Docker-operation SSE stream emits a safe error event before closing when
 its event query cannot be completed. Assistant submissions carry an opaque idempotency key:
@@ -701,6 +704,14 @@ flowchart TD
     Q -->|General: bounded conversation context| PP
     Q -->|Combined: grounded and general drafts, then cited synthesis| PP
     S -->|answer, citations, or preview| M
+    M -->|tap Drive citation: note_id or attachment_id| CV[Read-only citation viewer]
+    CV -->|note_id: authorized GET /notes/{note_id}| API
+    CV -->|attachment_id: authorized GET /notes/attachments/{attachment_id}| API
+    S -->|refresh attachment Drive metadata and revision| D
+    S -->|read matching ContentExtraction revision| PG
+    S -->|matching extracted text and status| API
+    API -->|viewer response| CV
+    M -->|tap web citation URL| WEB[External browser]
     M -->|show eligible conversation items; user selects and confirms| CS[Host selection step]
     CS -->|selected content| CF[Server provenance filter]
     CF -->|eligible content| MCPADD[MCP Add-to-Notes proposal]
@@ -880,9 +891,19 @@ stateDiagram-v2
     LocalUpdate --> LocalProposal
     RuleCombine --> Approval: create or update proposal group with editable preview
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
-    Decision --> BatchByNote: group decision claims selected and unchecked IDs atomically
+    Decision --> DurableApproval: persist execution ID and reviewed/selected IDs before Drive
+    DurableApproval --> BatchByNote: group decision claims selected and unchecked IDs atomically
     BatchByNote --> Rejected: confirmed unchecked proposals become rejected
     BatchByNote --> NoteWrite: sanitize generated source-ID lines; preserve structured provenance
+    NoteWrite --> ExecutionMarker: write Drive operation marker with durable execution ID
+    ExecutionMarker --> FinalizeApproval: Drive write and database bookkeeping complete
+    ExecutionMarker --> ReconcileApproval: API restart or uncertain execution
+    ReconcileApproval --> FinalizeApproval: marker/post-state proves write already applied
+    ReconcileApproval --> BatchByNote: unchanged pre-write state proves safe retry
+    ReconcileApproval --> RecoveryRequired: Drive state is ambiguous or externally changed
+    RecoveryRequired --> ReconcileApproval: explicit user reconcile and retry
+    RecoveryRequired --> Rejected: user dismisses safely
+    FinalizeApproval --> NoteConversationLink
     NoteWrite --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards
     Approval --> ApprovalConflict: stale full-document or overlapping section change
     ApprovalConflict --> Library: submit a fresh proposal

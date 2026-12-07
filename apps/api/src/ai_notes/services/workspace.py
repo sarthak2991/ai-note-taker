@@ -187,6 +187,7 @@ class WorkspaceService:
         content: str,
         knowledge_scope: str | None = None,
         section_sources: dict[str, list[str]] | None = None,
+        operation_id: str | None = None,
     ) -> NoteView:
         token, root = await self._drive_context(session, user, workspace)
         destination, resolved_scope = await self._scope_destination(
@@ -203,6 +204,7 @@ class WorkspaceService:
             parent_id=destination,
             name=self._google_document_name(name),
             content=content,
+            operation_id=operation_id,
         )
         note = Note(
             workspace_id=workspace.id,
@@ -940,6 +942,7 @@ class WorkspaceService:
         name: str | None = None,
         expected_revision_id: str | None = None,
         section_sources: dict[str, list[str]] | None = None,
+        operation_id: str | None = None,
     ) -> NoteView:
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
@@ -960,9 +963,15 @@ class WorkspaceService:
                 persisted_content = _strip_generated_source_citations(content)
             if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
                 item = await self.drive.update_google_document(
-                    token, item.id, content=persisted_content
+                    token, item.id, content=persisted_content, operation_id=operation_id
                 )
             else:
+                if operation_id:
+                    properties = dict(item.app_properties or {})
+                    properties["ai_notes_operation_id"] = operation_id
+                    item = await self.drive.update_metadata(
+                        token, item.id, app_properties=properties
+                    )
                 item = await self.drive.update_content(
                     token,
                     item.id,

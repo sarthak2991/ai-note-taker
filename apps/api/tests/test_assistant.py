@@ -23,6 +23,7 @@ from ai_notes.db.models import (
     AiConversation,
     AiProviderCredential,
     AiRun,
+    ApprovalExecution,
     ApprovalRequest,
     AssistantRequestReplay,
     Base,
@@ -2058,6 +2059,11 @@ async def test_group_decision_applies_selected_and_rejects_unchecked(
 
     assert [value.status for value in result] == ["executed", "rejected"]
     assert workspace_service.executed == [("update_note", ("note-1", "# Plan\nSelected plan.\n"))]
+    execution = await db_session.get(ApprovalExecution, approvals[0].execution_id)
+    assert execution is not None
+    assert execution.status == "completed"
+    assert execution.reviewed_approval_ids == [value.id for value in approvals]
+    assert execution.selected_approval_ids == [approvals[0].id]
 
 
 @pytest.mark.anyio

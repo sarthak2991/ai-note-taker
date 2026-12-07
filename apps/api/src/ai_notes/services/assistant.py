@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from sqlalchemy import select, update
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_notes.db.models import (
     AiConversation,
     AiRun,
+    ApprovalExecution,
     ApprovalRequest,
     NoteConversationLink,
     User,
@@ -1525,18 +1526,37 @@ class AssistantService:
     async def recover_interrupted_approvals(
         self, session: AsyncSession, *, user: User, workspace: Workspace
     ) -> int:
+        stale_before = datetime.now(UTC) - timedelta(minutes=1)
         approvals = list(
             await session.scalars(
                 select(ApprovalRequest).where(
                     ApprovalRequest.workspace_id == workspace.id,
                     ApprovalRequest.status == "executing",
+                    (
+                        ApprovalRequest.execution_id.is_(None)
+                        | ApprovalRequest.execution_id.in_(
+                            select(ApprovalExecution.id).where(
+                                ApprovalExecution.updated_at < stale_before
+                            )
+                        )
+                    ),
                 )
             )
         )
         if not approvals:
             return 0
+        execution_ids = {approval.execution_id for approval in approvals if approval.execution_id}
+        executions = [
+            execution
+            for execution_id in execution_ids
+            if (execution := await session.get(ApprovalExecution, execution_id)) is not None
+        ]
         for approval in approvals:
             approval.status = "recovery_required"
+        for execution in executions:
+            execution.status = "recovery_required"
+            execution.error_code = execution.error_code or "api_restart_interrupted"
+            execution.updated_at = datetime.now(UTC)
         await session.commit()
         self._log("Interrupted approvals recovered", workspace, user, str(len(approvals)))
         return len(approvals)
@@ -1565,6 +1585,104 @@ class AssistantService:
         await session.commit()
         self._log("Interrupted approval dismissed", workspace, user, approval.id)
         return approval
+
+    async def retry_interrupted_approval(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        approval_id: str,
+    ) -> list[ApprovalRequest]:
+        """Reconcile Drive before reusing the durable approval execution identity."""
+        approval = await session.scalar(
+            select(ApprovalRequest).where(
+                ApprovalRequest.id == approval_id,
+                ApprovalRequest.workspace_id == workspace.id,
+            )
+        )
+        if approval is None or approval.execution_id is None:
+            raise AssistantConflictError("This interrupted approval cannot be safely retried.")
+        execution = await session.get(ApprovalExecution, approval.execution_id)
+        if execution is None or execution.status != "recovery_required":
+            raise AssistantConflictError("This approval is no longer awaiting recovery.")
+        reviewed_ids = list(execution.reviewed_approval_ids)
+        selected_ids = list(execution.selected_approval_ids)
+        approvals = list(
+            await session.scalars(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.workspace_id == workspace.id,
+                    ApprovalRequest.id.in_(reviewed_ids),
+                )
+            )
+        )
+        by_id = {value.id: value for value in approvals}
+        if len(by_id) != len(reviewed_ids):
+            raise AssistantNotFoundError("Approval execution group not found.")
+        ordered = [by_id[value] for value in reviewed_ids]
+        token, _ = await self.workspace_service._drive_context(session, user, workspace)
+        retryable = False
+        if approval.operation == "create_note":
+            marker = await self.workspace_service.drive.find_operation_item(token, execution.id)
+            if marker is not None:
+                retryable = True
+            else:
+                raise AssistantConflictError(
+                    "Drive could not confirm the create did not run; submit a fresh proposal."
+                )
+        else:
+            current = await self.workspace_service.get_note(
+                session, user=user, workspace=workspace, note_id=approval.target_id
+            )
+            item = await self.workspace_service.drive.get_item(token, current.drive_file_id)
+            if item.app_properties and item.app_properties.get("ai_notes_operation_id") == execution.id:
+                selected = [by_id[value] for value in selected_ids]
+                proposals = [
+                    self._validated_stored_proposal(value.edited_proposal or value.proposal)
+                    for value in selected
+                ]
+                desired_content: str | None = None
+                if all(proposal.patches for proposal in proposals):
+                    before = proposals[0].get("before")
+                    if isinstance(before, dict) and isinstance(before.get("content"), str):
+                        patches = [patch for proposal in proposals for patch in proposal.patches]
+                        desired_content = self._apply_section_patches(before["content"], patches)
+                elif len(proposals) == 1 and proposals[0].content is not None:
+                    desired_content = proposals[0].content
+                if desired_content is not None and (current.content or "").rstrip() == desired_content.rstrip():
+                    for value in ordered:
+                        value.status = "executed" if value.id in selected_ids else "rejected"
+                    execution.status = "completed"
+                    execution.completed_at = datetime.now(UTC)
+                    await session.commit()
+                    self._log("Approval execution reconciled safely", workspace, user, execution.id)
+                    return ordered
+                raise AssistantConflictError(
+                    "Drive contains this operation marker but the intended post-state is not confirmed."
+                )
+            retryable = all(
+                value.expected_drive_revision_id == current.revision_id for value in ordered
+            )
+            if not retryable:
+                raise AssistantConflictError(
+                    "The note changed while this approval was interrupted; submit a fresh proposal."
+                )
+        if not retryable:
+            raise AssistantConflictError("Drive state is not safe to retry.")
+        for value in ordered:
+            value.status = "pending"
+            value.decided_by_user_id = None
+            value.decided_at = None
+        execution.status = "retryable"
+        execution.updated_at = datetime.now(UTC)
+        await session.commit()
+        return await self.decide_approval_group(
+            session,
+            user=user,
+            workspace=workspace,
+            reviewed_approval_ids=reviewed_ids,
+            selected_approval_ids=selected_ids,
+        )
 
     async def decide_approval(
         self,
@@ -1731,6 +1849,35 @@ class AssistantService:
                     "The proposal group changed. Refresh it before confirming."
                 )
 
+        request_hash = hashlib.sha256(
+            json.dumps(
+                {"reviewed": reviewed_approval_ids, "selected": selected_approval_ids},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        existing_execution_ids = {approval.execution_id for approval in ordered}
+        execution = None
+        if len(existing_execution_ids) == 1 and None not in existing_execution_ids:
+            execution = await session.get(ApprovalExecution, next(iter(existing_execution_ids)))
+            if execution is not None and execution.status not in {"recovery_required", "retryable"}:
+                execution = None
+        if execution is None:
+            execution = ApprovalExecution(
+                workspace_id=workspace.id,
+                requested_by_user_id=user.id,
+                request_hash=request_hash,
+                reviewed_approval_ids=reviewed_approval_ids,
+                selected_approval_ids=selected_approval_ids,
+                status="executing",
+                target_note_id=ordered[0].target_id if ordered[0].target_type == "note" else None,
+            )
+            session.add(execution)
+            await session.flush()
+        else:
+            execution.status = "executing"
+            execution.error_code = None
+            execution.updated_at = datetime.now(UTC)
         now = datetime.now(UTC)
         claimed = await session.execute(
             update(ApprovalRequest)
@@ -1744,6 +1891,7 @@ class AssistantService:
                 decided_at=now,
                 error_code=None,
                 error_message=None,
+                execution_id=execution.id,
             )
         )
         if claimed.rowcount != len(reviewed_approval_ids):
@@ -1779,6 +1927,7 @@ class AssistantService:
                         if source.get("knowledge_scope") in {"personal", "global"}
                         else None
                     ),
+                    operation_id=execution.id,
                 )
                 await self._link_approval_conversation(
                     session,
@@ -1839,6 +1988,8 @@ class AssistantService:
             else:
                 await execute_single(selected[0], proposals[0])
         except AssistantConflictError:
+            execution.status = "conflict"
+            execution.completed_at = datetime.now(UTC)
             for approval in ordered:
                 approval.status = "pending"
                 approval.decided_by_user_id = None
@@ -1846,6 +1997,9 @@ class AssistantService:
             await session.commit()
             raise
         except Exception:
+            execution.status = "recovery_required"
+            execution.error_code = "group_execution_uncertain"
+            execution.updated_at = datetime.now(UTC)
             for approval in ordered:
                 approval.status = "recovery_required"
                 approval.error_code = "group_execution_uncertain"
@@ -1859,6 +2013,8 @@ class AssistantService:
             approval.status = "executed"
         for approval in unchecked:
             approval.status = "rejected"
+        execution.status = "completed"
+        execution.completed_at = datetime.now(UTC)
         await session.commit()
         self._log("Selected proposal batch approved", workspace, user, ordered[0].id)
         return ordered
@@ -2963,6 +3119,7 @@ class AssistantService:
         proposal: GeneratedProposal,
         expected_revision_id: str | None = None,
         create_knowledge_scope: str | None = None,
+        operation_id: str | None = None,
     ) -> str | None:
         if proposal.operation == "create_note":
             created = await self.workspace_service.create_note(
@@ -2975,6 +3132,7 @@ class AssistantService:
                 section_sources=(
                     {"__all__": list(proposal.source_refs)} if proposal.source_refs else None
                 ),
+                operation_id=operation_id,
             )
             return created.id if created is not None else None
         elif proposal.operation == "update_note" and proposal.target_id:
@@ -2998,6 +3156,7 @@ class AssistantService:
                 content=content,
                 expected_revision_id=expected_revision_id,
                 section_sources=section_sources,
+                operation_id=operation_id,
             )
             return proposal.target_id
         elif proposal.operation == "trash_note" and proposal.target_id:

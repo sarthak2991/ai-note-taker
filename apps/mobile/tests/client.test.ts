@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createNote,
   decideApprovalGroup,
+  retryInterruptedApproval,
   exchangeGoogleCode,
   getApiBaseUrl,
   getApiHealth,
@@ -539,6 +540,19 @@ describe('API client', () => {
           decision: 'approve_selected_reject_unselected',
         }),
       }),
+    );
+  });
+
+  it('requests reconciliation before retrying an interrupted approval', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify([]), { status: 200 }),
+    );
+
+    await retryInterruptedApproval('app-session', 'approval-1', fetcher);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/assistant/approvals/approval-1/retry',
+      expect.objectContaining({ method: 'POST' }),
     );
   });
 
