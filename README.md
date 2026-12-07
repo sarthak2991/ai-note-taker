@@ -211,6 +211,20 @@ proposal generation or ingestion card calls for `create`/`inspect`. The replayed
 to the result CSV as `retrieval_pipeline_taken`, alongside the expected
 `retrieval_pipeline_to_be_used` column.
 
+To evaluate the MCP Add-to-Notes conversation gold set through the local MCP-shaped update route,
+use a separate JSON output path. The evaluator preserves raw conversation turns, sends paired
+`question`/`answer` items, packs complete cases to the active provider's input-plus-output
+capacity, and uses the local lab's `BestFitGenerativeAiProvider` fallback chain:
+
+```bash
+.venv/bin/python -m ai_notes.local_lab evaluate-mcp-update \
+  --dataset evaluation/mcp_conversation_golden_dataset.json \
+  --evaluation-output .local/mcp-update-results.json
+```
+
+The generated report is not written back to the gold dataset. The local approval gate still applies
+before each provider request.
+
 For a create-note ordering experiment, use the `topic_hybrid` retrieval path.
 It combines semantic ranking with persisted topic and card metadata while retaining canonical chunks
 as the only evidence source.
