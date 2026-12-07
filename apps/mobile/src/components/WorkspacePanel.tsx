@@ -5,6 +5,7 @@ import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollVi
 import {
   decideApprovalGroup,
   editApprovalProposal,
+  getAttachmentViewer,
   getNote,
   dismissInterruptedApproval,
   listAttachments,
@@ -20,6 +21,7 @@ import {
   type Approval,
   type Attachment,
   type AssistantResult,
+  type AssistantCitation,
   type Note,
   type NoteConversation,
 } from '../api/client';
@@ -40,6 +42,12 @@ type PendingNoteAction = {
 };
 
 type AssistantRequestStatus = { kind: 'idle' } | { kind: 'sending' };
+type CitationViewer = {
+  citation: AssistantCitation;
+  status: 'loading' | 'ready' | 'pending' | 'unavailable' | 'unsupported' | 'failed';
+  content: string | null;
+  detail: string | null;
+};
 
 function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -62,6 +70,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [selected, setSelected] = useState<Note | null>(null);
   const [noteViewer, setNoteViewer] = useState<Note | null>(null);
+  const [citationViewer, setCitationViewer] = useState<CitationViewer | null>(null);
   const [noteConversations, setNoteConversations] = useState<NoteConversation[]>([]);
   const [openConversation, setOpenConversation] = useState<NoteConversation | null>(null);
   const [assistantPrompt, setAssistantPrompt] = useState('');
@@ -78,6 +87,47 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
   const assistantRequestInFlight = useRef(false);
+  const citationViewerRequest = useRef(0);
+
+  const closeCitationViewer = () => {
+    citationViewerRequest.current += 1;
+    setCitationViewer(null);
+  };
+
+  const openCitation = async (citation: AssistantCitation) => {
+    const requestId = citationViewerRequest.current + 1;
+    citationViewerRequest.current = requestId;
+    setCitationViewer({ citation, status: 'loading', content: null, detail: null });
+    try {
+      const source = citation.note_id
+        ? await getNote(sessionToken, citation.note_id)
+        : citation.attachment_id
+          ? await getAttachmentViewer(sessionToken, citation.attachment_id)
+          : null;
+      if (citationViewerRequest.current !== requestId) return;
+      if (!source) {
+        setCitationViewer({ citation, status: 'unavailable', content: null, detail: null });
+        return;
+      }
+      const content = source.content;
+      const extractionStatus = source.extraction_status?.toLowerCase() ?? null;
+      if (content !== null) {
+        setCitationViewer({ citation, status: 'ready', content, detail: null });
+      } else if (extractionStatus === 'unsupported') {
+        setCitationViewer({ citation, status: 'unsupported', content: null, detail: null });
+      } else if (extractionStatus === 'pending' || extractionStatus === 'queued' || extractionStatus === 'extracting') {
+        setCitationViewer({ citation, status: 'pending', content: null, detail: null });
+      } else if (extractionStatus?.includes('failure') || extractionStatus === 'failed') {
+        setCitationViewer({ citation, status: 'failed', content: null, detail: source.extraction_error_code });
+      } else {
+        setCitationViewer({ citation, status: 'unavailable', content: null, detail: source.extraction_error_code });
+      }
+    } catch {
+      if (citationViewerRequest.current === requestId) {
+        setCitationViewer({ citation, status: 'failed', content: null, detail: null });
+      }
+    }
+  };
 
   const loadWorkspaceRecords = useCallback(async () => {
     const [nextNotes, nextAttachments, nextApprovals] = await Promise.all([
@@ -613,6 +663,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
                       {value.name} (unverified external source)
                     </Text>
                   </Pressable>
+                ) : value.note_id || value.attachment_id ? (
+                  <Pressable
+                    accessibilityLabel={`Open source ${value.name}`}
+                    accessibilityRole="button"
+                    key={value.source_ref}
+                    onPress={() => { void openCitation(value); }}
+                  >
+                    <Text style={styles.citationLink}>{value.name}</Text>
+                  </Pressable>
                 ) : (
                   <Text key={value.source_ref} style={styles.helper}>{value.name}</Text>
                 ))}
@@ -786,6 +845,35 @@ export function WorkspacePanel({ sessionToken }: Props) {
                     <SmallButton label="Close conversation" onPress={() => setOpenConversation(null)} secondary />
                   </View>
                 ) : null}
+              </View>
+            </Pressable>
+          </Modal>
+        ) : null}
+        {citationViewer ? (
+          <Modal animationType="slide" onRequestClose={closeCitationViewer} transparent visible>
+            <Pressable onPress={closeCitationViewer} style={styles.documentsBackdrop}>
+              <View accessibilityRole="dialog" onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
+                <View style={styles.headingRow}>
+                  <Text style={styles.subheading}>{citationViewer.citation.name}</Text>
+                  <Pressable accessibilityRole="button" onPress={closeCitationViewer} style={styles.textButton}>
+                    <Text style={styles.textButtonLabel}>Close</Text>
+                  </Pressable>
+                </View>
+                {citationViewer.status === 'loading' ? (
+                  <View style={styles.citationState}><ActivityIndicator color={colors.coral} /><Text style={styles.helper}>Loading source…</Text></View>
+                ) : citationViewer.status === 'ready' && citationViewer.content !== null ? (
+                  <ScrollView style={styles.noteViewerContent}>
+                    <MarkdownText value={citationViewer.content} style={styles.resultText} />
+                  </ScrollView>
+                ) : (
+                  <Text style={styles.citationStateText}>
+                    {citationViewer.status === 'pending' ? 'This document is still being prepared. Try again shortly.'
+                      : citationViewer.status === 'unsupported' ? 'This document type cannot be displayed in the viewer.'
+                        : citationViewer.status === 'failed' ? 'The document could not be loaded.'
+                          : 'The document content is unavailable.'}
+                    {citationViewer.detail ? ` (${citationViewer.detail})` : ''}
+                  </Text>
+                )}
               </View>
             </Pressable>
           </Modal>
@@ -1017,6 +1105,9 @@ const styles = StyleSheet.create({
   noteMeta: { color: colors.inkSoft, fontSize: 11, marginTop: 3 },
   textButton: { padding: spacing.sm },
   textButtonLabel: { color: colors.coral, fontSize: 12, fontWeight: '800' },
+  citationLink: { color: colors.coral, fontSize: 13, fontWeight: '700', paddingVertical: 3 },
+  citationState: { alignItems: 'center', flexDirection: 'row', gap: spacing.sm, paddingVertical: spacing.md },
+  citationStateText: { color: colors.inkSoft, fontSize: 13, paddingVertical: spacing.md },
   empty: { color: colors.inkSoft, fontSize: 14 },
   editor: {
     backgroundColor: colors.white,

@@ -6,6 +6,7 @@ import {
   exchangeGoogleCode,
   getApiBaseUrl,
   getApiHealth,
+  getAttachmentViewer,
   getGoogleOAuthPublicConfig,
   getWorkspaceAiSettings,
   getUserAiPreferences,
@@ -60,6 +61,41 @@ describe('API client', () => {
       'http://localhost:8000/api/v1/health',
       expect.objectContaining({ headers: { Accept: 'application/json' } }),
     );
+  });
+
+  it('loads an attachment viewer response through the authorized attachment ID route', async () => {
+    const viewerResponse = {
+      id: 'attachment-1',
+      drive_file_id: 'drive-file-1',
+      name: 'Research brief.pdf',
+      mime_type: 'application/pdf',
+      trashed: false,
+      modified_at: '2026-01-01T00:00:00Z',
+      revision_id: 'revision-2',
+      knowledge_scope: 'personal',
+      scope_folder_id: null,
+      extraction_status: 'indexed',
+      extraction_error_code: null,
+      content: '# Research brief\n\nCurrent extracted content.',
+    };
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify(viewerResponse), { status: 200 }),
+    );
+
+    await expect(getAttachmentViewer('app-session', 'attachment-1', fetcher)).resolves.toEqual(
+      viewerResponse,
+    );
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/notes/attachments/attachment-1',
+      expect.objectContaining({
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer app-session',
+        },
+      }),
+    );
+    expect(fetcher.mock.calls[0]?.[0]).not.toContain('drive-file-1');
   });
 
   it('surfaces a non-successful API response', async () => {

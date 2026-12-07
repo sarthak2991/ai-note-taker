@@ -2,15 +2,18 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from ai_notes.api.dependencies import AuthContext, get_auth_context, get_workspace_service
 from ai_notes.db.models import (
     AiConversation,
     Attachment,
     Base,
+    ContentExtraction,
     DriveChangeSubscription,
     DriveRoot,
     ExtractionJob,
@@ -22,19 +25,21 @@ from ai_notes.db.models import (
     Workspace,
     WorkspaceMember,
 )
+from ai_notes.db.session import get_session
 from ai_notes.integrations.google_drive import (
     FOLDER_MIME_TYPE,
     GOOGLE_DOCUMENT_MIME_TYPE,
     DriveItem,
     GoogleDriveError,
 )
+from ai_notes.main import create_app
+from ai_notes.services.conversation_store import CONVERSATION_FILE_MARKER
 from ai_notes.services.workspace import (
     WorkspaceConflictError,
     WorkspaceContentError,
     WorkspaceItemNotFoundError,
     WorkspaceService,
 )
-from ai_notes.services.conversation_store import CONVERSATION_FILE_MARKER
 
 
 class FakeOnboarding:
@@ -520,6 +525,209 @@ async def test_list_workspace_items_uses_cached_drive_metadata(
         "Cached.pdf",
         "application/pdf",
     )
+
+
+@pytest.mark.anyio
+async def test_attachment_viewer_returns_authorized_current_extracted_content(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    uploaded = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Viewer.pdf",
+        mime_type="application/pdf",
+        content=b"source bytes are not returned",
+    )
+    attachment = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == uploaded.id)
+    )
+    assert attachment is not None
+    current_revision = drive.items[attachment.drive_file_id].revision_id
+    extraction = ContentExtraction(
+        attachment_id=attachment.id,
+        source_revision_id=current_revision,
+        status="indexed",
+        extracted_text="# Current source\n\nRendered as Markdown.",
+    )
+    db_session.add(extraction)
+    db_session.add(
+        ExtractionJob(
+            workspace_id=workspace.id,
+            note_version_id=None,
+            attachment_id=attachment.id,
+            source_key=f"attachment:{attachment.id}",
+            source_revision_id=current_revision,
+            mime_type="application/pdf",
+            extractor_version="test",
+            status="indexed",
+        )
+    )
+    await db_session.commit()
+
+    app = create_app()
+
+    async def override_session():
+        yield db_session
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+        user=user, workspace=workspace
+    )
+    app.dependency_overrides[get_workspace_service] = lambda: service
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/api/v1/notes/attachments/{attachment.id}")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert {
+        key: payload[key]
+        for key in (
+            "id",
+            "drive_file_id",
+            "name",
+            "mime_type",
+            "trashed",
+            "revision_id",
+            "knowledge_scope",
+            "scope_folder_id",
+            "extraction_status",
+            "extraction_error_code",
+            "content",
+        )
+    } == {
+        "id": attachment.id,
+        "drive_file_id": attachment.drive_file_id,
+        "name": "Viewer.pdf",
+        "mime_type": "application/pdf",
+        "trashed": False,
+        "revision_id": current_revision,
+        "knowledge_scope": "personal",
+        "scope_folder_id": attachment.scope_folder_id,
+        "extraction_status": "indexed",
+        "extraction_error_code": None,
+        "content": "# Current source\n\nRendered as Markdown.",
+    }
+    assert payload["modified_at"] is not None
+    assert b"source bytes are not returned" not in response.content
+
+
+@pytest.mark.anyio
+async def test_attachment_viewer_hides_extraction_from_an_old_drive_revision(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    uploaded = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Changing.pdf",
+        mime_type="application/pdf",
+        content=b"revision one",
+    )
+    attachment = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == uploaded.id)
+    )
+    assert attachment is not None
+    old_revision = drive.items[attachment.drive_file_id].revision_id
+    db_session.add(
+        ContentExtraction(
+            attachment_id=attachment.id,
+            source_revision_id=old_revision,
+            status="indexed",
+            extracted_text="Stale extracted content",
+        )
+    )
+    await db_session.commit()
+    current_item = await drive.update_content(
+        "drive-token",
+        attachment.drive_file_id,
+        content=b"revision two",
+        mime_type="application/pdf",
+    )
+
+    app = create_app()
+
+    async def override_session():
+        yield db_session
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+        user=user, workspace=workspace
+    )
+    app.dependency_overrides[get_workspace_service] = lambda: service
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/api/v1/notes/attachments/{attachment.id}")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["revision_id"] == current_item.revision_id
+    assert response.json()["content"] is None
+    assert response.json()["extraction_status"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_attachment_viewer_does_not_disclose_another_users_personal_attachment(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    other = User(google_subject="viewer-other", email="other@example.com")
+    db_session.add(other)
+    await db_session.commit()
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    uploaded = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Private.pdf",
+        mime_type="application/pdf",
+        content=b"private content",
+    )
+    attachment = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == uploaded.id)
+    )
+    assert attachment is not None
+
+    app = create_app()
+
+    async def override_session():
+        yield db_session
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+        user=other, workspace=workspace
+    )
+    app.dependency_overrides[get_workspace_service] = lambda: service
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/api/v1/notes/attachments/{attachment.id}")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 404
 
 
 @pytest.mark.anyio

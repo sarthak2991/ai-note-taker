@@ -63,7 +63,8 @@ ai-note-taker/
   settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows.
 - `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note creation and update,
   raw file upload, trash, manual synchronization, current extraction status, explicit re-index
-  controls, and workspace-scoped operational metrics.
+  controls, authorized current-revision attachment text reads for citation viewing, and
+  workspace-scoped operational metrics.
   `organization.py`
   exposes read-only folder listing and link/backlink operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
@@ -236,7 +237,9 @@ ai-note-taker/
   connection updates, token refresh, root conflicts, creation, and disconnect.
   `services/workspace.py` enforces lifecycle behavior, personal isolation, role-gated
   global knowledge, folder inheritance, organization ownership, relationships, and direct
-  Drive `RULES.md` reads without rule inheritance or resolution.
+  Drive `RULES.md` reads without rule inheritance or resolution. Citation attachment reads reuse
+  its workspace and personal ownership checks, refresh Drive metadata, and return extraction text
+  only when the stored extraction matches the current Drive revision.
 - `apps/api/src/ai_notes/services/assistant_routes.py` defines the small set of typed
   assistant operations. `services/assistant.py` routes all read-only requests through Q&A
   (including requests to summarize or identify tasks), and accepts only explicit `/create` and `/update`
@@ -437,7 +440,9 @@ ai-note-taker/
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
   idempotency key. Its Notes panel uses passive rows with an explicit Re-index action, while
   Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
-  next request. Q&A answers remain read-only in the composer; note changes use the explicit Update
+  next request. Q&A answers remain read-only in the composer; Drive-backed citation taps open a
+  separate read-only Markdown viewer through note or attachment IDs, with pending, unavailable,
+  unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
   flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
   display Markdown as readable text; proposal editors retain the original Markdown.
   Trash actions are not exposed in the workspace UI. Drive revision history/revert and

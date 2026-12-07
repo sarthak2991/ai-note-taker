@@ -430,6 +430,125 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText(/\*\*Ready\*\*|# Project summary|\[Documentation\]\(/)).toHaveCount(0);
   });
 
+  test('opens a drive citation in the read-only viewer and preserves external links', async ({ page }) => {
+    let releaseViewer: (() => void) | undefined;
+    let viewerRequested = false;
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      await json(route, {
+        conversation_id: 'conversation-citations',
+        run_id: 'run-citations',
+        route: 'qa',
+        kind: 'answer',
+        answer: 'The answer uses both sources.',
+        citations: [
+          {
+            source_ref: 'chunk-attachment-1',
+            note_id: null,
+            attachment_id: 'attachment-1',
+            source_type: 'attachment',
+            drive_file_id: 'drive-attachment-1',
+            name: 'Research brief.pdf',
+            revision_id: 'revision-2',
+            url: null,
+            verification: 'verified',
+          },
+          {
+            source_ref: 'web-1',
+            note_id: null,
+            attachment_id: null,
+            source_type: 'web',
+            drive_file_id: null,
+            name: 'External source',
+            revision_id: null,
+            url: 'https://example.com/source',
+            verification: 'unverified',
+          },
+        ],
+        approval_id: null,
+        proposal: null,
+        response_mode: 'notes',
+      });
+    });
+    await page.route('**/api/v1/notes/attachments/attachment-1', async (route) => {
+      viewerRequested = true;
+      await new Promise<void>((resolve) => { releaseViewer = resolve; });
+      await json(route, {
+        id: 'attachment-1',
+        drive_file_id: 'drive-attachment-1',
+        name: 'Research brief.pdf',
+        mime_type: 'application/pdf',
+        trashed: false,
+        modified_at: '2026-01-01T00:00:00Z',
+        revision_id: 'revision-2',
+        knowledge_scope: 'personal',
+        scope_folder_id: null,
+        extraction_status: 'indexed',
+        extraction_error_code: null,
+        content: '# Current document\n\n**Verified content** from the current revision.',
+      });
+    });
+
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Summarize the research brief.');
+    await input.press('Enter');
+    await expect(page.getByText('The answer uses both sources.', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: /Research brief\.pdf/ }).click();
+
+    const viewer = page.getByRole('dialog');
+    await expect(viewer).toBeVisible();
+    await expect(viewer.getByText(/Loading/i)).toBeVisible();
+    await expect.poll(() => viewerRequested).toBe(true);
+    releaseViewer?.();
+    await expect(viewer.getByText(/Current document/)).toBeVisible();
+    await expect(viewer.getByText(/Verified content/)).toBeVisible();
+    await expect(viewer.getByText(/\*\*Verified content\*\*/)).toHaveCount(0);
+
+    const [externalPage] = await Promise.all([
+      page.context().waitForEvent('page'),
+      page.getByRole('button', { name: 'Open unverified source External source' }).click(),
+    ]);
+    await expect(externalPage).toHaveURL('https://example.com/source');
+  });
+
+  test('shows a safe error when a cited attachment cannot be loaded', async ({ page }) => {
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      await json(route, {
+        conversation_id: 'conversation-citation-error',
+        run_id: 'run-citation-error',
+        route: 'qa',
+        kind: 'answer',
+        answer: 'See the attached source.',
+        citations: [{
+          source_ref: 'chunk-attachment-1',
+          note_id: null,
+          attachment_id: 'attachment-1',
+          source_type: 'attachment',
+          drive_file_id: 'drive-attachment-1',
+          name: 'Research brief.pdf',
+          revision_id: 'revision-2',
+          url: null,
+          verification: 'verified',
+        }],
+        approval_id: null,
+        proposal: null,
+        response_mode: 'notes',
+      });
+    });
+    await page.route('**/api/v1/notes/attachments/attachment-1', async (route) => {
+      await route.fulfill({ status: 403, contentType: 'application/json', body: '{}' });
+    });
+
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Summarize the research brief.');
+    await input.press('Enter');
+    await page.getByRole('button', { name: /Research brief\.pdf/ }).click();
+
+    const viewer = page.getByRole('dialog');
+    await expect(viewer).toBeVisible();
+    await expect(viewer.getByText(/unavailable|could not|failed/i)).toBeVisible();
+    await expect(viewer.getByText('drive-attachment-1', { exact: true })).toHaveCount(0);
+  });
+
   test('renders inline and display mathematics in assistant answers', async ({ page }) => {
     await page.route('**/api/v1/assistant/requests', async (route) => {
       await json(route, {

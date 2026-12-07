@@ -111,6 +111,22 @@ class AttachmentView:
 
 
 @dataclass(frozen=True)
+class AttachmentContentView:
+    id: str
+    drive_file_id: str
+    name: str
+    mime_type: str
+    trashed: bool
+    modified_at: datetime | None
+    revision_id: str | None
+    knowledge_scope: str
+    scope_folder_id: str | None
+    extraction_status: str | None
+    extraction_error_code: str | None
+    content: str | None
+
+
+@dataclass(frozen=True)
 class ConversationMessageView:
     id: str
     role: str
@@ -421,6 +437,52 @@ class WorkspaceService:
         if item.trashed:
             raise WorkspaceItemNotFoundError("Attachment is trashed.")
         return await self._attachment_with_extraction_status(session, attachment, item)
+
+    async def get_attachment_content(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_id: str,
+    ) -> AttachmentContentView:
+        """Return extracted text only when it matches the current Drive revision."""
+        attachment = await self.get_attachment(
+            session, user=user, workspace=workspace, attachment_id=attachment_id
+        )
+        current_revision = attachment.revision_id or (
+            attachment.modified_at.isoformat()
+            if attachment.modified_at is not None
+            else attachment.drive_file_id
+        )
+        extraction = None
+        if attachment.extraction_status == "indexed":
+            extraction = await session.scalar(
+                select(ContentExtraction).where(
+                    ContentExtraction.attachment_id == attachment.id,
+                    ContentExtraction.source_revision_id == current_revision,
+                    ContentExtraction.status == "indexed",
+                )
+            )
+        self._log("Attachment content viewed", workspace, user, attachment.id)
+        return AttachmentContentView(
+            id=attachment.id,
+            drive_file_id=attachment.drive_file_id,
+            name=attachment.name,
+            mime_type=attachment.mime_type,
+            trashed=attachment.trashed,
+            modified_at=attachment.modified_at,
+            revision_id=attachment.revision_id,
+            knowledge_scope=attachment.knowledge_scope,
+            scope_folder_id=attachment.scope_folder_id,
+            extraction_status=(
+                attachment.extraction_status
+                if extraction is not None or attachment.extraction_status != "indexed"
+                else "pending"
+            ),
+            extraction_error_code=attachment.extraction_error_code,
+            content=extraction.extracted_text if extraction is not None else None,
+        )
 
     async def get_attachment_bytes(
         self,

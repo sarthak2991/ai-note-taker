@@ -9,6 +9,7 @@ from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.integrations.google_oauth import GoogleOAuthError
 from ai_notes.services.onboarding import OnboardingError
 from ai_notes.services.workspace import (
+    AttachmentContentView,
     AttachmentView,
     NoteConversationView,
     NoteView,
@@ -86,6 +87,10 @@ class AttachmentResponse(BaseModel):
     extraction_error_code: str | None = None
 
 
+class AttachmentContentResponse(AttachmentResponse):
+    content: str | None = None
+
+
 class DriveImportRequest(BaseModel):
     drive_file_id: str = Field(min_length=1, max_length=255)
     knowledge_scope: str | None = Field(default=None, pattern="^(personal|global)$")
@@ -141,6 +146,23 @@ def _file_response(item: DriveItem) -> FileResponse:
 
 def _attachment_response(attachment: AttachmentView) -> AttachmentResponse:
     return AttachmentResponse.model_validate(attachment, from_attributes=True)
+
+
+def _attachment_content_response(attachment: AttachmentContentView) -> AttachmentContentResponse:
+    return AttachmentContentResponse(
+        id=attachment.id,
+        drive_file_id=attachment.drive_file_id,
+        name=attachment.name,
+        mime_type=attachment.mime_type,
+        trashed=attachment.trashed,
+        modified_at=attachment.modified_at,
+        revision_id=attachment.revision_id,
+        knowledge_scope=attachment.knowledge_scope,
+        scope_folder_id=attachment.scope_folder_id,
+        extraction_status=attachment.extraction_status,
+        extraction_error_code=attachment.extraction_error_code,
+        content=attachment.content,
+    )
 
 
 def _raise_api_error(error: Exception) -> None:
@@ -229,6 +251,28 @@ async def reindex_attachment(
             attachment_id=attachment_id,
         )
         return _attachment_response(attachment)
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.get(
+    "/attachments/{attachment_id}",
+    response_model=AttachmentContentResponse,
+)
+async def get_attachment_content(
+    attachment_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> AttachmentContentResponse:
+    try:
+        content = await operations.get_attachment_content(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            attachment_id=attachment_id,
+        )
+        return _attachment_content_response(content)
     except Exception as error:
         _raise_api_error(error)
 
