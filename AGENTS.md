@@ -51,9 +51,7 @@ Typical subtask breakdown:
 
 For coding tasks, add tests that cover the basic functionality of the change.
 
-For UI creation, changes, and removal (CRUD), create, update, or delete the corresponding Playwright UI tests first. For running the test stop and provide the command(with a flag to write the output in a file. Read the results from this one in next call). Halt after writing them so the expected behavior can be reviewed before implementing the UI. Once UI implementation is authorized and completed, always run the relevant Playwright tests against the externally managed Expo app on port 8081; if they fail, correct the UI and rerun until they pass or a blocker is identified. Preserve approved page designs unless a change is explicitly requested.
-
-Stop and handoff: after writing the UI tests, run them, record expected failures and setup issues, and stop before implementing the UI. Hand off the results for review and await authorization to proceed.
+For UI changes, read `docs/UI_REFERENCE.md` before editing. Preserve existing approved surfaces unless the requirement changes them. After implementation, update that document with the requested change, the actual change, affected screens, and any remaining difference. UI coding agents own this comparison and documentation update. Choose focused UI verification appropriate to the change; there is no mandatory Playwright-first pause.
 
 Testing expectations:
 - prefer focused tests close to the changed behavior,
@@ -117,3 +115,37 @@ For each task, follow this sequence:
 10. Stage the files after changes.
 11. Do not run the local Qwen model for testing. Run another local model only when the user
     explicitly requests it; do not download a model merely for verification.
+
+## Agent workflow
+
+### Invocation rules
+
+For every request that requires a code, test, UI, configuration, or runtime
+behavior change, the invoking orchestrator must load `.agents/manifest.yaml`
+and the referenced role prompt files before implementation. Use the workflow
+roles defined there rather than treating the role descriptions below as
+informational only.
+
+The requirements noter, senior designer, senior implementation agent, and
+senior testing agent must be used for new feature work unless the orchestrator
+records why a role is not applicable. Debugging work must still use the
+requirements noter and the relevant implementation and testing roles; the
+designer may be skipped only when the change is a localized, well-understood
+fix. Documentation-only, explanation, review, and status requests do not
+invoke these roles unless the user explicitly asks for delegation.
+
+Before implementation, the orchestrator must present or record the
+requirements, design, implementation plan, and testing plan. It must enforce
+the manifest's helper limits, keep helpers reporting to their senior role, and
+complete the final requirements gate after verification. If the current
+runtime cannot invoke subagents, state that limitation and follow the role
+workflow directly in the main agent; do not claim that delegation occurred.
+
+The main orchestrator receives the user request, chooses the technology, resolves conflicts, and reviews requirements, design, implementation plan, testing plan, implementation code, test code, and the final requirements gate. It presents requirements notes, design, implementation plan, and testing plan at review breakpoints.
+
+- Requirements noter: produce a concise shared requirements record for the orchestrator and three senior agents. Use GPT-6 medium.
+- Senior designer: evaluate requirements and propose a design, using up to two researcher helpers for exploration and tradeoffs. Use GPT-6 Luna high; helpers use GPT-6 Luna medium.
+- Senior implementation agent: draft an implementation plan before coding, then implement it; use up to two helpers for separable work. Use GPT-6 Luna high; helpers use GPT-6 Luna medium.
+- Senior testing agent: design the testing flow from requirements and design, then delegate test implementation to up to two helpers. Use GPT-6 Luna high; helpers use GPT-6 Luna medium.
+
+Use GPT-6 Sol light for the main orchestrator on debugging tasks and GPT-6 Sol medium for new feature tasks. Helpers communicate only with their own senior agent; senior agents report through the orchestrator. Implementation and testing may proceed in parallel after design and interface decisions are reviewed, subject to the stated plan breakpoints. The invoking agent tracks unfinished work and retriggers GPT-6 agents when a short run ends, preserving the shared requirements and current handoff state. The senior designer, implementation, and testing roles require the exact runtime model ID `gpt-6-luna` with high reasoning effort. Before each spawn, resolve that exact ID from the runtime model catalog and verify the selected model; if it is unavailable or a different model is selected, stop the workflow. No model fallback is permitted for these roles. Use the shared `.agents/model_gate.py` check and record the requested and selected model when the gate rejects a spawn.

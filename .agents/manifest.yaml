@@ -1,0 +1,51 @@
+version: 1
+name: ai-note-taker-project-workflow
+source_of_truth: ../AGENTS.md
+
+orchestrator:
+  prompt: roles/orchestrator.md
+  model_by_task:
+    debugging: GPT-6 Sol light
+    feature: GPT-6 Sol medium
+
+roles:
+  requirements_noter:
+    prompt: roles/requirements-noter.md
+    model: GPT-6 medium
+    reports_to: orchestrator
+  senior_designer:
+    prompt: roles/senior-designer.md
+    model: gpt-6-luna
+    reasoning_effort: high
+    fallback: deny
+    reports_to: orchestrator
+    # Maximum number of helpers active concurrently; completed helpers free a slot.
+    max_helpers: 2
+    helper_model: GPT-6 Luna medium
+  senior_implementation:
+    prompt: roles/senior-implementation.md
+    model: gpt-6-luna
+    reasoning_effort: high
+    fallback: deny
+    reports_to: orchestrator
+    # Maximum number of helpers active concurrently; completed helpers free a slot.
+    max_helpers: 2
+    helper_model: GPT-6 Luna medium
+  senior_testing:
+    prompt: roles/senior-testing.md
+    model: gpt-6-luna
+    reasoning_effort: high
+    fallback: deny
+    reports_to: orchestrator
+    # Maximum number of helpers active concurrently; completed helpers free a slot.
+    max_helpers: 2
+    helper_model: GPT-6 Luna medium
+
+breakpoints:
+  - requirements
+  - design
+  - implementation_plan
+  - testing_plan
+  - implementation_review
+  - test_review
+  - final_requirements_gate
