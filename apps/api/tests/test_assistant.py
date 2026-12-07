@@ -1,10 +1,12 @@
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -19,14 +21,15 @@ from ai_notes.api.routes.assistant import (
 )
 from ai_notes.db.models import (
     AiConversation,
-    AiMessage,
     AiProviderCredential,
     AiRun,
     ApprovalRequest,
+    AssistantRequestReplay,
     Base,
     ChunkCard,
     ContentChunk,
     ContentEmbedding,
+    NoteConversationLink,
     User,
     Workspace,
 )
@@ -55,6 +58,8 @@ from ai_notes.services.assistant import (
     AssistantService,
     AssistantUnavailableError,
     Citation,
+    UpdateTargetContext,
+    _format_chunk_grounding_content,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
@@ -65,6 +70,13 @@ from ai_notes.services.provider_quota import (
 )
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
+
+
+def test_create_and_update_chunk_grounding_uses_direct_chunk_fields() -> None:
+    assert _format_chunk_grounding_content(
+        description="Launch decision summary",
+        text="Approve the launch.",
+    ) == "Chunk description: Launch decision summary\n\nOriginal text:\nApprove the launch."
 
 
 class FakeWorkspaceService:
@@ -78,6 +90,7 @@ class FakeWorkspaceService:
         self.rules_file: str | None = None
         self.get_note_calls: list[str] = []
         self.update_grounding_calls: list[str] = []
+        self.conversation_messages: dict[str, list[str]] = {}
 
     async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
         self.get_note_calls.append(note_id)
@@ -132,11 +145,24 @@ class FakeWorkspaceService:
 
     async def update_note(
         self, *_: object, note_id: str, content: str | None, **__: object
-    ) -> None:
+    ) -> NoteView:
         self.executed.append(("update_note", (note_id, content)))
+        return await self.get_note(note_id=note_id)
 
-    async def create_note(self, *_: object, name: str, content: str, **__: object) -> None:
+    async def create_note(self, *_: object, name: str, content: str, **__: object) -> NoteView:
         self.executed.append(("create_note", (name, content)))
+        return NoteView(
+            id="created-note",
+            drive_file_id="drive-created-note",
+            name=name,
+            mime_type="text/markdown",
+            parent_ids=("root",),
+            trashed=False,
+            modified_at=datetime.now(UTC),
+            revision_id="created-revision",
+            content=content,
+            extraction_status="indexed",
+        )
 
     async def set_note_trashed(self, *_: object, note_id: str, **__: object) -> None:
         self.executed.append(("trash_note", note_id))
@@ -148,6 +174,19 @@ class FakeWorkspaceService:
         self, *_: object, note_id: str, tag_ids: list[str], **__: object
     ) -> None:
         self.executed.append(("assign_tags", (note_id, tag_ids)))
+
+    async def record_conversation_message(
+        self, *_: object, conversation_id: str, role: str, content: str, **__: object
+    ) -> None:
+        self.conversation_messages.setdefault(conversation_id, []).append(f"{role}: {content}")
+
+    async def read_conversation_context(
+        self, *_: object, conversation_id: str, message_limit: int, **__: object
+    ) -> list[str]:
+        return self.conversation_messages.get(conversation_id, [])[-message_limit:]
+
+    async def link_conversation_to_note(self, *_: object, **__: object) -> None:
+        return
 
 
 class FakeProvider:
@@ -175,8 +214,9 @@ async def test_selected_attachment_context_includes_all_selected_documents(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
     service = AssistantService(
-        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
     )
 
@@ -192,6 +232,400 @@ async def test_selected_attachment_context_includes_all_selected_documents(
         "document-two": "attachment-revision-1",
     }
     assert set(metadata) == {"document-one", "document-two"}
+
+
+@pytest.mark.anyio
+async def test_update_extraction_uses_one_call_without_note_candidates_and_keeps_item_results_scoped(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer",
+            answer=json.dumps(
+                {
+                    "kind": "answer",
+                    "answer": None,
+                    "citations": [],
+                    "proposal": None,
+                    "items": [
+                        {"item_ref": "host-session-session-1-1", "content": "Use PostgreSQL.", "destination_note_names": []},
+                        {"item_ref": "host-session-session-1-2", "content": "Launch Friday.", "destination_note_names": []},
+                    ],
+                }
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    sources = [
+        GroundingSource(
+            ref="host-session-session-1-1",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name="Architecture Q&A",
+            revision_id="session-1",
+            source_type="host_selected_content",
+            content="Question: Which database? Answer: PostgreSQL",
+        ),
+        GroundingSource(
+            ref="host-session-session-1-2",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name="Meeting excerpt",
+            revision_id="session-1",
+            source_type="host_selected_content",
+            content="Launch is planned for Friday.",
+        ),
+    ]
+
+    extracted = await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Add these decisions to the architecture note.",
+        additional_sources=sources,
+    )
+
+    assert len(provider.calls) == 1
+    assert provider.calls[0]["prompt"] == "Add these decisions to the architecture note."
+    assert provider.sources == sources
+    assert all("NOTE CANDIDATE" not in (source.content or "") for source in provider.sources)
+    assert all(source.note_id is None for source in provider.sources)
+    assert isinstance(extracted, UpdateTargetContext)
+    assert extracted.item_contents == (
+        ("host-session-session-1-1", "Use PostgreSQL.", ()),
+        ("host-session-session-1-2", "Launch Friday.", ()),
+    )
+
+
+@pytest.mark.anyio
+async def test_update_extraction_batches_sources_with_budgeted_structured_results(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class PerBatchExtractionProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            self.sources = sources
+            self.calls.append(values)
+            items = [
+                {
+                    "item_ref": source.ref,
+                    "content": f"Extracted {source.ref}",
+                    "destination_note_names": ["Research Notes"],
+                }
+                for source in sources
+            ]
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        "items": items,
+                    }
+                ),
+            )
+
+    provider = PerBatchExtractionProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    expected_sources = [
+        GroundingSource(
+            ref=f"item-{index}",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name=f"Item {index}",
+            revision_id="session-1",
+            source_type="host_selected_content",
+            content=f"Content for item {index}",
+        )
+        for index in range(1, 4)
+    ]
+    packed_calls: list[tuple[list[GroundingSource], dict[str, object]]] = []
+
+    def pack_two_batches(
+        _provider: object,
+        sources: list[GroundingSource],
+        **kwargs: object,
+    ) -> list[list[GroundingSource]]:
+        packed_calls.append((sources, kwargs))
+        return [sources[:2], sources[2:]]
+
+    monkeypatch.setattr(service, "_source_batches", pack_two_batches)
+
+    extracted = await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Apply the shared instruction to each source.",
+        additional_sources=expected_sources,
+    )
+
+    assert len(packed_calls) == 1
+    assert packed_calls[0][0] == expected_sources
+    assert len(provider.calls) == 2
+    assert [call["max_completion_tokens"] for call in provider.calls] == [800, 400]
+    assert "within 3200 characters" in str(provider.calls[0]["instructions"])
+    assert "within 1600 characters" in str(provider.calls[1]["instructions"])
+    for call in provider.calls:
+        prompt_material = " ".join(
+            [str(call.get("prompt", "")), *(str(value) for value in call.get("instructions", []))]
+        ).casefold()
+        assert "character" in prompt_material
+        assert "output" in prompt_material
+    assert extracted.item_contents == tuple(
+        (source.ref, f"Extracted {source.ref}", ("Research Notes",))
+        for source in expected_sources
+    )
+
+
+@pytest.mark.anyio
+async def test_update_extraction_returns_structured_destinations_per_item_and_preserves_batch_refs(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class PerItemDestinationProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            batch_sources = values["sources"]
+            assert isinstance(batch_sources, list)
+            self.calls.append(values)
+            self.sources.extend(batch_sources)
+            items = [
+                {
+                    "item_ref": source.ref,
+                    "content": f"Extracted {source.ref}",
+                    "destination_note_names": {
+                        "item-a": ["Note A"],
+                        "item-b": ["Note B"],
+                        "item-c": ["Note A", "Note B"],
+                    }[source.ref],
+                }
+                for source in batch_sources
+            ]
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        "items": items,
+                    }
+                ),
+            )
+
+    provider = PerItemDestinationProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    sources = [
+        GroundingSource(
+            ref=f"item-{letter.lower()}",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name=f"Item {letter}",
+            revision_id="session-1",
+            source_type="host_selected_content",
+            content=f"Selected evidence {letter}",
+        )
+        for letter in "ABC"
+    ]
+    monkeypatch.setattr(
+        service,
+        "_source_batches",
+        lambda _provider, all_sources, **_kwargs: [
+            [all_sources[0], all_sources[1]],
+            [all_sources[2]],
+        ],
+    )
+
+    extracted = await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Apply this shared instruction independently to every selected item.",
+        additional_sources=sources,
+    )
+
+    assert len(provider.calls) == 2
+    assert [[source.ref for source in call["sources"]] for call in provider.calls] == [
+        ["item-a", "item-b"],
+        ["item-c"],
+    ]
+    assert provider.sources == sources
+    assert all(source.note_id is None for source in provider.sources)
+    assert all(source.source_type == "host_selected_content" for source in provider.sources)
+    assert extracted.item_contents == tuple(
+        (source.ref, f"Extracted {source.ref}", destinations)
+        for source, destinations in zip(
+            sources,
+            (("Note A",), ("Note B",), ("Note A", "Note B")),
+            strict=True,
+        )
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "batch_items",
+    [
+        [{"item_ref": "selected", "content": "one"}, {"item_ref": "selected", "content": "duplicate"}],
+        [{"item_ref": "unknown", "content": "unmapped"}],
+        [],
+    ],
+)
+async def test_update_extraction_rejects_duplicate_unknown_or_missing_refs_within_batch(
+    db_session: AsyncSession,
+    batch_items: list[dict[str, str]],
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer",
+            answer=json.dumps(
+                {
+                    "kind": "answer",
+                    "answer": None,
+                    "citations": [],
+                    "proposal": None,
+                    "items": batch_items,
+                }
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    source = GroundingSource(
+        ref="selected",
+        note_id=None,
+        attachment_id=None,
+        drive_file_id="mcp-host-selected-content",
+        name="Selected item",
+        revision_id="session-1",
+        source_type="host_selected_content",
+        content="Selected content",
+    )
+
+    with pytest.raises(GenerativeAiError, match="item references|invalid output"):
+        await service.extract_update_context(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Apply this instruction.",
+            additional_sources=[source],
+        )
+
+
+@pytest.mark.anyio
+async def test_update_extraction_rejects_mismatched_selected_item_refs(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer",
+            answer=json.dumps(
+                {
+                    "kind": "answer",
+                    "answer": None,
+                    "citations": [],
+                    "proposal": None,
+                        "items": [{"item_ref": "unknown-item", "content": "unmapped", "destination_note_names": []}],
+                }
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    source = GroundingSource(
+        ref="selected-item",
+        note_id=None,
+        attachment_id=None,
+        drive_file_id="mcp-host-selected-content",
+        name="Selected item",
+        revision_id="session-1",
+        source_type="host_selected_content",
+        content="Selected content",
+    )
+
+    with pytest.raises(GenerativeAiError, match="mismatched item references"):
+        await service.extract_update_context(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Apply this instruction to each item.",
+            additional_sources=[source],
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("chunk_ref", "destination_id", "error_match"),
+    [
+        ("not-the-supplied-chunk", "General", "mismatched chunk references"),
+        ("clean-chunk-1", "unauthorized-note", "disallowed destination"),
+    ],
+)
+async def test_unmapped_update_routing_rejects_invalid_refs_and_destinations(
+    db_session: AsyncSession,
+    chunk_ref: str,
+    destination_id: str,
+    error_match: str,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="answer",
+            answer=json.dumps(
+                {
+                    "kind": "answer",
+                    "answer": None,
+                    "citations": [],
+                    "proposal": None,
+                    "assignments": [
+                        {"chunk_ref": chunk_ref, "destination_id": destination_id}
+                    ],
+                }
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    with pytest.raises(GenerativeAiError, match=error_match):
+        await service.route_unmapped_update_chunks(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Route the unmatched update.",
+            chunks=[("clean-chunk-1", "Cleaned update evidence")],
+            allowed_notes=[("mapped-note", "Mapped note")],
+        )
 
 
 class BatchedCreateProvider(FakeProvider):
@@ -514,12 +948,13 @@ async def test_assistant_request_replay_returns_completed_response_without_reexe
     )
     await _complete_request_replay(db_session, claimed, response)
 
-    replayed = await _claim_request_replay(
-        db_session, auth=auth, payload=payload, idempotency_key="same-request"
-    )
-
-    assert isinstance(replayed, AssistantResponse)
-    assert replayed.model_dump() == response.model_dump()
+    record = await db_session.scalar(select(AssistantRequestReplay))
+    assert record is not None
+    assert record.response_payload is None
+    with pytest.raises(HTTPException, match="already being processed"):
+        await _claim_request_replay(
+            db_session, auth=auth, payload=payload, idempotency_key="same-request"
+        )
 
 
 def test_explicit_action_commands_override_response_mode() -> None:
@@ -750,8 +1185,9 @@ async def test_note_question_persists_audit_and_validated_citation(
             metadata={"total_tokens": 24},
         )
     )
+    workspace_service = FakeWorkspaceService()
     service = AssistantService(
-        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=provider,
         retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
@@ -769,8 +1205,10 @@ async def test_note_question_persists_audit_and_validated_citation(
     assert provider.sources[0].content.startswith("# Plan")
     run = await db_session.get(AiRun, result.run_id)
     assert run is not None and run.status == "completed"
-    messages = list(await db_session.scalars(select(AiMessage).order_by(AiMessage.created_at)))
-    assert [message.role for message in messages] == ["user", "assistant"]
+    assert [
+        message.split(":", 1)[0]
+        for message in workspace_service.conversation_messages[result.conversation_id]
+    ] == ["user", "assistant"]
 
 
 @pytest.mark.anyio
@@ -940,7 +1378,9 @@ async def test_update_sends_only_the_semantically_matched_target_section(
         explicit_route="/update",
     )
 
-    assert [source.content for source in provider.sources] == ["# Plan\nShip this week."]
+    assert len(provider.sources) == 1
+    assert "section heading/path: Plan" in provider.sources[0].content
+    assert "section content:\n# Plan\nShip this week." in provider.sources[0].content
     assert "Timeline" not in provider.sources[0].content
 
 
@@ -960,7 +1400,7 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
                 tag_ids=(),
                 preview="Add source-backed details.",
                 reason="The selected document contains new information.",
-                source_refs=("source-1", "global-update-context"),
+                source_refs=("chunk-attachment-chunk-attachment-1",),
                 patches=(SectionPatch("Decisions", "add", "Approve the launch."),),
             ),
         )
@@ -983,10 +1423,101 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
     )
 
     assert result.kind == "proposal"
-    global_sources = [source for source in provider.sources if source.ref == "global-update-context"]
-    assert len(global_sources) == 1
-    assert global_sources[0].name == "Unmapped update source context"
-    assert "Source document evidence" in global_sources[0].content
+    assert len(provider.sources) == 1
+    assert provider.sources[0].attachment_id is None
+    assert "section heading/path: Plan" in provider.sources[0].content
+    assert provider.sources[0].content.endswith(
+        "Chunk description: Launch decision summary\n\n"
+        "Original text:\nSource document evidence for the requested update."
+    )
+    assert provider.sources[0].ref == "source-1"
+    assert "DOCUMENT SOURCE chunk-attachment-chunk-attachment-1" in provider.sources[0].content
+    assert "Mapping score" not in provider.sources[0].content
+    assert "lexical=" not in provider.sources[0].content
+    assert "Relevance card:" not in provider.sources[0].content
+    assert "Evidence:" not in provider.sources[0].content
+
+
+@pytest.mark.anyio
+async def test_update_inverts_multiple_document_chunks_into_one_note_section_source(
+    db_session: AsyncSession,
+) -> None:
+    class MultipleAttachmentRetrieval(FakeWorkspaceRetrievalService):
+        async def retrieve(
+            self,
+            *args: object,
+            revisions_by_attachment_id: dict[str, str] | None = None,
+            **kwargs: object,
+        ) -> list[RetrievedChunk]:
+            chunks = await super().retrieve(
+                *args,
+                revisions_by_attachment_id=revisions_by_attachment_id,
+                **kwargs,
+            )
+            if revisions_by_attachment_id:
+                chunks.append(
+                    RetrievedChunk(
+                        chunk_id="attachment-chunk-attachment-2",
+                        note_id=None,
+                        attachment_id="attachment-1",
+                        source_type="attachment",
+                        drive_file_id="drive-attachment-1",
+                        name="Meeting notes",
+                        revision_id="attachment-revision-1",
+                        text="Second source document evidence.",
+                        section_path=("Source",),
+                        line_start=3,
+                        line_end=4,
+                        embedding=(1.0, 0.0),
+                        card_description="Second launch decision summary",
+                    )
+                )
+            return chunks
+
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content=None,
+                tag_ids=(),
+                preview="Add source-backed details.",
+                reason="The selected document contains new information.",
+                source_refs=(
+                    "chunk-attachment-chunk-attachment-1",
+                    "chunk-attachment-chunk-attachment-2",
+                ),
+                patches=(SectionPatch("Plan", "replace", "Ship with both decisions."),),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=MultipleAttachmentRetrieval(),  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the plan from the selected document.",
+        note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
+        explicit_route="/update",
+    )
+
+    assert len(provider.sources) == 1
+    grouped = provider.sources[0].content
+    assert "section heading/path: Plan" in grouped
+    assert "Source document evidence for the requested update." in grouped
+    assert "Second source document evidence." in grouped
+    assert "Mapping score" not in grouped
+    assert "semantic=" not in grouped
+    assert "lexical=" not in grouped
 
 
 @pytest.mark.anyio
@@ -1237,33 +1768,26 @@ async def test_conversation_context_is_limited_by_route_and_prior_operation(
     db_session.add(conversation)
     await db_session.flush()
     start = datetime(2026, 1, 1, tzinfo=UTC)
-    for index in range(5):
-        db_session.add_all(
-            [
-                AiMessage(
-                    conversation_id=conversation.id,
-                    role="user",
-                    content=f"Question {index}",
-                    created_at=start + timedelta(minutes=index * 2),
-                ),
-                AiMessage(
-                    conversation_id=conversation.id,
-                    role="assistant",
-                    content=f"Answer {index}",
-                    created_at=start + timedelta(minutes=index * 2 + 1),
-                ),
-            ]
-        )
+    workspace_service = FakeWorkspaceService()
+    workspace_service.conversation_messages[conversation.id] = [
+        value
+        for index in range(5)
+        for value in (f"user: Question {index}", f"assistant: Answer {index}")
+    ]
     await db_session.commit()
     service = AssistantService(
-        workspace_service=FakeWorkspaceService(),
+        workspace_service=workspace_service,
         provider=FakeProvider(  # type: ignore[arg-type]
             GeneratedResult(kind="answer", answer="Unused.")
         ),
     )
 
     answer_context = await service._conversation_context(
-        db_session, conversation.id, route=AssistantRoute.GENERAL_ANSWER
+        db_session,
+        user=user,
+        workspace=workspace,
+        conversation_id=conversation.id,
+        route=AssistantRoute.GENERAL_ANSWER,
     )
     assert len(answer_context) == 8
     assert answer_context[0] == "user: Question 1"
@@ -1271,7 +1795,11 @@ async def test_conversation_context_is_limited_by_route_and_prior_operation(
 
     assert (
         await service._conversation_context(
-            db_session, conversation.id, route=AssistantRoute.UPDATE_NOTE
+            db_session,
+            user=user,
+            workspace=workspace,
+            conversation_id=conversation.id,
+            route=AssistantRoute.UPDATE_NOTE,
         )
         == []
     )
@@ -1288,7 +1816,11 @@ async def test_conversation_context_is_limited_by_route_and_prior_operation(
     )
     await db_session.commit()
     update_context = await service._conversation_context(
-        db_session, conversation.id, route=AssistantRoute.UPDATE_NOTE
+        db_session,
+        user=user,
+        workspace=workspace,
+        conversation_id=conversation.id,
+        route=AssistantRoute.UPDATE_NOTE,
     )
     assert update_context == ["user: Question 4", "assistant: Answer 4"]
 
@@ -1380,6 +1912,12 @@ async def test_write_proposal_requires_approval_then_executes(
     )
     assert approval.status == "executed"
     assert workspace_service.executed == [("update_note", ("note-1", "# Updated plan"))]
+    run = await db_session.get(AiRun, approval.ai_run_id)
+    assert run is not None and run.conversation_id is not None
+    links = list(await db_session.scalars(select(NoteConversationLink)))
+    assert [(link.note_id, link.conversation_id) for link in links] == [
+        ("note-1", run.conversation_id)
+    ]
 
 
 @pytest.mark.anyio
@@ -1446,6 +1984,9 @@ async def test_section_patches_create_independent_approvals_for_one_note(
     assert accepted_after is not None and accepted_after.status == "executed"
     assert rejected_after is not None and rejected_after.status == "rejected"
     assert workspace_service.executed == [("update_note", ("note-1", "# Plan\nUpdated plan.\n"))]
+    links = list(await db_session.scalars(select(NoteConversationLink)))
+    assert len(links) == 1
+    assert links[0].note_id == "note-1"
 
 
 @pytest.mark.anyio
@@ -2278,6 +2819,104 @@ async def test_create_note_accepts_indexed_markdown_attachment(
 
 
 @pytest.mark.anyio
+async def test_create_provider_receives_chunk_description_and_original_text(
+    db_session: AsyncSession,
+) -> None:
+    class CreateProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            self.sources = values["sources"]  # type: ignore[assignment]
+            self.calls.append(values)
+            if values["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER:
+                return GeneratedResult(
+                    kind="answer",
+                    answer=json.dumps(
+                        {
+                            "retrieval_path": "topic_hybrid",
+                            "topics": ["launch"],
+                            "has_equation": False,
+                            "has_table": False,
+                        }
+                    ),
+                )
+            return self.result
+
+    class CreateRetrieval:
+        @staticmethod
+        def encode_query(_: str) -> tuple[float, ...]:
+            return ()
+
+    class CreateCardContext:
+        @staticmethod
+        async def build_topic_hybrid_context(*_: object, **__: object) -> object:
+            chunk = SimpleNamespace(
+                id="attachment-chunk-1",
+                text="The launch was approved.",
+                section_path=("Decisions",),
+                line_start=4,
+                line_end=4,
+            )
+            return SimpleNamespace(
+                chunks=[
+                    (
+                        chunk,
+                        None,
+                        "attachment-1",
+                        "attachment",
+                        "attachment-revision-1",
+                        "Launch decision summary",
+                    )
+                ]
+            )
+
+    user, workspace = await context(db_session)
+    provider = CreateProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="create_note",
+                target_id=None,
+                name="Launch.md",
+                content="# Launch",
+                tag_ids=(),
+                preview="Create launch note.",
+                reason="Requested.",
+                source_refs=("chunk-attachment-chunk-1",),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=CreateRetrieval(),  # type: ignore[arg-type]
+        card_context_builder=CreateCardContext(),  # type: ignore[arg-type]
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Create a launch note.",
+        note_ids=[],
+        attachment_ids=["attachment-1"],
+        explicit_route="create_note",
+    )
+
+    assert result.kind == "proposal"
+    create_call = next(
+        call for call in provider.calls if call["route"] == AssistantRoute.CREATE_NOTE
+    )
+    source = create_call["sources"][0]
+    assert isinstance(source, GroundingSource)
+    assert source.ref == "chunk-attachment-chunk-1"
+    assert source.content == (
+        "Chunk description: Launch decision summary\n\n"
+        "Original text:\nThe launch was approved."
+    )
+    assert "Relevance card:" not in source.content
+    assert "Evidence:" not in source.content
+
+
+@pytest.mark.anyio
 async def test_create_without_instruction_uses_workspace_default(
     db_session: AsyncSession,
 ) -> None:
@@ -2415,6 +3054,8 @@ def test_assistant_system_prompt_is_route_specific(
     assert prompt == expected_prompt
     assert required_text in prompt
     assert "Return exactly one valid JSON object with only these keys" in prompt
+    if route == AssistantRoute.UPDATE_NOTE:
+        assert "Mapping scores are internal retrieval metadata" not in prompt
     if route in {
         AssistantRoute.GENERAL_ANSWER,
         AssistantRoute.ANSWER_FROM_NOTES,

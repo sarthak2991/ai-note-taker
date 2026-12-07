@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from ai_notes.db.models import (
+    AiConversation,
     Attachment,
     Base,
     DriveChangeSubscription,
@@ -15,6 +16,7 @@ from ai_notes.db.models import (
     ExtractionJob,
     KnowledgeScopeFolder,
     Note,
+    NoteConversationLink,
     NoteVersion,
     User,
     Workspace,
@@ -24,6 +26,7 @@ from ai_notes.integrations.google_drive import (
     FOLDER_MIME_TYPE,
     GOOGLE_DOCUMENT_MIME_TYPE,
     DriveItem,
+    GoogleDriveError,
 )
 from ai_notes.services.workspace import (
     WorkspaceConflictError,
@@ -31,6 +34,7 @@ from ai_notes.services.workspace import (
     WorkspaceItemNotFoundError,
     WorkspaceService,
 )
+from ai_notes.services.conversation_store import CONVERSATION_FILE_MARKER
 
 
 class FakeOnboarding:
@@ -46,6 +50,8 @@ class FakeDrive:
     def __init__(self) -> None:
         self.counter = 0
         self.get_item_calls = 0
+        self.list_children_calls = 0
+        self.denied_file_ids: set[str] = set()
         self.items: dict[str, DriveItem] = {
             "root": self._item("root", "AI Notes", FOLDER_MIME_TYPE, ()),
         }
@@ -64,6 +70,7 @@ class FakeDrive:
         parents: tuple[str, ...],
         *,
         trashed: bool = False,
+        app_properties: dict[str, str] | None = None,
     ) -> DriveItem:
         return DriveItem(
             id=item_id,
@@ -73,6 +80,7 @@ class FakeDrive:
             trashed=trashed,
             modified_at=datetime.now(UTC),
             revision_id=f"revision-{self.counter}",
+            app_properties=app_properties or {},
         )
 
     async def create_file(
@@ -83,9 +91,12 @@ class FakeDrive:
         name: str,
         mime_type: str,
         content: bytes,
+        app_properties: dict[str, str] | None = None,
     ) -> DriveItem:
         self.counter += 1
-        item = self._item(f"file-{self.counter}", name, mime_type, (parent_id,))
+        item = self._item(
+            f"file-{self.counter}", name, mime_type, (parent_id,), app_properties=app_properties
+        )
         self.items[item.id] = item
         self.content[item.id] = content
         self._record_content_revision(item, content)
@@ -113,7 +124,13 @@ class FakeDrive:
     async def update_google_document(self, _: str, file_id: str, *, content: str) -> DriveItem:
         self.counter += 1
         current = self.items[file_id]
-        item = self._item(file_id, current.name, GOOGLE_DOCUMENT_MIME_TYPE, current.parent_ids)
+        item = self._item(
+            file_id,
+            current.name,
+            GOOGLE_DOCUMENT_MIME_TYPE,
+            current.parent_ids,
+            app_properties=current.app_properties,
+        )
         self.items[file_id] = item
         self.content[file_id] = content.encode("utf-8")
         self._record_content_revision(item, self.content[file_id])
@@ -121,6 +138,8 @@ class FakeDrive:
 
     async def get_item(self, _: str, file_id: str) -> DriveItem:
         self.get_item_calls += 1
+        if file_id in self.denied_file_ids:
+            raise GoogleDriveError("not shared")
         return self.items[file_id]
 
     async def download(self, _: str, file_id: str) -> bytes:
@@ -129,6 +148,7 @@ class FakeDrive:
     async def list_children(
         self, _: str, parent_id: str, *, include_trashed: bool = False
     ) -> list[DriveItem]:
+        self.list_children_calls += 1
         return [
             item
             for item in self.items.values()
@@ -140,7 +160,13 @@ class FakeDrive:
     ) -> DriveItem:
         self.counter += 1
         current = self.items[file_id]
-        item = self._item(file_id, current.name, mime_type, current.parent_ids)
+        item = self._item(
+            file_id,
+            current.name,
+            mime_type,
+            current.parent_ids,
+            app_properties=current.app_properties,
+        )
         self.items[file_id] = item
         self.content[file_id] = content
         self._record_content_revision(item, content)
@@ -541,6 +567,14 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
         mime_type="application/pdf",
         content=b"PDF",
     )
+    await drive.create_file(
+        "drive-token",
+        parent_id="root",
+        name="looks-like-a-document.md",
+        mime_type="text/markdown",
+        content=b'{"schema_version":"1","conversations":[]}',
+        app_properties={"ai_notes_type": CONVERSATION_FILE_MARKER, "note_id": "note-1"},
+    )
     service = WorkspaceService(
         onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
         drive_gateway=drive,  # type: ignore[arg-type]
@@ -550,7 +584,7 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
 
     assert result.notes_added == 1
     assert result.attachments_added == 1
-    assert result.items_seen == 3
+    assert result.items_seen == 4
     imported_note = await db_session.scalar(
         select(Note).where(Note.drive_file_id != "root")
     )
@@ -760,3 +794,132 @@ async def test_links_include_forward_links_and_backlinks(db_session: AsyncSessio
         db_session, workspace=workspace, note_id=second.id
     )] == [link.id]
     assert await db_session.scalar(select(Note).where(Note.id == first.id)) is not None
+
+
+@pytest.mark.anyio
+async def test_note_conversation_view_returns_only_approved_linked_conversations(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Plan.md", content="# Plan"
+    )
+    conversation = AiConversation(workspace_id=workspace.id, created_by_user_id=user.id)
+    db_session.add(conversation)
+    await db_session.flush()
+    db_session.add(NoteConversationLink(note_id=note.id, conversation_id=conversation.id))
+    await service.record_conversation_message(
+        db_session,
+        user=user,
+        workspace=workspace,
+        conversation_id=conversation.id,
+        role="user",
+        content="Update launch plan.",
+    )
+    await service.record_conversation_message(
+        db_session,
+        user=user,
+        workspace=workspace,
+        conversation_id=conversation.id,
+        role="assistant",
+        content="Add the launch date.",
+    )
+    await db_session.commit()
+
+    viewer = User(
+        google_subject="shared-viewer",
+        email="viewer@example.com",
+        display_name="Shared Viewer",
+    )
+    db_session.add(viewer)
+    await db_session.commit()
+
+    values = await service.list_note_conversations(
+        db_session, user=viewer, workspace=workspace, note_id=note.id
+    )
+
+    assert len(values) == 1
+    assert values[0].title == "Update launch plan."
+    assert [message.content for message in values[0].messages] == [
+        "Update launch plan.",
+        "Add the launch date.",
+    ]
+
+
+@pytest.mark.anyio
+async def test_directly_shared_personal_note_viewer_can_read_owner_conversation(
+    db_session: AsyncSession,
+) -> None:
+    owner, workspace = await workspace_context(db_session)
+    viewer = User(
+        google_subject="direct-viewer",
+        email="direct-viewer@example.com",
+        display_name="Direct Viewer",
+    )
+    db_session.add(viewer)
+    await db_session.commit()
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=owner, workspace=workspace, name="Private.md", content="Private"
+    )
+    conversation = AiConversation(workspace_id=workspace.id, created_by_user_id=owner.id)
+    db_session.add(conversation)
+    await db_session.flush()
+    db_session.add(NoteConversationLink(note_id=note.id, conversation_id=conversation.id))
+    await service.record_conversation_message(
+        db_session,
+        user=owner,
+        workspace=workspace,
+        conversation_id=conversation.id,
+        role="assistant",
+        content="Shared answer.",
+    )
+    await db_session.commit()
+
+    values = await service.list_note_conversations(
+        db_session, user=viewer, workspace=workspace, note_id=note.id
+    )
+
+    assert values[0].messages[0].content == "Shared answer."
+
+
+@pytest.mark.anyio
+async def test_unauthorized_personal_note_is_rejected_before_conversation_fetch(
+    db_session: AsyncSession,
+) -> None:
+    owner, workspace = await workspace_context(db_session)
+    viewer = User(
+        google_subject="unauthorized-viewer",
+        email="unauthorized@example.com",
+        display_name="Unauthorized Viewer",
+    )
+    db_session.add(viewer)
+    await db_session.commit()
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=owner, workspace=workspace, name="Private.md", content="Private"
+    )
+    before = drive.get_item_calls
+    before_children = drive.list_children_calls
+    drive.denied_file_ids.add(note.drive_file_id)
+
+    with pytest.raises(WorkspaceItemNotFoundError):
+        await service.list_note_conversations(
+            db_session, user=viewer, workspace=workspace, note_id=note.id
+        )
+
+    assert drive.get_item_calls == before + 1
+    assert drive.list_children_calls == before_children

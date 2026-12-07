@@ -254,6 +254,7 @@ def get_assistant_service() -> AssistantService:
         ),
         create_target_total_tokens=settings.create_target_total_tokens,
         create_reserved_completion_tokens=settings.create_reserved_completion_tokens,
+        extracted_update_reserved_completion_tokens=settings.extracted_update_reserved_completion_tokens,
         create_safety_margin_tokens=settings.create_safety_margin_tokens,
         llm_audit=get_llm_audit_service(),
     )

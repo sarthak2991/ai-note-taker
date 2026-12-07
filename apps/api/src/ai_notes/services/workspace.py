@@ -10,12 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
     Attachment,
+    AiConversation,
     ContentExtraction,
     DriveChangeSubscription,
     DriveRoot,
     ExtractionJob,
     KnowledgeScopeFolder,
     Note,
+    NoteConversationLink,
     NoteLink,
     NoteVersion,
     User,
@@ -25,11 +27,19 @@ from ai_notes.db.models import (
 from ai_notes.integrations.google_drive import (
     GOOGLE_DOCUMENT_MIME_TYPE,
     DriveItem,
+    GoogleDriveError,
     GoogleDriveGateway,
 )
 from ai_notes.services.ingestion import (
     IngestionService,
     supports_ingestion_mime_type,
+)
+from ai_notes.services.conversation_store import (
+    CONVERSATION_FILE_MARKER,
+    TRANSIENT_FILE_MARKER,
+    DriveConversationStore,
+    is_conversation_file,
+    utc_iso,
 )
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.user_ai_preferences import DEFAULT_OCR_TIER, parse_user_ai_preferences
@@ -101,6 +111,23 @@ class AttachmentView:
 
 
 @dataclass(frozen=True)
+class ConversationMessageView:
+    id: str
+    role: str
+    content: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class NoteConversationView:
+    id: str
+    title: str | None
+    created_at: datetime
+    updated_at: datetime
+    messages: tuple[ConversationMessageView, ...]
+
+
+@dataclass(frozen=True)
 class SyncResult:
     notes_added: int
     attachments_added: int
@@ -132,6 +159,7 @@ class WorkspaceService:
         self.onboarding = onboarding
         self.drive = drive_gateway or onboarding.drive_gateway
         self.ingestion = ingestion or IngestionService()
+        self.conversations = DriveConversationStore(self.drive)
 
     async def create_note(
         self,
@@ -264,6 +292,8 @@ class WorkspaceService:
             requested_scope=knowledge_scope,
         )
         item = await self.drive.get_item(token, drive_file_id)
+        if is_conversation_file(item):
+            raise WorkspaceContentError("Conversation files cannot be imported for extraction.")
         if item.is_folder:
             raise WorkspaceContentError("Drive folders cannot be imported for extraction.")
         if item.trashed:
@@ -480,6 +510,319 @@ class WorkspaceService:
                 raise WorkspaceContentError("This file is not editable text.") from error
         return await self._note_with_extraction_status(session, note, item, content)
 
+    async def list_note_conversations(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        note_id: str,
+    ) -> list[NoteConversationView]:
+        """Return conversations through the note's authorization and owner Drive connection."""
+        note = await self._note_for_conversation_viewer(
+            session, user=user, workspace=workspace, note_id=note_id
+        )
+        owner = await session.get(User, note.created_by_user_id)
+        if owner is None:
+            raise WorkspaceItemNotFoundError("Note not found.")
+        token = await self.onboarding.get_drive_access_token(session, user=owner)
+        links = list(
+            await session.scalars(
+                select(NoteConversationLink)
+                .where(
+                    NoteConversationLink.note_id == note_id,
+                )
+            )
+        )
+        parent_id = note.scope_folder_id or (
+            note.drive_parent_ids[0] if note.drive_parent_ids else None
+        )
+        if parent_id is None:
+            return []
+        item, transcripts = await self.conversations.read_file(
+            token,
+            parent_id,
+            marker=CONVERSATION_FILE_MARKER,
+            target_id=note.id,
+        )
+        if item is None:
+            return []
+        linked_ids = {link.conversation_id for link in links}
+        result = []
+        for transcript in transcripts:
+            if transcript.get("id") not in linked_ids:
+                continue
+            try:
+                created = datetime.fromisoformat(str(transcript["created_at"]))
+                updated = datetime.fromisoformat(str(transcript["updated_at"]))
+                messages = tuple(
+                    ConversationMessageView(
+                        id=str(message["id"]),
+                        role=str(message["role"]),
+                        content=str(message["content"]),
+                        created_at=datetime.fromisoformat(str(message["created_at"])),
+                    )
+                    for message in transcript["messages"]
+                )
+            except (KeyError, TypeError, ValueError) as error:
+                raise WorkspaceContentError("Conversation file is malformed.") from error
+            result.append(
+                NoteConversationView(
+                    id=str(transcript["id"]),
+                    title=(
+                        str(transcript["title"])
+                        if isinstance(transcript.get("title"), str)
+                        else None
+                    ),
+                    created_at=created,
+                    updated_at=updated,
+                    messages=messages,
+                )
+            )
+        return sorted(result, key=lambda conversation: conversation.updated_at, reverse=True)
+
+    async def _note_for_conversation_viewer(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        note_id: str,
+    ) -> Note:
+        """Authorize by app scope, or by existing Drive access for a direct share."""
+        note = await self._note(session, workspace.id, note_id)
+        if note.knowledge_scope != "personal" or note.created_by_user_id == user.id:
+            return note
+        token = await self.onboarding.get_drive_access_token(session, user=user)
+        try:
+            await self.drive.get_item(token, note.drive_file_id)
+        except GoogleDriveError as error:
+            raise WorkspaceItemNotFoundError("Note not found.") from error
+        return note
+
+    async def record_conversation_message(
+        self, session: AsyncSession, *, user: User, workspace: Workspace,
+        conversation_id: str, role: str, content: str,
+    ) -> None:
+        """Persist a turn to an owner-scoped Drive file, never to a message row."""
+        linked_notes = list(
+            await session.scalars(
+                select(Note)
+                .join(NoteConversationLink, NoteConversationLink.note_id == Note.id)
+                .where(
+                    NoteConversationLink.conversation_id == conversation_id,
+                    Note.workspace_id == workspace.id,
+                )
+            )
+        )
+        now = utc_iso()
+        if not linked_notes:
+            root = await session.scalar(
+                select(DriveRoot).where(DriveRoot.workspace_id == workspace.id)
+            )
+            if root is None:
+                raise WorkspaceContentError("Google Drive root is not provisioned.")
+            token = await self.onboarding.get_drive_access_token(session, user=user)
+            _, transcripts = await self.conversations.read_file(
+                token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER, target_id=conversation_id
+            )
+            await self._append_conversation_message(
+                token,
+                root.drive_file_id,
+                marker=TRANSIENT_FILE_MARKER,
+                target_id=conversation_id,
+                transcripts=transcripts,
+                role=role,
+                content=content,
+                now=now,
+            )
+            return
+        for note in linked_notes:
+            owner = await session.get(User, note.created_by_user_id)
+            if owner is None:
+                raise WorkspaceItemNotFoundError("Note owner not found.")
+            parent_id = note.scope_folder_id or (
+                note.drive_parent_ids[0] if note.drive_parent_ids else None
+            )
+            if parent_id is None:
+                raise WorkspaceContentError("Note conversation location is unavailable.")
+            token = await self.onboarding.get_drive_access_token(session, user=owner)
+            _, transcripts = await self.conversations.read_file(
+                token, parent_id, marker=CONVERSATION_FILE_MARKER, target_id=note.id
+            )
+            await self._append_conversation_message(
+                token,
+                parent_id,
+                marker=CONVERSATION_FILE_MARKER,
+                target_id=note.id,
+                transcripts=transcripts,
+                role=role,
+                content=content,
+                now=now,
+                conversation_id=conversation_id,
+            )
+
+    async def _append_conversation_message(
+        self,
+        token: str,
+        parent_id: str,
+        *,
+        marker: str,
+        target_id: str,
+        transcripts: list[dict[str, object]],
+        role: str,
+        content: str,
+        now: str,
+        conversation_id: str | None = None,
+    ) -> None:
+        conversation_id = conversation_id or target_id
+        transcript = next(
+            (entry for entry in transcripts if entry.get("id") == conversation_id), None
+        )
+        if transcript is None:
+            transcript = {
+                "id": conversation_id,
+                "created_at": now,
+                "updated_at": now,
+                "messages": [],
+            }
+            transcripts.append(transcript)
+        if role == "user" and not transcript.get("title"):
+            transcript["title"] = content.strip()[:100] or "Assistant conversation"
+        messages = transcript.setdefault("messages", [])
+        if not isinstance(messages, list):
+            raise WorkspaceContentError("Conversation file is malformed.")
+        messages.append(
+            {"id": str(uuid4()), "role": role, "content": content, "created_at": now}
+        )
+        transcript["updated_at"] = now
+        await self.conversations.write_file(
+            token,
+            parent_id,
+            marker=marker,
+            target_id=target_id,
+            conversations=transcripts,
+        )
+
+    async def read_conversation_context(
+        self, session: AsyncSession, *, user: User, workspace: Workspace,
+        conversation_id: str, message_limit: int,
+    ) -> list[str]:
+        linked = await session.execute(
+            select(Note, NoteConversationLink)
+            .join(NoteConversationLink, NoteConversationLink.note_id == Note.id)
+            .where(
+                NoteConversationLink.conversation_id == conversation_id,
+                Note.workspace_id == workspace.id,
+            )
+            .limit(1)
+        )
+        linked_row = linked.first()
+        if linked_row is not None:
+            note = linked_row[0]
+            owner = await session.get(User, note.created_by_user_id)
+            if owner is None:
+                return []
+            token = await self.onboarding.get_drive_access_token(session, user=owner)
+            parent_id = note.scope_folder_id or (
+                note.drive_parent_ids[0] if note.drive_parent_ids else None
+            )
+            if parent_id is None:
+                return []
+            _, transcripts = await self.conversations.read_file(
+                token, parent_id, marker=CONVERSATION_FILE_MARKER, target_id=note.id
+            )
+        else:
+            root = await session.scalar(
+                select(DriveRoot).where(DriveRoot.workspace_id == workspace.id)
+            )
+            if root is None:
+                return []
+            token = await self.onboarding.get_drive_access_token(session, user=user)
+            _, transcripts = await self.conversations.read_file(
+                token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER,
+                target_id=conversation_id,
+            )
+        transcript = next(
+            (entry for entry in transcripts if entry.get("id") == conversation_id), None
+        )
+        if transcript is None:
+            return []
+        messages = transcript.get("messages", [])
+        return [f"{message['role']}: {message['content']}" for message in messages[-message_limit:]]
+
+    async def link_conversation_to_note(
+        self, session: AsyncSession, *, user: User, workspace: Workspace,
+        note_id: str, conversation_id: str,
+    ) -> None:
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
+        owner = await session.get(User, note.created_by_user_id)
+        if owner is None:
+            raise WorkspaceItemNotFoundError("Note not found.")
+        token = await self.onboarding.get_drive_access_token(session, user=owner)
+        root = await session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+        if root is None:
+            raise WorkspaceContentError("Google Drive root is not provisioned.")
+        _, transient = await self.conversations.read_file(
+            token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER, target_id=conversation_id
+        )
+        parent_id = note.scope_folder_id or (
+            note.drive_parent_ids[0] if note.drive_parent_ids else None
+        )
+        if parent_id is None:
+            raise WorkspaceContentError("Note conversation location is unavailable.")
+        _, linked = await self.conversations.read_file(
+            token, parent_id, marker=CONVERSATION_FILE_MARKER, target_id=note.id
+        )
+        source = next((entry for entry in transient if entry.get("id") == conversation_id), None)
+        if source is None:
+            existing_links = list(
+                await session.scalars(
+                    select(Note)
+                    .join(NoteConversationLink, NoteConversationLink.note_id == Note.id)
+                    .where(
+                        NoteConversationLink.conversation_id == conversation_id,
+                        Note.id != note.id,
+                        Note.workspace_id == workspace.id,
+                    )
+                )
+            )
+            for source_note in existing_links:
+                source_owner = await session.get(User, source_note.created_by_user_id)
+                source_parent = source_note.scope_folder_id or (
+                    source_note.drive_parent_ids[0] if source_note.drive_parent_ids else None
+                )
+                if source_owner is None or source_parent is None:
+                    continue
+                source_token = await self.onboarding.get_drive_access_token(
+                    session, user=source_owner
+                )
+                _, source_transcripts = await self.conversations.read_file(
+                    source_token,
+                    source_parent,
+                    marker=CONVERSATION_FILE_MARKER,
+                    target_id=source_note.id,
+                )
+                source = next(
+                    (entry for entry in source_transcripts if entry.get("id") == conversation_id),
+                    None,
+                )
+                if source is not None:
+                    break
+        destination = next((entry for entry in linked if entry.get("id") == conversation_id), None)
+        if source is not None and destination is None:
+            linked.append(source)
+            await self.conversations.write_file(
+                token, parent_id, marker=CONVERSATION_FILE_MARKER,
+                target_id=note.id, conversations=linked,
+            )
+        if source is not None and transient:
+            transient = [entry for entry in transient if entry.get("id") != conversation_id]
+            await self.conversations.write_file(
+                token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER,
+                target_id=conversation_id, conversations=transient,
+            )
+
     async def get_note_update_grounding(
         self,
         session: AsyncSession,
@@ -654,6 +997,8 @@ class WorkspaceService:
         notes_to_index: list[tuple[Note, DriveItem, NoteVersion | None]] = []
         attachments_to_index: list[tuple[Attachment, DriveItem]] = []
         for item in items:
+            if is_conversation_file(item):
+                continue
             if item.is_folder or item.name == RULES_FILE_NAME:
                 if item.name == RULES_FILE_NAME:
                     existing_note = known_notes.get(item.id)
@@ -856,6 +1201,8 @@ class WorkspaceService:
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, note.drive_file_id)
+        if is_conversation_file(item):
+            raise WorkspaceContentError("Conversation files cannot be reindexed.")
         if item.trashed:
             raise WorkspaceItemNotFoundError("Note is trashed.")
         if not supports_ingestion_mime_type(item.mime_type):
@@ -896,6 +1243,8 @@ class WorkspaceService:
             raise WorkspaceItemNotFoundError("Attachment not found.")
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, attachment.drive_file_id)
+        if is_conversation_file(item):
+            raise WorkspaceContentError("Conversation files cannot be reindexed.")
         if item.trashed:
             raise WorkspaceItemNotFoundError("Attachment is trashed.")
         if not supports_ingestion_mime_type(item.mime_type):

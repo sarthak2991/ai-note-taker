@@ -13,6 +13,7 @@ import {
   getIngestionDocument,
   listIngestionDocuments,
   listOperationalEvents,
+  listNoteConversations,
   runDockerOperation,
   provisionDriveRoot,
   setNoteTrashed,
@@ -502,6 +503,18 @@ describe('API client', () => {
           decision: 'approve_selected_reject_unselected',
         }),
       }),
+    );
+  });
+
+  it('loads conversations linked to a note for the note viewer', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify([{ id: 'conversation-1', title: 'Launch', created_at: 'now', updated_at: 'now', messages: [] }]), { status: 200 }),
+    );
+
+    await expect(listNoteConversations('app-session', 'note-1', fetcher)).resolves.toHaveLength(1);
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/notes/note-1/conversations',
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer app-session' }) }),
     );
   });
 });

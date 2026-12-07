@@ -15,7 +15,7 @@ class RecordingSession:
 
 
 @pytest.mark.anyio
-async def test_llm_audit_encrypts_payloads_and_removes_credentials() -> None:
+async def test_llm_audit_does_not_persist_conversation_payloads() -> None:
     audit = LlmAuditService(enabled=True, cipher=TokenCipher(Fernet.generate_key().decode()))
     session = RecordingSession()
     workspace = Workspace(id="workspace", name="Workspace")
@@ -43,6 +43,4 @@ async def test_llm_audit_encrypts_payloads_and_removes_credentials() -> None:
         ],
     )
 
-    record = session.records[0]
-    assert audit.decrypt(record.encrypted_request) == {"messages": ["private prompt"]}  # type: ignore[attr-defined]
-    assert audit.decrypt(record.encrypted_response) == {"choices": ["private response"]}  # type: ignore[attr-defined]
+    assert session.records == []

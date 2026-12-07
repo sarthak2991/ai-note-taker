@@ -1956,7 +1956,8 @@ def _parser() -> argparse.ArgumentParser:
         description="Run AI Notes ingestion locally without Drive or a DB."
     )
     parser.add_argument(
-        "action", choices=("inspect", "create", "update", "evaluate", "evaluate-update")
+        "action",
+        choices=("inspect", "create", "update", "evaluate", "evaluate-update", "evaluate-mcp-update"),
     )
     parser.add_argument("sources", nargs="*", type=Path, help="Files or folders to ingest.")
     parser.add_argument(
@@ -2037,8 +2038,8 @@ def _parser() -> argparse.ArgumentParser:
         "--router-response-file",
         type=Path,
         help=(
-            "Replay router or update-evaluation decisions from a saved "
-            "llm_api_response.json or llm_api_transcript.jsonl without calling a provider."
+            "Replay retrieval-router decisions from a saved llm_api_response.json or "
+            "llm_api_transcript.jsonl without calling a provider."
         ),
     )
     parser.add_argument(
@@ -2080,7 +2081,7 @@ def _parser() -> argparse.ArgumentParser:
 async def _main_async(args: argparse.Namespace) -> int:
     if args.knowledge_base and args.sources:
         raise ValueError("local_knowledge_base_cannot_be_combined_with_sources")
-    if not args.knowledge_base and not args.sources:
+    if not args.knowledge_base and not args.sources and args.action != "evaluate-mcp-update":
         raise ValueError("local_lab_requires_sources_or_knowledge_base")
     if args.embedding_batch_size < 1:
         raise ValueError("local_embedding_batch_size_must_be_positive")
@@ -2141,27 +2142,11 @@ async def _main_async(args: argparse.Namespace) -> int:
             raise ValueError("local_evaluate_update_requires_dataset_catalogs")
         if not args.evaluation_output:
             raise ValueError("local_evaluate_update_requires_output")
-        if args.router_batch_size < 1:
-            raise ValueError("local_update_evaluation_batch_size_must_be_positive")
         if args.update_case_limit is not None and args.update_case_limit < 1:
             raise ValueError("local_update_case_limit_must_be_positive")
-        from evaluation.update_evaluation import dataset_requires_llm, evaluate_dataset
+        from evaluation.update_evaluation import evaluate_dataset
 
         encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
-        provider: GenerativeAiProvider | None = None
-        if dataset_requires_llm(args.dataset, limit=args.update_case_limit):
-            if args.router_response_file:
-                from evaluation.update_evaluation import load_replay_provider
-
-                provider = load_replay_provider(args.router_response_file)
-            else:
-                settings = Settings(_env_file=args.env_file)
-                _, raw_provider = _lab_providers(args, settings)
-                provider = LocalApprovedGenerativeAiProvider(
-                    raw_provider,
-                    Path(".local/llm_api_content.json"),
-                    api_keys=_configured_provider_keys(settings),
-                )
         results = await evaluate_dataset(
             dataset_path=args.dataset,
             document_catalog_path=args.chunk_catalog,
@@ -2169,20 +2154,40 @@ async def _main_async(args: argparse.Namespace) -> int:
             knowledge_base_path=args.knowledge_base,
             output_path=args.evaluation_output,
             encoder=encoder,
-            provider=provider,
-            batch_size=args.router_batch_size,
             case_limit=args.update_case_limit,
         )
         mapping_matches = sum(bool(row["mapping_match"]) for row in results)
-        llm_results = [row for row in results if row["new_note_creation_match"] is not None]
-        llm_matches = sum(
-            bool(row["new_note_creation_match"] and row["unmapped_actions_match"])
-            for row in llm_results
-        )
         print(
             f"Wrote local update evaluation: {args.evaluation_output} "
-            f"(mapping matches {mapping_matches}/{len(results)}, "
-            f"LLM decisions {llm_matches}/{len(llm_results)})"
+            f"(mapping matches {mapping_matches}/{len(results)})"
+        )
+        return 0
+    if args.action == "evaluate-mcp-update":
+        if not args.dataset or not args.evaluation_output:
+            raise ValueError("local_mcp_update_evaluation_requires_dataset_and_output")
+        if args.update_case_limit is not None and args.update_case_limit < 1:
+            raise ValueError("local_mcp_update_case_limit_must_be_positive")
+        from evaluation.mcp_update_evaluation import evaluate_dataset
+
+        settings = Settings(_env_file=args.env_file)
+        _, raw_provider = _lab_providers(args, settings)
+        approved_provider = LocalApprovedGenerativeAiProvider(
+            raw_provider,
+            Path(".local/llm_api_content.json"),
+            api_keys=_configured_provider_keys(settings),
+        )
+        results = await evaluate_dataset(
+            dataset_path=args.dataset,
+            output_path=args.evaluation_output,
+            provider=approved_provider,
+            api_keys=_configured_provider_keys(settings),
+            case_limit=args.update_case_limit,
+            max_completion_tokens=settings.assistant_max_completion_tokens,
+        )
+        action_matches = sum(bool(row["actions_match"]) for row in results)
+        print(
+            f"Wrote local MCP update evaluation: {args.evaluation_output} "
+            f"(action matches {action_matches}/{len(results)})"
         )
         return 0
     settings = Settings(_env_file=args.env_file)

@@ -44,6 +44,7 @@ from ai_notes.db.models import (
 from ai_notes.db.session import session_factory
 from ai_notes.integrations.gemini_chunk_cards import GeminiChunkCardProvider
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError, GoogleDriveGateway
+from ai_notes.services.conversation_store import is_conversation_file
 from ai_notes.integrations.groq_chunk_cards import (
     ChunkCardQuotaError,
     GroqChunkCardProvider,
@@ -355,6 +356,9 @@ class ExtractionWorker:
                     return
                 token = await self.onboarding.get_drive_access_token(session, user=source.user)
                 item = await self.drive.get_item(token, source.drive_file_id)
+                if is_conversation_file(item):
+                    await self._fail_permanently(session, job, "conversation_file_excluded", actor_email)
+                    return
                 revision = _drive_revision(
                     item,
                     # Note versions use the job's persisted fallback when Drive

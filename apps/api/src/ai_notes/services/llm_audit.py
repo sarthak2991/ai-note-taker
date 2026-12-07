@@ -41,24 +41,9 @@ class LlmAuditService:
         run: AiRun,
         attempts: Iterable[dict[str, Any]],
     ) -> None:
-        if not self.enabled or self.cipher is None:
-            return
-        for number, attempt in enumerate(attempts, start=1):
-            request = attempt.get("request")
-            response = attempt.get("response")
-            session.add(
-                LlmAuditRecord(
-                    workspace_id=workspace.id,
-                    ai_run_id=run.id,
-                    requested_by_user_id=user.id,
-                    provider=str(attempt.get("provider", "unknown")),
-                    model=str(attempt.get("model", "unknown")),
-                    attempt_number=number,
-                    validation=_sanitize(attempt.get("validation", {})),
-                    encrypted_request=self._encrypt(request),
-                    encrypted_response=self._encrypt(response),
-                )
-            )
+        # Prompts and model replies are conversation content. Keep the existing
+        # audit API as a no-op so callers remain compatible without persisting it.
+        return
 
     def decrypt(self, value: str | None) -> object | None:
         if value is None or self.cipher is None:

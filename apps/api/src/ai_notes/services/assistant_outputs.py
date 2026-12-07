@@ -153,6 +153,42 @@ class EvaluationUpdateBatchOutput(BaseModel):
     decisions: list[EvaluationUpdateDecisionOutput] = Field(min_length=1, max_length=100)
 
 
+class EvaluationMcpActionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["create", "update"]
+    note_name: str = Field(min_length=1, max_length=255)
+    conversation_item_ids: list[str] = Field(max_length=100)
+
+
+class EvaluationMcpDecisionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=80)
+    actions: list[EvaluationMcpActionOutput] = Field(max_length=100)
+    unmapped_conversation_item_ids: list[str] = Field(max_length=100)
+
+
+class EvaluationMcpUpdateBatchOutput(BaseModel):
+    """Typed batch response for local MCP-shaped update evaluation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["answer"]
+    answer: str | None = None
+    citations: list[CitationOutput] = Field(default_factory=list, max_length=1)
+    proposal: None = None
+    decisions: list[EvaluationMcpDecisionOutput] = Field(min_length=1, max_length=100)
+
+
+class UpdateItemExtractionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_ref: str = Field(min_length=1, max_length=255)
+    content: str = Field(default="", max_length=100_000)
+    destination_note_names: list[str] = Field(default_factory=list, max_length=10)
+
+
 class UpdateTargetExtractionOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -160,8 +196,24 @@ class UpdateTargetExtractionOutput(BaseModel):
     answer: None = None
     citations: list[CitationOutput] = Field(default_factory=list, max_length=1)
     proposal: None = None
-    target_note_ids: list[str] = Field(default_factory=list, max_length=20)
-    content: str = Field(default="", max_length=100_000)
+    items: list[UpdateItemExtractionOutput] = Field(max_length=100)
+
+
+class UnmappedUpdateAssignmentOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_ref: str = Field(min_length=1, max_length=255)
+    destination_id: str = Field(min_length=1, max_length=255)
+
+
+class UnmappedUpdateRoutingOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["answer"]
+    answer: None = None
+    citations: list[CitationOutput] = Field(default_factory=list, max_length=1)
+    proposal: None = None
+    assignments: list[UnmappedUpdateAssignmentOutput] = Field(max_length=500)
 
 
 class RuleCombinationOutput(BaseModel):
@@ -201,7 +253,9 @@ RouteOutput = (
     | RetrievalFilterOutput
     | EvaluationRouterBatchOutput
     | EvaluationUpdateBatchOutput
+    | EvaluationMcpUpdateBatchOutput
     | UpdateTargetExtractionOutput
+    | UnmappedUpdateRoutingOutput
 )
 
 
@@ -219,8 +273,12 @@ def route_output_schema(route: AssistantRoute) -> type[BaseModel]:
         return EvaluationRouterBatchOutput
     if route == AssistantRoute.EVALUATION_UPDATE:
         return EvaluationUpdateBatchOutput
+    if route == AssistantRoute.EVALUATION_MCP_UPDATE:
+        return EvaluationMcpUpdateBatchOutput
     if route == AssistantRoute.EXTRACT_UPDATE_TARGETS:
         return UpdateTargetExtractionOutput
+    if route == AssistantRoute.ROUTE_UNMAPPED_UPDATE_CHUNKS:
+        return UnmappedUpdateRoutingOutput
     if route in {AssistantRoute.CREATE_NOTE, AssistantRoute.MERGE_NOTE}:
         return CreateNoteOutput
     if route == AssistantRoute.UPDATE_NOTE:

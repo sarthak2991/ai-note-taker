@@ -12,9 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
     AiConversation,
-    AiMessage,
     AiRun,
     ApprovalRequest,
+    NoteConversationLink,
     User,
     Workspace,
 )
@@ -60,6 +60,47 @@ from ai_notes.services.workspace import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _format_chunk_grounding_content(*, description: str, text: str) -> str:
+    """Format a chunk description and its original text for create and update grounding."""
+    return f"Chunk description: {description}\n\nOriginal text:\n{text}"
+
+
+def _format_update_target_content(
+    *,
+    section_path: tuple[str, ...],
+    section_content: str,
+    mapped_documents: list[tuple[str, RetrievedChunk]],
+) -> str:
+    """Serialize one note section with all mapped document evidence.
+
+    Mapping scores are useful for deterministic retrieval, but they are not
+    authoring context. The provider needs the editable section and the evidence
+    selected for it, grouped together so the pair cannot be split across calls.
+    """
+    lines = [
+        "SOURCE NOTE CHUNK",
+        f"section heading/path: {' > '.join(section_path) or 'Document'}",
+        "section content:",
+        section_content,
+    ]
+    if mapped_documents:
+        lines.extend(("", "MAPPED DOCUMENT CHUNKS:"))
+        for source_ref, document in mapped_documents:
+            lines.extend(
+                (
+                    f"DOCUMENT SOURCE {source_ref}",
+                    f"section heading/path: {' > '.join(document.section_path) or 'Document'}",
+                    "content:",
+                    _format_chunk_grounding_content(
+                        description=document.card_description,
+                        text=document.text,
+                    ),
+                )
+            )
+    return "\n".join(lines)
+
 
 READ_ROUTES = {
     AssistantRoute.ANSWER_FROM_NOTES,
@@ -233,8 +274,7 @@ class UpdateCandidate:
 
 @dataclass(frozen=True)
 class UpdateTargetContext:
-    target_note_ids: tuple[str, ...]
-    content: str
+    item_contents: tuple[tuple[str, str, tuple[str, ...]], ...]
 
 
 class AssistantService:
@@ -253,6 +293,7 @@ class AssistantService:
         card_context_builder: CardContextBuilder | None = None,
         create_target_total_tokens: int = 50_000,
         create_reserved_completion_tokens: int = 160,
+        extracted_update_reserved_completion_tokens: int = 400,
         create_safety_margin_tokens: int = 512,
         create_evidence_batch_characters: int | None = None,
         llm_audit: LlmAuditService | None = None,
@@ -269,6 +310,7 @@ class AssistantService:
         self.card_context_builder = card_context_builder
         self.create_target_total_tokens = create_target_total_tokens
         self.create_reserved_completion_tokens = create_reserved_completion_tokens
+        self.extracted_update_reserved_completion_tokens = extracted_update_reserved_completion_tokens
         self.create_safety_margin_tokens = create_safety_margin_tokens
         # Kept only for the local-lab compatibility path; API create uses tokens.
         self.create_evidence_batch_characters = create_evidence_batch_characters
@@ -336,6 +378,7 @@ class AssistantService:
         allow_no_change: bool = False,
         additional_sources: list[GroundingSource] | None = None,
         retrieval_strategy: RetrievalStrategy | None = None,
+        expected_create_name: str | None = None,
     ) -> AssistantReply:
         raw_prompt = prompt.strip()
         route, prompt, effective_response_mode = self._resolve_request(
@@ -432,9 +475,20 @@ class AssistantService:
             conversation_id=conversation_id,
             prompt=prompt,
         )
+        prior_context = await self._conversation_context(
+            session, user=user, workspace=workspace, conversation_id=conversation.id, route=route
+        )
+        # Update evidence is mapped in _sources(); conversation_context is only
+        # explicitly selected pending-draft authoring context. Do not implicitly
+        # inject prior chat messages into an update request.
         conversation_context = await self._selected_draft_context(
             session, user=user, workspace=workspace, approval_id=draft_approval_id
         )
+        if route in READ_ROUTES or route in {
+            AssistantRoute.CREATE_NOTE,
+            AssistantRoute.UPDATE_NOTE,
+        }:
+            conversation_context = [*prior_context, *conversation_context]
         sources = await self._sources(
             session,
             user=user,
@@ -488,13 +542,12 @@ class AssistantService:
             model=active_provider.model,
             input_references=references,
         )
-        session.add_all(
-            [
-                AiMessage(conversation_id=conversation.id, role="user", content=prompt),
-                run,
-            ]
-        )
+        session.add(run)
         await session.commit()
+        await self.workspace_service.record_conversation_message(
+            session, user=user, workspace=workspace, conversation_id=conversation.id,
+            role="user", content=prompt,
+        )
 
         active_provider = _AuditedProvider(
             provider=active_provider,
@@ -647,7 +700,10 @@ class AssistantService:
                             drive_file_id=selected_attachment_metadata[attachment_id].drive_file_id,
                             name=selected_attachment_metadata[attachment_id].name,
                             revision_id=revision_id,
-                            content=f"Relevance card: {description}\n\nEvidence:\n{chunk.text}",
+                            content=_format_chunk_grounding_content(
+                                description=description,
+                                text=chunk.text,
+                            ),
                             section_path=tuple(chunk.section_path or ()),
                             line_start=chunk.line_start,
                             line_end=chunk.line_end,
@@ -723,6 +779,7 @@ class AssistantService:
                 generated=generated,
                 allow_no_change=allow_no_change,
                 create_knowledge_scope=create_knowledge_scope,
+                expected_create_name=expected_create_name,
                 response_mode=effective_response_mode
                 or (
                     "general"
@@ -1195,22 +1252,10 @@ class AssistantService:
         prompt: str,
         additional_sources: list[GroundingSource] | None = None,
     ) -> UpdateTargetContext:
-        """Use a typed model call to extract note targets and actionable content."""
-        candidates: list[GroundingSource] = []
-        list_notes = getattr(self.workspace_service, "list_notes", None)
-        if callable(list_notes):
-            for note in (await list_notes(session, user=user, workspace=workspace))[:50]:
-                candidates.append(
-                    GroundingSource(
-                        ref=f"target-note-{note.id}",
-                        note_id=note.id,
-                        drive_file_id=note.drive_file_id,
-                        name=note.name,
-                        revision_id=note.revision_id,
-                        content=f"NOTE CANDIDATE\nid: {note.id}\nname: {note.name}",
-                        parent_ids=note.parent_ids,
-                    )
-                )
+        """Extract actionable update content independently for every selected item."""
+        sources = list(additional_sources or [])
+        if not sources:
+            raise ValueError("add_to_notes_selected_content_required")
         keys: dict[str, str] = {}
         if self.credential_service is not None:
             for provider_name in (
@@ -1225,29 +1270,209 @@ class AssistantService:
                 if value:
                     keys[provider_name] = value
         api_key = keys.get("groq")
-        result = await self.provider.generate(
+        base_instructions: list[str] = []
+        batches = self._source_batches(
+            self.provider,
+            sources,
             prompt=prompt,
-            route=AssistantRoute.EXTRACT_UPDATE_TARGETS,
-            sources=[*candidates, *(additional_sources or [])],
-            instructions=[],
-            safety_identifier=hashlib.sha256(user.id.encode()).hexdigest(),
-            api_key=api_key,
-            api_keys=keys,
+            instructions=base_instructions,
             conversation_context=[],
-            max_completion_tokens=512,
         )
-        try:
-            from ai_notes.services.assistant_outputs import UpdateTargetExtractionOutput
+        from ai_notes.services.assistant_outputs import UpdateTargetExtractionOutput
 
-            extracted = UpdateTargetExtractionOutput.model_validate_json(result.answer or "{}")
-        except Exception as error:
-            raise GenerativeAiError("Update target extraction returned invalid output.") from error
-        allowed = {source.note_id for source in candidates if source.note_id}
-        target_ids = tuple(
-            dict.fromkeys(note_id for note_id in extracted.target_note_ids if note_id in allowed)
+        extracted_batches = []
+        for batch in batches:
+            completion_tokens = min(
+                16_384,
+                max(1, len(batch)) * self.extracted_update_reserved_completion_tokens,
+            )
+            # English prose averages about four characters per token; this is a
+            # guidance limit, while the provider enforces the completion-token cap.
+            character_budget = completion_tokens * 4
+            instructions = [
+                *base_instructions,
+                f"Keep this batch's approximate total output within {character_budget} characters "
+                f"(about {completion_tokens} output tokens at 4 characters per token).",
+            ]
+            result = await self.provider.generate(
+                prompt=prompt,
+                route=AssistantRoute.EXTRACT_UPDATE_TARGETS,
+                sources=batch,
+                instructions=instructions,
+                safety_identifier=hashlib.sha256(user.id.encode()).hexdigest(),
+                api_key=api_key,
+                api_keys=keys,
+                conversation_context=[],
+                max_completion_tokens=completion_tokens,
+            )
+            try:
+                extracted = UpdateTargetExtractionOutput.model_validate_json(result.answer or "{}")
+            except Exception as error:
+                raise GenerativeAiError("Update target extraction returned invalid output.") from error
+            expected_refs = [source.ref for source in batch]
+            returned_refs = [item.item_ref for item in extracted.items]
+            if len(returned_refs) != len(expected_refs) or set(returned_refs) != set(expected_refs):
+                raise GenerativeAiError("Update item extraction returned mismatched item references.")
+            extracted_batches.append(extracted)
+
+        items_by_ref = {
+            item.item_ref: item
+            for value in extracted_batches
+            for item in value.items
+        }
+        expected_refs = [source.ref for source in sources]
+        if len(items_by_ref) != len(expected_refs) or set(items_by_ref) != set(expected_refs):
+            raise GenerativeAiError("Update item extraction returned mismatched item references.")
+        item_contents_list: list[tuple[str, str, tuple[str, ...]]] = []
+        for ref in expected_refs:
+            item = items_by_ref[ref]
+            names_by_normalized: dict[str, str] = {}
+            for raw_name in item.destination_note_names:
+                name = raw_name.strip()
+                if not name:
+                    raise GenerativeAiError("Update extraction returned an empty destination name.")
+                names_by_normalized.setdefault(" ".join(name.casefold().split()), name)
+            item_contents_list.append(
+                (ref, item.content.strip(), tuple(names_by_normalized.values()))
+            )
+        item_contents = tuple(item_contents_list)
+        self._log("Update item content extracted", workspace, user, str(len(item_contents)))
+        return UpdateTargetContext(item_contents=item_contents)
+
+    async def route_unmapped_update_chunks(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        prompt: str,
+        chunks: list[tuple[str, str]],
+        allowed_notes: list[tuple[str, str]],
+    ) -> dict[str, str]:
+        """Route cleaned unmapped chunks only to General or notes already mapped."""
+        if not chunks:
+            return {}
+        from ai_notes.services.assistant_outputs import UnmappedUpdateRoutingOutput
+
+        general_id = "General"
+        allowed_ids = {general_id, *(note_id for note_id, _ in allowed_notes)}
+        sources = [
+            GroundingSource(
+                ref=chunk_ref,
+                note_id=None,
+                attachment_id=None,
+                drive_file_id="mcp-cleaned-update-content",
+                name="Cleaned MCP update content",
+                revision_id=None,
+                source_type="mcp_cleaned_update_chunk",
+                content=content,
+            )
+            for chunk_ref, content in chunks
+        ]
+        allowed_destinations = [
+            {"destination_id": general_id, "name": "General"},
+            *(
+                {"destination_id": note_id, "name": name}
+                for note_id, name in allowed_notes
+            ),
+        ]
+        keys: dict[str, str] = {}
+        if self.credential_service is not None:
+            for provider_name in (
+                "groq",
+                GEMINI_PROVIDER,
+                NVIDIA_NIM_PROVIDER,
+                OPENROUTER_PROVIDER,
+            ):
+                value = await self.credential_service.provider_key(
+                    session, user=user, provider=provider_name
+                )
+                if value:
+                    keys[provider_name] = value
+        route_prompt = (
+            "Route each cleaned update chunk to exactly one allowed destination. "
+            "Use General when no mapped note is suitable.\n\n"
+            f"USER INSTRUCTION:\n{prompt}"
         )
-        self._log("Update target context extracted", workspace, user, str(len(target_ids)))
-        return UpdateTargetContext(target_note_ids=target_ids, content=extracted.content.strip())
+        route_instructions = [
+            f"The complete destination allowlist is: {json.dumps(allowed_destinations)}. "
+            "Use only these destination_id values. Return every supplied chunk_ref once."
+        ]
+        batches = self._source_batches(
+            self.provider,
+            sources,
+            prompt=route_prompt,
+            instructions=route_instructions,
+            conversation_context=[],
+        )
+        assignments: dict[str, str] = {}
+        for batch in batches:
+            completion_tokens = min(
+                16_384,
+                max(1, len(batch)) * self.extracted_update_reserved_completion_tokens,
+            )
+            result = await self.provider.generate(
+                prompt=route_prompt,
+                route=AssistantRoute.ROUTE_UNMAPPED_UPDATE_CHUNKS,
+                sources=batch,
+                instructions=route_instructions,
+                safety_identifier=hashlib.sha256(user.id.encode()).hexdigest(),
+                api_key=keys.get("groq"),
+                api_keys=keys,
+                conversation_context=[],
+                max_completion_tokens=completion_tokens,
+            )
+            try:
+                routed = UnmappedUpdateRoutingOutput.model_validate_json(result.answer or "{}")
+            except Exception as error:
+                raise GenerativeAiError("Unmapped update routing returned invalid output.") from error
+            expected_refs = {source.ref for source in batch}
+            returned_refs = [item.chunk_ref for item in routed.assignments]
+            if len(returned_refs) != len(expected_refs) or set(returned_refs) != expected_refs:
+                raise GenerativeAiError(
+                    "Unmapped update routing returned mismatched chunk references."
+                )
+            if any(item.destination_id not in allowed_ids for item in routed.assignments):
+                raise GenerativeAiError(
+                    "Unmapped update routing returned a disallowed destination."
+                )
+            assignments.update(
+                {item.chunk_ref: item.destination_id for item in routed.assignments}
+            )
+        if set(assignments) != {chunk_ref for chunk_ref, _ in chunks}:
+            raise GenerativeAiError("Unmapped update routing omitted chunk references.")
+        self._log("Unmapped chunks routed safely", workspace, user, str(len(assignments)))
+        return assignments
+
+    async def submit_named_create(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        prompt: str,
+        name: str,
+        additional_sources: list[GroundingSource] | None = None,
+    ) -> AssistantReply:
+        """Create a pending, title-pinned note proposal for an explicitly named destination."""
+        exact_name = name.strip()
+        if not exact_name:
+            raise ValueError("add_to_notes_target_not_found")
+        return await self.submit(
+            session,
+            user=user,
+            workspace=workspace,
+            prompt=(
+                f"Create a note with the exact name {exact_name!r} from the supplied update content. "
+                "Preserve all supported details.\n\n" + prompt
+            ),
+            note_ids=[],
+            source_note_ids=[],
+            grounding_scope="selected",
+            explicit_route=AssistantRoute.CREATE_NOTE.value,
+            additional_sources=additional_sources,
+            expected_create_name=exact_name,
+        )
 
     async def submit_general_update(
         self,
@@ -1543,7 +1768,7 @@ class AssistantService:
                         raise AssistantConflictError(
                             "The target note changed after this proposal was created."
                         )
-                await self._execute(
+                written_note_id = await self._execute(
                     session,
                     user=user,
                     workspace=workspace,
@@ -1554,6 +1779,13 @@ class AssistantService:
                         if source.get("knowledge_scope") in {"personal", "global"}
                         else None
                     ),
+                )
+                await self._link_approval_conversation(
+                    session,
+                    user=user,
+                    workspace=workspace,
+                    approval=approval,
+                    note_id=written_note_id or proposal.target_id,
                 )
 
             section_only = all(
@@ -1599,6 +1831,11 @@ class AssistantService:
                         patches,
                     ),
                 )
+                for approval in selected:
+                    await self._link_approval_conversation(
+                        session, user=user, workspace=workspace, approval=approval,
+                        note_id=selected[0].target_id
+                    )
             else:
                 await execute_single(selected[0], proposals[0])
         except AssistantConflictError:
@@ -1702,6 +1939,7 @@ class AssistantService:
         response_mode: str = "notes",
         allow_no_change: bool = False,
         create_knowledge_scope: str | None = None,
+        expected_create_name: str | None = None,
     ) -> AssistantReply:
         run.status = "completed"
         run.completed_at = datetime.now(UTC)
@@ -1763,12 +2001,9 @@ class AssistantService:
                 "answer_characters": len(generated.answer),
                 "response_mode": response_mode,
             }
-            session.add(
-                AiMessage(
-                    conversation_id=conversation.id,
-                    role="assistant",
-                    content=generated.answer,
-                )
+            await self.workspace_service.record_conversation_message(
+                session, user=user, workspace=workspace, conversation_id=conversation.id,
+                role="assistant", content=generated.answer,
             )
             await session.commit()
             return AssistantReply(
@@ -1787,12 +2022,9 @@ class AssistantService:
         proposal = generated.proposal
         if allow_no_change and generated.kind == "answer" and not proposal:
             run.result_metadata = {**(run.result_metadata or {}), "judge_decision": "no_change"}
-            session.add(
-                AiMessage(
-                    conversation_id=conversation.id,
-                    role="assistant",
-                    content=generated.answer or "",
-                )
+            await self.workspace_service.record_conversation_message(
+                session, user=user, workspace=workspace, conversation_id=conversation.id,
+                role="assistant", content=generated.answer or "",
             )
             await session.commit()
             return AssistantReply(
@@ -1802,6 +2034,11 @@ class AssistantService:
             raise GenerativeAiError("Groq did not return the requested proposal.")
         if proposal.operation != expected_operation:
             raise GenerativeAiError("Groq proposed an operation outside the requested action.")
+        if expected_create_name is not None:
+            if route != AssistantRoute.CREATE_NOTE or proposal.operation != "create_note":
+                raise GenerativeAiError("The requested named note was not returned as a create proposal.")
+            if proposal.name != expected_create_name:
+                raise GenerativeAiError("The create proposal did not preserve the requested note name.")
         if proposal.operation == "update_note":
             proposal = replace(
                 proposal,
@@ -1858,17 +2095,12 @@ class AssistantService:
                 )
             )
             stored_proposals.append(stored)
-        session.add_all(
-            [
-                *approvals,
-                AiMessage(
-                    conversation_id=conversation.id,
-                    role="assistant",
-                    content=proposal.preview,
-                ),
-            ]
-        )
+        session.add_all(approvals)
         await session.commit()
+        await self.workspace_service.record_conversation_message(
+            session, user=user, workspace=workspace, conversation_id=conversation.id,
+            role="assistant", content=proposal.preview,
+        )
         return AssistantReply(
             conversation.id,
             run.id,
@@ -1904,17 +2136,21 @@ class AssistantService:
         conversation = AiConversation(
             workspace_id=workspace.id,
             created_by_user_id=user.id,
-            title=prompt.strip()[:100] or "Assistant request",
         )
         session.add(conversation)
         await session.flush()
         return conversation
 
     async def _conversation_context(
-        self, session: AsyncSession, conversation_id: str, *, route: AssistantRoute
+        self, session: AsyncSession, *, user: User, workspace: Workspace,
+        conversation_id: str, route: AssistantRoute
     ) -> list[str]:
         """Return only route-compatible, bounded prior conversation context."""
-        if route in {AssistantRoute.GENERAL_ANSWER, AssistantRoute.ANSWER_FROM_NOTES}:
+        if route in {
+            AssistantRoute.GENERAL_ANSWER,
+            AssistantRoute.ANSWER_FROM_NOTES,
+            AssistantRoute.COMBINED_ANSWER,
+        }:
             message_limit = 8  # Four user/assistant exchanges.
         elif route in {AssistantRoute.CREATE_NOTE, AssistantRoute.UPDATE_NOTE}:
             latest_run = await session.scalar(
@@ -1931,18 +2167,13 @@ class AssistantService:
             message_limit = 2  # The immediately preceding create/update exchange.
         else:
             return []
-        messages = list(
-            await session.scalars(
-                select(AiMessage)
-                .where(AiMessage.conversation_id == conversation_id)
-                .order_by(AiMessage.created_at.desc())
-                .limit(message_limit)
-            )
+        messages = await self.workspace_service.read_conversation_context(
+            session, user=user, workspace=workspace, conversation_id=conversation_id,
+            message_limit=message_limit,
         )
         result: list[str] = []
         used = 0
-        for message in reversed(messages):
-            text = f"{message.role}: {message.content}"
+        for text in messages:
             if used + len(text) > 12_000:
                 continue
             result.append(text)
@@ -1962,9 +2193,15 @@ class AssistantService:
         conversation_context: list[str],
     ) -> GeneratedResult:
         """Pack mapped update objects into bounded calls and combine section patches."""
+        # Mapped document sources remain in ``sources`` as a citation/provenance
+        # registry, while their content is already embedded in the target-section
+        # group sent to the provider. Sending both would duplicate evidence.
+        provider_sources = [
+            source for source in sources if source.source_type != "update_evidence_registry"
+        ]
         batches = self._source_batches(
             provider,
-            sources,
+            provider_sources,
             prompt=prompt,
             instructions=instructions,
             conversation_context=conversation_context,
@@ -2284,16 +2521,38 @@ class AssistantService:
                 ],
             )
             mappings_by_document_chunk: dict[str, list[UpdateChunkMapping]] = {}
+            mappings_by_note_chunk: dict[str, list[UpdateChunkMapping]] = {}
             for mapping in mappings:
                 mappings_by_document_chunk.setdefault(mapping.document_chunk.chunk_id, []).append(
                     mapping
                 )
+                mappings_by_note_chunk.setdefault(mapping.note_chunk.chunk_id, []).append(mapping)
             consumed_source_refs = {
                 source_ref
                 for _, note in selected_notes
                 for source_refs in (note.section_sources or {}).values()
                 for source_ref in source_refs
             }
+            source_by_document_chunk = {
+                chunk.chunk_id: source
+                for source in (additional_sources or [])
+                for chunk in additional_document_chunks
+                if chunk.chunk_id.startswith(f"{source.ref}-part-")
+            }
+            registered_document_refs: set[str] = set()
+
+            def document_source(
+                chunk: RetrievedChunk,
+            ) -> tuple[str, AttachmentView | GroundingSource] | None:
+                attachment = text_attachments.get(chunk.attachment_id)
+                host_source = source_by_document_chunk.get(chunk.chunk_id)
+                if attachment is None and host_source is None:
+                    return None
+                source_ref = (
+                    f"chunk-{chunk.chunk_id}" if attachment is not None else host_source.ref
+                )
+                return source_ref, attachment if attachment is not None else host_source
+
             for index, note in selected_notes:
                 chunks = relevant_chunks.get(note.id, [])
                 if not chunks:
@@ -2323,7 +2582,29 @@ class AssistantService:
                         note.content or "", chunk.section_path
                     )
                     content = section or chunk.text
-                    total += len(content)
+                    section_mappings: list[UpdateChunkMapping] = []
+                    for note_chunk in chunks:
+                        if note_chunk.section_path != chunk.section_path:
+                            continue
+                        section_mappings.extend(mappings_by_note_chunk.get(note_chunk.chunk_id, []))
+                    mapped_documents: list[tuple[str, RetrievedChunk]] = []
+                    seen_document_chunks: set[str] = set()
+                    for mapping in section_mappings:
+                        resolved = document_source(mapping.document_chunk)
+                        if (
+                            resolved is None
+                            or resolved[0] in consumed_source_refs
+                            or mapping.document_chunk.chunk_id in seen_document_chunks
+                        ):
+                            continue
+                        seen_document_chunks.add(mapping.document_chunk.chunk_id)
+                        mapped_documents.append((resolved[0], mapping.document_chunk))
+                    grouped_content = _format_update_target_content(
+                        section_path=chunk.section_path,
+                        section_content=content,
+                        mapped_documents=mapped_documents,
+                    )
+                    total += len(grouped_content)
                     if total > self.max_context_characters:
                         raise AssistantContextLimitError(
                             "Relevant update sections exceed the assistant context limit."
@@ -2339,28 +2620,48 @@ class AssistantService:
                             drive_file_id=note.drive_file_id,
                             name=note.name,
                             revision_id=note.revision_id,
-                            content=content,
+                            content=grouped_content,
                             section_path=chunk.section_path,
                             line_start=chunk.line_start,
                             line_end=chunk.line_end,
                             parent_ids=note.parent_ids,
                         )
                     )
-            source_by_document_chunk = {
-                chunk.chunk_id: source
-                for source in (additional_sources or [])
-                for chunk in additional_document_chunks
-                if chunk.chunk_id.startswith(f"{source.ref}-part-")
-            }
+                    for source_ref, document in mapped_documents:
+                        if source_ref in registered_document_refs:
+                            continue
+                        resolved = document_source(document)
+                        if resolved is None:
+                            continue
+                        _, source = resolved
+                        registered_document_refs.add(source_ref)
+                        sources.append(
+                            GroundingSource(
+                                ref=source_ref,
+                                note_id=None,
+                                attachment_id=(
+                                    source.id if isinstance(source, AttachmentView) else None
+                                ),
+                                source_type="update_evidence_registry",
+                                drive_file_id=source.drive_file_id,
+                                name=source.name,
+                                revision_id=document.revision_id,
+                                content=_format_chunk_grounding_content(
+                                    description=document.card_description,
+                                    text=document.text,
+                                ),
+                                section_path=document.section_path,
+                                line_start=document.line_start,
+                                line_end=document.line_end,
+                                parent_ids=source.parent_ids,
+                            )
+                        )
             unmapped_chunks: list[tuple[RetrievedChunk, AttachmentView | GroundingSource]] = []
             for chunk in document_chunks:
-                attachment = text_attachments.get(chunk.attachment_id)
-                host_source = source_by_document_chunk.get(chunk.chunk_id)
-                if attachment is None and host_source is None:
+                resolved = document_source(chunk)
+                if resolved is None:
                     continue
-                source_ref = (
-                    f"chunk-{chunk.chunk_id}" if attachment is not None else host_source.ref
-                )
+                source_ref, source = resolved
                 if source_ref in consumed_source_refs:
                     continue
                 document_mappings = mappings_by_document_chunk.get(chunk.chunk_id, [])
@@ -2368,57 +2669,17 @@ class AssistantService:
                     unmapped_chunks.append(
                         (
                             chunk,
-                            attachment if attachment is not None else host_source,
+                            source,
                         )
                     )
                     continue
-                mapping_context = "".join(
-                    (
-                        "Mapped target note section: "
-                        f"{'> '.join(mapping.note_chunk.section_path) or 'Document'}\n"
-                        f"Mapping score: {mapping.score:.3f} "
-                        f"(semantic={mapping.semantic_score:.3f}, "
-                        f"lexical={mapping.lexical_score:.3f})\n"
-                    )
-                    for mapping in document_mappings
-                )
-                card_context = (
-                    f"Topics: {', '.join(chunk.card_topics)}\n"
-                    f"Description: {chunk.card_description}\n"
-                )
-                content = f"{mapping_context}{card_context}Update source content:\n{chunk.text}"
-                total += len(content)
-                if total > self.max_context_characters:
-                    raise AssistantContextLimitError(
-                        "Relevant update sections exceed the assistant context limit."
-                    )
-                sources.append(
-                    GroundingSource(
-                        ref=source_ref,
-                        note_id=None,
-                        attachment_id=attachment.id if attachment is not None else None,
-                        source_type=chunk.source_type,
-                        drive_file_id=(
-                            attachment.drive_file_id
-                            if attachment is not None
-                            else host_source.drive_file_id
-                        ),
-                        name=attachment.name if attachment is not None else host_source.name,
-                        revision_id=chunk.revision_id,
-                        content=content,
-                        section_path=chunk.section_path,
-                        line_start=chunk.line_start,
-                        line_end=chunk.line_end,
-                        parent_ids=(
-                            attachment.parent_ids
-                            if attachment is not None
-                            else host_source.parent_ids
-                        ),
-                    )
-                )
             if unmapped_chunks:
                 global_content = "\n\n".join(
-                    f"UNMAPPED SOURCE CHUNK {chunk.chunk_id} ({source.name}):\n{chunk.text}"
+                    f"UNMAPPED SOURCE CHUNK {chunk.chunk_id} ({source.name}):\n"
+                    + _format_chunk_grounding_content(
+                        description=chunk.card_description,
+                        text=chunk.text,
+                    )
                     for chunk, source in unmapped_chunks
                 )
                 sources.append(
@@ -2661,6 +2922,38 @@ class AssistantService:
             raise AssistantContextLimitError("RULES.md exceeds the assistant context limit.")
         return rules_file
 
+    async def _link_approval_conversation(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        approval: ApprovalRequest,
+        note_id: str | None,
+    ) -> None:
+        """Link an approved proposal's persisted conversation to its resulting note."""
+        if not note_id or not approval.ai_run_id:
+            return
+        conversation_id = await session.scalar(
+            select(AiRun.conversation_id).where(AiRun.id == approval.ai_run_id)
+        )
+        if not conversation_id:
+            return
+        await self.workspace_service.link_conversation_to_note(
+            session, user=user, workspace=workspace, note_id=note_id,
+            conversation_id=conversation_id,
+        )
+        existing = await session.scalar(
+            select(NoteConversationLink).where(
+                NoteConversationLink.note_id == note_id,
+                NoteConversationLink.conversation_id == conversation_id,
+            )
+        )
+        if existing is None:
+            session.add(
+                NoteConversationLink(note_id=note_id, conversation_id=conversation_id)
+            )
+
     async def _execute(
         self,
         session: AsyncSession,
@@ -2670,9 +2963,9 @@ class AssistantService:
         proposal: GeneratedProposal,
         expected_revision_id: str | None = None,
         create_knowledge_scope: str | None = None,
-    ) -> None:
+    ) -> str | None:
         if proposal.operation == "create_note":
-            await self.workspace_service.create_note(
+            created = await self.workspace_service.create_note(
                 session,
                 user=user,
                 workspace=workspace,
@@ -2683,6 +2976,7 @@ class AssistantService:
                     {"__all__": list(proposal.source_refs)} if proposal.source_refs else None
                 ),
             )
+            return created.id if created is not None else None
         elif proposal.operation == "update_note" and proposal.target_id:
             content = proposal.content
             section_sources: dict[str, list[str]] | None = None
@@ -2705,6 +2999,7 @@ class AssistantService:
                 expected_revision_id=expected_revision_id,
                 section_sources=section_sources,
             )
+            return proposal.target_id
         elif proposal.operation == "trash_note" and proposal.target_id:
             await self.workspace_service.set_note_trashed(
                 session,
@@ -2712,6 +3007,7 @@ class AssistantService:
                 workspace=workspace,
                 note_id=proposal.target_id,
             )
+            return proposal.target_id
         else:
             raise AssistantError("The approved proposal is not executable.")
 

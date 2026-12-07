@@ -53,7 +53,9 @@ ai-note-taker/
   versions/extractions, idempotent ingestion jobs,
   citation-aware chunks, embedding state, and revision-scoped heading-aware card metadata,
   links, AI audit
-  records, and approvals. It intentionally has no Drive file/folder mirror;
+  records, and approvals. Conversation rows retain only opaque IDs and
+  provenance; transcript content is stored in per-note Drive companion files,
+  not PostgreSQL. It intentionally has no general Drive file/folder mirror;
   `db/session.py` owns the async SQLAlchemy engine and session factory.
 - `apps/api/src/ai_notes/api/dependencies.py` authenticates bearer sessions,
   resolves their personal workspace, and provides onboarding/workspace services.
@@ -112,7 +114,24 @@ ai-note-taker/
   expiring session. The MCP answer-marker service records owner/workspace-scoped markers and
   content digests for grounded answers so Add-to-Notes can reject them; the MCP host can ask the
   user which eligible conversation items to select before calling Add-to-Notes. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
-  host-selected data, and delegates proposal creation to the existing update path; it exposes no
+  host-selected data, extracts cleaned actionable content per item, and retains the original
+  encrypted selection for the viewer and provenance only. Cleaned content is the only MCP content
+  passed to chunking, embeddings, mapping, or proposal providers. Explicitly named notes resolve
+  against the user's permission-filtered, non-trashed note list before proposal creation. Its
+  extraction calls receive selected items and the shared instruction only, packed with the
+  assistant's serialized-request token budget. Each batch uses the per-item completion-token
+  calculation and tells the model an approximate character allowance at four characters per
+  output token. Structured results include separate actionable content and destination note names
+  keyed to each item; they contain no note candidates or metadata. Destinations come only from the
+  instruction, never from selected text. Explicit target IDs apply every selected item to each
+  target and reject any extracted name assignment. Without IDs, named items retain normalized
+  exact-name matching; ambiguous names fail, and missing named destinations create exact-title,
+  approval-only proposals. Unnamed items are chunked from cleaned output and retrieved against
+  permission-checked, non-trashed workspace note chunks. The existing 50/50 semantic and BM25 mapper
+  assigns qualifying pairs at 0.70 or above. Mapped chunks are grouped by note. Only unmapped chunks
+  go to a structured LLM routing call constrained to General or notes found through mapping; refs
+  and destination IDs are validated server-side. Batch
+  references are validated before assignments are merged in source order. It exposes no
   Drive write or approval-decision path. The MCP adapter is its only public entry point.
 - `apps/api/src/ai_notes/mcp/server.py` is the Streamable HTTP adapter, enabled only by
   complete Auth0/MCP configuration. It accepts MCP requests only for the canonical endpoint Host
@@ -182,11 +201,15 @@ ai-note-taker/
   the production cross-encoder reranker where configured; QA reranks its combined-score top-8 candidates with
   card metadata and a knee-gap cutoff. Broad-document retrieval reranks all metadata-matched
   non-boilerplate candidates without the create-evidence retention fraction cap.
-  `evaluation/update_evaluation.py` evaluates the update golden JSON through the local lab:
-  `chunk_mapping` cases run production `map_update_chunks` deterministically, while new-note and
-  unmapped-chunk cases use approval-gated batches of up to twelve typed LLM decisions. Saved
-  response JSON or transcript JSONL can replay those decisions without provider calls; results are
-  written separately from the immutable gold dataset.
+  `evaluation/update_evaluation.py` evaluates the update golden JSON through the local lab using
+  production `map_update_chunks` deterministically. It reports source-to-note mapping and unmapped
+  set matches only; update proposal and unmapped-action LLM quality are evaluated separately.
+  Results are written separately from the immutable gold dataset.
+  `evaluation/mcp_update_evaluation.py` validates MCP-shaped conversation gold cases and
+  packs complete cases against provider input plus completion capacity before calling the
+  typed MCP evaluation route through `BestFitGenerativeAiProvider`. Results are written to a
+  separate JSON file; this local path does not use production MCP authentication, database,
+  or Drive services.
   It reuses one LlamaParse client across its sequential PDF sources, and its
   report renders ranked candidate chunks and includes
   per-source stage timings, total ingestion duration, and a reusable local knowledge-base
@@ -239,13 +262,50 @@ ai-note-taker/
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
   `/update` accepts indexed non-image documents as supporting sources, retrieves their
-  current chunks alongside selected note sections, and packs mapped update objects into bounded
-  provider calls. Unmapped source chunks are grouped as shared update context; when no suitable
-  target exists they update or propose the shared `General` note. Its update mapper enriches
+  current chunks alongside selected note sections, inverts qualifying document-to-note matches
+  into note-section groups, and packs those indivisible groups into bounded provider calls.
+  Each provider-visible group contains the source note section heading/path and content followed
+  by mapped document chunks; mapping scores remain internal retrieval metadata. Unmapped source
+  chunks are grouped as shared update context; when no suitable target exists they update or propose
+  the shared `General` note. MCP Add-to-Notes chunks cleaned extraction output for mapping and
+  provider evidence; original selected content remains encrypted for viewer display and provenance.
+  Explicit target IDs remain authoritative. Unnamed items without explicit targets search
+  permission-checked, non-trashed workspace note chunks, group mapped evidence by note, and route
+  only unmatched cleaned chunks to General or a note found through mapping. Structured assignments
+  are checked against exact chunk refs and the destination allowlist. Explicitly selected MCP content follows the same evidence mapping;
+  a selected pending draft remains separate authoring context, while ordinary prior chat history
+  is not implicitly loaded for updates. Its update mapper enriches
   document text with persisted chunk-card descriptions and topics before sending the paired
   evidence to the provider. Add-to-Notes accepts mandatory origins, balanced question/answer
-  items, and an optional instruction; a typed extraction call resolves multiple note targets and
-  actionable content from both the instruction and supplied content. All requests extract up to five topics or section names. Broad-document retrieval uses those
+  items, and an optional instruction; a typed extraction call processes selected items in
+  token-aware batches with the shared instruction, returning one separately keyed actionable result
+  and a list of instruction-driven destination names per item, without note candidates or metadata. The
+  extraction stage uses token-aware source packing and a dedicated 400-token-per-item action
+  completion budget; its provider instructions give an approximate 1,600-character-per-item
+  output limit at four characters per token. The 1,600-character value is generation guidance,
+  while the response schema remains the hard validation boundary.
+  Each batch's references are checked against its own selected items, then results are merged back
+  into source order. Explicit target IDs receive all cleaned items and reject any extracted
+  destination assignment. Otherwise, named items retain exact-name and create behavior; one item can
+  belong to multiple named groups. Unnamed cleaned items are chunked and mapped across authorized,
+  non-trashed workspace note chunks. Accepted mappings use the existing 50/50 semantic+BM25 score
+  threshold of 0.70 and are grouped by note. A structured LLM routes only unmatched chunks to
+  General or a note found through mapping, with refs and allowed destinations validated server-side.
+  Original selected content remains encrypted for side-by-side viewer display and provenance and
+  does not enter chunking or update provider context. Each proposal receives only its destination's
+  cleaned evidence and retains the original host source references. Existing
+  names require a unique normalized exact match among permission-filtered, non-trashed notes;
+  ambiguous matches fail, and missing names use the exact-name approval-required create path. For
+  each explicitly named existing note, the mapper compares that group's cleaned chunks with the note's current chunks
+  using a 50/50 semantic and lexical score, maps matches at 0.70 or above, and keeps unmapped chunks
+  as context only within that destination's proposal. Assistant conversation content is persisted
+  only in marked per-note Drive companion files; PostgreSQL retains opaque conversation IDs and
+  provenance links. A successful approved create or update adds a deduplicated note-to-conversation
+  provenance link; rejected, conflicted, and recovery-required proposals add no link. Authorized
+  note-viewer reads expose linked conversations as cards and their messages, regardless of which
+  authorized user authored the conversation, without adding conversation content to note-list
+  responses.
+  All requests extract up to five topics or section names. Broad-document retrieval uses those
   values as a soft lexical filter over card topics, section topics, and document-title candidates.
   The experimental topic path takes the top 20 generated-card-topic lexical matches and
   top 20 semantic matches, combines semantic and lexical scores, applies cross-encoder thresholding,
@@ -286,6 +346,11 @@ ai-note-taker/
   generated `Sources: chunk-*` citation lines are removed from app-created note bodies
   before the Drive write while structured source provenance is retained, then documents
   are reconstructed as Markdown for the existing editor and ingestion boundary.
+  `services/conversation_store.py` serializes assistant transcripts as marked JSON
+  companion files in the note's Drive scope. The authenticated note authorization check
+  runs before reads; the existing stored Google connection is reused, with no new OAuth
+  flow. Marked companion files are excluded from sync, import, re-index, retry, worker,
+  chunk, embedding, and retrieval paths.
   `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
   assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini.
   `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
@@ -443,25 +508,28 @@ Create-note evidence batches use the smaller of the configured request target an
 chat adapter's context-window/per-minute-token capacity, reserving a default of 160 completion tokens per
 grounded source chunk and a 512-token safety margin; multiple draft batches are merged into one cited
 proposal through an internal `merge_note` prompt that retains the original draft content and
-returns only its original chunk refs as citations. The ingestion worker keeps its polling
+returns only its original chunk refs as citations. Conversation transcript content is written
+only to marked per-note Drive companion files; PostgreSQL retains opaque conversation/provenance
+metadata and does not store prompts or replies. Completed idempotency retries are rejected rather
+than replaying a response stored in PostgreSQL. The ingestion worker keeps its polling
 process alive across database/session failures with correlated system logging and capped
 backoff, while the Docker-operation SSE stream emits a safe error event before closing when
 its event query cannot be completed. Assistant submissions carry an opaque idempotency key:
-the API persists the request fingerprint and response per workspace/user, returns a completed
-response for an exact retry, rejects an in-progress duplicate, and rejects key reuse with a
-different payload before a second model call or proposal can be created.
+the API persists only the request fingerprint per workspace/user, rejects completed retries
+without replaying a PostgreSQL-stored response, rejects an in-progress duplicate, and rejects
+key reuse with a different payload before a second model call or proposal can be created.
 
 ```mermaid
 flowchart TD
     U[User on iOS, Android, or web] --> M[Expo React Native client]
     M -->|synchronous in-flight lock + opaque idempotency key| ID[Assistant request replay guard]
     ID -->|first matching request| API
-    ID -->|completed exact retry: stored response| M
+    ID -->|completed exact retry: safe conflict; no stored response| M
     ID -->|in-progress or mismatched retry: conflict| EH
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
-    API --> LAUD[Encrypted, seven-day LLM audit records]
+    API --> LAUD[No transcript persistence in LLM audit path]
     API --> EH[Safe error boundary]
     EH -->|code, safe message, request ID| M
     EH -->|safe error code/message or bounded provider cause| OE[(Privacy-safe operational events)]
@@ -521,13 +589,18 @@ flowchart TD
     F --> D
     G --> D
     S -->|native Docs with outline headings; files and folders| D
+    S -->|per-note marked JSON conversation files; existing OAuth connection| D
+    D -->|authorized note viewer reads companion transcript| S
+    D -.->|appProperties marker| IX[Ingestion exclusion guard]
+    IX -->|skip sync, import, re-index, retry, and worker fetch| S
     S -->|app-created note body: remove generated source-ID citation lines| CLEAN[Sanitized Google Docs body]
     CLEAN -->|write without source IDs; retain provenance in note version| D
     D -->|current revisions| S
     S --> R[Read one direct RULES.md]
     R --> UC[Extract target notes and actionable content]
-    UC --> MAP[Equal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
-    MAP --> PACK[Pack mapped objects and shared unmapped context]
+    UC --> MAP[Internal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
+    MAP --> INVERT[Invert to note-section groups; omit scores from provider context]
+    INVERT --> PACK[Pack complete note-section groups plus shared unmapped context]
     PACK --> C[Provider update proposal]
     C -->|cited section patches + source provenance| A
     C -->|no suitable target| GN[Update or propose shared General note]
@@ -563,6 +636,10 @@ flowchart TD
     LL -->|update-golden JSON plus document and note chunk catalogs| UE[Local update-flow evaluator]
     UE -->|cases 1-30: deterministic mapping; later cases: batched decisions| UER[JSON: update mapping and action metrics]
     UE -->|optional replay of saved response/transcript| UERP[Replay update decisions]
+    LL -->|MCP conversation golden JSON| MUE[Local MCP update evaluator]
+    MUE -->|whole-case token packing + typed route| BFP[BestFit provider fallback chain]
+    BFP -->|capacity-aware request; local approval| LA
+    MUE -->|separate result JSON; gold remains unchanged| MUER[MCP action and unmapped metrics]
     LE -->|optional --debug-output with precomputed scores| ED[Local interactive retrieval debugger HTML]
     LE -->|approval-gated LLM router batches| LA
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
@@ -612,15 +689,29 @@ flowchart TD
     PX -->|structured proposal or answer| S
     Q -->|/update note| UC
     UC -->|selected note revisions + selected indexed attachment revisions| UT[Verified update targets and source evidence]
-    UT --> UM[Update mapper: 80% semantic + 20% lexical; combined score ≥ 0.80]
-    UM -->|paired target sections and document evidence; heading outline for unmatched add patches| PP
+    UT --> UM[Internal 50/50 semantic + lexical mapping; score ≥ 0.70]
+    UM --> INVERT2[Invert by note section; source heading/path + content + mapped document chunks]
+    INVERT2 -->|grouped evidence; heading outline for unmatched add patches| PP
     Q -->|Notes: direct note chunks plus attachment knowledge retrieval| PP
     Q -->|General: bounded conversation context| PP
     Q -->|Combined: grounded and general drafts, then cited synthesis| PP
     S -->|answer, citations, or preview| M
     M -->|show eligible conversation items; user selects and confirms| CS[Host selection step]
     CS -->|selected content| CF[Server provenance filter]
-    CF -->|eligible user/host content| MCPADD[MCP Add-to-Notes proposal]
+    CF -->|eligible content| MCPADD[MCP Add-to-Notes proposal]
+    MCPADD --> MX[Extract cleaned item updates; retain raw selection encrypted for viewer]
+    MX -->|explicit target IDs| MT[Map cleaned chunks to selected targets]
+    MX -->|named destinations| MN[Resolve exact names]
+    MX -->|unnamed; no target IDs| MR[Retrieve authorized, non-trashed workspace note chunks]
+    MR --> MM[Map cleaned chunks; semantic + BM25 ≥ 0.70]
+    MM -->|mapped chunks| MG[Group evidence by mapped note]
+    MM -->|unmapped chunks| MU[Constrained route: General or mapped notes]
+    MU --> MG
+    MT --> MG
+    MN -->|existing note| MT
+    MN -->|missing name| MC[Exact-title approval create proposal]
+    MC --> A
+    MG -->|proposal only| A
     CF -->|app Q&A content removed| M
     MCPADD -->|review required; no direct write| A
     M -->|select proposals; confirm unchecked rejection| A[Approval service]
@@ -674,11 +765,23 @@ stateDiagram-v2
     CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
     ScopeFilter --> UpdateEvidence: current note sections plus source-document chunks
     ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
-    UpdateEvidence --> UpdateMapper: 80% semantic + 20% lexical mapping; combined score ≥ 0.80
-    UpdateMapper --> GroqJudge: paired target sections and document evidence remain cited sources
+    UpdateEvidence --> UpdateMapper: internal 50/50 semantic + lexical mapping; score ≥ 0.70
+    UpdateMapper --> UpdateGroups: invert by note section; keep document refs in registry
+    UpdateGroups --> GroqJudge: target heading/path and content plus mapped document evidence
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
-    GroqJudge --> ActionBudget: 160 completion tokens per grounded source chunk
+    GroqJudge --> ActionBudget: 400 completion tokens per extracted update item (~1600 characters)
     ActionBudget --> Approval: one independent update proposal per note
+    Approval -->|accepted after Drive write| NoteConversationLink[Persist note ↔ conversation link]
+    Approval -->|rejected/conflict/recovery| NoConversationLink[No provenance link]
+    NoteConversationLink --> NoteViewer[Authenticated note viewer side panel]
+    NoteViewer --> ConversationCards[Conversation cards and opened messages]
+    NoteViewer -->|authorized note access| ConversationDrive[Read per-note Drive conversation file]
+    ConversationDrive --> ConversationCards
+    ConversationDrive -.->|marked appProperties| IngestionExclusion[Skip conversation artifact]
+    AskAI --> ConversationWrite[Append transcript through existing Drive connection]
+    ConversationWrite --> ConversationDrive
+    Reconcile --> IngestionExclusion
+    IngestionExclusion --> Library
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
@@ -696,7 +799,7 @@ stateDiagram-v2
     Chunks --> Search: hybrid retrieval for selected current revisions
     Library --> AskAI: Q&A by default, or choose Create or Update command flow
     AskAI --> AssistantPending: press Enter; synchronous client lock plus idempotency key
-    AssistantPending --> AssistantReplay: exact retry returns stored response; active duplicate is rejected
+    AssistantPending --> AssistantReplay: exact retry is a safe conflict; active duplicate is rejected
     AssistantReplay --> Answer
     AssistantPending --> Answer: selected sources
     AssistantPending --> AssistantError: API failure creates toast and notification entry
@@ -708,7 +811,24 @@ stateDiagram-v2
     Answer --> McpSelection: MCP host shows eligible conversation items; user selects and confirms
     McpSelection --> McpAdd: host submits selected content to add_to_notes
     McpAdd --> McpFilter: server filters ask_knowledge provenance, answer IDs, and known answer digests
-    McpFilter --> Approval: remaining eligible content becomes a proposal; Q&A is not inserted or re-indexed
+    McpFilter --> McpExtract: token-packed batches return cleaned content and instruction-driven names per item
+    McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance
+    McpResolve --> McpExplicit: explicit IDs remain authoritative; map cleaned chunks to selected targets
+    McpResolve --> McpNamed: named items use exact-name matching and existing create behavior
+    McpResolve --> McpWorkspaceSearch: unnamed items without explicit IDs; chunk cleaned text and retrieve authorized, non-trashed workspace notes
+    McpWorkspaceSearch --> McpMap: map cleaned chunks with 50/50 semantic + BM25 score ≥ 0.70
+    McpMap --> McpMappedGroups: group accepted mappings by discovered note
+    McpMap --> McpUnmapped: chunks with no accepted mapping
+    McpUnmapped --> McpRoute: structured LLM choices limited to General or mapping-discovered notes; validate refs and destinations
+    McpRoute --> McpMappedGroups: add unmapped chunks to allowed destination groups
+    McpExplicit --> McpUpdateProposal
+    McpNamed --> McpUpdateProposal: existing note; cleaned evidence
+    McpNamed --> McpCreate: missing named note; exact-title approval proposal
+    McpMappedGroups --> McpUpdateProposal: cleaned evidence by note and section
+    McpRoute --> McpMappedGroups: merge each routed chunk into its allowed destination group
+    McpUpdateProposal --> Approval: reviewable update proposals; Q&A is not inserted or re-indexed
+    McpCreate --> Approval: exact-title create proposal awaits review; no direct Drive write
+    McpGeneral --> Approval: General proposal awaits review; no direct Drive write
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
@@ -739,10 +859,12 @@ stateDiagram-v2
     LocalLab --> LocalEval: frozen golden CSV plus knowledge base records retrieval coverage without LLM calls
     LocalEval --> LocalEvalOutput: CSV contains expected and actual router/retrieval paths plus route-specific reranked and missing chunk IDs; broad and topic-hybrid keep all filtered reranked candidates while other create paths may retain a configured fraction
     LocalLab --> LocalUpdateEval: evaluate-update reads update golden JSON and chunk catalogs
-    LocalUpdateEval --> LocalMapping: cases 1-30 run deterministic map_update_chunks checks
-    LocalUpdateEval --> LocalDecision: later cases use approval-gated batches of up to 12 decisions
-    LocalDecision --> LocalUpdateOutput: JSON contains mapping, unmapped, new-note, and action metrics
-    LocalDecision --> LocalReplay: saved response/transcript replay avoids provider calls
+    LocalUpdateEval --> LocalMapping: production map_update_chunks checks every case deterministically
+    LocalMapping --> LocalUpdateOutput: JSON contains mapping and unmapped-set metrics only
+    LocalLab --> LocalMcpUpdateEval: evaluate-mcp-update reads MCP-shaped conversation gold
+    LocalMcpUpdateEval --> LocalMcpPacking: preserve whole cases within provider input plus completion capacity
+    LocalMcpPacking --> LocalBestFit: typed evaluation route uses BestFit fallback chain after local approval
+    LocalMcpUpdateEval --> LocalMcpOutput: atomic action metrics JSON stays separate from gold
     LocalLab --> LocalApproval: write .local/llm_api_content.json; wait for y before each LLM request
     LocalLab --> LocalPacking: record card candidates plus every Q&A/create/update/merge request's provider/model and content-free packing limits in .local/chunk_card_packing.json
     LocalApproval --> LocalResponse: retain every provider attempt with raw reply and validation judgment

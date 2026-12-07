@@ -79,6 +79,7 @@ class DriveItem:
     trashed: bool
     modified_at: datetime | None
     revision_id: str | None
+    app_properties: dict[str, str] | None = None
 
     @property
     def is_folder(self) -> bool:
@@ -109,6 +110,10 @@ def _item_from_json(item: dict[str, object]) -> DriveItem:
                 if item.get("headRevisionId")
                 else (str(item["version"]) if item.get("version") else None)
             ),
+            app_properties={
+                str(key): str(value)
+                for key, value in (item.get("appProperties") or {}).items()
+            },
         )
     except (KeyError, TypeError, ValueError) as error:
         raise GoogleDriveError("Google Drive returned a malformed file.") from error
@@ -373,6 +378,7 @@ class GoogleDriveGateway:
         name: str,
         mime_type: str,
         content: bytes,
+        app_properties: dict[str, str] | None = None,
     ) -> DriveItem:
         response = await self._request(
             "POST",
@@ -382,7 +388,13 @@ class GoogleDriveGateway:
             files={
                 "metadata": (
                     None,
-                    json.dumps({"name": name, "parents": [parent_id]}),
+                    json.dumps(
+                        {
+                            "name": name,
+                            "parents": [parent_id],
+                            **({"appProperties": app_properties} if app_properties else {}),
+                        }
+                    ),
                     "application/json",
                 ),
                 "file": (name, content, mime_type),

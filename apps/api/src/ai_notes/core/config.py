@@ -157,6 +157,7 @@ class Settings(BaseSettings):
     # characters. Action completions reserve the ingestion card budget per source.
     create_target_total_tokens: int = Field(default=50_000, ge=1_024, le=1_000_000)
     create_reserved_completion_tokens: int = Field(default=160, ge=128, le=16_384)
+    extracted_update_reserved_completion_tokens: int = Field(default=400, ge=128, le=16_384)
     create_safety_margin_tokens: int = Field(default=512, ge=0, le=8_192)
     ingestion_worker_poll_seconds: float = 180.0
     ingestion_worker_deferred_poll_seconds: float = 300.0

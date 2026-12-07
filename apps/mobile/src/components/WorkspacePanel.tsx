@@ -5,8 +5,10 @@ import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollVi
 import {
   decideApprovalGroup,
   editApprovalProposal,
+  getNote,
   dismissInterruptedApproval,
   listAttachments,
+  listNoteConversations,
   listApprovals,
   listNotes,
   reindexAttachment,
@@ -19,6 +21,7 @@ import {
   type Attachment,
   type AssistantResult,
   type Note,
+  type NoteConversation,
 } from '../api/client';
 import { router } from 'expo-router';
 import { colors, radius, spacing } from '../theme';
@@ -58,6 +61,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [selected, setSelected] = useState<Note | null>(null);
+  const [noteViewer, setNoteViewer] = useState<Note | null>(null);
+  const [noteConversations, setNoteConversations] = useState<NoteConversation[]>([]);
+  const [openConversation, setOpenConversation] = useState<NoteConversation | null>(null);
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [assistantRequestStatus, setAssistantRequestStatus] = useState<AssistantRequestStatus>({ kind: 'idle' });
@@ -117,6 +123,22 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const selectNoteForAssistant = (note: Note) => {
     setNotesPanelOpen(false);
     setSelected(note);
+  };
+
+  const openNoteViewer = async (note: Note) => {
+    setNoteViewer(note);
+    setOpenConversation(null);
+    try {
+      const [detail, conversations] = await Promise.all([
+        getNote(sessionToken, note.id),
+        listNoteConversations(sessionToken, note.id),
+      ]);
+      setNoteViewer(detail);
+      setNoteConversations(conversations);
+    } catch (error) {
+      reportError(error, 'Load note conversations');
+      setNoteConversations([]);
+    }
   };
 
   const sync = async () => {
@@ -698,26 +720,72 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 <ScrollView contentContainerStyle={styles.documentsList}>
                   {notes.length ? notes.map((note) => (
                     <View key={note.id} style={styles.documentRow}>
-                      <View style={styles.noteCopy}>
+                      <Pressable onPress={() => void openNoteViewer(note)} style={styles.noteCopy}>
                         <Text style={styles.noteName}>{note.name}</Text>
                         <Text style={styles.noteMeta}>
                           {note.trashed
                             ? 'In trash'
                             : `${note.knowledge_scope} · ${note.extraction_status ?? 'pending'}`}
                         </Text>
-                      </View>
+                      </Pressable>
                       {!note.trashed ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() => void reindex('note', note.id)}
-                          style={styles.textButton}
-                        >
-                          <Text style={styles.textButtonLabel}>Re-index</Text>
-                        </Pressable>
+                        <View style={styles.toolbar}>
+                          <Pressable accessibilityRole="button" onPress={() => selectNoteForAssistant(note)} style={styles.textButton}>
+                            <Text style={styles.textButtonLabel}>Use</Text>
+                          </Pressable>
+                          <Pressable accessibilityRole="button" onPress={() => void reindex('note', note.id)} style={styles.textButton}>
+                            <Text style={styles.textButtonLabel}>Re-index</Text>
+                          </Pressable>
+                        </View>
                       ) : null}
                     </View>
                   )) : <Text style={styles.empty}>No notes yet.</Text>}
                 </ScrollView>
+              </View>
+            </Pressable>
+          </Modal>
+        ) : null}
+        {noteViewer ? (
+          <Modal animationType="slide" onRequestClose={() => setNoteViewer(null)} transparent visible>
+            <Pressable onPress={() => setNoteViewer(null)} style={styles.documentsBackdrop}>
+              <View onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
+                <View style={styles.headingRow}>
+                  <Text style={styles.subheading}>{noteViewer.name}</Text>
+                  <Pressable accessibilityRole="button" onPress={() => setNoteViewer(null)} style={styles.textButton}>
+                    <Text style={styles.textButtonLabel}>Close</Text>
+                  </Pressable>
+                </View>
+                {noteViewer.content ? (
+                  <ScrollView style={styles.noteViewerContent}>
+                    <MarkdownText value={noteViewer.content} style={styles.resultText} />
+                  </ScrollView>
+                ) : null}
+                <Text style={styles.helper}>Conversations used to create or update this note</Text>
+                <ScrollView contentContainerStyle={styles.documentsList}>
+                  {noteConversations.length ? noteConversations.map((conversation) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      key={conversation.id}
+                      onPress={() => setOpenConversation(conversation)}
+                      style={styles.approvalCard}
+                    >
+                      <Text style={styles.noteName}>{conversation.title ?? 'Assistant conversation'}</Text>
+                      <Text style={styles.helper}>{conversation.messages.length} messages · Open conversation</Text>
+                    </Pressable>
+                  )) : <Text style={styles.empty}>No approved assistant conversations are linked to this note.</Text>}
+                </ScrollView>
+                {openConversation ? (
+                  <View style={styles.approvalCard}>
+                    <Text style={styles.subheading}>{openConversation.title ?? 'Assistant conversation'}</Text>
+                    {openConversation.messages.map((message) => (
+                      <View key={message.id}>
+                        <Text style={styles.helper}>{message.role}</Text>
+                        <MarkdownText value={message.content} style={styles.resultText} />
+                      </View>
+                    ))}
+                    <SmallButton label="Close conversation" onPress={() => setOpenConversation(null)} secondary />
+                  </View>
+                ) : null}
               </View>
             </Pressable>
           </Modal>
@@ -1017,6 +1085,7 @@ const styles = StyleSheet.create({
     maxHeight: '82%',
     padding: spacing.lg,
   },
+  noteViewerContent: { maxHeight: 220 },
   documentsList: { gap: spacing.sm, paddingBottom: spacing.lg },
   documentRow: {
     alignItems: 'center',

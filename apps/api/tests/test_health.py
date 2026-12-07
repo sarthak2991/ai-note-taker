@@ -92,7 +92,7 @@ def test_workspace_feature_routes_are_registered() -> None:
         "/api/v1/internal/ingestion/documents",
         "/api/v1/internal/ingestion/jobs/{job_id}",
     } <= set(paths)
-    assert "get" not in paths["/api/v1/notes/{note_id}"]
+    assert "get" in paths["/api/v1/notes/{note_id}"]
     assert "post" not in paths["/api/v1/folders"]
     if "/api/v1/folders/{folder_id}" in paths:
         assert "patch" not in paths["/api/v1/folders/{folder_id}"]

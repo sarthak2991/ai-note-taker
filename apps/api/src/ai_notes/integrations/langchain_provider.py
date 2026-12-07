@@ -21,8 +21,10 @@ from ai_notes.integrations.langchain_models import LangChainModelConfig, LangCha
 from ai_notes.services.assistant_outputs import (
     EvaluationRouterBatchOutput,
     EvaluationUpdateBatchOutput,
+    EvaluationMcpUpdateBatchOutput,
     RetrievalFilterOutput,
     UpdateTargetExtractionOutput,
+    UnmappedUpdateRoutingOutput,
     route_output_schema,
 )
 from ai_notes.services.assistant_prompts import build_legacy_messages
@@ -162,7 +164,9 @@ class LangChainGenerativeAiProvider:
                 RetrievalFilterOutput,
                 EvaluationRouterBatchOutput,
                 EvaluationUpdateBatchOutput,
+                EvaluationMcpUpdateBatchOutput,
                 UpdateTargetExtractionOutput,
+                UnmappedUpdateRoutingOutput,
             ),
         ):
             return GeneratedResult(kind="answer", answer=output.model_dump_json(), metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model} | ({"finish_reason": finish_reason} if isinstance(finish_reason, str) else {}))

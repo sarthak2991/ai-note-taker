@@ -4,21 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from ai_notes.integrations.generative_ai import GeneratedResult
 from ai_notes.local_lab import _parser
 from ai_notes.services.assistant_outputs import (
     EvaluationUpdateBatchOutput,
-    EvaluationUpdateDecisionOutput,
     parse_route_output,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
 from evaluation.update_evaluation import (
-    UpdateEvaluationContext,
-    classify_rows,
     evaluate_dataset,
-    load_replay_provider,
 )
-from ai_notes.services.retrieval import RetrievedChunk
 
 
 class FakeEmbeddingEncoder:
@@ -32,133 +26,8 @@ class FakeEmbeddingEncoder:
         return tuple(self.encode(text) for text in texts)
 
 
-def _context(task_id: str) -> UpdateEvaluationContext:
-    chunk = RetrievedChunk(
-        chunk_id=f"doc-{task_id}",
-        note_id=None,
-        attachment_id="source",
-        source_type="attachment",
-        drive_file_id="source",
-        name="source",
-        revision_id="revision",
-        text="alpha evidence",
-        section_path=("Alpha",),
-        line_start=1,
-        line_end=1,
-        embedding=(1.0, 0.0),
-    )
-    return UpdateEvaluationContext(
-        row={
-            "task_id": task_id,
-            "evaluation_type": "unmapped_chunk_handling",
-            "query": "Add alpha",
-            "additional_info": None,
-            "selected_target_note": "note-1",
-        },
-        document_chunks=(chunk,),
-        note_chunks=(),
-        mappings=(),
-        unmapped_chunk_ids=(chunk.chunk_id,),
-    )
-
-
-class FakeUpdateProvider:
-    provider_name = "fake"
-    model = "fake-update"
-
-    def __init__(self) -> None:
-        self.calls: list[dict[str, object]] = []
-
-    async def generate(self, **kwargs: object) -> GeneratedResult:
-        self.calls.append(kwargs)
-        assert kwargs["route"] == AssistantRoute.EVALUATION_UPDATE
-        cases = json.loads(str(kwargs["prompt"]))["cases"]
-        decisions = [
-            {
-                "task_id": case["task_id"],
-                "new_note_creation": False,
-                "unmapped_actions": [
-                    {
-                        "document_chunk_ids": case["unmapped_chunks"][0]["chunk_id"]
-                        and [case["unmapped_chunks"][0]["chunk_id"]],
-                        "action": "new_section",
-                    }
-                ],
-            }
-            for case in cases
-        ]
-        return GeneratedResult(
-            kind="answer",
-            answer=json.dumps(
-                {
-                    "kind": "answer",
-                    "answer": None,
-                    "citations": [],
-                    "proposal": None,
-                    "decisions": decisions,
-                }
-            ),
-        )
-
-
 @pytest.mark.anyio
-async def test_classify_rows_batches_update_cases_in_groups_of_twelve() -> None:
-    contexts = [_context(str(index)) for index in range(13)]
-    provider = FakeUpdateProvider()
-
-    decisions = await classify_rows(provider, contexts, batch_size=12)
-
-    assert len(provider.calls) == 2
-    assert set(decisions) == {str(index) for index in range(13)}
-
-
-@pytest.mark.anyio
-async def test_replay_update_provider_uses_saved_response(tmp_path: Path) -> None:
-    decision = EvaluationUpdateDecisionOutput(
-        task_id="31",
-        new_note_creation=True,
-        unmapped_actions=[],
-    )
-    response_file = tmp_path / "llm_api_response.json"
-    response_file.write_text(
-        json.dumps(
-            {
-                "response": {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": json.dumps(
-                                    {
-                                        "kind": "answer",
-                                        "answer": None,
-                                        "citations": [],
-                                        "proposal": None,
-                                        "decisions": [decision.model_dump()],
-                                    }
-                                )
-                            }
-                        }
-                    ]
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    provider = load_replay_provider(response_file)
-    result = await provider.generate(
-        prompt=json.dumps({"cases": [{"task_id": "31"}]}),
-        route=AssistantRoute.EVALUATION_UPDATE,
-        sources=[],
-        instructions=[],
-        safety_identifier="test",
-    )
-
-    assert json.loads(result.answer or "")['decisions'][0]['new_note_creation'] is True
-
-
-@pytest.mark.anyio
-async def test_evaluate_dataset_writes_mapping_and_llm_metrics(tmp_path: Path) -> None:
+async def test_evaluate_dataset_writes_mapping_metrics_without_provider_calls(tmp_path: Path) -> None:
     dataset = tmp_path / "update.json"
     documents = tmp_path / "chunks.csv"
     notes = tmp_path / "notes.csv"
@@ -251,8 +120,6 @@ async def test_evaluate_dataset_writes_mapping_and_llm_metrics(tmp_path: Path) -
         ),
         encoding="utf-8",
     )
-    provider = FakeUpdateProvider()
-
     results = await evaluate_dataset(
         dataset_path=dataset,
         document_catalog_path=documents,
@@ -260,15 +127,15 @@ async def test_evaluate_dataset_writes_mapping_and_llm_metrics(tmp_path: Path) -
         knowledge_base_path=knowledge_base,
         output_path=output,
         encoder=FakeEmbeddingEncoder(),
-        provider=provider,
     )
 
     assert results[0]["mapping_match"] is True
     assert results[1]["unmapped_match"] is True
-    assert results[1]["llm_decision_valid"] is True
-    assert results[1]["unmapped_actions_match"] is True
-    assert len(provider.calls) == 1
-    assert json.loads(output.read_text(encoding="utf-8"))["case_count"] == 2
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["case_count"] == 2
+    assert report["deterministic_case_count"] == 2
+    assert "llm_case_count" not in report
+    assert "new_note_creation_matches" not in report
 
 
 def test_local_lab_parser_exposes_update_evaluation_action() -> None:

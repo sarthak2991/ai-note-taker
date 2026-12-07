@@ -154,7 +154,9 @@ async def _complete_request_replay(
     session: DatabaseSession, record: AssistantRequestReplay, response: AssistantResponse
 ) -> None:
     record.status = "completed"
-    record.response_payload = response.model_dump(mode="json")
+    # A replay payload would copy the assistant reply into PostgreSQL. Completed
+    # retries are rejected safely instead of replaying transcript content.
+    record.response_payload = None
     record.completed_at = datetime.now(UTC)
     await session.commit()
 

@@ -55,6 +55,19 @@ export type Note = {
   extraction_status: string | null;
   extraction_error_code: string | null;
 };
+export type NoteConversationMessage = {
+  id: string;
+  role: string;
+  content: string;
+  created_at: string;
+};
+export type NoteConversation = {
+  id: string;
+  title: string | null;
+  created_at: string;
+  updated_at: string;
+  messages: NoteConversationMessage[];
+};
 export type Attachment = {
   id: string;
   drive_file_id: string;
@@ -355,6 +368,18 @@ export function listNotes(
   );
 }
 
+export function getNote(
+  sessionToken: string,
+  noteId: string,
+  fetcher: Fetcher = fetch,
+): Promise<Note> {
+  return requestJson<Note>(
+    `/api/v1/notes/${noteId}`,
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
 export function listAttachments(
   sessionToken: string,
   includeTrashed = false,
@@ -532,6 +557,18 @@ export function reindexNote(
   return requestJson<Note>(
     `/api/v1/notes/${noteId}/reindex`,
     authorizedJson('POST', sessionToken),
+    fetcher,
+  );
+}
+
+export function listNoteConversations(
+  sessionToken: string,
+  noteId: string,
+  fetcher: Fetcher = fetch,
+): Promise<NoteConversation[]> {
+  return requestJson<NoteConversation[]>(
+    `/api/v1/notes/${noteId}/conversations`,
+    authorizedJson('GET', sessionToken),
     fetcher,
   );
 }

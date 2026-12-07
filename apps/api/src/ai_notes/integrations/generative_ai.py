@@ -20,7 +20,9 @@ from ai_notes.services import assistant_prompts
 from ai_notes.services.assistant_outputs import (
     EvaluationRouterBatchOutput,
     EvaluationUpdateBatchOutput,
+    EvaluationMcpUpdateBatchOutput,
     UpdateTargetExtractionOutput,
+    UnmappedUpdateRoutingOutput,
     parse_route_output,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
@@ -355,7 +357,9 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
                 (
                     EvaluationRouterBatchOutput,
                     EvaluationUpdateBatchOutput,
+                    EvaluationMcpUpdateBatchOutput,
                     UpdateTargetExtractionOutput,
+                    UnmappedUpdateRoutingOutput,
                 ),
             )
             else output.answer

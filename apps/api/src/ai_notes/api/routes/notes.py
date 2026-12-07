@@ -10,6 +10,7 @@ from ai_notes.integrations.google_oauth import GoogleOAuthError
 from ai_notes.services.onboarding import OnboardingError
 from ai_notes.services.workspace import (
     AttachmentView,
+    NoteConversationView,
     NoteView,
     OperationMetrics,
     WorkspaceConflictError,
@@ -45,6 +46,21 @@ class NoteResponse(BaseModel):
     content: str | None = None
     extraction_status: str | None = None
     extraction_error_code: str | None = None
+
+
+class ConversationMessageResponse(BaseModel):
+    id: str
+    role: str
+    content: str
+    created_at: datetime
+
+
+class NoteConversationResponse(BaseModel):
+    id: str
+    title: str | None
+    created_at: datetime
+    updated_at: datetime
+    messages: list[ConversationMessageResponse]
 
 
 class FileResponse(BaseModel):
@@ -232,6 +248,26 @@ async def get_operation_metrics(
         _raise_api_error(error)
 
 
+@router.get("/{note_id}", response_model=NoteResponse)
+async def get_note(
+    note_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> NoteResponse:
+    try:
+        return _note_response(
+            await operations.get_note(
+                session,
+                user=auth.user,
+                workspace=auth.workspace,
+                note_id=note_id,
+            )
+        )
+    except Exception as error:
+        _raise_api_error(error)
+
+
 @router.post("/{note_id}/reindex", response_model=NoteResponse)
 async def reindex_note(
     note_id: str,
@@ -247,6 +283,25 @@ async def reindex_note(
             note_id=note_id,
         )
         return _note_response(note)
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.get("/{note_id}/conversations", response_model=list[NoteConversationResponse])
+async def list_note_conversations(
+    note_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> list[NoteConversationResponse]:
+    try:
+        conversations: list[NoteConversationView] = await operations.list_note_conversations(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            note_id=note_id,
+        )
+        return [NoteConversationResponse.model_validate(value, from_attributes=True) for value in conversations]
     except Exception as error:
         _raise_api_error(error)
 
