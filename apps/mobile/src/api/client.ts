@@ -81,6 +81,9 @@ export type Attachment = {
   extraction_status: string | null;
   extraction_error_code: string | null;
 };
+export type AttachmentViewer = Attachment & {
+  content: string | null;
+};
 
 export type DriveFolder = {
   drive_file_id: string;
@@ -387,6 +390,18 @@ export function listAttachments(
 ): Promise<Attachment[]> {
   return requestJson<Attachment[]>(
     `/api/v1/notes/attachments?include_trashed=${includeTrashed}`,
+    authorizedJson('GET', sessionToken),
+    fetcher,
+  );
+}
+
+export function getAttachmentViewer(
+  sessionToken: string,
+  attachmentId: string,
+  fetcher: Fetcher = fetch,
+): Promise<AttachmentViewer> {
+  return requestJson<AttachmentViewer>(
+    `/api/v1/notes/attachments/${attachmentId}`,
     authorizedJson('GET', sessionToken),
     fetcher,
   );
