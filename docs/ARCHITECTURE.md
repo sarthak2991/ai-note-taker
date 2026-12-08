@@ -153,7 +153,11 @@ ai-note-taker/
   the secure browser route remains the fallback. An explicit review action mints a hash-only,
   single-use confirmation token tied to the exact reviewed and selected approval IDs;
   `confirm_add_to_notes` consumes only that token and stored identifiers before delegating grouped
-  writes and confirmed unchecked rejections to the existing approval service. Complete pending
+  writes and confirmed unchecked rejections to the existing approval service. MCP tool logs record
+  tool, outcome, stage, and correlation ID; after principal resolution they include household ID
+  and normalized actor email. Pre-authentication events use system scope. Unexpected failures retain
+  stack frames without exception text, and tool inputs, outputs, and credentials are excluded.
+  Complete pending
   update-note groups are required; stale conflicts return a replayable, privacy-safe MCP result.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through

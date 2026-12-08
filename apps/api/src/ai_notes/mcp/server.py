@@ -4,7 +4,12 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
+import traceback
+from contextvars import ContextVar
+from functools import wraps
+from inspect import signature
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -38,6 +43,109 @@ from ai_notes.services.mcp_knowledge import McpKnowledgeService
 from ai_notes.services.retrieval_strategy import RetrievalStrategy
 
 logger = logging.getLogger(__name__)
+_mcp_log_principal: ContextVar[Any] = ContextVar("mcp_log_principal", default=None)
+
+
+def _mcp_request_id(ctx: Context | None, tool: str) -> str:
+    """Return a safe correlation ID even for tool calls without an MCP context."""
+    request_id = ctx.request_id if ctx is not None else None
+    if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+        return request_id
+    return f"{tool}:{secrets.token_hex(8)}"
+
+
+def _safe_log_identity(value: str) -> str:
+    """Keep identity fields on one line and bounded even if stored data is malformed."""
+    return re.sub(r"[^A-Za-z0-9@._+-]", "_", value)[:255]
+
+
+def _log_mcp_tool(
+    level: int,
+    *,
+    tool: str,
+    status: str,
+    request_id: str,
+    principal: Any = None,
+    exception: bool = False,
+    error: BaseException | None = None,
+    stage: str = "tool_execute",
+) -> None:
+    """Log MCP outcomes with correlation and identity, never tool payloads."""
+    if principal is None:
+        context = f"scope=system operation_id={request_id}"
+    else:
+        context = (
+            f"household_id={_safe_log_identity(principal.workspace.id)} "
+            f"actor_email={_safe_log_identity(principal.user.email.strip().casefold())}"
+        )
+    message = (
+        f"MCP tool call {'failed' if exception else 'finished'} tool={tool} "
+        f"status={status} stage={stage} request_id={request_id} {context}"
+    )
+    if exception:
+        stack = "".join(traceback.format_tb(error.__traceback__)) if error else ""
+        error_type = type(error).__name__ if error else "UnknownError"
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", error_type):
+            error_type = "UnknownError"
+        logger.error("%s exception_type=%s stack=%s", message, error_type, stack.rstrip())
+    else:
+        logger.log(level, message)
+
+
+def _logged_mcp_tool(tool: str):
+    """Log each public tool result or unexpected failure without inspecting payloads."""
+    warning_statuses = {
+        "authentication_required",
+        "authorization_required",
+        "conflict",
+        "invalid_request",
+        "no_eligible_content",
+        "no_evidence",
+        "recovery_required",
+    }
+
+    def decorate(function):
+        function_signature = signature(function)
+
+        @wraps(function)
+        async def wrapped(*args, **kwargs):
+            bound = function_signature.bind_partial(*args, **kwargs)
+            ctx = bound.arguments.get("ctx")
+            request_id = _mcp_request_id(ctx, tool)
+            token = _mcp_log_principal.set(None)
+            try:
+                result = await function(*args, **kwargs)
+            except BaseException as error:
+                _log_mcp_tool(
+                    logging.ERROR,
+                    tool=tool,
+                    status="unexpected_failure",
+                    stage="tool_execute",
+                    request_id=request_id,
+                    principal=_mcp_log_principal.get(),
+                    exception=True,
+                    error=error,
+                )
+                raise
+            else:
+                status = str(result.get("status", "completed")) if isinstance(result, dict) else "completed"
+                if not re.fullmatch(r"[a-z0-9_]{1,64}", status):
+                    status = "unknown"
+                _log_mcp_tool(
+                    logging.WARNING if status in warning_statuses or status == "unknown" else logging.INFO,
+                    tool=tool,
+                    status=status,
+                    stage="tool_execute",
+                    request_id=request_id,
+                    principal=_mcp_log_principal.get(),
+                )
+                return result
+            finally:
+                _mcp_log_principal.reset(token)
+
+        return wrapped
+
+    return decorate
 
 
 class AddToNotesContentItem(BaseModel):
@@ -88,9 +196,13 @@ class McpTokenVerifier:
                 claims=claims,
             )
         except McpAuthenticationError as error:
+            reason = str(error)
+            if not re.fullmatch(r"mcp_[a-z0-9_]{1,64}", reason):
+                reason = "mcp_authentication_rejected"
             logger.warning(
-                "MCP token rejected scope=system operation_id=mcp_token_verification reason=%s",
-                error,
+                "MCP token rejected scope=system operation_id=mcp_token_verification:%s reason=%s",
+                secrets.token_hex(8),
+                reason,
             )
             return None
 
@@ -174,6 +286,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
             openWorldHint=False,
         ),
     )
+    @_logged_mcp_tool("ai_notes.ask_knowledge")
     async def ask_knowledge(
         question: str,
         note_ids: list[str] | None = None,
@@ -192,6 +305,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                 principal = await principals.from_personal_token(session, access_token.token)
             else:
                 principal = await principals.from_auth0_claims(session, access_token.claims or {})
+            _mcp_log_principal.set(principal)
             answer = await McpKnowledgeService(
                 assistant=get_assistant_service(),
                 answer_markers=McpKnowledgeAnswerMarkerService(),
@@ -239,6 +353,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
             openWorldHint=False,
         ),
     )
+    @_logged_mcp_tool("ai_notes.add_to_notes")
     async def add_to_notes(
         selected_content: list[AddToNotesContentItem],
         instruction: str | None = None,
@@ -266,6 +381,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                     if access_token.claims and access_token.claims.get("auth_type") == "personal"
                     else await principals.from_auth0_claims(session, access_token.claims or {})
                 )
+                _mcp_log_principal.set(principal)
                 supplied, filtered_count = await answer_markers.filter_selected_content(
                     session,
                     workspace=principal.workspace,
@@ -336,6 +452,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
     )
+    @_logged_mcp_tool("ai_notes.review_add_to_notes")
     async def review_add_to_notes(
         session_id: str,
         action: str,
@@ -356,6 +473,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                 principal = (await principals.from_personal_token(session, access_token.token)
                     if access_token.claims and access_token.claims.get("auth_type") == "personal"
                     else await principals.from_auth0_claims(session, access_token.claims or {}))
+                _mcp_log_principal.set(principal)
                 if action == "edit":
                     if not approval_id:
                         raise McpSessionError("mcp_review_approval_required")
@@ -387,6 +505,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
     )
+    @_logged_mcp_tool("ai_notes.confirm_add_to_notes")
     async def confirm_add_to_notes(
         session_id: str,
         confirmation_token: str,
@@ -410,6 +529,7 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                 principal = (await principals.from_personal_token(session, access_token.token)
                     if access_token.claims and access_token.claims.get("auth_type") == "personal"
                     else await principals.from_auth0_claims(session, access_token.claims or {}))
+                _mcp_log_principal.set(principal)
                 replay = await sessions.consume_confirmation(session, workspace=principal.workspace, user=principal.user,
                     session_id=session_id, reviewed_approval_ids=reviewed_ids,
                     selected_approval_ids=selected_ids, token=confirmation_token)
