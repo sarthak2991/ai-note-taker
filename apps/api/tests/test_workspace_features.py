@@ -1172,6 +1172,7 @@ async def test_note_conversation_view_returns_only_approved_linked_conversations
     db_session.add(conversation)
     await db_session.flush()
     db_session.add(NoteConversationLink(note_id=note.id, conversation_id=conversation.id))
+    baseline_list_calls = drive.list_children_calls
     await service.record_conversation_message(
         db_session,
         user=user,
@@ -1180,6 +1181,7 @@ async def test_note_conversation_view_returns_only_approved_linked_conversations
         role="user",
         content="Update launch plan.",
     )
+    assert drive.list_children_calls == baseline_list_calls + 1
     await service.record_conversation_message(
         db_session,
         user=user,
@@ -1188,6 +1190,7 @@ async def test_note_conversation_view_returns_only_approved_linked_conversations
         role="assistant",
         content="Add the launch date.",
     )
+    assert drive.list_children_calls == baseline_list_calls + 2
     await db_session.commit()
 
     viewer = User(

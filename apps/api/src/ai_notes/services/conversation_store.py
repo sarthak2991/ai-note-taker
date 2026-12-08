@@ -73,9 +73,9 @@ class DriveConversationStore:
         marker: str,
         target_id: str,
         conversations: list[dict[str, Any]],
+        item: DriveItem | None,
     ) -> DriveItem:
         property_name = "note_id" if marker == CONVERSATION_FILE_MARKER else "conversation_id"
-        item, _ = await self.read_file(token, parent_id, marker=marker, target_id=target_id)
         content = encode_conversations(conversations)
         if item is None:
             return await self.drive.create_file(

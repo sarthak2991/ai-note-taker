@@ -687,7 +687,7 @@ class WorkspaceService:
             if root is None:
                 raise WorkspaceContentError("Google Drive root is not provisioned.")
             token = await self.onboarding.get_drive_access_token(session, user=user)
-            _, transcripts = await self.conversations.read_file(
+            item, transcripts = await self.conversations.read_file(
                 token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER, target_id=conversation_id
             )
             await self._append_conversation_message(
@@ -696,6 +696,7 @@ class WorkspaceService:
                 marker=TRANSIENT_FILE_MARKER,
                 target_id=conversation_id,
                 transcripts=transcripts,
+                item=item,
                 role=role,
                 content=content,
                 now=now,
@@ -711,7 +712,7 @@ class WorkspaceService:
             if parent_id is None:
                 raise WorkspaceContentError("Note conversation location is unavailable.")
             token = await self.onboarding.get_drive_access_token(session, user=owner)
-            _, transcripts = await self.conversations.read_file(
+            item, transcripts = await self.conversations.read_file(
                 token, parent_id, marker=CONVERSATION_FILE_MARKER, target_id=note.id
             )
             await self._append_conversation_message(
@@ -720,6 +721,7 @@ class WorkspaceService:
                 marker=CONVERSATION_FILE_MARKER,
                 target_id=note.id,
                 transcripts=transcripts,
+                item=item,
                 role=role,
                 content=content,
                 now=now,
@@ -734,6 +736,7 @@ class WorkspaceService:
         marker: str,
         target_id: str,
         transcripts: list[dict[str, object]],
+        item: DriveItem | None,
         role: str,
         content: str,
         now: str,
@@ -766,6 +769,7 @@ class WorkspaceService:
             marker=marker,
             target_id=target_id,
             conversations=transcripts,
+            item=item,
         )
 
     async def read_conversation_context(
@@ -827,7 +831,7 @@ class WorkspaceService:
         root = await session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
         if root is None:
             raise WorkspaceContentError("Google Drive root is not provisioned.")
-        _, transient = await self.conversations.read_file(
+        transient_item, transient = await self.conversations.read_file(
             token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER, target_id=conversation_id
         )
         parent_id = note.scope_folder_id or (
@@ -835,7 +839,7 @@ class WorkspaceService:
         )
         if parent_id is None:
             raise WorkspaceContentError("Note conversation location is unavailable.")
-        _, linked = await self.conversations.read_file(
+        linked_item, linked = await self.conversations.read_file(
             token, parent_id, marker=CONVERSATION_FILE_MARKER, target_id=note.id
         )
         source = next((entry for entry in transient if entry.get("id") == conversation_id), None)
@@ -878,13 +882,13 @@ class WorkspaceService:
             linked.append(source)
             await self.conversations.write_file(
                 token, parent_id, marker=CONVERSATION_FILE_MARKER,
-                target_id=note.id, conversations=linked,
+                target_id=note.id, conversations=linked, item=linked_item,
             )
         if source is not None and transient:
             transient = [entry for entry in transient if entry.get("id") != conversation_id]
             await self.conversations.write_file(
                 token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER,
-                target_id=conversation_id, conversations=transient,
+                target_id=conversation_id, conversations=transient, item=transient_item,
             )
 
     async def get_note_update_grounding(
