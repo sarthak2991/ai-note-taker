@@ -8,6 +8,7 @@ from ai_notes.integrations.groq_chunk_cards import (
     ProviderAuthenticationError,
     _request_payload,
 )
+from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 
 
 @pytest.mark.parametrize(
@@ -28,6 +29,81 @@ def test_structured_ingestion_payload_disables_reasoning_per_provider(
     )
 
     assert payload[expected_key] == expected_value
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_name", ["groq", "nvidia_nim", "openrouter"])
+async def test_sequential_openai_compatible_cards_keep_provider_and_model_provenance(
+    provider_name: str,
+) -> None:
+    requests: list[dict[str, object]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "cards": [
+                                        {
+                                            "chunk_id": "one",
+                                            "description": "Card description",
+                                            "importance": "core",
+                                            "coverage_roles": ["definition"],
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"total_tokens": 100},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    adapter = GroqChunkCardProvider(
+        api_key="test-key",
+        models=["model-first", "model-success"],
+        base_url="https://example.test/openai/v1",
+        timeout_seconds=10,
+        tokens_per_minute=100_000,
+        tokens_per_day=1_000_000,
+        requests_per_minute=100,
+        requests_per_day=1_000,
+        output_tokens_per_chunk=100,
+        client=client,
+        provider_name=provider_name,
+    )
+    provider = SequentialChunkCardProvider([adapter])
+
+    try:
+        cards = await provider.describe_chunks(
+            chunks=[{"chunk_id": "one", "heading": "Heading", "text": "Evidence"}]
+        )
+    finally:
+        await client.aclose()
+
+    assert [request["model"] for request in requests] == ["model-first"]
+    assert provider.models == ("model-first", "model-success")
+    assert cards == [
+        {
+            "chunk_id": "one",
+            "description": "Card description",
+            "has_equation": False,
+            "has_table": False,
+            "importance": "core",
+            "coverage_roles": ["definition"],
+            "topics": [],
+            "_provider": provider_name,
+            "_model": "model-first",
+        }
+    ]
 
 
 @pytest.mark.anyio
