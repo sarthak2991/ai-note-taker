@@ -13,7 +13,7 @@ from ai_notes.integrations.google_drive import DriveFolder, GoogleDriveGateway
 from ai_notes.integrations.google_oauth import GoogleOAuthGateway, GoogleTokens
 
 logger = logging.getLogger(__name__)
-DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
 
 class OnboardingError(RuntimeError):
@@ -95,7 +95,7 @@ class OnboardingService:
         )
         if not tokens.id_token:
             raise OnboardingError("Google did not return an identity token.")
-        if DRIVE_FILE_SCOPE not in tokens.scopes:
+        if DRIVE_SCOPE not in tokens.scopes:
             raise OnboardingError("Google Drive permission was not granted.")
         identity = await self.oauth_gateway.verify_identity(tokens.id_token, command.client_id)
 

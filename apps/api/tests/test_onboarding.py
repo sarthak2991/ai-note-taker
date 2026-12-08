@@ -12,8 +12,9 @@ from ai_notes.db.models import Base, OAuthConnection
 from ai_notes.integrations.google_drive import DriveFolder
 from ai_notes.integrations.google_oauth import GoogleIdentity, GoogleTokens
 from ai_notes.services.onboarding import (
-    DRIVE_FILE_SCOPE,
+    DRIVE_SCOPE,
     DriveRootConflictError,
+    OnboardingError,
     OnboardingService,
     SignInCommand,
 )
@@ -22,15 +23,16 @@ CLIENT_ID = "mobile-client.apps.googleusercontent.com"
 
 
 class FakeOAuthGateway:
-    def __init__(self) -> None:
+    def __init__(self, scopes: frozenset[str] | None = None) -> None:
         self.revoked_token: str | None = None
+        self.scopes = scopes or frozenset({"openid", "email", DRIVE_SCOPE})
 
     async def exchange_code(self, **_: object) -> GoogleTokens:
         return GoogleTokens(
             access_token="google-access-token",
             refresh_token="google-refresh-token",
             expires_at=datetime.now(UTC) + timedelta(hours=1),
-            scopes=frozenset({"openid", "email", DRIVE_FILE_SCOPE}),
+            scopes=self.scopes,
             id_token="signed-google-id-token",
         )
 
@@ -82,7 +84,10 @@ async def db_session() -> AsyncIterator[AsyncSession]:
     await engine.dispose()
 
 
-def make_service(drive: FakeDriveGateway | None = None) -> OnboardingService:
+def make_service(
+    drive: FakeDriveGateway | None = None,
+    oauth: FakeOAuthGateway | None = None,
+) -> OnboardingService:
     settings = Settings(
         _env_file=None,
         token_encryption_key=Fernet.generate_key().decode(),
@@ -96,7 +101,7 @@ def make_service(drive: FakeDriveGateway | None = None) -> OnboardingService:
     )
     return OnboardingService(
         settings=settings,
-        oauth_gateway=FakeOAuthGateway(),  # type: ignore[arg-type]
+        oauth_gateway=oauth or FakeOAuthGateway(),  # type: ignore[arg-type]
         drive_gateway=drive or FakeDriveGateway(),  # type: ignore[arg-type]
     )
 
@@ -128,6 +133,17 @@ async def test_sign_in_creates_personal_workspace_and_encrypts_tokens(
     assert connection.encrypted_access_token != "google-access-token"
     assert connection.encrypted_refresh_token != "google-refresh-token"
     assert service.cipher.decrypt(connection.encrypted_refresh_token) == "google-refresh-token"
+
+
+@pytest.mark.anyio
+async def test_sign_in_rejects_drive_file_only_scope(db_session: AsyncSession) -> None:
+    oauth = FakeOAuthGateway(
+        scopes=frozenset({"openid", "email", "https://www.googleapis.com/auth/drive.file"})
+    )
+    service = make_service(oauth=oauth)
+
+    with pytest.raises(OnboardingError, match="Drive permission was not granted"):
+        await sign_in(service, db_session)
 
 
 @pytest.mark.anyio

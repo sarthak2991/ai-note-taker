@@ -920,14 +920,14 @@ stateDiagram-v2
     Recovery --> Library: safely dismiss, then submit again if desired
 ```
 
-### Drive scope limitation
+### Drive OAuth scope
 
-The implemented OAuth request uses `drive.file`, so root discovery sees folders
-created by this app or deliberately opened/shared with it. It cannot inspect an
-arbitrary user-created same-name folder elsewhere in Drive. A visible unmanaged
-match still blocks creation, while app-owned roots are identified by
-`appProperties` and reused. A global name guarantee would require the broader
-restricted Drive metadata scope and its associated consent and verification.
+The onboarding OAuth request uses the full Drive scope, so sync can list files
+and folders under the configured AI Notes root that the signed-in Google account
+can access, regardless of who created them. Google Drive permissions still
+apply, and production use may require OAuth verification for this restricted
+scope. Users must consent again for stored credentials to receive the expanded
+access. Drive Picker may request `drive.file` separately for its own flow.
 
 ## Change Rules
 
