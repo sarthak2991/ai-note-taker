@@ -11,6 +11,7 @@ import {
   listAttachments,
   listNoteConversations,
   listApprovals,
+  retryInterruptedApproval,
   listNotes,
   reindexAttachment,
   reindexNote,
@@ -524,6 +525,22 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
   };
 
+  const retryInterrupted = async (approvalId: string) => {
+    setBusy(true);
+    try {
+      await retryInterruptedApproval(sessionToken, approvalId);
+      notifySuccess(
+        'Retry proposal',
+        'Proposal retried',
+        'Drive state was reconciled and the proposal was retried safely.',
+      );
+      await refresh();
+    } catch (error) {
+      reportError(error, 'Retry proposal');
+      setBusy(false);
+    }
+  };
+
   const openDocuments = (selectionMode: boolean) => {
     setDocumentsSelectionMode(selectionMode);
     setDocumentsPanelOpen(true);
@@ -701,6 +718,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <Text style={styles.helper}>
               This change may have been interrupted. It will not be retried automatically to avoid a duplicate Drive action.
             </Text>
+            <SmallButton label="Reconcile and retry" onPress={() => void retryInterrupted(approval.id)} secondary />
             <SmallButton label="Dismiss safely" onPress={() => void dismissInterrupted(approval.id)} secondary />
           </View>
         ))}

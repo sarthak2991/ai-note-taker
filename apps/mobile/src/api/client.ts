@@ -178,6 +178,7 @@ export type Approval = {
   decided_at: string | null;
   error_code: string | null;
   error_message: string | null;
+  execution_id?: string | null;
 };
 
 export type ProviderCredentialStatus = { configured: boolean };
@@ -913,6 +914,18 @@ export function dismissInterruptedApproval(
 ): Promise<Approval> {
   return requestJson<Approval>(
     `/api/v1/assistant/approvals/${approvalId}/dismiss-interrupted`,
+    authorizedJson('POST', sessionToken),
+    fetcher,
+  );
+}
+
+export function retryInterruptedApproval(
+  sessionToken: string,
+  approvalId: string,
+  fetcher: Fetcher = fetch,
+): Promise<Approval[]> {
+  return requestJson<Approval[]>(
+    `/api/v1/assistant/approvals/${approvalId}/retry`,
     authorizedJson('POST', sessionToken),
     fetcher,
   );

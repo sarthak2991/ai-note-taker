@@ -114,10 +114,13 @@ class FakeDrive:
         return item
 
     async def create_google_document(
-        self, _: str, *, parent_id: str, name: str, content: str
+        self, _: str, *, parent_id: str, name: str, content: str, operation_id: str | None = None
     ) -> DriveItem:
         self.counter += 1
-        item = self._item(f"file-{self.counter}", name, GOOGLE_DOCUMENT_MIME_TYPE, (parent_id,))
+        item = self._item(
+            f"file-{self.counter}", name, GOOGLE_DOCUMENT_MIME_TYPE, (parent_id,),
+            app_properties={"ai_notes_operation_id": operation_id} if operation_id else None,
+        )
         self.items[item.id] = item
         self.content[item.id] = content.encode("utf-8")
         self._record_content_revision(item, self.content[item.id])
@@ -126,7 +129,9 @@ class FakeDrive:
     async def get_google_document_markdown(self, _: str, file_id: str) -> str:
         return self.content[file_id].decode("utf-8")
 
-    async def update_google_document(self, _: str, file_id: str, *, content: str) -> DriveItem:
+    async def update_google_document(
+        self, _: str, file_id: str, *, content: str, operation_id: str | None = None
+    ) -> DriveItem:
         self.counter += 1
         current = self.items[file_id]
         item = self._item(
@@ -134,7 +139,10 @@ class FakeDrive:
             current.name,
             GOOGLE_DOCUMENT_MIME_TYPE,
             current.parent_ids,
-            app_properties=current.app_properties,
+            app_properties={
+                **(current.app_properties or {}),
+                **({"ai_notes_operation_id": operation_id} if operation_id else {}),
+            },
         )
         self.items[file_id] = item
         self.content[file_id] = content.encode("utf-8")
@@ -146,6 +154,16 @@ class FakeDrive:
         if file_id in self.denied_file_ids:
             raise GoogleDriveError("not shared")
         return self.items[file_id]
+
+    async def find_operation_item(self, _: str, operation_id: str) -> DriveItem | None:
+        return next(
+            (
+                item
+                for item in self.items.values()
+                if (item.app_properties or {}).get("ai_notes_operation_id") == operation_id
+            ),
+            None,
+        )
 
     async def download(self, _: str, file_id: str) -> bytes:
         return self.content[file_id]
@@ -186,6 +204,7 @@ class FakeDrive:
         parent_id: str | None = None,
         previous_parent_ids: tuple[str, ...] = (),
         trashed: bool | None = None,
+        app_properties: dict[str, str] | None = None,
     ) -> DriveItem:
         self.counter += 1
         current = self.items[file_id]
@@ -195,6 +214,7 @@ class FakeDrive:
             current.mime_type,
             (parent_id,) if parent_id else current.parent_ids,
             trashed=current.trashed if trashed is None else trashed,
+            app_properties=current.app_properties if app_properties is None else app_properties,
         )
         self.items[file_id] = item
         return item

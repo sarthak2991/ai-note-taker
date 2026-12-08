@@ -237,6 +237,7 @@ class ApprovalResponse(BaseModel):
     decided_at: datetime | None
     error_code: str | None
     error_message: str | None
+    execution_id: str | None = None
 
 
 def _citation(value: Citation) -> CitationResponse:
@@ -639,5 +640,24 @@ async def dismiss_interrupted_approval(
                 approval_id=approval_id,
             )
         )
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.post("/approvals/{approval_id}/retry", response_model=list[ApprovalResponse])
+async def retry_interrupted_approval(
+    approval_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+) -> list[ApprovalResponse]:
+    try:
+        values = await operations.retry_interrupted_approval(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            approval_id=approval_id,
+        )
+        return [_approval(value) for value in values]
     except Exception as error:
         _raise_api_error(error)

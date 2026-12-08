@@ -781,3 +781,35 @@ class ApprovalRequest(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(String(80))
     error_message: Mapped[str | None] = mapped_column(String(255))
+    execution_id: Mapped[str | None] = mapped_column(
+        ForeignKey("approval_executions.id", ondelete="SET NULL"), index=True
+    )
+
+
+class ApprovalExecution(Base):
+    """Durable identity and outcome for one approval decision attempt."""
+
+    __tablename__ = "approval_executions"
+    __table_args__ = (
+        Index("ix_approval_executions_workspace_status", "workspace_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    requested_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    request_hash: Mapped[str] = mapped_column(String(64))
+    reviewed_approval_ids: Mapped[list[str]] = mapped_column(JSON)
+    selected_approval_ids: Mapped[list[str]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(30), default="executing")
+    target_note_id: Mapped[str | None] = mapped_column(String(36))
+    drive_file_id: Mapped[str | None] = mapped_column(String(255))
+    expected_content_hash: Mapped[str | None] = mapped_column(String(64))
+    desired_content_hash: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_code: Mapped[str | None] = mapped_column(String(80))

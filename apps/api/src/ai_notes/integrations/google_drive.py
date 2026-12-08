@@ -361,6 +361,25 @@ class GoogleDriveGateway:
         )
         return _item_from_json(_json_object(response, operation="file metadata"))
 
+    async def find_operation_item(self, access_token: str, operation_id: str) -> DriveItem | None:
+        """Find a file carrying the durable approval operation marker."""
+        escaped = operation_id.replace("\\", "\\\\").replace("'", "\\'")
+        response = await self._request(
+            "GET",
+            DRIVE_FILES_ENDPOINT,
+            access_token,
+            params={
+                "q": f"appProperties has {{ key='ai_notes_operation_id' and value='{escaped}' }} and trashed = false",
+                "spaces": "drive",
+                "fields": f"files({ITEM_FIELDS})",
+                "pageSize": 10,
+            },
+        )
+        files = _object_list(_json_object(response, operation="operation marker search"), key="files", operation="operation marker search")
+        if len(files) > 1:
+            raise GoogleDriveError("Google Drive returned duplicate approval operation markers.")
+        return _item_from_json(files[0]) if files else None
+
     async def download(self, access_token: str, file_id: str) -> bytes:
         response = await self._request(
             "GET",
@@ -403,9 +422,24 @@ class GoogleDriveGateway:
         return _item_from_json(_json_object(response, operation="file creation"))
 
     async def create_google_document(
-        self, access_token: str, *, parent_id: str, name: str, content: str
+        self,
+        access_token: str,
+        *,
+        parent_id: str,
+        name: str,
+        content: str,
+        operation_id: str | None = None,
     ) -> DriveItem:
         """Create a native Doc, then style Markdown headings for the Docs outline."""
+        if operation_id:
+            existing = await self.find_operation_item(access_token, operation_id)
+            if existing:
+                existing_content = await self.get_google_document_markdown(access_token, existing.id)
+                if existing_content.rstrip() == content.rstrip():
+                    return existing
+                return await self.update_google_document(
+                    access_token, existing.id, content=content, operation_id=operation_id
+                )
         response = await self._request(
             "POST",
             DRIVE_FILES_ENDPOINT,
@@ -415,19 +449,35 @@ class GoogleDriveGateway:
                 "name": name,
                 "mimeType": GOOGLE_DOCUMENT_MIME_TYPE,
                 "parents": [parent_id],
+                **({"appProperties": {"ai_notes_operation_id": operation_id}} if operation_id else {}),
             },
         )
         item = _item_from_json(_json_object(response, operation="document creation"))
-        return await self.update_google_document(access_token, item.id, content=content)
+        return await self.update_google_document(
+            access_token, item.id, content=content, operation_id=operation_id
+        )
 
     async def get_google_document_markdown(self, access_token: str, file_id: str) -> str:
         response = await self._request("GET", f"{GOOGLE_DOCS_ENDPOINT}/{file_id}", access_token)
         return _markdown_from_google_docs(_json_object(response, operation="document export"))
 
     async def update_google_document(
-        self, access_token: str, file_id: str, *, content: str
+        self,
+        access_token: str,
+        file_id: str,
+        *,
+        content: str,
+        operation_id: str | None = None,
     ) -> DriveItem:
         """Replace editable document text and apply native heading styles atomically per phase."""
+        if operation_id:
+            item = await self.get_item(access_token, file_id)
+            properties = dict(item.app_properties or {})
+            properties["ai_notes_operation_id"] = operation_id
+            item = await self.update_metadata(access_token, file_id, app_properties=properties)
+            existing_content = await self.get_google_document_markdown(access_token, file_id)
+            if existing_content.rstrip() == content.rstrip():
+                return item
         document = await self._request("GET", f"{GOOGLE_DOCS_ENDPOINT}/{file_id}", access_token)
         body = _json_object(document, operation="document metadata").get("body", {})
         elements = body.get("content", []) if isinstance(body, dict) else []
@@ -499,12 +549,15 @@ class GoogleDriveGateway:
         *,
         name: str | None = None,
         trashed: bool | None = None,
+        app_properties: dict[str, str] | None = None,
     ) -> DriveItem:
         body: dict[str, object] = {}
         if name is not None:
             body["name"] = name
         if trashed is not None:
             body["trashed"] = trashed
+        if app_properties is not None:
+            body["appProperties"] = app_properties
         params: dict[str, str] = {"fields": ITEM_FIELDS}
         response = await self._request(
             "PATCH",
