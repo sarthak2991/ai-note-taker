@@ -1028,7 +1028,7 @@ class WorkspaceService:
         item_scopes: dict[str, tuple[str, str, str | None]] = {}
         while queue:
             parent_id, inherited_scope, inherited_folder_id, inherited_owner_id = queue.pop(0)
-            children = await self.drive.list_children(token, parent_id, include_trashed=True)
+            children = await self.drive.list_children(token, parent_id, include_trashed=False)
             items.extend(children)
             for item in children:
                 configured = registered_scopes.get(item.id) if item.is_folder else None
