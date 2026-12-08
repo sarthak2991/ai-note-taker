@@ -113,9 +113,10 @@ ai-note-taker/
   deterministic no-evidence result if verified citations are unavailable. `mcp_add_sessions.py`
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
   expiring session. The MCP answer-marker service records owner/workspace-scoped markers and
-  content digests for grounded answers so Add-to-Notes can reject them; the MCP host can ask the
-  user which eligible conversation items to select before calling Add-to-Notes. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
-  host-selected data, extracts cleaned actionable content per item, and retains the original
+  content digests for grounded answers so Add-to-Notes can reject them. The host calls
+  `add_to_notes` with supplied content; the tool returns proposals for a later review step.
+  `add_to_notes.py` reads that content only for its owner, labels it as untrusted
+  host-supplied data, extracts cleaned actionable content per item, and retains the original
   encrypted selection for the viewer and provenance only. Cleaned content is the only MCP content
   passed to chunking, embeddings, mapping, or proposal providers. Explicitly named notes resolve
   against the user's permission-filtered, non-trashed note list before proposal creation. Its
@@ -141,7 +142,11 @@ ai-note-taker/
   user or workspace identity from a tool argument. It exposes grounded `ask_knowledge` plus
   proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
   host-supplied content, filters Q&A-origin content and known grounded-answer digests,
-  and never executes a Drive write. `main.py` runs the mounted FastMCP session
+  and never executes a Drive write. The public tool sequence is `add_to_notes` proposal creation,
+  later `review_add_to_notes` editing and confirmation-token preparation, then
+  `confirm_add_to_notes` token consumption and grouped approval/write processing. A host UI may
+  render the returned proposals for review; no pre-call UI selection or confirmation is required
+  by the tool. `main.py` runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
   is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
@@ -573,15 +578,17 @@ flowchart TD
     MCP -->|namespaced verified email maps server-side| API
     MCP -->|ask_knowledge| AK[MCP knowledge service]
     AK --> C
-    MCP -->|notes:propose + exact host content| ATN[Add-to-Notes proposal service]
+    MCP -->|add_to_notes: notes:propose + supplied content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
-    ATN -->|opaque state + grouped reviewable proposals; no Drive write| H
-    H -->|MCP App checkbox/edit/confirm; readable proposal previews| MR[ui:// grouped review]
+    ATN -->|proposal result + opaque review state; no Drive write| H
+    H -->|later review in MCP App; readable proposal previews| MR[ui:// grouped review]
     H -->|HTTPS fallback link| BR[CSRF-protected grouped review]
-    MR -->|select, edit, confirm| ATN
-    BR -->|select, edit, confirm; no direct execution| ATN
-    BR -->|reviewed + selected IDs; single-use token| MCP
-    MCP -->|stored decision IDs + token only| A
+    MR -->|edit; prepare token for reviewed/selected IDs| MCP
+    BR -->|edit and mint token through review route; no direct execution| API
+    MCP -->|review_add_to_notes: persist edit or prepare token| PG
+    MR -->|confirm with single-use token + reviewed/selected IDs| MCP
+    BR -->|confirm with single-use token + reviewed/selected IDs| MCP
+    MCP -->|confirm_add_to_notes: stored IDs + token| A
     M -->|workspace open/refresh: cached notes and attachments| API
     M -->|Sync Drive: reconcile then reload cached lists| API
     M -->|Show notes| NL[Notes panel and note re-index controls]
@@ -718,10 +725,13 @@ flowchart TD
     S -->|matching extracted text and status| API
     API -->|viewer response| CV
     M -->|tap web citation URL| WEB[External browser]
-    M -->|show eligible conversation items; user selects and confirms| CS[Host selection step]
-    CS -->|selected content| CF[Server provenance filter]
-    CF -->|eligible content| MCPADD[MCP Add-to-Notes proposal]
-    MCPADD --> MX[Extract cleaned item updates; retain raw selection encrypted for viewer]
+    M -->|host calls add_to_notes with supplied content| MCPADD[add_to_notes tool call]
+    MCPADD --> CF[Server provenance filter]
+    CF -->|eligible content| MX[Extract cleaned item updates; retain raw selection encrypted for viewer]
+    CF -->|app Q&A content removed| M
+    HREV -->|optional edits; prepare token for reviewed/selected IDs| MCPREVIEW[review_add_to_notes]
+    MCPREVIEW -->|single-use token; no write yet| HREV
+    HREV -->|confirm token and IDs| MCPCONFIRM[confirm_add_to_notes]
     MX -->|explicit target IDs| MT[Map cleaned chunks to selected targets]
     MX -->|named destinations| MN[Resolve exact names]
     MX -->|unnamed; no target IDs| MR[Retrieve authorized, non-trashed workspace note chunks]
@@ -734,9 +744,9 @@ flowchart TD
     MN -->|missing name| MC[Exact-title approval create proposal]
     MC --> A
     MG -->|proposal only| A
-    CF -->|app Q&A content removed| M
-    MCPADD -->|review required; no direct write| A
-    M -->|select proposals; confirm unchecked rejection| A[Approval service]
+    MG -->|pending grouped proposals; no write| HREV
+    MC -->|pending exact-title proposal; no write| HREV
+    MCPCONFIRM -->|selected proposals apply; unchecked reviewed proposals reject| A[Approval service]
     A -->|atomically claim group; one Docs write per selected note patches| S
 ```
 
@@ -830,9 +840,8 @@ stateDiagram-v2
     AssistantPending --> QARerank: qa_hybrid combined-score top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
-    Answer --> McpSelection: MCP host shows eligible conversation items; user selects and confirms
-    McpSelection --> McpAdd: host submits selected content to add_to_notes
-    McpAdd --> McpFilter: server filters ask_knowledge provenance, answer IDs, and known answer digests
+    Answer --> McpAddCall: host calls add_to_notes with supplied content
+    McpAddCall --> McpFilter: add_to_notes filters supplied content; no write
     McpFilter --> McpExtract: token-packed batches return cleaned content and instruction-driven names per item
     McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance
     McpResolve --> McpExplicit: explicit IDs remain authoritative; map cleaned chunks to selected targets
@@ -848,9 +857,14 @@ stateDiagram-v2
     McpNamed --> McpCreate: missing named note; exact-title approval proposal
     McpMappedGroups --> McpUpdateProposal: cleaned evidence by note and section
     McpRoute --> McpMappedGroups: merge each routed chunk into its allowed destination group
-    McpUpdateProposal --> Approval: reviewable update proposals; Q&A is not inserted or re-indexed
-    McpCreate --> Approval: exact-title create proposal awaits review; no direct Drive write
-    McpGeneral --> Approval: General proposal awaits review; no direct Drive write
+    McpUpdateProposal --> McpReview: return reviewable update proposals; Q&A is not inserted or re-indexed
+    McpCreate --> McpReview: return exact-title create proposal; no direct Drive write
+    McpGeneral --> McpReview: return General proposal; no direct Drive write
+    McpReview --> McpEdit: optionally edit proposals with review_add_to_notes
+    McpEdit --> McpReview: persist edits; no write
+    McpReview --> McpToken: prepare token for reviewed and selected IDs
+    McpToken --> McpConfirm: call confirm_add_to_notes with token and IDs
+    McpConfirm --> Approval: apply selected proposals; reject reviewed unchecked proposals
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion

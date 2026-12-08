@@ -276,8 +276,9 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
     @server.tool(
         description=(
             "Answer a question using only authorized AI Notes evidence and verified citations. "
-            "The host may show the question and answer as conversation context, but this "
-            "pair is not eligible for ai_notes.add_to_notes tool calls."
+            "This call does not create note proposals. The host may show the question and answer "
+            "as conversation context, but this answer pair is not eligible for a later "
+            "ai_notes.add_to_notes call."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=True,
@@ -337,14 +338,17 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
 
     @server.tool(
         description=(
-            "Create reviewable, non-writing note-update proposals from exact host-supplied "
-            "content after the user has selected and confirmed the conversation items. "
-            "For conversation selections, send each item with source_label, question, answer, "
-            "content, role, and mandatory origin fields. question and answer must be supplied "
-            "together or omitted together. instruction is optional; when available, pass the "
-            "instruction from the host prompt that triggered this tool call. "
-            "The server filters out content originating from ai_notes.ask_knowledge "
-            "then continues with the remaining eligible items."
+            "Create reviewable, non-writing note-update proposals from exact content supplied "
+            "in this host tool call. This call returns proposals for later review; it does not "
+            "itself perform a Drive write or confirm a proposal. For conversation items, send "
+            "each item with source_label, question, answer, content, role, and mandatory origin "
+            "fields. question and answer must be supplied together or omitted together. "
+            "instruction is optional; when available, pass the instruction from the host prompt "
+            "that triggered this tool call. The server filters out content originating from "
+            "ai_notes.ask_knowledge, then continues with the remaining eligible items. "
+            "Review and optionally edit the returned proposals later; prepare a confirmation "
+            "token for the reviewed selection, then call ai_notes.confirm_add_to_notes to apply "
+            "selected proposals and reject reviewed unchecked proposals."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
@@ -447,8 +451,10 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
 
     @server.tool(
         description=(
-            "Persist an MCP App proposal edit or mint the single-use confirmation token for one "
-            "explicitly reviewed and selected Add-to-Notes proposal group."
+            "For a later Add-to-Notes review, persist an MCP App proposal edit, or mint a "
+            "single-use confirmation token tied to the exact reviewed and selected approval IDs. "
+            "Preparing a token does not execute proposals; call ai_notes.confirm_add_to_notes "
+            "with that token to apply selected proposals and reject reviewed unchecked proposals."
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
     )
@@ -499,9 +505,10 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
 
     @server.tool(
         description=(
-            "Execute one explicitly reviewed Add-to-Notes proposal group using reviewed and selected "
-            "stored IDs; selected proposals apply and unchecked reviewed proposals are rejected after "
-            "a single-use confirmation token."
+            "Consume the single-use token prepared during review for one Add-to-Notes proposal group. "
+            "The token is bound to the exact reviewed and selected stored approval IDs. Selected "
+            "proposals are applied through the approval service, and reviewed unchecked proposals "
+            "are rejected. This is the confirmation call that can perform grouped Drive writes."
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
     )

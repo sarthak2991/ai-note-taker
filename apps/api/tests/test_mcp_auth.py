@@ -238,6 +238,32 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     assert set(by_name) == {
         "ask_knowledge", "add_to_notes", "review_add_to_notes", "confirm_add_to_notes",
     }
+    descriptions = {
+        name: (tool.description or "").casefold()
+        for name, tool in by_name.items()
+    }
+    assert "authorized" in descriptions["ask_knowledge"]
+    assert "evidence" in descriptions["ask_knowledge"]
+    assert "verified citations" in descriptions["ask_knowledge"]
+    assert "not eligible" in descriptions["ask_knowledge"]
+    assert "exact content supplied" in descriptions["add_to_notes"]
+    assert "host tool call" in descriptions["add_to_notes"]
+    assert "non-writing" in descriptions["add_to_notes"]
+    assert "does not" in descriptions["add_to_notes"]
+    assert "drive write" in descriptions["add_to_notes"]
+    assert "filters out" in descriptions["add_to_notes"]
+    assert "ai_notes.ask_knowledge" in descriptions["add_to_notes"]
+    assert "review" in descriptions["add_to_notes"]
+    assert "confirmation token" in descriptions["add_to_notes"]
+    assert "proposal edit" in descriptions["review_add_to_notes"]
+    assert "single-use" in descriptions["review_add_to_notes"]
+    assert "confirmation token" in descriptions["review_add_to_notes"]
+    assert "reviewed and selected approval ids" in descriptions["review_add_to_notes"]
+    assert "does not execute proposals" in descriptions["review_add_to_notes"]
+    assert "single-use token" in descriptions["confirm_add_to_notes"]
+    assert "reviewed and selected stored approval ids" in descriptions["confirm_add_to_notes"]
+    assert "selected proposals are applied" in descriptions["confirm_add_to_notes"]
+    assert "reviewed unchecked proposals are rejected" in descriptions["confirm_add_to_notes"]
     annotations = by_name["add_to_notes"].annotations
     assert annotations is not None
     assert annotations.readOnlyHint is False
