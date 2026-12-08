@@ -17,7 +17,14 @@ class SequentialChunkCardProvider:
             if getattr(provider, "provider_name", None)
         ))
         self.model = getattr(providers[0], "model", "unconfigured") if providers else "unconfigured"
-        self.models = tuple(getattr(provider, "model", "unknown") for provider in providers)
+        configured_models: list[str] = []
+        for provider in providers:
+            provider_models = getattr(provider, "models", None)
+            if isinstance(provider_models, (list, tuple)) and provider_models:
+                configured_models.extend(str(model) for model in provider_models)
+            else:
+                configured_models.append(str(getattr(provider, "model", "unknown")))
+        self.models = tuple(dict.fromkeys(configured_models))
 
     def estimate_input_tokens(self, *, chunks: list[dict[str, object]]) -> int:
         for provider in self.providers:

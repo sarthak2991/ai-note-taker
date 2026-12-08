@@ -6,6 +6,78 @@ import pytest
 
 from ai_notes.integrations.gemini_chunk_cards import GeminiChunkCardProvider
 from ai_notes.integrations.groq_chunk_cards import ProviderAuthenticationError
+from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
+
+
+@pytest.mark.anyio
+async def test_sequential_gemini_cards_keep_provider_and_successful_model_provenance() -> None:
+    request_urls: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        request_urls.append(str(request.url))
+        if request.url.path.endswith("gemini-first:generateContent"):
+            return httpx.Response(503, json={"error": "temporarily unavailable"})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "cards": [
+                                                {
+                                                    "chunk_id": "one",
+                                                    "description": "Card description",
+                                                    "importance": "core",
+                                                    "coverage_roles": ["definition"],
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    gemini = GeminiChunkCardProvider(
+        api_key="test-key",
+        models=["gemini-first", "gemini-success"],
+        client=client,
+    )
+    provider = SequentialChunkCardProvider([gemini])
+    assert provider.models == ("gemini-first", "gemini-success")
+
+    try:
+        cards = await provider.describe_chunks(
+            chunks=[{"chunk_id": "one", "heading": "Heading", "text": "Evidence"}]
+        )
+    finally:
+        await client.aclose()
+
+    assert request_urls == [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-first:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-success:generateContent",
+    ]
+    assert cards == [
+        {
+            "chunk_id": "one",
+            "description": "Card description",
+            "has_equation": False,
+            "has_table": False,
+            "importance": "core",
+            "coverage_roles": ["definition"],
+            "topics": [],
+            "_provider": "gemini",
+            "_model": "gemini-success",
+        }
+    ]
 
 
 @pytest.mark.anyio

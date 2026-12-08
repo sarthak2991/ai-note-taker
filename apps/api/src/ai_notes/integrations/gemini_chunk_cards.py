@@ -34,6 +34,7 @@ class _Usage:
 class GeminiChunkCardProvider:
     """One-request-at-a-time Gemini card provider; the caller owns sequencing."""
 
+    provider_name = "gemini"
     model = "gemini-3.1-flash-lite"
 
     def __init__(
@@ -177,4 +178,4 @@ class GeminiChunkCardProvider:
         self._usage.minute_tokens += estimate + len(chunks) * self.output_tokens_per_chunk
         self._usage.minute_requests += 1
         self._usage.day_requests += 1
-        return [card.model_dump() for card in cards]
+        return [{**card.model_dump(), "_model": model} for card in cards]
