@@ -503,8 +503,7 @@ class RetrievalService:
                     .join(Attachment, Attachment.id == ContentExtraction.attachment_id)
                     .join(
                         latest_attachment_jobs,
-                        (latest_attachment_jobs.c.attachment_id == Attachment.id)
-                        & (latest_attachment_jobs.c.created_at == ExtractionJob.created_at),
+                        latest_attachment_jobs.c.attachment_id == Attachment.id,
                     )
                     .join(
                         ExtractionJob,
