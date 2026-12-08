@@ -548,6 +548,137 @@ async def test_list_workspace_items_uses_cached_drive_metadata(
 
 
 @pytest.mark.anyio
+async def test_sync_reconciles_known_trashed_items_without_reindexing(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    db_session.add(WorkspaceMember(workspace_id=workspace.id, user_id=user.id, role="owner"))
+    await db_session.commit()
+
+    note = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Deleted.md",
+        content="Deleted",
+        knowledge_scope="global",
+    )
+    attachment = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Deleted.pdf",
+        mime_type="application/pdf",
+        content=b"deleted attachment",
+        knowledge_scope="global",
+    )
+    initial_versions = len(list(await db_session.scalars(select(NoteVersion))))
+    initial_jobs = len(list(await db_session.scalars(select(ExtractionJob))))
+
+    await drive.update_metadata("drive-token", note.drive_file_id, trashed=True)
+    await drive.update_metadata("drive-token", attachment.id, trashed=True)
+
+    result = await service.sync(db_session, user=user, workspace=workspace)
+
+    stored_note = await db_session.get(Note, note.id)
+    stored_attachment = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == attachment.id)
+    )
+    assert stored_note is not None and stored_note.drive_trashed is True
+    assert stored_note.deleted_at is not None
+    assert stored_attachment is not None and stored_attachment.drive_trashed is True
+    assert stored_attachment.deleted_at is not None
+    # The managed Global Knowledge folder is active; only the trashed files are excluded.
+    assert result.items_seen == 1
+    assert result.notes_added == 0
+    assert result.attachments_added == 0
+    assert result.notes_updated == 0
+    assert result.attachments_updated == 0
+    assert len(await service.list_notes(db_session, user=user, workspace=workspace)) == 0
+    assert len(await service.list_attachments(db_session, user=user, workspace=workspace)) == 0
+    assert len(
+        await service.list_notes(
+            db_session, user=user, workspace=workspace, include_trashed=True
+        )
+    ) == 1
+    assert len(
+        await service.list_attachments(
+            db_session, user=user, workspace=workspace, include_trashed=True
+        )
+    ) == 1
+    assert len(list(await db_session.scalars(select(NoteVersion)))) == initial_versions
+    assert len(list(await db_session.scalars(select(ExtractionJob)))) == initial_jobs
+
+
+@pytest.mark.anyio
+async def test_sync_ignores_unknown_trashed_items_but_imports_active_items(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    trashed_note = await drive.create_file(
+        "drive-token",
+        parent_id="root",
+        name="Deleted.md",
+        mime_type="text/markdown",
+        content=b"deleted",
+    )
+    await drive.update_metadata("drive-token", trashed_note.id, trashed=True)
+    trashed_attachment = await drive.create_file(
+        "drive-token",
+        parent_id="root",
+        name="Deleted.pdf",
+        mime_type="application/pdf",
+        content=b"deleted attachment",
+    )
+    await drive.update_metadata("drive-token", trashed_attachment.id, trashed=True)
+    active_note = await drive.create_file(
+        "drive-token",
+        parent_id="root",
+        name="Active.md",
+        mime_type="text/markdown",
+        content=b"active",
+    )
+    active_attachment = await drive.create_file(
+        "drive-token",
+        parent_id="root",
+        name="Active.pdf",
+        mime_type="application/pdf",
+        content=b"active attachment",
+    )
+
+    result = await service.sync(db_session, user=user, workspace=workspace)
+
+    assert result.items_seen == 2
+    assert result.notes_added == 1
+    assert result.attachments_added == 1
+    assert result.notes_updated == 0
+    assert result.attachments_updated == 0
+    assert await db_session.scalar(
+        select(Note).where(Note.drive_file_id == active_note.id)
+    ) is not None
+    assert await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == active_attachment.id)
+    ) is not None
+    assert await db_session.scalar(
+        select(Note).where(Note.drive_file_id == trashed_note.id)
+    ) is None
+    assert await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == trashed_attachment.id)
+    ) is None
+
+
+@pytest.mark.anyio
 async def test_attachment_viewer_returns_authorized_current_extracted_content(
     db_session: AsyncSession,
 ) -> None:

@@ -497,6 +497,8 @@ Drive change notifications, and write paths refresh it. Provider-specific Google
 code stays behind gateway contracts. Shared model transport and embedding
 primitives come from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
 permissions, audit records, and approvals.
+Sync fetches active and trashed metadata to reconcile known deletions, but counts
+and queues only active items; unknown trashed files are ignored.
 
 ## Application State Flow
 
@@ -910,7 +912,10 @@ stateDiagram-v2
     Approval --> Library: cancel
     BatchByNote --> Recovery: uncertain cross-system outcome is recovery_required; do not automatically retry
     Sync --> Reconcile: manual Sync Drive or Drive change notification
-    Reconcile --> Extract: changed current revision
+    Reconcile --> DriveMetadata: fetch active and trashed Drive metadata
+    DriveMetadata --> DeletedState: mark known trashed records deleted; ignore unknown trashed items
+    DriveMetadata --> ActiveState: count active items only; clear deletion on restored records
+    ActiveState --> Extract: enqueue changed active revisions only
     Library --> Recovery: interrupted approval detected
     Recovery --> Library: safely dismiss, then submit again if desired
 ```

@@ -1028,7 +1028,7 @@ class WorkspaceService:
         item_scopes: dict[str, tuple[str, str, str | None]] = {}
         while queue:
             parent_id, inherited_scope, inherited_folder_id, inherited_owner_id = queue.pop(0)
-            children = await self.drive.list_children(token, parent_id, include_trashed=False)
+            children = await self.drive.list_children(token, parent_id, include_trashed=True)
             items.extend(children)
             for item in children:
                 configured = registered_scopes.get(item.id) if item.is_folder else None
@@ -1075,11 +1075,9 @@ class WorkspaceService:
                     existing_note = known_notes.get(item.id)
                     if existing_note is not None:
                         self._cache_drive_item(existing_note, item)
-                        existing_note.deleted_at = datetime.now(UTC)
                     existing_attachment = known_attachments.get(item.id)
                     if existing_attachment is not None:
                         self._cache_drive_item(existing_attachment, item)
-                        existing_attachment.deleted_at = datetime.now(UTC)
                 continue
             existing_note = known_notes.get(item.id)
             if existing_note is not None:
@@ -1108,6 +1106,8 @@ class WorkspaceService:
                 ):
                     attachments_to_index.append((existing_attachment, item))
                     attachments_updated += 1
+                continue
+            if item.trashed:
                 continue
             if item.mime_type in TEXT_MIME_TYPES:
                 scope, folder_id, owner_id = item_scopes[item.id]
@@ -1171,7 +1171,7 @@ class WorkspaceService:
             attachments_added,
             notes_updated,
             attachments_updated,
-            len(items),
+            sum(not item.trashed for item in items),
         )
 
     async def ensure_drive_change_subscription(
