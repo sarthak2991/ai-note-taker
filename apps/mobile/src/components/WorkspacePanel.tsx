@@ -1048,8 +1048,16 @@ function ProposalSelectionRow({
       <View style={styles.proposalCopy}>
         <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
         <MarkdownText value={textValue(proposal.preview) ?? 'Review this proposed change.'} style={styles.helper} />
-        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Current: </Text>{currentContent ? <MarkdownText value={currentContent} style={styles.comparisonBody} /> : <Text style={styles.comparisonBody}>no content</Text>}</View>
-        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Proposed: </Text><MarkdownText value={proposedContent} style={styles.comparisonBody} /></View>
+        <View style={styles.comparisonRow} testID="proposal-comparison">
+          <View style={styles.comparisonColumn} testID="current-proposal-column">
+            <Text style={styles.comparisonLabel}>Current</Text>
+            {currentContent ? <MarkdownText value={currentContent} style={styles.comparisonBody} /> : <Text style={styles.comparisonBody}>No content</Text>}
+          </View>
+          <View style={styles.comparisonColumn} testID="proposed-proposal-column">
+            <Text style={styles.comparisonLabel}>Proposed</Text>
+            <MarkdownText value={proposedContent} style={styles.comparisonBody} />
+          </View>
+        </View>
       </View>
       {editable ? <SmallButton label="Edit" onPress={onEdit} secondary /> : null}
     </View>
@@ -1255,12 +1263,15 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   proposalEditInput: { minHeight: 220 },
-  comparisonRow: { flexDirection: 'row', gap: spacing.sm },
+  comparisonRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   comparisonColumn: {
     backgroundColor: colors.paper,
     borderRadius: radius.md,
-    flex: 1,
+    flexBasis: 220,
+    flexGrow: 1,
+    flexShrink: 0,
     gap: 4,
+    minWidth: 220,
     padding: spacing.sm,
   },
   comparisonLabel: { color: colors.inkSoft, fontSize: 10, fontWeight: '800' },

@@ -586,13 +586,14 @@ test.describe('workspace UI contract', () => {
   });
 
   test('renders proposal comparisons while retaining Markdown in the editor', async ({ page }) => {
-    const markdown = '## Updated summary\n\n**Ready** for review.';
+    const currentMarkdown = '## Current summary\n\nCurrent paragraph.\n\n- Current item';
+    const markdown = '## Updated summary\n\n**Ready** for review.\n\n- Proposed item\n- Follow-up';
     await page.route('**/api/v1/assistant/approvals', async (route) => {
       await json(route, [{
         ...pendingApproval,
         proposal: {
           ...pendingApproval.proposal,
-          before: { name: 'Project plan', content: '**Current** plan' },
+          before: { name: 'Project plan', content: currentMarkdown },
           patches: [{ operation: 'replace', section: 'Summary', content: markdown }],
           preview: '*Review* this change.',
         },
@@ -600,9 +601,42 @@ test.describe('workspace UI contract', () => {
     });
     await page.reload();
 
-    await expect(page.getByText(/Current:.*Current.*plan/)).toBeVisible();
+    const currentColumn = page.getByTestId('current-proposal-column');
+    const proposedColumn = page.getByTestId('proposed-proposal-column');
+    await expect(currentColumn).toBeVisible();
+    await expect(proposedColumn).toBeVisible();
+    await expect(currentColumn.getByText('Current', { exact: true })).toBeVisible();
+    await expect(proposedColumn.getByText('Proposed', { exact: true })).toBeVisible();
+    await expect(currentColumn.getByRole('heading', { name: 'Current summary' })).toBeVisible();
     await expect(page.getByText(/Updated summary/)).toBeVisible();
-    await expect(page.getByText(/\*\*Current\*\*|## Updated summary|\*Review\*/)).toHaveCount(0);
+    await expect(page.getByText(/\*\*Ready\*\*|## Updated summary|\*Review\*/)).toHaveCount(0);
+
+    // The two comparison columns sit beside each other on a wide viewport.
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const desktopCurrentBox = await currentColumn.boundingBox();
+    const desktopProposedBox = await proposedColumn.boundingBox();
+    expect(desktopCurrentBox).not.toBeNull();
+    expect(desktopProposedBox).not.toBeNull();
+    expect(Math.abs(desktopCurrentBox!.y - desktopProposedBox!.y)).toBeLessThanOrEqual(2);
+    expect(desktopCurrentBox!.x + desktopCurrentBox!.width).toBeLessThanOrEqual(desktopProposedBox!.x + 2);
+
+    // Markdown headings, paragraphs, and lists use compact margins in the comparison preview.
+    const markdownBlocks = proposedColumn.locator('.ai-notes-markdown > h2, .ai-notes-markdown > p, .ai-notes-markdown > ul');
+    await expect(markdownBlocks).toHaveCount(3);
+    const blockMargins = await markdownBlocks.evaluateAll((blocks) => blocks.map((block) => {
+      const style = window.getComputedStyle(block);
+      return [Number.parseFloat(style.marginTop), Number.parseFloat(style.marginBottom)];
+    }));
+    expect(blockMargins.flat().every((margin) => margin <= 6)).toBe(true);
+
+    // At a narrow viewport the columns wrap into a vertical stack.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileCurrentBox = await currentColumn.boundingBox();
+    const mobileProposedBox = await proposedColumn.boundingBox();
+    expect(mobileCurrentBox).not.toBeNull();
+    expect(mobileProposedBox).not.toBeNull();
+    expect(mobileProposedBox!.y).toBeGreaterThan(mobileCurrentBox!.y + 2);
+
     await page.getByRole('button', { name: 'Edit' }).click();
     await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue(markdown);
   });
