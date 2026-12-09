@@ -82,7 +82,15 @@ class McpAddSessionService:
             await self._ensure_active(
                 session, existing, workspace=workspace, user=user, now=now
             )
-            return CreatedMcpSession(session=existing, browser_state=None, reused=True)
+            browser_state = (
+                self._cipher.decrypt(existing.encrypted_browser_state)
+                if existing.encrypted_browser_state
+                else secrets.token_urlsafe(32)
+            )
+            if not existing.encrypted_browser_state:
+                existing.browser_state_hash = self._digest(browser_state)
+                existing.encrypted_browser_state = self._cipher.encrypt(browser_state)
+            return CreatedMcpSession(session=existing, browser_state=browser_state, reused=True)
         browser_state = secrets.token_urlsafe(32)
         created_at = now or datetime.now(UTC)
         record = McpAddSession(
@@ -94,6 +102,7 @@ class McpAddSessionService:
             item_count=item_count,
             character_count=character_count,
             browser_state_hash=self._digest(browser_state),
+            encrypted_browser_state=self._cipher.encrypt(browser_state),
             expires_at=created_at + self._lifetime,
         )
         session.add(record)
@@ -128,6 +137,24 @@ class McpAddSessionService:
             raise McpSessionNotFoundError("mcp_review_not_found")
         await self._ensure_active(session, record, workspace=workspace, user=user)
         return record
+
+    async def browser_record(
+        self, session: AsyncSession, *, browser_state: str
+    ) -> tuple[McpAddSession, Workspace, User]:
+        """Resolve the random browser capability, then enforce its owner's expiry."""
+        record = await session.scalar(
+            select(McpAddSession).where(
+                McpAddSession.browser_state_hash == self._digest(browser_state)
+            )
+        )
+        if record is None:
+            raise McpSessionNotFoundError("mcp_review_not_found")
+        workspace = await session.get(Workspace, record.workspace_id)
+        user = await session.get(User, record.requested_by_user_id)
+        if workspace is None or user is None:
+            raise McpSessionNotFoundError("mcp_review_not_found")
+        await self._ensure_active(session, record, workspace=workspace, user=user)
+        return record, workspace, user
 
     async def replace_content(
         self,

@@ -1,23 +1,27 @@
-"""Authenticated, non-writing browser-review APIs for MCP Add-to-Notes proposals."""
+"""Bearer APIs and capability-backed HTML review for MCP Add-to-Notes proposals."""
 # ruff: noqa: E501
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
+import secrets
 from datetime import datetime
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response, status
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ai_notes.api.dependencies import CurrentAuth, DatabaseSession, get_assistant_service
 from ai_notes.core.config import get_settings
 from ai_notes.core.security import TokenCipher
-from ai_notes.db.models import ApprovalRequest, McpAddSession
+from ai_notes.db.models import ApprovalRequest, McpAddSession, User, Workspace
 from ai_notes.services.add_to_notes import AddToNotesService
+from ai_notes.services.assistant import AssistantConflictError
 from ai_notes.services.mcp_add_sessions import (
     McpAddSessionService,
     McpSessionError,
@@ -55,6 +59,18 @@ class ConfirmationRequest(BaseModel):
 class ProposalEditRequest(BaseModel):
     content: str | None = Field(default=None, max_length=100_000)
     name: str | None = Field(default=None, max_length=255)
+
+
+class BrowserEdit(BaseModel):
+    approval_id: str
+    content: str | None = Field(default=None, max_length=100_000)
+    name: str | None = Field(default=None, max_length=255)
+
+
+class BrowserConfirmationRequest(BaseModel):
+    reviewed_approval_ids: list[str] = Field(min_length=1, max_length=100)
+    selected_approval_ids: list[str] = Field(min_length=1, max_length=100)
+    edits: list[BrowserEdit] = Field(default_factory=list, max_length=100)
 
 
 class ReviewApproval(BaseModel):
@@ -116,6 +132,14 @@ def _require_csrf(browser_state: str, user_id: str, token: str | None) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Review CSRF validation failed.")
 
 
+def _require_browser_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    canonical = urlsplit(get_settings().mcp_canonical_url or "")
+    expected = f"{canonical.scheme}://{canonical.netloc}"
+    if not origin or origin != expected:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Review origin denied.")
+
+
 async def _review(
     session: DatabaseSession, auth: CurrentAuth, browser_state: str
 ) -> tuple[McpAddSession, list[ApprovalRequest]]:
@@ -137,6 +161,29 @@ async def _review(
         )
     )
     return record, approvals
+
+
+async def _browser_review(
+    session: DatabaseSession, browser_state: str,
+) -> tuple[McpAddSession, Workspace, User, list[ApprovalRequest]]:
+    try:
+        record, workspace, user = await _sessions().browser_record(
+            session, browser_state=browser_state
+        )
+    except McpSessionError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review is unavailable.") from error
+    approvals = list(
+        await session.scalars(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.workspace_id == workspace.id,
+                ApprovalRequest.requested_by_user_id == user.id,
+                ApprovalRequest.mcp_add_session_id == record.id,
+            )
+            .order_by(ApprovalRequest.created_at.asc(), ApprovalRequest.id.asc())
+        )
+    )
+    return record, workspace, user, approvals
 
 
 async def _response(
@@ -161,6 +208,112 @@ async def get_review(browser_state: str, response: Response, auth: CurrentAuth, 
     record, approvals = await _review(session, auth, browser_state)
     _secure_response(response)
     return await _response(session, auth, record, approvals, browser_state)
+
+
+@router.get("/reviews/{browser_state}/page", response_class=HTMLResponse)
+async def get_browser_review_page(
+    browser_state: str, request: Request, session: DatabaseSession,
+) -> HTMLResponse:
+    """Serve a functional review page authorized by the session's random capability."""
+    _, _, _, _ = await _browser_review(session, browser_state)
+    nonce = secrets.token_urlsafe(18)
+    base_path = request.url.path.removesuffix("/page")
+    base_json = json.dumps(base_path)
+    body = f'''<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>AI Notes proposal review</title>
+<style nonce="{nonce}">body{{font:15px system-ui;max-width:780px;margin:24px auto;padding:0 16px;color:#172033}}article{{border:1px solid #d8dee9;border-radius:10px;padding:14px;margin:12px 0}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fa;padding:10px;border-radius:6px}}label{{display:block;margin:8px 0}}textarea,input[type=text]{{box-sizing:border-box;width:100%;padding:8px;border:1px solid #b8c2d1;border-radius:6px}}textarea{{min-height:150px}}button{{padding:10px 14px;border:0;border-radius:6px;background:#172033;color:white;font-weight:700}}button:disabled{{opacity:.5}}#status{{white-space:pre-wrap}}</style>
+<main><h1>Review note proposals</h1><p id="status" aria-live="polite">Loading proposals…</p><section id="proposals"></section><button id="confirm" disabled>Confirm selected</button></main>
+<script nonce="{nonce}">
+const base={base_json}, statusNode=document.querySelector('#status'), list=document.querySelector('#proposals'), button=document.querySelector('#confirm');
+let csrf='';
+function updateButton(){{button.disabled=!list.querySelector('input[type=checkbox]:checked');}}
+function render(data){{csrf=data.csrf_token;const pending=data.approvals.filter(item=>item.status==='pending');list.replaceChildren(...pending.map(item=>{{const proposal=item.edited_proposal||item.proposal||{{}}, article=document.createElement('article'), label=document.createElement('label'), check=document.createElement('input'), title=document.createElement('strong'), name=document.createElement('input'), content=document.createElement('textarea'), preview=document.createElement('pre');check.type='checkbox';check.value=item.id;check.addEventListener('change',updateButton);title.textContent=' Select proposal';label.append(check,title);name.type='text';name.dataset.operation=proposal.operation||'';name.value=typeof proposal.name==='string'?proposal.name:'';name.setAttribute('aria-label','Proposed note name');content.value=typeof proposal.content==='string'?proposal.content:(proposal.patches&&proposal.patches[0]&&proposal.patches[0].content)||'';content.setAttribute('aria-label','Proposed content');preview.textContent=typeof proposal.preview==='string'?proposal.preview:'Review this proposal.';article.append(label,preview,name,content);return article;}}));statusNode.textContent=pending.length?'Select and review proposals. Unchecked proposals will be rejected when you confirm.':'There are no pending proposals to review.';updateButton();}}
+async function load(){{try{{const response=await fetch(base+'/page-data',{{cache:'no-store'}});if(!response.ok)throw new Error(response.status===404?'This review link has expired or is unavailable.':'Could not load proposals.');render(await response.json());}}catch(error){{statusNode.textContent=error.message;}}}}
+button.addEventListener('click',async()=>{{const cards=[...list.querySelectorAll('article')],reviewed=[...list.querySelectorAll('input[type=checkbox]')].map(node=>node.value),selected=[...list.querySelectorAll('input[type=checkbox]:checked')].map(node=>node.value),edits=[];for(const card of cards){{const check=card.querySelector('input[type=checkbox]'),name=card.querySelector('input[type=text]');if(check.checked)edits.push({{approval_id:check.value,name:name.dataset.operation==='create_note'?name.value:null,content:card.querySelector('textarea').value}});}}if(!selected.length||!confirm('Approve '+selected.length+' selected change(s)? '+(reviewed.length-selected.length)+' unchecked change(s) will be rejected. Continue?'))return;button.disabled=true;statusNode.textContent='Applying reviewed selection…';try{{const response=await fetch(base+'/page/confirm',{{method:'POST',headers:{{'Content-Type':'application/json','X-MCP-Review-CSRF':csrf}},body:JSON.stringify({{reviewed_approval_ids:reviewed,selected_approval_ids:selected,edits}})}});const result=await response.json();if(!response.ok)throw new Error(result.detail||'Review action failed.');statusNode.textContent=result.status==='completed'?'Decision completed.':(result.error||'Decision needs attention.');await load();}}catch(error){{statusNode.textContent=error.message;button.disabled=false;}}}});
+load();
+</script></main></html>'''
+    response = HTMLResponse(body)
+    _secure_response(response)
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+    return response
+
+
+@router.get("/reviews/{browser_state}/page-data")
+async def get_browser_review_data(browser_state: str, response: Response, session: DatabaseSession) -> dict[str, object]:
+    record, _, user, approvals = await _browser_review(session, browser_state)
+    _secure_response(response)
+    return {
+        "session_id": record.id,
+        "status": record.status,
+        "expires_at": record.expires_at,
+        "approvals": [ReviewApproval.model_validate(value, from_attributes=True).model_dump(mode="json") for value in approvals],
+        "csrf_token": _csrf_token(browser_state, user.id),
+        "execution_available": False,
+    }
+
+
+@router.post("/reviews/{browser_state}/page/confirm")
+async def confirm_browser_review(
+    browser_state: str, payload: BrowserConfirmationRequest, request: Request,
+    response: Response, session: DatabaseSession,
+    x_mcp_review_csrf: str | None = Header(default=None),
+) -> JSONResponse:
+    _require_browser_origin(request)
+    record, workspace, user, approvals = await _browser_review(session, browser_state)
+    _require_csrf(browser_state, user.id, x_mcp_review_csrf)
+    visible = {approval.id for approval in approvals if approval.status == "pending"}
+    reviewed = payload.reviewed_approval_ids
+    selected = payload.selected_approval_ids
+    if len(set(reviewed)) != len(reviewed) or set(reviewed) != visible or len(set(selected)) != len(selected) or not set(selected) <= visible:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approval is unavailable.")
+    edits_by_id = {edit.approval_id: edit for edit in payload.edits}
+    if len(edits_by_id) != len(payload.edits) or set(edits_by_id) - set(selected):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Proposal edit is unavailable.")
+    try:
+        assistant = get_assistant_service()
+        for approval_id, edit in edits_by_id.items():
+            await assistant.edit_approval_proposal(
+                session, user=user, workspace=workspace, approval_id=approval_id,
+                content=edit.content, name=edit.name,
+            )
+        sessions = _sessions()
+        token = await sessions.mint_confirmation(
+            session, workspace=workspace, user=user, session_id=record.id,
+            reviewed_approval_ids=reviewed, selected_approval_ids=selected,
+        )
+        replay = await sessions.consume_confirmation(
+            session, workspace=workspace, user=user, session_id=record.id,
+            reviewed_approval_ids=reviewed, selected_approval_ids=selected, token=token,
+        )
+        if replay is not None:
+            result = replay
+        else:
+            values = await assistant.decide_approval_group(
+                session, user=user, workspace=workspace,
+                reviewed_approval_ids=reviewed, selected_approval_ids=selected,
+            )
+            result = {
+                "status": "completed",
+                "results": [{"approval_id": item.id, "status": item.status} for item in values],
+            }
+            await sessions.store_confirmation_result(
+                session, workspace=workspace, user=user, session_id=record.id,
+                reviewed_approval_ids=reviewed, selected_approval_ids=selected,
+                token=token, result=result,
+            )
+        await session.commit()
+    except (McpSessionError, ValueError, AssistantConflictError) as error:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="The review could not be applied. Reload and review again.") from error
+    logger.info(
+        "MCP browser review confirmed household_id=%s actor_email=%s session_id=%s",
+        workspace.id, user.email.strip().casefold(), record.id,
+    )
+    _secure_response(response)
+    return JSONResponse(result)
 
 
 @router.put("/reviews/{browser_state}/content", response_model=ReviewResponse)

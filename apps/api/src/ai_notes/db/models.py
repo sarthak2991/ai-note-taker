@@ -696,6 +696,7 @@ class McpAddSession(Base):
     item_count: Mapped[int] = mapped_column(Integer)
     character_count: Mapped[int] = mapped_column(Integer)
     browser_state_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    encrypted_browser_state: Mapped[str | None] = mapped_column(Text)
     confirmation_token_hash: Mapped[str | None] = mapped_column(String(64))
     confirmation_request_hash: Mapped[str | None] = mapped_column(String(64))
     confirmation_result: Mapped[dict[str, object] | None] = mapped_column(JSON)

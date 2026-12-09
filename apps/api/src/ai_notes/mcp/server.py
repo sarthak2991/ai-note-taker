@@ -20,6 +20,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import select
 
 from ai_notes.api.dependencies import get_assistant_service
 from ai_notes.services.assistant import AssistantConflictError, AssistantUnavailableError
@@ -241,7 +242,7 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     @server.resource(
         "ui://ai-notes/add-to-notes-review.html",
         name="AI Notes Add-to-Notes review",
-        mime_type="text/html",
+        mime_type="text/html;profile=mcp-app",
     )
     def add_to_notes_review_app() -> str:
         """MCP App review that delegates durable actions to authenticated MCP tools."""
@@ -249,9 +250,12 @@ def create_mcp_server(settings: Settings) -> FastMCP:
 <style>body{font:14px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#172033}article{border:1px solid #d8dee9;border-radius:10px;padding:12px;margin:10px 0}article p{white-space:pre-wrap}label{display:block;margin:8px 0;font-weight:700}textarea,input{box-sizing:border-box;width:100%;padding:8px;border:1px solid #b8c2d1;border-radius:6px}button{padding:9px 14px;border:0;border-radius:6px;background:#172033;color:white;font-weight:700}button.secondary{background:white;color:#172033;border:1px solid #b8c2d1}.proposal-edit{display:none;margin-top:10px}</style>
 <main aria-live="polite"><h1>Review note proposals</h1><p id="status">Loading proposals…</p><section id="proposals"></section><button id="approve" disabled>Approve selected</button><p><a id="secure" rel="noreferrer">Open secure review</a></p></main>
 <script>
-const output=window.openai&&window.openai.toolOutput; const review=output&&output.review; const proposals=output&&output.proposals||[]; const selected=new Set();
+let output=window.openai&&window.openai.toolOutput||null; let review=output&&output.review; let proposals=output&&output.proposals||[]; const selected=new Set(); const pendingCalls=new Map(); let rpcId=0;
 const status=document.querySelector('#status'); const list=document.querySelector('#proposals'); const approve=document.querySelector('#approve'); const secure=document.querySelector('#secure');
-if(review&&review.browser_url) secure.href=review.browser_url;
+function normalizeResult(value){ if(value&&value.structuredContent)return value.structuredContent; if(value&&value.result&&value.result.structuredContent)return value.result.structuredContent; const text=value&&value.content&&value.content.find(item=>item.type==='text'); if(text&&typeof text.text==='string'){try{return JSON.parse(text.text);}catch(_error){}} return value||{}; }
+function applyOutput(value){ output=normalizeResult(value); review=output.review||{}; proposals=Array.isArray(output.proposals)?output.proposals:[]; if(review.browser_url||output.browser_url) secure.href=review.browser_url||output.browser_url; if(proposals.length){status.textContent='Select proposals, optionally edit them, then confirm. Unchecked proposals will be rejected.';render();}else status.textContent='Open the secure review link to continue.'; }
+window.addEventListener('message',event=>{ const message=event.data; if(!message||message.jsonrpc!=='2.0')return; if(message.id&&pendingCalls.has(message.id)){const pending=pendingCalls.get(message.id);pendingCalls.delete(message.id);message.error?pending.reject(new Error(message.error.message||'MCP App request failed.')):pending.resolve(normalizeResult(message.result));return;} if(message.method==='ui/notifications/tool-result')applyOutput(message.params); });
+function connectMcpApp(){ if(window.parent===window)return; window.parent.postMessage({jsonrpc:'2.0',id:++rpcId,method:'ui/initialize',params:{protocolVersion:'2026-01-26',capabilities:{},clientInfo:{name:'AI Notes review',version:'1.0.0'}}},'*'); window.parent.postMessage({jsonrpc:'2.0',method:'notifications/initialized',params:{}},'*'); }
 function markdownText(value){
   const code=[]; const protect=text=>{const index=code.push(text)-1;return `\u0000${index}\u0000`;};
   return value.replace(/```[^\n]*\n([\s\S]*?)(?:\n```|$)|~~~[^\n]*\n([\s\S]*?)(?:\n~~~|$)/g,(_,a,b)=>protect(a??b))
@@ -268,9 +272,9 @@ function markdownText(value){
 function mathNode(source){ const math=document.createElementNS('http://www.w3.org/1998/Math/MathML','math'); const frac=source.match(/^\\frac\{([^{}]+)\}\{([^{}]+)\}$/); if(frac){const node=document.createElementNS(math.namespaceURI,'mfrac'); for(const value of frac.slice(1)) {const mi=document.createElementNS(math.namespaceURI,'mi'); mi.textContent=value; node.append(mi);} math.append(node); return math;} const power=source.match(/^([A-Za-z0-9])\^\{?([^{}]+)\}?$/); if(power){const node=document.createElementNS(math.namespaceURI,'msup'); for(const value of power.slice(1)){const mi=document.createElementNS(math.namespaceURI,'mi'); mi.textContent=value; node.append(mi);} math.append(node); return math;} const mi=document.createElementNS(math.namespaceURI,'mi'); mi.textContent=source; math.append(mi); return math; }
 function renderMarkdown(value){ const fragment=document.createDocumentFragment(); const pattern=/\$\$([\s\S]+?)\$\$|\$([^$\n]+)\$/g; let cursor=0; for(const match of markdownText(value).matchAll(pattern)){ if(match.index>cursor) fragment.append(document.createTextNode(markdownText(value).slice(cursor,match.index))); fragment.append(mathNode((match[1]||match[2]).trim())); cursor=match.index+match[0].length; } if(cursor<markdownText(value).length) fragment.append(document.createTextNode(markdownText(value).slice(cursor))); return fragment; }
 function render(){ list.replaceChildren(...proposals.map((item,index)=>{ const p=item.proposal||{}; const article=document.createElement('article'); const id=item.approval_id; const check=document.createElement('input'); check.type='checkbox'; check.id='check-'+id; check.onchange=()=>{check.checked?selected.add(id):selected.delete(id); approve.disabled=!selected.size;}; const heading=document.createElement('label'); heading.htmlFor=check.id; heading.append(check,document.createTextNode(' Select proposal '+id)); article.append(heading); const preview=document.createElement('p'); preview.append(renderMarkdown(typeof p.preview==='string'&&p.preview||'Review this proposal.')); article.append(preview); const edit=document.createElement('button'); edit.className='secondary'; edit.textContent='Edit'; const panel=document.createElement('div'); panel.className='proposal-edit'; const name=document.createElement('input'); name.value=typeof p.name==='string'?p.name:''; name.setAttribute('aria-label','Proposed note name'); const content=document.createElement('textarea'); content.value=typeof p.content==='string'?p.content:(p.patches&&p.patches[0]&&p.patches[0].content)||''; content.setAttribute('aria-label','Proposed content'); panel.append(name,content); edit.onclick=()=>{panel.style.display=panel.style.display==='block'?'none':'block';}; article.append(edit,panel); return article;})); }
-async function call(name,args){if(!(window.openai&&window.openai.callTool))throw new Error('This host cannot execute review actions. Open the secure review link.');return window.openai.callTool(name,args);}
+async function call(name,args){if(window.openai&&window.openai.callTool)return normalizeResult(await window.openai.callTool(name,args)); if(window.parent===window)throw new Error('This host cannot execute review actions. Open the secure review link.'); const id=++rpcId; const result=new Promise((resolve,reject)=>pendingCalls.set(id,{resolve,reject})); window.parent.postMessage({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}},'*'); return result;}
 approve.onclick=async()=>{const ids=proposals.map(item=>item.approval_id), chosen=[...selected], unchecked=ids.length-chosen.length; if(!confirm('Approve '+chosen.length+' selected change(s)? '+unchecked+' unchecked change(s) will be rejected. Continue?')) return; try{status.textContent='Preparing confirmation…';const prepared=await call('review_add_to_notes',{session_id:output.session_id,action:'prepare_confirmation',reviewed_approval_ids:ids,selected_approval_ids:chosen});const token=prepared.confirmation_token;if(!token)throw new Error('Confirmation could not be prepared.');status.textContent='Applying reviewed selection…';const result=await call('confirm_add_to_notes',{session_id:output.session_id,confirmation_token:token,reviewed_approval_ids:ids,selected_approval_ids:chosen});status.textContent=result.status==='completed'?'Decision completed.':(result.error||'Decision needs attention.');}catch(error){status.textContent=error instanceof Error?error.message:'Review action failed.';}};
-if(proposals.length){status.textContent='Select proposals, optionally edit them, then confirm. Unchecked proposals will be rejected.';render();}else status.textContent='Open the secure review link to continue.';
+if(output)applyOutput(output); else {status.textContent='Connecting to MCP host…';connectMcpApp();}
 </script>"""
 
     @server.tool(
@@ -359,6 +363,10 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
             idempotentHint=False,
             openWorldHint=False,
         ),
+        meta={
+            "ui": {"resourceUri": "ui://ai-notes/add-to-notes-review.html"},
+            "openai/outputTemplate": "ui://ai-notes/add-to-notes-review.html",
+        },
     )
     @_logged_mcp_tool("ai_notes.add_to_notes")
     async def add_to_notes(
@@ -412,37 +420,65 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
                         ctx.request_id if ctx and ctx.request_id else secrets.token_urlsafe(24)
                     ),
                 )
-                result = await AddToNotesService(
-                    sessions=sessions, assistant=get_assistant_service()
-                ).propose(
-                    session,
-                    workspace=principal.workspace,
-                    user=principal.user,
-                    session_id=created.session.id,
-                    instruction=instruction,
-                    target_note_ids=target_note_ids,
-                )
+                if created.reused:
+                    existing_approvals = list(
+                        await session.scalars(
+                            select(ApprovalRequest)
+                            .where(
+                                ApprovalRequest.workspace_id == principal.workspace.id,
+                                ApprovalRequest.requested_by_user_id == principal.user.id,
+                                ApprovalRequest.mcp_add_session_id == created.session.id,
+                            )
+                            .order_by(ApprovalRequest.created_at.asc(), ApprovalRequest.id.asc())
+                        )
+                    )
+                    proposals = [
+                        {
+                            "approval_id": approval.id,
+                            "proposal": approval.edited_proposal or approval.proposal,
+                        }
+                        for approval in existing_approvals
+                    ]
+                else:
+                    result = await AddToNotesService(
+                        sessions=sessions, assistant=get_assistant_service()
+                    ).propose(
+                        session,
+                        workspace=principal.workspace,
+                        user=principal.user,
+                        session_id=created.session.id,
+                        instruction=instruction,
+                        target_note_ids=target_note_ids,
+                    )
+                    proposals = [
+                        {"approval_id": proposal.approval_id, "proposal": proposal.proposal}
+                        for proposal in result.proposals
+                    ]
                 await session.commit()
             return {
                 "status": "proposal_ready",
                 "origin": "ai_notes.add_to_notes",
-                "session_id": result.session_id,
+                "session_id": created.session.id,
                 "approval_required": True,
+                "browser_url": (
+                    f"{(settings.mcp_canonical_url or '').removesuffix('/mcp')}/api/v1/mcp/reviews/"
+                    f"{created.browser_state}/page"
+                    if created.browser_state
+                    else None
+                ),
+                "next_action": "Review the proposals in the embedded app or open browser_url.",
                 "filtered_content_count": filtered_count,
                 "review": {
                     "resource_uri": "ui://ai-notes/add-to-notes-review.html",
                     "browser_url": (
                         f"{(settings.mcp_canonical_url or '').removesuffix('/mcp')}/api/v1/mcp/reviews/"
-                        f"{created.browser_state}"
+                        f"{created.browser_state}/page"
                         if created.browser_state
                         else None
                     ),
                     "execution_available": False,
                 },
-                "proposals": [
-                    {"approval_id": proposal.approval_id, "proposal": proposal.proposal}
-                    for proposal in result.proposals
-                ],
+                "proposals": proposals,
                 "request_id": ctx.request_id if ctx else None,
             }
         except (McpSessionError, TypeError, ValueError) as error:

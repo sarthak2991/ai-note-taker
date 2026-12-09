@@ -119,7 +119,9 @@ ai-note-taker/
   transcript writes so MCP answers are returned to the host without entering Drive conversation
   history. `mcp_add_sessions.py`
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
-  expiring session. The MCP answer-marker service records owner/workspace-scoped markers and
+  expiring session. The opaque browser capability is retained encrypted so idempotent tool-call
+  replay returns the same usable fallback link; its hash remains the lookup key. The MCP
+  answer-marker service records owner/workspace-scoped markers and
   content digests for grounded answers so Add-to-Notes can reject them. The host calls
   `add_to_notes` with supplied content; the tool returns proposals for a later review step.
   `add_to_notes.py` reads that content only for its owner, labels it as untrusted
@@ -166,13 +168,21 @@ ai-note-taker/
   runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
-  is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
-  selected content and grouped proposals only to the session owner, requires an origin-bound CSRF token
-  for editing, regeneration, cancellation, and proposal decisions, emits no-store/CSP/frame
-  protections, and exposes no Drive-write action. The MCP adapter also publishes a small `ui://`
-  review resource that renders the same checkbox/edit/confirmation flow when a host supports MCP Apps;
+  is the review boundary for opaque Add-to-Notes browser capabilities: bearer-authenticated JSON
+  APIs return selected content and grouped proposals only to the session owner, and the HTML fallback
+  resolves a high-entropy capability stored only as a hash plus encrypted replay copy. The page
+  requires origin-bound CSRF for proposal edits and decisions, checks expiry on every request, and
+  emits no-store/CSP/frame protections without exposing a Drive-write action outside explicit review.
+  The MCP adapter also publishes a small `ui://`
+  review resource as `text/html;profile=mcp-app` and advertises it on `add_to_notes` through the
+  standard `_meta.ui.resourceUri` tool metadata, with the OpenAI output-template alias. It renders
+  the same checkbox/edit/confirmation flow when
+  a host supports MCP Apps;
   its proposal previews show readable Markdown and MathML text while the edit fields retain the source.
-  the secure browser route remains the fallback. An explicit review action mints a hash-only,
+  The secure browser route remains the fallback and uses the opaque browser capability in its URL,
+  so an idempotent replay can return a usable link. Replays reuse proposals already linked to that
+  session instead of generating duplicates. The route requires the capability, CSRF validation,
+  and an unexpired session. An explicit review action mints a hash-only,
   single-use confirmation token tied to the exact reviewed and selected approval IDs;
   `confirm_add_to_notes` consumes only that token and stored identifiers before delegating grouped
   writes and confirmed unchecked rejections to the existing approval service. MCP tool logs record
@@ -611,9 +621,9 @@ flowchart TD
     AK -->|grounded answer; defer transcript persistence| C
     MCP -->|add_to_notes: notes:propose + supplied content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
-    ATN -->|proposal result + opaque review state; no Drive write| H
+    ATN -->|proposal result + stable opaque-capability review URL; no Drive write| H
     H -->|later review in MCP App; readable proposal previews| MR[ui:// grouped review]
-    H -->|HTTPS fallback link| BR[CSRF-protected grouped review]
+    H -->|HTTPS fallback link with browser capability| BR[CSRF-protected grouped review page]
     MR -->|edit; prepare token for reviewed/selected IDs| MCP
     BR -->|edit and mint token through review route; no direct execution| API
     MCP -->|review_add_to_notes: persist edit or prepare token| PG

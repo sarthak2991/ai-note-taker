@@ -5,6 +5,8 @@ import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+from starlette.requests import Request
+from starlette.responses import Response
 
 from ai_notes.core.security import TokenCipher
 from ai_notes.db.models import Base, McpAddSession, User, Workspace
@@ -14,6 +16,12 @@ from ai_notes.services.mcp_add_sessions import (
     McpSessionExpiredError,
     McpSessionNotFoundError,
     SelectedContent,
+)
+from ai_notes.api.routes import mcp_review
+from ai_notes.api.routes.mcp_review import (
+    BrowserConfirmationRequest,
+    confirm_browser_review,
+    get_browser_review_page,
 )
 
 
@@ -64,6 +72,7 @@ async def test_session_encrypts_content_and_reuses_owner_idempotency_key(
     await db_session.commit()
 
     assert created.browser_state
+    assert created.browser_state not in created.session.encrypted_browser_state
     assert "Private host-selected content" not in created.session.encrypted_selected_content
     repeated = await service.create(
         db_session,
@@ -74,6 +83,17 @@ async def test_session_encrypts_content_and_reuses_owner_idempotency_key(
     )
     assert repeated.reused is True
     assert repeated.session.id == created.session.id
+    assert repeated.browser_state == created.browser_state
+    assert await service.review_record(
+        db_session,
+        workspace=workspace,
+        user=user,
+        browser_state=repeated.browser_state or "",
+    ) == created.session
+    with pytest.raises(McpSessionNotFoundError):
+        await service.browser_record(db_session, browser_state=created.session.id)
+    with pytest.raises(McpSessionNotFoundError):
+        await service.browser_record(db_session, browser_state="unrelated-browser-capability")
     assert await service.read_content(
         db_session, workspace=workspace, user=user, session_id=created.session.id
     ) == tuple(_content())
@@ -163,6 +183,8 @@ async def test_review_state_is_owner_scoped_and_content_can_be_replaced(
             user=other_user,
             browser_state=created.browser_state or "",
         )
+    with pytest.raises(McpSessionNotFoundError):
+        await service.browser_record(db_session, browser_state=created.session.id)
     replacement = [SelectedContent("Edited", "Reviewed content", "user", "browser_review")]
     await service.replace_content(
         db_session,
@@ -280,11 +302,101 @@ async def test_expiry_removes_encrypted_content_and_confirmation_primitive(
         await service.read_content(
             db_session, workspace=workspace, user=user, session_id=created.session.id
         )
+    with pytest.raises(McpSessionExpiredError):
+        await service.browser_record(db_session, browser_state=created.browser_state or "")
+
+
+@pytest.mark.anyio
+async def test_browser_capability_serves_html_and_expires(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user, workspace = await _owner(db_session)
+    service = _service()
+    monkeypatch.setattr(mcp_review, "_sessions", lambda: service)
+    created = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="browser-page",
+    )
+    request = Request({
+        "type": "http",
+        "method": "GET",
+        "path": f"/api/v1/mcp/reviews/{created.browser_state}/page",
+        "headers": [],
+        "query_string": b"",
+        "server": ("notes.example.test", 443),
+        "scheme": "https",
+    })
+
+    response = await get_browser_review_page(created.browser_state or "", request, db_session)
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Confirm selected" in response.body.decode()
+    assert "script-src 'nonce-" in response.headers["content-security-policy"]
+    assert response.headers["cache-control"] == "no-store, private"
+
+    created.session.status = "expired"
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        await get_browser_review_page(created.browser_state or "", request, db_session)
+    assert error.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_browser_confirmation_requires_origin_and_csrf(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _owner(db_session)
+    created = await _service().create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=_content(),
+        idempotency_key="browser-confirmation-security",
+    )
+    payload = BrowserConfirmationRequest(
+        reviewed_approval_ids=["approval"], selected_approval_ids=["approval"]
+    )
+    response = Response()
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/mcp/reviews/page/confirm",
+            "headers": [(b"origin", b"https://attacker.example")],
+            "query_string": b"",
+            "server": ("notes.example.test", 443),
+            "scheme": "https",
+        }
+    )
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as origin_error:
+        await confirm_browser_review(
+            created.browser_state or "", payload, request, response, db_session, None
+        )
+    assert origin_error.value.status_code == 403
+
+    canonical_request = Request(
+        {
+            **request.scope,
+            "headers": [(b"origin", b"https://notes.example.test")],
+        }
+    )
+    with pytest.raises(HTTPException) as csrf_error:
+        await confirm_browser_review(
+            created.browser_state or "", payload, canonical_request, response, db_session, None
+        )
+    assert csrf_error.value.status_code == 403
 
 
 def test_session_record_has_no_plaintext_content_column() -> None:
     assert "content" not in McpAddSession.__table__.columns
     assert "encrypted_selected_content" in McpAddSession.__table__.columns
+    assert "encrypted_browser_state" in McpAddSession.__table__.columns
 
 
 @pytest.mark.anyio

@@ -294,6 +294,10 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     assert annotations is not None
     assert annotations.readOnlyHint is False
     assert annotations.destructiveHint is False
+    assert by_name["add_to_notes"].meta == {
+        "ui": {"resourceUri": "ui://ai-notes/add-to-notes-review.html"},
+        "openai/outputTemplate": "ui://ai-notes/add-to-notes-review.html",
+    }
     assert by_name["confirm_add_to_notes"].annotations is not None
     resources = await server.list_resources()
     assert [str(resource.uri) for resource in resources] == [
@@ -302,6 +306,7 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     contents = list(await server.read_resource("ui://ai-notes/add-to-notes-review.html"))
     assert "window.openai.toolOutput" in contents[0].content
     assert "transcript" not in contents[0].content
+    assert contents[0].mime_type == "text/html;profile=mcp-app"
 
 
 @pytest.mark.anyio
