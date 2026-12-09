@@ -164,11 +164,17 @@ class Settings(BaseSettings):
     ingestion_worker_lease_seconds: int = 900
     ingestion_worker_max_attempts: int = 3
     retention_worker_interval_seconds: int = Field(default=21_600, ge=60)
+    mcp_add_expiry_worker_interval_seconds: int = Field(default=60, ge=5)
     retention_grace_hours: int = Field(default=24, ge=1)
     retention_batch_size: int = Field(default=100, ge=1, le=1_000)
     retention_log_days: int = Field(default=7, ge=1, le=365)
     drive_notification_callback_url: str | None = None
     drive_notification_renewal_seconds: int = 86_400
+    drive_sync_scheduler_poll_seconds: float = Field(default=10.0, gt=0)
+    drive_sync_scheduler_lease_seconds: int = Field(default=900, ge=60)
+    drive_sync_coalesce_seconds: int = Field(default=300, ge=300)
+    drive_sync_retry_base_seconds: int = Field(default=30, ge=1)
+    drive_sync_retry_max_seconds: int = Field(default=900, ge=1)
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:8081", "http://localhost:19006"]
     )

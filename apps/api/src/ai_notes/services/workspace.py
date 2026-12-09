@@ -1229,7 +1229,14 @@ class WorkspaceService:
             existing.resource_id = watch.resource_id
             existing.channel_token = channel_token
             existing.expiration_at = watch.expiration_at
+            # A fresh Drive channel starts its message sequence from scratch.
+            # Queue a follow-up to cover changes around the channel handoff.
+            coalesce_seconds = getattr(
+                self.onboarding.settings, "drive_sync_coalesce_seconds", 300
+            )
             existing.last_message_number = 0
+            existing.processed_message_number = 0
+            existing.next_sync_at = now + timedelta(seconds=coalesce_seconds)
         await session.commit()
         self._log("Drive change watch renewed", workspace, user, existing.id)
         return True
@@ -1246,7 +1253,9 @@ class WorkspaceService:
         if not channel_id or not channel_token or not resource_id:
             return False
         subscription = await session.scalar(
-            select(DriveChangeSubscription).where(DriveChangeSubscription.channel_id == channel_id)
+            select(DriveChangeSubscription)
+            .where(DriveChangeSubscription.channel_id == channel_id)
+            .with_for_update()
         )
         if (
             subscription is None
@@ -1264,10 +1273,17 @@ class WorkspaceService:
         workspace = await session.get(Workspace, subscription.workspace_id)
         if user is None or workspace is None:
             return False
-        await self.sync(session, user=user, workspace=workspace)
+        now = datetime.now(UTC)
         subscription.last_message_number = message
+        coalesce_seconds = getattr(
+            self.onboarding.settings, "drive_sync_coalesce_seconds", 300
+        )
+        # Coalesce a burst into a single sync, but do not keep pushing an already
+        # pending deadline out when later notifications arrive.
+        if subscription.next_sync_at is None:
+            subscription.next_sync_at = now + timedelta(seconds=coalesce_seconds)
         await session.commit()
-        self._log("Drive change notification processed", workspace, user, subscription.id)
+        self._log("Drive sync request queued", workspace, user, subscription.id)
         return True
 
     async def reindex_note(
@@ -1722,8 +1738,9 @@ class WorkspaceService:
     @staticmethod
     def _log(message: str, workspace: Workspace, user: User, item_id: str) -> None:
         logger.info(
-            "%s workspace_id=%s actor_email=%s item_id=%s",
+            "%s household_id=%s workspace_id=%s actor_email=%s item_id=%s",
             message,
+            workspace.id,
             workspace.id,
             user.email.strip().casefold(),
             item_id,

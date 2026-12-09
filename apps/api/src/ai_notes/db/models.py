@@ -249,7 +249,15 @@ class DriveChangeSubscription(Base):
     resource_id: Mapped[str] = mapped_column(String(255))
     channel_token: Mapped[str] = mapped_column(String(255))
     expiration_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The received watermark is advanced by the lightweight webhook. The processed
+    # watermark advances only after the scheduler finishes a successful sync.
     last_message_number: Mapped[int] = mapped_column(Integer, default=0)
+    processed_message_number: Mapped[int] = mapped_column(Integer, default=0)
+    next_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sync_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    sync_lease_token: Mapped[str | None] = mapped_column(String(36))
+    sync_attempt_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now

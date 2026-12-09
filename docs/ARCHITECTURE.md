@@ -34,6 +34,9 @@ ai-note-taker/
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
   correlation, and mounts versioned routers. It maps all failures to a stable,
   privacy-safe public error contract while retaining correlated server diagnostics.
+- `apps/api/src/ai_notes/drive_sync_scheduler.py` runs as a dedicated deployment process.
+  It leases due Drive subscriptions, reconciles through `WorkspaceService`, and advances the
+  processed notification watermark only after a successful sync.
 - `apps/api/src/ai_notes/core/config.py` is the typed environment boundary.
   Secrets must be added through settings and environment files, never committed.
 - `apps/api/src/ai_notes/core/security.py` encrypts provider credentials with
@@ -56,11 +59,13 @@ ai-note-taker/
   records, and approvals. Conversation rows retain only opaque IDs and
   provenance; transcript content is stored in per-note Drive companion files,
   not PostgreSQL. It intentionally has no general Drive file/folder mirror;
-  `db/session.py` owns the async SQLAlchemy engine and session factory.
+  Drive subscriptions retain received and processed watermarks, coalescing deadlines, retry state,
+  and an expiring scheduler lease. `db/session.py` owns the async SQLAlchemy engine and session factory.
 - `apps/api/src/ai_notes/api/dependencies.py` authenticates bearer sessions,
   resolves their personal workspace, and provides onboarding/workspace services.
   `routes/auth.py` serves platform-specific public OAuth configuration from API
-  settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows.
+  settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows. Change
+  webhooks validate channel identity and commit a monotonic receipt watermark without calling Drive.
 - `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note creation and update,
   raw file upload, trash, manual synchronization, current extraction status, explicit re-index
   controls, authorized current-revision attachment text reads for citation viewing, and
@@ -142,11 +147,17 @@ ai-note-taker/
   user or workspace identity from a tool argument. It exposes grounded `ask_knowledge` plus
   proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
   host-supplied content, filters Q&A-origin content and known grounded-answer digests,
-  and never executes a Drive write. The public tool sequence is `add_to_notes` proposal creation,
+  and never executes a Drive write. Proposal generation and review defer both user and assistant
+  transcript messages; accepting a proposal writes its preview to the Drive conversation before
+  linking that conversation to the resulting note. The public tool sequence is `add_to_notes` proposal creation,
   later `review_add_to_notes` editing and confirmation-token preparation, then
   `confirm_add_to_notes` token consumption and grouped approval/write processing. A host UI may
   render the returned proposals for review; no pre-call UI selection or confirmation is required
-  by the tool. `main.py` runs the mounted FastMCP session
+  by the tool. Add-to-Notes sessions expire 30 minutes after creation; expiration clears their
+  encrypted selection and rejects pending linked approvals. The periodic `mcp_expiry_worker.py`
+  performs cleanup, while approval listing, editing, confirmation, and direct group decisions also
+  check the session deadline so a late web request cannot approve an expired proposal. `main.py`
+  runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
   is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
@@ -504,8 +515,10 @@ application data and encrypted connections; Google Drive remains canonical for
 user-visible content and Drive metadata. The application does not maintain a
 local Drive file/folder mirror: it stores stable IDs, policy metadata, and a
 small cached display/reconciliation snapshot for notes and attachments. Workspace
-open/refresh reads that snapshot without a Drive call; explicit Sync Drive,
-Drive change notifications, and write paths refresh it. Provider-specific Google
+open/refresh reads that snapshot without a Drive call; explicit Sync Drive refreshes immediately.
+Drive change notifications are coalesced for five minutes by the dedicated scheduler, which records
+the captured watermark only after successful reconciliation and preserves later arrivals for a follow-up.
+Provider-specific Google
 code stays behind gateway contracts. Shared model transport and embedding
 primitives come from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
 permissions, audit records, and approvals.
@@ -573,6 +586,13 @@ flowchart TD
     PG --- SCHEMA[App records schema; stable Drive IDs only]
     API -->|scoped access token| D[Google Drive]
     D -->|HTTPS changes notification| API
+    API -->|validate channel; commit received watermark and due time| PG
+    PG -->|durable due work + lease| DSS[Drive sync scheduler]
+    DSS -->|sync after five-minute coalescing window| WS[Workspace reconciliation]
+    WS -->|list and reconcile| D
+    WS -->|success: advance captured watermark; retain later arrivals| PG
+    WS -->|failure: release lease and persist retry time| PG
+    M -->|manual Sync Drive: immediate reconciliation| API
     D -->|discover or create app root| API
     API -->|app session and root status| M
     API -->|lifespan starts session manager| MCP
@@ -866,9 +886,18 @@ stateDiagram-v2
     McpGeneral --> McpReview: return General proposal; no direct Drive write
     McpReview --> McpEdit: optionally edit proposals with review_add_to_notes
     McpEdit --> McpReview: persist edits; no write
+    state "Check 30-minute session deadline" as McpExpiryCheck
+    state "Reject expired MCP drafts" as McpRejectExpired
+    state "Periodic MCP expiry worker" as McpExpiryWorker
     McpReview --> McpToken: prepare token for reviewed and selected IDs
     McpToken --> McpConfirm: call confirm_add_to_notes with token and IDs
     McpConfirm --> Approval: apply selected proposals; reject reviewed unchecked proposals
+    McpReview --> McpExpiryCheck
+    McpExpiryCheck --> McpReview: session remains active
+    McpExpiryCheck --> McpRejectExpired: deadline reached; clear selection and reject pending drafts
+    McpExpiryWorker --> McpRejectExpired: periodic cleanup without a user request
+    McpConfirm --> McpRejectExpired: direct decision gate rejects expired drafts
+    McpConfirm -->|accepted proposal only; after Drive write| NoteConversationLink
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
@@ -933,7 +962,14 @@ stateDiagram-v2
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
     BatchByNote --> Recovery: uncertain cross-system outcome is recovery_required; do not automatically retry
-    Sync --> Reconcile: manual Sync Drive or Drive change notification
+    Sync --> Reconcile: manual Sync Drive immediately
+    DriveNotification --> SyncQueue: validate channel; persist monotonic received watermark
+    SyncQueue --> DriveSyncScheduler: coalesce five minutes; claim durable lease
+    DriveSyncScheduler --> Reconcile: sync workspace after due time
+    Reconcile --> SyncProcessed: success advances only captured processed watermark
+    Reconcile --> SyncRetry: failure releases lease and persists retry time
+    SyncRetry --> DriveSyncScheduler: retry after backoff
+    Reconcile --> SyncQueue: later arrivals remain pending for the next rate-limited pass
     Reconcile --> DriveMetadata: fetch active and trashed Drive metadata
     DriveMetadata --> DeletedState: mark known trashed records deleted; ignore unknown trashed items
     DriveMetadata --> ActiveState: count active items only; clear deletion on restored records

@@ -26,6 +26,7 @@ from ai_notes.db.models import (
     WorkspaceMember,
 )
 from ai_notes.db.session import get_session
+from ai_notes.drive_sync_scheduler import DriveSyncScheduler
 from ai_notes.integrations.google_drive import (
     FOLDER_MIME_TYPE,
     GOOGLE_DOCUMENT_MIME_TYPE,
@@ -1060,7 +1061,9 @@ async def test_reindex_controls_replace_current_derived_output(db_session: Async
 
 
 @pytest.mark.anyio
-async def test_drive_notification_triggers_reconciliation_once(db_session: AsyncSession) -> None:
+async def test_drive_notification_records_pending_work_without_syncing(
+    db_session: AsyncSession,
+) -> None:
     user, workspace = await workspace_context(db_session)
     drive = FakeDrive()
     service = WorkspaceService(
@@ -1085,6 +1088,10 @@ async def test_drive_notification_triggers_reconciliation_once(db_session: Async
         message_number="2",
     )
     assert subscription.last_message_number == 2
+    assert subscription.processed_message_number == 0
+    scheduled_at = subscription.next_sync_at
+    assert scheduled_at is not None
+    assert drive.list_children_calls == 0
     assert await service.handle_drive_change_notification(
         db_session,
         channel_id="channel-1",
@@ -1092,6 +1099,255 @@ async def test_drive_notification_triggers_reconciliation_once(db_session: Async
         resource_id="resource-1",
         message_number="2",
     )
+    assert subscription.next_sync_at == scheduled_at
+    assert drive.list_children_calls == 0
+    assert await service.handle_drive_change_notification(
+        db_session,
+        channel_id="channel-1",
+        channel_token="notification-token",
+        resource_id="resource-1",
+        message_number="3",
+    )
+    assert subscription.last_message_number == 3
+    assert subscription.processed_message_number == 0
+    assert subscription.next_sync_at == scheduled_at
+    assert drive.list_children_calls == 0
+
+    await service.sync(db_session, user=user, workspace=workspace)
+    assert drive.list_children_calls > 0
+
+
+class RecordingSyncOperations:
+    def __init__(self, on_sync=None, *, fail: bool = False) -> None:
+        self.calls = 0
+        self.on_sync = on_sync
+        self.fail = fail
+
+    async def sync(self, session: AsyncSession, *, user: User, workspace: Workspace) -> None:
+        self.calls += 1
+        if self.on_sync is not None:
+            await self.on_sync(session)
+        if self.fail:
+            raise RuntimeError("sync failed")
+
+
+@pytest.mark.anyio
+async def test_drive_sync_scheduler_preserves_arrivals_during_scan_and_coalesces(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    now = datetime.now(UTC)
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-scheduled",
+        resource_id="resource-scheduled",
+        channel_token="notification-token",
+        last_message_number=2,
+        processed_message_number=0,
+        next_sync_at=now - timedelta(seconds=1),
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    clock_now = now
+
+    def clock() -> datetime:
+        return clock_now
+
+    injected_arrival = False
+
+    async def renew_and_receive_during_scan(session: AsyncSession) -> None:
+        nonlocal injected_arrival
+        if injected_arrival:
+            return
+        in_flight = await session.get(DriveChangeSubscription, subscription.id)
+        assert in_flight is not None
+        # Renewal gives the subscription a new channel with its own message sequence.
+        in_flight.channel_id = "channel-scheduled-renewed"
+        in_flight.resource_id = "resource-scheduled-renewed"
+        in_flight.channel_token = "renewed-token"
+        in_flight.last_message_number = 1
+        in_flight.processed_message_number = 0
+        in_flight.next_sync_at = clock_now + timedelta(seconds=300)
+        injected_arrival = True
+
+    operations = RecordingSyncOperations(renew_and_receive_during_scan)
+    scheduler = DriveSyncScheduler(
+        sessions=async_sessionmaker(
+            db_session.bind, expire_on_commit=False  # type: ignore[arg-type]
+        ),
+        operations=operations,  # type: ignore[arg-type]
+        coalesce_seconds=300,
+        clock=clock,
+    )
+
+    assert await scheduler.run_once()
+    await db_session.refresh(subscription)
+    assert operations.calls == 1
+    assert subscription.channel_id == "channel-scheduled-renewed"
+    assert subscription.last_message_number == 1
+    assert subscription.processed_message_number == 0
+    assert subscription.last_sync_at.replace(tzinfo=UTC) == now
+    assert subscription.next_sync_at.replace(tzinfo=UTC) == now + timedelta(seconds=300)
+    assert subscription.sync_lease_until is None
+
+    clock_now = now + timedelta(seconds=299)
+    assert not await scheduler.run_once()
+    assert operations.calls == 1
+
+    clock_now = now + timedelta(seconds=301)
+    assert await scheduler.run_once()
+    await db_session.refresh(subscription)
+    assert operations.calls == 2
+    assert subscription.processed_message_number == 1
+    assert subscription.next_sync_at is None
+
+
+@pytest.mark.anyio
+async def test_drive_sync_scheduler_leaves_failed_work_retryable_and_respects_lease(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    now = datetime.now(UTC)
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-retry",
+        resource_id="resource-retry",
+        channel_token="notification-token",
+        last_message_number=4,
+        processed_message_number=2,
+        next_sync_at=now - timedelta(seconds=1),
+        sync_lease_until=now + timedelta(seconds=10),
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    clock_now = now
+
+    def clock() -> datetime:
+        return clock_now
+
+    operations = RecordingSyncOperations(fail=True)
+    scheduler = DriveSyncScheduler(
+        sessions=async_sessionmaker(
+            db_session.bind, expire_on_commit=False  # type: ignore[arg-type]
+        ),
+        operations=operations,  # type: ignore[arg-type]
+        retry_base_seconds=30,
+        clock=clock,
+    )
+
+    assert not await scheduler.run_once()
+    assert operations.calls == 0
+    subscription.sync_lease_until = None
+    await db_session.commit()
+
+    assert await scheduler.run_once()
+    await db_session.refresh(subscription)
+    assert operations.calls == 1
+    assert subscription.last_message_number == 4
+    assert subscription.processed_message_number == 2
+    assert subscription.next_sync_at.replace(tzinfo=UTC) == now + timedelta(seconds=30)
+    assert subscription.sync_lease_until is None
+
+
+@pytest.mark.anyio
+async def test_drive_watch_renewal_reschedules_pending_sync(db_session: AsyncSession) -> None:
+    class RenewingDrive(FakeDrive):
+        async def get_start_change_token(self, _: str) -> str:
+            return "start-token"
+
+        async def watch_changes(self, _: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                channel_id=kwargs["channel_id"],
+                resource_id="resource-renewed",
+                expiration_at=kwargs["expiration_at"],
+            )
+
+    user, workspace = await workspace_context(db_session)
+    drive = RenewingDrive()
+    onboarding = FakeOnboarding(drive)
+    onboarding.settings.drive_notification_callback_url = "https://example.test/drive-events"
+    onboarding.settings.drive_notification_renewal_seconds = 86_400
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-expired",
+        resource_id="resource-expired",
+        channel_token="old-token",
+        expiration_at=datetime.now(UTC) - timedelta(seconds=1),
+        last_message_number=7,
+        processed_message_number=5,
+        next_sync_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    assert await service.ensure_drive_change_subscription(
+        db_session, user=user, workspace=workspace
+    )
+    # Google restarts message numbering for a newly-created watch channel.
+    assert subscription.last_message_number == 0
+    assert subscription.processed_message_number == 0
+    assert subscription.next_sync_at is not None
+
+
+@pytest.mark.anyio
+async def test_renewed_drive_channel_accepts_fresh_message_number_after_completed_sync(
+    db_session: AsyncSession,
+) -> None:
+    class RenewingDrive(FakeDrive):
+        async def get_start_change_token(self, _: str) -> str:
+            return "start-token"
+
+        async def watch_changes(self, _: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                channel_id=kwargs["channel_id"],
+                resource_id="resource-renewed",
+                expiration_at=kwargs["expiration_at"],
+            )
+
+    user, workspace = await workspace_context(db_session)
+    drive = RenewingDrive()
+    onboarding = FakeOnboarding(drive)
+    onboarding.settings.drive_notification_callback_url = "https://example.test/drive-events"
+    onboarding.settings.drive_notification_renewal_seconds = 86_400
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-old-complete",
+        resource_id="resource-old-complete",
+        channel_token="old-token",
+        expiration_at=datetime.now(UTC) - timedelta(seconds=1),
+        last_message_number=7,
+        processed_message_number=7,
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    assert await service.ensure_drive_change_subscription(
+        db_session, user=user, workspace=workspace
+    )
+    assert await service.handle_drive_change_notification(
+        db_session,
+        channel_id=subscription.channel_id,
+        channel_token=subscription.channel_token,
+        resource_id=subscription.resource_id,
+        message_number="1",
+    )
+    assert subscription.last_message_number == 1
+    assert subscription.processed_message_number == 0
+    assert subscription.next_sync_at is not None
 
 
 @pytest.mark.anyio

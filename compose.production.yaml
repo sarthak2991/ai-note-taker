@@ -138,6 +138,27 @@ services:
     networks:
       - backend
 
+  drive-sync-scheduler:
+    <<: *api-image
+    env_file:
+      - .env.production
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "ai_notes.drive_sync_scheduler"]
+    environment:
+      AI_NOTES_AUTO_CREATE_SCHEMA: "false"
+      AI_NOTES_DATABASE_URL: ${AI_NOTES_DATABASE_URL:?set AI_NOTES_DATABASE_URL in .env.production}
+      AI_NOTES_LOG_LEVEL: ${AI_NOTES_LOG_LEVEL:-INFO}
+      AI_NOTES_DRIVE_SYNC_SCHEDULER_POLL_SECONDS: ${AI_NOTES_DRIVE_SYNC_SCHEDULER_POLL_SECONDS:-10}
+      AI_NOTES_DRIVE_SYNC_SCHEDULER_LEASE_SECONDS: ${AI_NOTES_DRIVE_SYNC_SCHEDULER_LEASE_SECONDS:-900}
+      AI_NOTES_DRIVE_SYNC_COALESCE_SECONDS: ${AI_NOTES_DRIVE_SYNC_COALESCE_SECONDS:-300}
+      AI_NOTES_DRIVE_SYNC_RETRY_BASE_SECONDS: ${AI_NOTES_DRIVE_SYNC_RETRY_BASE_SECONDS:-30}
+      AI_NOTES_DRIVE_SYNC_RETRY_MAX_SECONDS: ${AI_NOTES_DRIVE_SYNC_RETRY_MAX_SECONDS:-900}
+    networks:
+      - backend
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
