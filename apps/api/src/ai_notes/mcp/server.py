@@ -276,6 +276,9 @@ if(proposals.length){status.textContent='Select proposals, optionally edit them,
     @server.tool(
         description=(
             "Answer a question using only authorized AI Notes evidence and verified citations. "
+            "Choose retrieval_strategy from the user's request: qa_hybrid for ordinary questions, "
+            "topic_hybrid for a specific topic or section, or broad_document for broad coverage "
+            "of a named document. Omit it when unsure to use qa_hybrid. "
             "This call does not create note proposals. The host may show the question and answer "
             "as conversation context, but this answer pair is not eligible for a later "
             "ai_notes.add_to_notes call."
