@@ -123,8 +123,6 @@ services:
 
   mcp-expiry-worker:
     <<: *api-image
-    env_file:
-      - .env.production
     restart: unless-stopped
     depends_on:
       postgres:
@@ -132,7 +130,7 @@ services:
     command: ["python", "-m", "ai_notes.mcp_expiry_worker"]
     environment:
       AI_NOTES_AUTO_CREATE_SCHEMA: "false"
-      AI_NOTES_DATABASE_URL: ${AI_NOTES_DATABASE_URL:?set AI_NOTES_DATABASE_URL in .env.production}
+      AI_NOTES_DATABASE_URL: ${AI_NOTES_MCP_EXPIRY_DATABASE_URL:?set AI_NOTES_MCP_EXPIRY_DATABASE_URL in .env.production}
       AI_NOTES_LOG_LEVEL: ${AI_NOTES_LOG_LEVEL:-INFO}
       AI_NOTES_MCP_ADD_EXPIRY_WORKER_INTERVAL_SECONDS: ${AI_NOTES_MCP_ADD_EXPIRY_WORKER_INTERVAL_SECONDS:-60}
     networks:

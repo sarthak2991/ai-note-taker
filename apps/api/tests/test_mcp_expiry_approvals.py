@@ -206,3 +206,44 @@ async def test_expiry_worker_commits_rejection_and_session_cleanup(
     assert mcp_session.encrypted_selected_content is None
     assert mcp_session.confirmation_token_hash is None
     assert approval.status == "rejected"
+
+
+@pytest.mark.anyio
+async def test_expiry_worker_leaves_unexpired_session_and_approval_untouched(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _context(db_session)
+    mcp_session = _expired_session(user, workspace)
+    unexpired_session = McpAddSession(
+        workspace_id=workspace.id,
+        requested_by_user_id=user.id,
+        status="active",
+        encrypted_selected_content="still-encrypted",
+        content_digest="future-digest",
+        idempotency_key_hash="future-idempotency",
+        item_count=1,
+        character_count=12,
+        browser_state_hash="future-browser-state",
+        confirmation_token_hash="future-confirmation-token",
+        confirmation_request_hash="future-confirmation-request",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    db_session.add_all((mcp_session, unexpired_session))
+    await db_session.flush()
+    expired_approval = _pending_create(mcp_session, user, workspace)
+    unexpired_approval = _pending_create(unexpired_session, user, workspace)
+    db_session.add_all((expired_approval, unexpired_approval))
+    await db_session.commit()
+    worker = McpExpiryWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        interval_seconds=60,
+    )
+
+    assert await worker.run_once() == 1
+
+    await db_session.refresh(unexpired_session)
+    await db_session.refresh(unexpired_approval)
+    assert unexpired_session.status == "active"
+    assert unexpired_session.encrypted_selected_content == "still-encrypted"
+    assert unexpired_session.confirmation_token_hash == "future-confirmation-token"
+    assert unexpired_approval.status == "pending"

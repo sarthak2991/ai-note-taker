@@ -18,13 +18,13 @@ flowchart TD
 
 - Goal and deployment decisions — line 29
 - Target architecture — line 48
-- Phase 1: Google Cloud foundation — line 75
-- Phase 2: Production deployment assets — line 177
-- Phase 3: Backend and controller deployment — line 205
-- Phase 4: Vercel frontend — line 359
-- Phase 5: Google OAuth and Drive — line 386
-- Phase 6: Verification and operations — line 401
-- Rollback and recovery — line 426
+- Phase 1: Google Cloud foundation — line 77
+- Phase 2: Production deployment assets — line 179
+- Phase 3: Backend and deployment controller — line 209
+- Phase 4: Vercel frontend — line 380
+- Phase 5: Google OAuth and Drive — line 407
+- Phase 6: Verification and operations — line 422
+- Rollback and recovery — line 447
 
 ## Goal and Deployment Decisions
 
@@ -55,6 +55,7 @@ flowchart LR
     A --> P[(PostgreSQL container)]
     W[Ingestion worker container] --> P
     R[Retention worker container] -->|limited derived-index access| P
+    X[MCP expiry worker container] -->|column-limited expiry cleanup| P
     W -->|backend OAuth credential| G[Google Drive]
     A --> G
     A --> L[Groq]
@@ -70,6 +71,7 @@ flowchart LR
 | Database | Docker-internal only | PostgreSQL; never publicly exposed |
 | Ingestion worker | Docker-internal only | Drive fetch, extraction, and ingestion jobs |
 | Retention worker | Docker-internal only | Six-hour stale derived-index cleanup; no Drive/OAuth access |
+| MCP expiry worker | Docker-internal only | Clears expired encrypted MCP selections and rejects pending proposals through column-limited grants |
 | Backups | Private Cloud Storage bucket | Encrypted PostgreSQL backup copies |
 
 ## Phase 1: Google Cloud Foundation
@@ -228,6 +230,7 @@ AI_NOTES_POSTGRES_PASSWORD=<long-random-password>
 AI_NOTES_DATABASE_URL=postgresql+asyncpg://ai_notes:<password>@postgres:5432/ai_notes
 AI_NOTES_INGESTION_DATABASE_URL=postgresql+asyncpg://ai_notes_ingestion:<distinct-password>@postgres:5432/ai_notes
 AI_NOTES_RETENTION_DATABASE_URL=postgresql+asyncpg://ai_notes_retention:<distinct-password>@postgres:5432/ai_notes
+AI_NOTES_MCP_EXPIRY_DATABASE_URL=postgresql+asyncpg://ai_notes_mcp_expiry:<distinct-password>@postgres:5432/ai_notes
 AI_NOTES_AUTO_CREATE_SCHEMA=false
 AI_NOTES_INSTALL_ML_DEPS=false
 AI_NOTES_CORS_ORIGINS=["https://<vercel-project>.vercel.app"]
@@ -263,6 +266,21 @@ docker compose --env-file .env.production -f compose.production.yaml exec -T pos
 docker compose --env-file .env.production -f compose.production.yaml exec -T postgres \
   psql -U ai_notes -d ai_notes -c "ALTER ROLE ai_notes_ingestion PASSWORD '<distinct-password>';"
 ```
+
+Provision the MCP expiry role after migrations and set its distinct password. It
+can inspect only expiry identifiers and timestamps, clear the encrypted selection
+and confirmation token, and reject linked pending approvals; it cannot read the
+encrypted content or proposal bodies:
+
+```bash
+docker compose --env-file .env.production -f compose.production.yaml exec -T postgres \
+  psql -U ai_notes -d ai_notes < deploy/postgres-mcp-expiry-role.sql
+docker compose --env-file .env.production -f compose.production.yaml exec -T postgres \
+  psql -U ai_notes -d ai_notes -c "ALTER ROLE ai_notes_mcp_expiry PASSWORD '<distinct-password>';"
+```
+
+The MCP expiry worker receives only its database URL, log level, and polling
+interval. Compose does not pass it the shared production environment file.
 
 The retention worker runs every six hours, deletes derived data only after a newer
 revision has been indexed successfully for 24 hours, processes bounded batches,

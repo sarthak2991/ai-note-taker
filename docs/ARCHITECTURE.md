@@ -155,7 +155,10 @@ ai-note-taker/
   render the returned proposals for review; no pre-call UI selection or confirmation is required
   by the tool. Add-to-Notes sessions expire 30 minutes after creation; expiration clears their
   encrypted selection and rejects pending linked approvals. The periodic `mcp_expiry_worker.py`
-  performs cleanup, while approval listing, editing, confirmation, and direct group decisions also
+  performs cleanup through a dedicated column-limited database role: it reads only session IDs and
+  deadlines, clears encrypted selections and confirmation hashes, and rejects linked pending approvals
+  without reading content or proposal bodies. Its worker-specific projection keeps cleanup atomic;
+  the API expiry path retains its owner-scoped ORM behavior. Approval listing, editing, confirmation, and direct group decisions also
   check the session deadline so a late web request cannot approve an expired proposal. `main.py`
   runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
@@ -598,6 +601,7 @@ flowchart TD
     API -->|lifespan starts session manager| MCP
     H[MCP host] -->|RFC 9728 metadata: notes:read + notes:propose| API
     H[MCP host] -->|canonical Host + Bearer token| MCP[Streamable HTTP /mcp]
+    McpExpiryWorker[MCP expiry worker / limited DB role] -->|bounded session metadata and cleanup updates| PG
     MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
     MCP -->|namespaced verified email maps server-side| API
     MCP -->|ask_knowledge| AK[MCP knowledge service]
