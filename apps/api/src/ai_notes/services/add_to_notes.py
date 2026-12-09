@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import ApprovalRequest, User, Workspace
-from ai_notes.integrations.generative_ai import GroundingSource
+from ai_notes.integrations.generative_ai import GenerativeAiError, GroundingSource
 from ai_notes.services.assistant import AssistantReply, AssistantService
 from ai_notes.services.mcp_add_sessions import McpAddSessionService
 from ai_notes.services.retrieval import RetrievedChunk, map_update_chunks
@@ -82,6 +82,12 @@ class AddToNotesService:
                 additional_sources=original_sources,
             )
             item_contents = extracted.item_contents
+            expected_refs = [source.ref for source in original_sources]
+            extracted_refs = [item_ref for item_ref, _, _ in item_contents]
+            if len(extracted_refs) != len(expected_refs) or set(extracted_refs) != set(expected_refs):
+                raise GenerativeAiError(
+                    "Update item extraction returned mismatched item references."
+                )
             has_destinations = any(names for _, _, names in item_contents)
             if has_destinations and targets:
                 raise ValueError("add_to_notes_destination_conflict")

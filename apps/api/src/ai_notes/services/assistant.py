@@ -1289,19 +1289,13 @@ class AssistantService:
         from ai_notes.services.assistant_outputs import UpdateTargetExtractionOutput
 
         extracted_batches = []
-        for batch in batches:
-            completion_tokens = min(
-                16_384,
-                max(1, len(batch)) * self.extracted_update_reserved_completion_tokens,
-            )
-            # English prose averages about four characters per token; this is a
-            # guidance limit, while the provider enforces the completion-token cap.
-            character_budget = completion_tokens * 4
-            instructions = [
-                *base_instructions,
-                f"Keep this batch's approximate total output within {character_budget} characters "
-                f"(about {completion_tokens} output tokens at 4 characters per token).",
-            ]
+
+        async def extract_batch(
+            batch: list[GroundingSource],
+            *,
+            instructions: list[str],
+            completion_tokens: int,
+        ) -> UpdateTargetExtractionOutput:
             result = await self.provider.generate(
                 prompt=prompt,
                 route=AssistantRoute.EXTRACT_UPDATE_TARGETS,
@@ -1321,6 +1315,40 @@ class AssistantService:
             returned_refs = [item.item_ref for item in extracted.items]
             if len(returned_refs) != len(expected_refs) or set(returned_refs) != set(expected_refs):
                 raise GenerativeAiError("Update item extraction returned mismatched item references.")
+            return extracted
+
+        for batch in batches:
+            completion_tokens = min(
+                16_384,
+                max(1, len(batch)) * self.extracted_update_reserved_completion_tokens,
+            )
+            # English prose averages about four characters per token; this is a
+            # guidance limit, while the provider enforces the completion-token cap.
+            character_budget = completion_tokens * 4
+            instructions = [
+                *base_instructions,
+                f"Keep this batch's approximate total output within {character_budget} characters "
+                f"(about {completion_tokens} output tokens at 4 characters per token).",
+            ]
+            try:
+                extracted = await extract_batch(
+                    batch,
+                    instructions=instructions,
+                    completion_tokens=completion_tokens,
+                )
+            except GenerativeAiError as error:
+                if len(batch) == 1 or "mismatched item references" not in str(error):
+                    raise
+                self._log("Retry update extraction individually", workspace, user, str(len(batch)))
+                for source in batch:
+                    extracted_batches.append(
+                        await extract_batch(
+                            [source],
+                            instructions=instructions,
+                            completion_tokens=completion_tokens,
+                        )
+                    )
+                continue
             extracted_batches.append(extracted)
 
         items_by_ref = {
@@ -3451,8 +3479,9 @@ class AssistantService:
     @staticmethod
     def _log(message: str, workspace: Workspace, user: User, item_id: str) -> None:
         logger.info(
-            "%s workspace_id=%s actor_email=%s item_id=%s",
+            "%s household_id=%s workspace_id=%s actor_email=%s item_id=%s",
             message,
+            workspace.id,
             workspace.id,
             user.email.strip().casefold(),
             item_id,

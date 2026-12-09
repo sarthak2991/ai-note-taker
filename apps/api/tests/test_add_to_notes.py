@@ -5,6 +5,7 @@ from cryptography.fernet import Fernet
 
 from ai_notes.core.security import TokenCipher
 from ai_notes.db.models import User, Workspace
+from ai_notes.integrations.generative_ai import GenerativeAiError
 from ai_notes.services.add_to_notes import AddToNotesService
 from ai_notes.services.assistant import AssistantReply, UpdateTargetContext
 from ai_notes.services.mcp_add_sessions import (
@@ -152,6 +153,41 @@ class ExtractingFakeAssistant(FakeAssistant):
             chunk_ref: self.routing_assignments.get(chunk_ref, "General")
             for chunk_ref, _ in chunks  # type: ignore[union-attr]
         }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "item_contents",
+    [
+        (("unknown-ref", "Cleaned", ()), ("host-session-session-1-2", "Cleaned", ())),
+        (("host-session-session-1-1", "Cleaned", ()), ("unknown-ref", "Cleaned", ())),
+    ],
+)
+async def test_add_to_notes_rejects_extraction_with_unknown_or_missing_refs(
+    item_contents: tuple[tuple[str, str, tuple[str, ...]], ...],
+) -> None:
+    class MismatchedExtractionAssistant(FakeAssistant):
+        async def extract_update_context(self, *_: object, **__: object) -> UpdateTargetContext:
+            return SimpleNamespace(item_contents=item_contents)  # type: ignore[return-value]
+
+    service = AddToNotesService(
+        sessions=FakeSessions(
+            (
+                SelectedContent("First", "First source", "user", "host"),
+                SelectedContent("Second", "Second source", "assistant", "host"),
+            )
+        ),  # type: ignore[arg-type]
+        assistant=MismatchedExtractionAssistant(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GenerativeAiError, match="mismatched item references"):
+        await service.propose(
+            None,  # type: ignore[arg-type]
+            workspace=Workspace(id="workspace", name="Workspace"),
+            user=User(id="user", google_subject="subject", email="owner@example.test"),
+            session_id="session-1",
+            instruction="Apply the instruction.",
+        )
 
 
 @pytest.mark.anyio

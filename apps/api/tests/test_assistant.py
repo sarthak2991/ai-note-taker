@@ -396,6 +396,75 @@ async def test_update_extraction_batches_sources_with_budgeted_structured_result
 
 
 @pytest.mark.anyio
+async def test_update_extraction_retries_mismatched_multi_source_batch_individually(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class MismatchedBatchProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            self.calls.append(values)
+            refs = [source.ref for source in sources]
+            if len(refs) > 1:
+                items = [{"item_ref": refs[0], "content": "wrong batch response"}]
+            else:
+                items = [{"item_ref": refs[0], "content": f"Cleaned {refs[0]}"}]
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        "items": items,
+                    }
+                ),
+            )
+
+    provider = MismatchedBatchProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    sources = [
+        GroundingSource(
+            ref=f"item-{letter}",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name=f"Item {letter}",
+            revision_id="session-1",
+            source_type="host_selected_content",
+            content=f"Selected {letter}",
+        )
+        for letter in ("a", "b")
+    ]
+    monkeypatch.setattr(service, "_source_batches", lambda *_args, **_kwargs: [sources])
+
+    extracted = await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Apply this instruction.",
+        additional_sources=sources,
+    )
+
+    assert [len(call["sources"]) for call in provider.calls] == [2, 1, 1]
+    assert all(call["prompt"] == "Apply this instruction." for call in provider.calls)
+    assert [call["max_completion_tokens"] for call in provider.calls] == [800, 800, 800]
+    assert [source.ref for source in provider.calls[1]["sources"]] == ["item-a"]
+    assert [source.ref for source in provider.calls[2]["sources"]] == ["item-b"]
+    assert extracted.item_contents == (
+        ("item-a", "Cleaned item-a", ()),
+        ("item-b", "Cleaned item-b", ()),
+    )
+
+
+@pytest.mark.anyio
 async def test_update_extraction_returns_structured_destinations_per_item_and_preserves_batch_refs(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
