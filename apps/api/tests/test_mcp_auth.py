@@ -12,6 +12,7 @@ from jwt.algorithms import RSAAlgorithm
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from ai_notes import main as main_module
 from ai_notes.core.config import Settings
 from ai_notes.db.models import Base, User, Workspace, WorkspaceMember
 from ai_notes.mcp.server import McpTokenVerifier, create_mcp_server
@@ -227,6 +228,28 @@ def test_mcp_server_publishes_protected_resource_and_challenges_without_token() 
         denied = client.post("/mcp", json={}, headers={"host": "notes.example.test"})
         assert denied.status_code == 401
         assert "resource_metadata" in denied.headers["www-authenticate"]
+
+
+@pytest.mark.anyio
+async def test_host_metadata_advertises_read_and_propose_scopes(monkeypatch) -> None:
+    settings = _settings()
+    settings.mcp_enabled = True
+    monkeypatch.setattr(main_module, "settings", settings)
+    app = main_module.create_app()
+    server = create_mcp_server(settings)
+
+    assert server.settings.auth is not None
+    assert server.settings.auth.required_scopes == ["notes:read"]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://notes.example.test") as client:
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
+
+    assert response.status_code == 200
+    metadata = response.json()
+    assert metadata["resource"] == settings.mcp_canonical_url
+    assert metadata["authorization_servers"] == [settings.mcp_auth0_issuer]
+    assert metadata["scopes_supported"] == ["notes:read", "notes:propose"]
 
 
 @pytest.mark.anyio

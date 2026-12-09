@@ -9,7 +9,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from mcp.server.auth.routes import create_protected_resource_routes
 from mcp.server.fastmcp import FastMCP
+from pydantic import AnyHttpUrl
 
 from ai_notes.api.errors import (
     public_http_exception_handler,
@@ -147,6 +149,15 @@ def create_app() -> FastAPI:
     app.include_router(internal_logs_router, prefix="/api/v1/internal")
     app.include_router(docker_operations_router, prefix="/api/v1/internal")
     if mcp_server is not None:
+        # FastMCP's mounted metadata only knows about required_scopes. Publish
+        # the complete scope set supported by tools from the hosting FastAPI app.
+        app.router.routes.extend(
+            create_protected_resource_routes(
+                resource_url=AnyHttpUrl(settings.mcp_canonical_url),
+                authorization_servers=[AnyHttpUrl(settings.mcp_auth0_issuer)],
+                scopes_supported=[settings.mcp_required_scope, "notes:propose"],
+            )
+        )
         app.mount("/", mcp_server.streamable_http_app())
     return app
 

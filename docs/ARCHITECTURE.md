@@ -162,6 +162,9 @@ ai-note-taker/
   tool, outcome, stage, and correlation ID; after principal resolution they include household ID
   and normalized actor email. Pre-authentication events use system scope. Unexpected failures retain
   stack frames without exception text, and tool inputs, outputs, and credentials are excluded.
+  `main.py` registers the SDK's protected-resource metadata route in the FastAPI host before its
+  root FastMCP mount, advertising both `notes:read` and `notes:propose`; FastMCP token validation
+  still requires only `notes:read`, while proposal tools enforce `notes:propose` themselves.
   Complete pending
   update-note groups are required; stale conflicts return a replayable, privacy-safe MCP result.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
@@ -573,6 +576,7 @@ flowchart TD
     D -->|discover or create app root| API
     API -->|app session and root status| M
     API -->|lifespan starts session manager| MCP
+    H[MCP host] -->|RFC 9728 metadata: notes:read + notes:propose| API
     H[MCP host] -->|canonical Host + Bearer token| MCP[Streamable HTTP /mcp]
     MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
     MCP -->|namespaced verified email maps server-side| API
