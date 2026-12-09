@@ -64,6 +64,7 @@ class McpKnowledgeService:
             explicit_route=AssistantRoute.ANSWER_FROM_NOTES.value,
             response_mode="notes",
             retrieval_strategy=retrieval_strategy,
+            defer_conversation_persistence=True,
         )
         citations = self._authorized_citations(
             reply,

@@ -115,7 +115,9 @@ ai-note-taker/
   duplicating retrieval, authorization, revision, or ranking behavior.
 - `apps/api/src/ai_notes/services/mcp_knowledge.py` is an internal, transport-neutral
   notes-only answer boundary. It invokes the existing assistant/provider path and returns a
-  deterministic no-evidence result if verified citations are unavailable. `mcp_add_sessions.py`
+  deterministic no-evidence result if verified citations are unavailable. It defers assistant
+  transcript writes so MCP answers are returned to the host without entering Drive conversation
+  history. `mcp_add_sessions.py`
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
   expiring session. The MCP answer-marker service records owner/workspace-scoped markers and
   content digests for grounded answers so Add-to-Notes can reject them. The host calls
@@ -145,8 +147,9 @@ ai-note-taker/
   header, preserving DNS-rebinding protection behind Caddy. `services/mcp_auth.py` validates Auth0 RS256/JWKS tokens or
   hash-only personal tokens, maps an Auth0 Action's namespaced verified email to an existing user/workspace, and never accepts
   user or workspace identity from a tool argument. It exposes grounded `ask_knowledge` plus
-  proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
-  host-supplied content, filters Q&A-origin content and known grounded-answer digests,
+  proposal-only `add_to_notes`; grounded answers defer transcript writes, while the latter
+  requires `notes:propose`, persists encrypted host-supplied content, filters Q&A-origin content
+  and known grounded-answer digests,
   and never executes a Drive write. Proposal generation and review defer both user and assistant
   transcript messages; accepting a proposal writes its preview to the Drive conversation before
   linking that conversation to the resulting note. The public tool sequence is `add_to_notes` proposal creation,
@@ -605,7 +608,7 @@ flowchart TD
     MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
     MCP -->|namespaced verified email maps server-side| API
     MCP -->|ask_knowledge| AK[MCP knowledge service]
-    AK --> C
+    AK -->|grounded answer; defer transcript persistence| C
     MCP -->|add_to_notes: notes:propose + supplied content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
     ATN -->|proposal result + opaque review state; no Drive write| H
@@ -840,6 +843,7 @@ stateDiagram-v2
     ConversationDrive -.->|marked appProperties| IngestionExclusion[Skip conversation artifact]
     AskAI --> ConversationWrite[Append transcript through existing Drive connection]
     ConversationWrite --> ConversationDrive
+    MCPKnowledge --> MCPHost: ask_knowledge returns answer; transcript write deferred
     Reconcile --> IngestionExclusion
     IngestionExclusion --> Library
     Library --> Reindex: inspect current extraction status
