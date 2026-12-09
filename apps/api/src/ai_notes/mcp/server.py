@@ -416,9 +416,7 @@ if(output)applyOutput(output); else {status.textContent='Connecting to MCP hostâ
                     workspace=principal.workspace,
                     user=principal.user,
                     selected_content=supplied,
-                    idempotency_key=(
-                        ctx.request_id if ctx and ctx.request_id else secrets.token_urlsafe(24)
-                    ),
+                    idempotency_key=secrets.token_urlsafe(24),
                 )
                 if created.reused:
                     existing_approvals = list(

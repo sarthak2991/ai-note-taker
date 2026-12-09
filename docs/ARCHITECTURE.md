@@ -119,8 +119,10 @@ ai-note-taker/
   transcript writes so MCP answers are returned to the host without entering Drive conversation
   history. `mcp_add_sessions.py`
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
-  expiring session. The opaque browser capability is retained encrypted so idempotent tool-call
-  replay returns the same usable fallback link; its hash remains the lookup key. The MCP
+  expiring session. The opaque browser capability is retained encrypted so the session can
+  reproduce its usable fallback link; its hash remains the lookup key. Every `add_to_notes` tool
+  invocation receives a fresh internal idempotency key, independent of the host request ID, so a
+  repeated host call creates a separate session and proposal flow. The MCP
   answer-marker service records owner/workspace-scoped markers and
   content digests for grounded answers so Add-to-Notes can reject them. The host calls
   `add_to_notes` with supplied content; the tool returns proposals for a later review step.
@@ -180,8 +182,9 @@ ai-note-taker/
   a host supports MCP Apps;
   its proposal previews show readable Markdown and MathML text while the edit fields retain the source.
   The secure browser route remains the fallback and uses the opaque browser capability in its URL,
-  so an idempotent replay can return a usable link. Replays reuse proposals already linked to that
-  session instead of generating duplicates. The route requires the capability, CSRF validation,
+  so the originating invocation can return a usable link. Service-level idempotency still reuses
+  proposals when the same internal key is retried, though each host invocation gets a fresh key.
+  The route requires the capability, CSRF validation,
   and an unexpired session. An explicit review action mints a hash-only,
   single-use confirmation token tied to the exact reviewed and selected approval IDs;
   `confirm_add_to_notes` consumes only that token and stored identifiers before delegating grouped
@@ -882,7 +885,7 @@ stateDiagram-v2
     AssistantPending --> QARerank: qa_hybrid combined-score top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
-    Answer --> McpAddCall: host calls add_to_notes with supplied content
+    Answer --> McpAddCall: host calls add_to_notes with supplied content; fresh internal idempotency key per invocation
     McpAddCall --> McpFilter: add_to_notes filters supplied content; no write
     McpFilter --> McpExtract: token-packed batches return cleaned content and instruction-driven names per item
     McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance
