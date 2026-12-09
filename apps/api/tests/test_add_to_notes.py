@@ -361,6 +361,7 @@ async def test_add_to_notes_uses_cleaned_content_as_evidence_and_never_executes(
     assert result.session_id == "session-1"
     assert assistant.kwargs is not None
     assert assistant.kwargs["note_ids"] == ["note-1"]
+    assert assistant.kwargs["defer_conversation_persistence"] is True
     sources = assistant.kwargs["additional_sources"]
     assert sources[0].content == "Cleaned update only."  # type: ignore[index]
     assert sources[0].source_type == "host_selected_content"  # type: ignore[index]

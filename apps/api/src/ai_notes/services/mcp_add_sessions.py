@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.core.security import TokenCipher
-from ai_notes.db.models import McpAddSession, User, Workspace
+from ai_notes.db.models import ApprovalRequest, McpAddSession, User, Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,9 @@ class McpAddSessionService:
             )
         )
         if existing is not None:
-            self._raise_if_expired(existing, now=now)
+            await self._ensure_active(
+                session, existing, workspace=workspace, user=user, now=now
+            )
             return CreatedMcpSession(session=existing, browser_state=None, reused=True)
         browser_state = secrets.token_urlsafe(32)
         created_at = now or datetime.now(UTC)
@@ -105,7 +107,7 @@ class McpAddSessionService:
         record = await self._owner_record(
             session, workspace=workspace, user=user, session_id=session_id
         )
-        self._raise_if_expired(record)
+        await self._ensure_active(session, record, workspace=workspace, user=user)
         if not record.encrypted_selected_content:
             raise McpSessionExpiredError("mcp_session_content_unavailable")
         values = json.loads(self._cipher.decrypt(record.encrypted_selected_content))
@@ -124,7 +126,7 @@ class McpAddSessionService:
         )
         if record is None:
             raise McpSessionNotFoundError("mcp_review_not_found")
-        self._raise_if_expired(record)
+        await self._ensure_active(session, record, workspace=workspace, user=user)
         return record
 
     async def replace_content(
@@ -141,7 +143,7 @@ class McpAddSessionService:
         record = await self._owner_record(
             session, workspace=workspace, user=user, session_id=session_id
         )
-        self._raise_if_expired(record)
+        await self._ensure_active(session, record, workspace=workspace, user=user)
         record.encrypted_selected_content = self._cipher.encrypt(serialized)
         record.content_digest = self._digest(serialized)
         record.item_count = item_count
@@ -159,7 +161,7 @@ class McpAddSessionService:
         record = await self._owner_record(
             session, workspace=workspace, user=user, session_id=session_id
         )
-        self._raise_if_expired(record)
+        await self._ensure_active(session, record, workspace=workspace, user=user)
         reviewed, selected = self._decision_identifiers(
             approval_ids=approval_ids,
             reviewed_approval_ids=reviewed_approval_ids,
@@ -182,7 +184,7 @@ class McpAddSessionService:
         record = await self._owner_record(
             session, workspace=workspace, user=user, session_id=session_id
         )
-        self._raise_if_expired(record)
+        await self._ensure_active(session, record, workspace=workspace, user=user)
         reviewed, selected = self._decision_identifiers(
             approval_ids=approval_ids,
             reviewed_approval_ids=reviewed_approval_ids,
@@ -222,17 +224,7 @@ class McpAddSessionService:
         record.confirmation_result = result or {}
 
     async def expire_due(self, session: AsyncSession, *, now: datetime | None = None) -> int:
-        current = now or datetime.now(UTC)
-        records = list(
-            await session.scalars(
-                select(McpAddSession).where(
-                    McpAddSession.status == "active", McpAddSession.expires_at <= current
-                )
-            )
-        )
-        for record in records:
-            self._expire(record)
-        return len(records)
+        return await expire_due_mcp_sessions(session, now=now)
 
     async def _owner_record(
         self, session: AsyncSession, *, workspace: Workspace, user: User, session_id: str
@@ -248,9 +240,29 @@ class McpAddSessionService:
             raise McpSessionNotFoundError("mcp_session_not_found")
         return record
 
-    def _raise_if_expired(self, record: McpAddSession, *, now: datetime | None = None) -> None:
-        if record.status != "active" or record.expires_at <= (now or datetime.now(UTC)):
+    async def _ensure_active(
+        self,
+        session: AsyncSession,
+        record: McpAddSession,
+        *,
+        workspace: Workspace,
+        user: User,
+        now: datetime | None = None,
+    ) -> None:
+        current = now or datetime.now(UTC)
+        expires_at = record.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if record.status != "active" or expires_at <= current:
             self._expire(record)
+            await reject_expired_pending_approvals(
+                session,
+                workspace_id=workspace.id,
+                session_ids=[record.id],
+                actor_user_id=user.id,
+                now=current,
+            )
+            await session.commit()
             raise McpSessionExpiredError("mcp_session_expired")
 
     @staticmethod
@@ -340,3 +352,64 @@ class McpAddSessionService:
             user.email.strip().casefold(),
             session_id,
         )
+
+
+async def reject_expired_pending_approvals(
+    session: AsyncSession,
+    *,
+    workspace_id: str | None = None,
+    approval_ids: list[str] | None = None,
+    session_ids: list[str] | None = None,
+    actor_user_id: str | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Expire Add-to-Notes drafts and reject their pending approvals together."""
+    current = now or datetime.now(UTC)
+    statement = (
+        select(ApprovalRequest, McpAddSession)
+        .join(McpAddSession, ApprovalRequest.mcp_add_session_id == McpAddSession.id)
+        .where(ApprovalRequest.status == "pending")
+    )
+    if workspace_id is not None:
+        statement = statement.where(ApprovalRequest.workspace_id == workspace_id)
+    if approval_ids is not None:
+        if not approval_ids:
+            return 0
+        statement = statement.where(ApprovalRequest.id.in_(approval_ids))
+    if session_ids is not None:
+        if not session_ids:
+            return 0
+        statement = statement.where(McpAddSession.id.in_(session_ids))
+    rows = list(await session.execute(statement.with_for_update()))
+    rejected = 0
+    for approval, record in rows:
+        expires_at = record.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at > current and record.status != "expired":
+            continue
+        approval.status = "rejected"
+        approval.decided_at = current
+        approval.decided_by_user_id = actor_user_id
+        if record.status == "active":
+            McpAddSessionService._expire(record)
+        rejected += 1
+    return rejected
+
+
+async def expire_due_mcp_sessions(
+    session: AsyncSession, *, now: datetime | None = None
+) -> int:
+    """Clear expired host content and reject all linked pending proposals."""
+    current = now or datetime.now(UTC)
+    records = list(
+        await session.scalars(
+            select(McpAddSession)
+            .where(McpAddSession.status == "active", McpAddSession.expires_at <= current)
+            .with_for_update()
+        )
+    )
+    for record in records:
+        McpAddSessionService._expire(record)
+    await reject_expired_pending_approvals(session, now=current)
+    return len(records)

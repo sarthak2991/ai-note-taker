@@ -41,6 +41,7 @@ from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.llm_audit import LlmAuditService
+from ai_notes.services.mcp_add_sessions import reject_expired_pending_approvals
 from ai_notes.services.retrieval import (
     RetrievalService,
     RetrievedChunk,
@@ -380,6 +381,7 @@ class AssistantService:
         additional_sources: list[GroundingSource] | None = None,
         retrieval_strategy: RetrievalStrategy | None = None,
         expected_create_name: str | None = None,
+        defer_conversation_persistence: bool = False,
     ) -> AssistantReply:
         raw_prompt = prompt.strip()
         route, prompt, effective_response_mode = self._resolve_request(
@@ -545,10 +547,11 @@ class AssistantService:
         )
         session.add(run)
         await session.commit()
-        await self.workspace_service.record_conversation_message(
-            session, user=user, workspace=workspace, conversation_id=conversation.id,
-            role="user", content=prompt,
-        )
+        if not defer_conversation_persistence:
+            await self.workspace_service.record_conversation_message(
+                session, user=user, workspace=workspace, conversation_id=conversation.id,
+                role="user", content=prompt,
+            )
 
         active_provider = _AuditedProvider(
             provider=active_provider,
@@ -781,6 +784,7 @@ class AssistantService:
                 allow_no_change=allow_no_change,
                 create_knowledge_scope=create_knowledge_scope,
                 expected_create_name=expected_create_name,
+                defer_conversation_persistence=defer_conversation_persistence,
                 response_mode=effective_response_mode
                 or (
                     "general"
@@ -1209,6 +1213,7 @@ class AssistantService:
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
         additional_sources: list[GroundingSource] | None = None,
+        defer_conversation_persistence: bool = False,
     ) -> list[AssistantReply]:
         """Create one independently approvable update proposal for each selected note."""
         unique_note_ids = list(dict.fromkeys(note_ids))
@@ -1219,6 +1224,7 @@ class AssistantService:
                 workspace=workspace,
                 prompt=prompt,
                 additional_sources=additional_sources,
+                defer_conversation_persistence=defer_conversation_persistence,
             )
         unique_source_note_ids = list(dict.fromkeys(source_note_ids or []))
         if len(unique_note_ids) + len(unique_source_note_ids) + len(attachment_ids or []) > 10:
@@ -1239,6 +1245,7 @@ class AssistantService:
                     grounding_scope="selected",
                     explicit_route=AssistantRoute.UPDATE_NOTE.value,
                     additional_sources=additional_sources,
+                    defer_conversation_persistence=defer_conversation_persistence,
                 )
             )
         self._log("Selected note updates proposed", workspace, user, workspace.id)
@@ -1454,6 +1461,7 @@ class AssistantService:
         prompt: str,
         name: str,
         additional_sources: list[GroundingSource] | None = None,
+        defer_conversation_persistence: bool = False,
     ) -> AssistantReply:
         """Create a pending, title-pinned note proposal for an explicitly named destination."""
         exact_name = name.strip()
@@ -1473,6 +1481,7 @@ class AssistantService:
             explicit_route=AssistantRoute.CREATE_NOTE.value,
             additional_sources=additional_sources,
             expected_create_name=exact_name,
+            defer_conversation_persistence=defer_conversation_persistence,
         )
 
     async def submit_general_update(
@@ -1483,6 +1492,7 @@ class AssistantService:
         workspace: Workspace,
         prompt: str,
         additional_sources: list[GroundingSource] | None = None,
+        defer_conversation_persistence: bool = False,
     ) -> list[AssistantReply]:
         """Update the shared General note or propose creating it when absent."""
         notes = await self.workspace_service.list_notes(session, user=user, workspace=workspace)
@@ -1495,6 +1505,7 @@ class AssistantService:
                 prompt=prompt,
                 note_ids=[general.id],
                 additional_sources=additional_sources,
+                defer_conversation_persistence=defer_conversation_persistence,
             )
         result = await self.submit(
             session,
@@ -1508,13 +1519,22 @@ class AssistantService:
             source_note_ids=[],
             grounding_scope="selected",
             explicit_route=AssistantRoute.CREATE_NOTE.value,
+            defer_conversation_persistence=defer_conversation_persistence,
             additional_sources=additional_sources,
         )
         return [result]
 
     async def list_approvals(
-        self, session: AsyncSession, *, workspace: Workspace
+        self, session: AsyncSession, *, user: User, workspace: Workspace
     ) -> list[ApprovalRequest]:
+        expired_count = await reject_expired_pending_approvals(
+            session,
+            workspace_id=workspace.id,
+            actor_user_id=user.id,
+        )
+        if expired_count:
+            await session.commit()
+            self._log_expired_mcp_proposals(workspace, user, expired_count)
         return list(
             await session.scalars(
                 select(ApprovalRequest)
@@ -1700,6 +1720,16 @@ class AssistantService:
         HTTP route.
         """
         if not approve:
+            expired_count = await reject_expired_pending_approvals(
+                session,
+                workspace_id=workspace.id,
+                approval_ids=[approval_id],
+                actor_user_id=user.id,
+            )
+            if expired_count:
+                await session.commit()
+                self._log_expired_mcp_proposals(workspace, user, expired_count)
+                raise AssistantConflictError("Approval request has expired.")
             approval = await session.scalar(
                 select(ApprovalRequest).where(
                     ApprovalRequest.id == approval_id,
@@ -1737,6 +1767,16 @@ class AssistantService:
         name: str | None = None,
     ) -> ApprovalRequest:
         """Save only operation-specific, user-editable proposal fields."""
+        expired_count = await reject_expired_pending_approvals(
+            session,
+            workspace_id=workspace.id,
+            approval_ids=[approval_id],
+            actor_user_id=user.id,
+        )
+        if expired_count:
+            await session.commit()
+            self._log_expired_mcp_proposals(workspace, user, expired_count)
+            raise AssistantConflictError("Approval request has expired.")
         approval = await session.scalar(
             select(ApprovalRequest).where(
                 ApprovalRequest.id == approval_id,
@@ -1803,6 +1843,16 @@ class AssistantService:
         selected_set = set(selected_approval_ids)
         if not selected_set <= reviewed_set:
             raise AssistantError("Selected proposals must be part of the reviewed group.")
+        expired_count = await reject_expired_pending_approvals(
+            session,
+            workspace_id=workspace.id,
+            approval_ids=reviewed_approval_ids,
+            actor_user_id=user.id,
+        )
+        if expired_count:
+            await session.commit()
+            self._log_expired_mcp_proposals(workspace, user, expired_count)
+            raise AssistantConflictError("Approval request has expired.")
         approvals = list(
             await session.scalars(
                 select(ApprovalRequest).where(
@@ -2096,6 +2146,7 @@ class AssistantService:
         allow_no_change: bool = False,
         create_knowledge_scope: str | None = None,
         expected_create_name: str | None = None,
+        defer_conversation_persistence: bool = False,
     ) -> AssistantReply:
         run.status = "completed"
         run.completed_at = datetime.now(UTC)
@@ -2157,10 +2208,11 @@ class AssistantService:
                 "answer_characters": len(generated.answer),
                 "response_mode": response_mode,
             }
-            await self.workspace_service.record_conversation_message(
-                session, user=user, workspace=workspace, conversation_id=conversation.id,
-                role="assistant", content=generated.answer,
-            )
+            if not defer_conversation_persistence:
+                await self.workspace_service.record_conversation_message(
+                    session, user=user, workspace=workspace, conversation_id=conversation.id,
+                    role="assistant", content=generated.answer,
+                )
             await session.commit()
             return AssistantReply(
                 conversation.id,
@@ -2178,10 +2230,11 @@ class AssistantService:
         proposal = generated.proposal
         if allow_no_change and generated.kind == "answer" and not proposal:
             run.result_metadata = {**(run.result_metadata or {}), "judge_decision": "no_change"}
-            await self.workspace_service.record_conversation_message(
-                session, user=user, workspace=workspace, conversation_id=conversation.id,
-                role="assistant", content=generated.answer or "",
-            )
+            if not defer_conversation_persistence:
+                await self.workspace_service.record_conversation_message(
+                    session, user=user, workspace=workspace, conversation_id=conversation.id,
+                    role="assistant", content=generated.answer or "",
+                )
             await session.commit()
             return AssistantReply(
                 conversation.id, run.id, route.value, "no_match", generated.answer, (), None, None
@@ -2253,10 +2306,11 @@ class AssistantService:
             stored_proposals.append(stored)
         session.add_all(approvals)
         await session.commit()
-        await self.workspace_service.record_conversation_message(
-            session, user=user, workspace=workspace, conversation_id=conversation.id,
-            role="assistant", content=proposal.preview,
-        )
+        if not defer_conversation_persistence:
+            await self.workspace_service.record_conversation_message(
+                session, user=user, workspace=workspace, conversation_id=conversation.id,
+                role="assistant", content=proposal.preview,
+            )
         return AssistantReply(
             conversation.id,
             run.id,
@@ -3095,6 +3149,31 @@ class AssistantService:
         )
         if not conversation_id:
             return
+        if approval.mcp_add_session_id:
+            proposal = approval.edited_proposal or approval.proposal
+            preview = proposal.get("preview")
+            if isinstance(preview, str) and preview.strip():
+                read_context = getattr(self.workspace_service, "read_conversation_context", None)
+                recent = (
+                    await read_context(
+                        session,
+                        user=user,
+                        workspace=workspace,
+                        conversation_id=conversation_id,
+                        message_limit=1,
+                    )
+                    if callable(read_context)
+                    else []
+                )
+                if not recent or recent[-1] != f"assistant: {preview}":
+                    await self.workspace_service.record_conversation_message(
+                        session,
+                        user=user,
+                        workspace=workspace,
+                        conversation_id=conversation_id,
+                        role="assistant",
+                        content=preview,
+                    )
         await self.workspace_service.link_conversation_to_note(
             session, user=user, workspace=workspace, note_id=note_id,
             conversation_id=conversation_id,
@@ -3377,4 +3456,17 @@ class AssistantService:
             workspace.id,
             user.email.strip().casefold(),
             item_id,
+        )
+
+    @staticmethod
+    def _log_expired_mcp_proposals(
+        workspace: Workspace, user: User, expired_count: int
+    ) -> None:
+        logger.info(
+            "MCP Add proposals expired household_id=%s workspace_id=%s "
+            "actor_email=%s expired_count=%s",
+            workspace.id,
+            workspace.id,
+            user.email.strip().casefold(),
+            expired_count,
         )

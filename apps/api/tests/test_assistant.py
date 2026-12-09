@@ -71,6 +71,7 @@ from ai_notes.services.provider_quota import (
 )
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import AttachmentView, NoteView
+from ai_notes.services.mcp_add_sessions import McpAddSessionService, SelectedContent
 
 
 def test_create_and_update_chunk_grounding_uses_direct_chunk_fields() -> None:
@@ -1210,6 +1211,83 @@ async def test_note_question_persists_audit_and_validated_citation(
         message.split(":", 1)[0]
         for message in workspace_service.conversation_messages[result.conversation_id]
     ] == ["user", "assistant"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("approve", [True, False])
+async def test_mcp_proposal_transcript_is_written_only_after_acceptance(
+    db_session: AsyncSession, approve: bool
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="update_note",
+                    target_id="note-1",
+                    name=None,
+                    content="# Accepted plan",
+                    tag_ids=(),
+                    preview="Replace the plan with the accepted revision.",
+                    reason="The user selected this proposal.",
+                    source_refs=("source-1",),
+                ),
+            )
+        ),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+    created = await McpAddSessionService(
+        cipher=TokenCipher(Fernet.generate_key().decode())
+    ).create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=[
+            SelectedContent("Selected answer", "Private selected text", "assistant", "host")
+        ],
+        idempotency_key=f"transcript-{approve}",
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the plan",
+        note_ids=["note-1"],
+        explicit_route="update_note",
+        defer_conversation_persistence=True,
+    )
+    assert result.approval_id is not None
+    approval = await db_session.get(ApprovalRequest, result.approval_id)
+    assert approval is not None
+    approval.mcp_add_session_id = created.session.id
+    await db_session.commit()
+
+    assert workspace_service.conversation_messages == {}
+
+    decided = await service.decide_approval(
+        db_session,
+        user=user,
+        workspace=workspace,
+        approval_id=result.approval_id,
+        approve=approve,
+    )
+
+    if approve:
+        assert decided.status == "executed"
+        assert workspace_service.conversation_messages[result.conversation_id] == [
+            "assistant: Replace the plan with the accepted revision."
+        ]
+        assert all(
+            "Private selected text" not in entry
+            for entry in workspace_service.conversation_messages[result.conversation_id]
+        )
+    else:
+        assert decided.status == "rejected"
+        assert workspace_service.conversation_messages == {}
 
 
 @pytest.mark.anyio

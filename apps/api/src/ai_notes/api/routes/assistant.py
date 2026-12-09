@@ -575,7 +575,9 @@ async def list_approvals(
     await operations.recover_interrupted_approvals(
         session, user=auth.user, workspace=auth.workspace
     )
-    values = await operations.list_approvals(session, workspace=auth.workspace)
+    values = await operations.list_approvals(
+        session, user=auth.user, workspace=auth.workspace
+    )
     return [_approval(value) for value in values]
 
 

@@ -118,6 +118,7 @@ class AddToNotesService:
                     prompt=grouped_prompt,
                     note_ids=targets,
                     additional_sources=sources,
+                    defer_conversation_persistence=True,
                 )
         elif item_contents:
             named_groups: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {}
@@ -164,6 +165,7 @@ class AddToNotesService:
                             prompt=group_prompt,
                             note_ids=[matches[0].id],
                             additional_sources=group_sources,
+                            defer_conversation_persistence=True,
                         )
                     )
                 elif key == "general" and destination_name.casefold() == "general":
@@ -191,6 +193,7 @@ class AddToNotesService:
                             prompt=group_prompt,
                             name=destination_name,
                             additional_sources=group_sources,
+                            defer_conversation_persistence=True,
                         )
                     )
             if unnamed_items:
@@ -215,6 +218,7 @@ class AddToNotesService:
                             prompt=prompt,
                             note_ids=[note_id],
                             additional_sources=note_sources,
+                            defer_conversation_persistence=True,
                         )
                     )
                 if unmapped_chunks:
@@ -251,6 +255,7 @@ class AddToNotesService:
                                     workspace=workspace,
                                     prompt=routed_prompt,
                                     additional_sources=routed_sources,
+                                    defer_conversation_persistence=True,
                                 )
                             )
                         else:
@@ -265,6 +270,7 @@ class AddToNotesService:
                                     prompt=routed_prompt,
                                     note_ids=[destination_id],
                                     additional_sources=routed_sources,
+                                    defer_conversation_persistence=True,
                                 )
                             )
         else:
