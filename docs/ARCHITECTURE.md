@@ -62,7 +62,8 @@ ai-note-taker/
   Drive subscriptions retain received and processed watermarks, coalescing deadlines, retry state,
   and an expiring scheduler lease. `db/session.py` owns the async SQLAlchemy engine and session factory.
 - `apps/api/src/ai_notes/api/dependencies.py` authenticates bearer sessions,
-  resolves their personal workspace, and provides onboarding/workspace services.
+  resolves their personal workspace, provides onboarding/workspace services, and
+  shares one lock-initialized local embedding encoder between API indexing and retrieval.
   `routes/auth.py` serves platform-specific public OAuth configuration from API
   settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows. Change
   webhooks validate channel identity and commit a monotonic receipt watermark without calling Drive.
@@ -110,7 +111,9 @@ ai-note-taker/
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with equal-weight combined-score sorting, a post-hybrid cosine gate for note-grounded Q&A, and
   a SQLite-safe lexical fallback
-  for lightweight development and tests. `services/retrieval_strategy.py` validates
+  for lightweight development and tests. API workspace indexing and retrieval receive the
+  same process-local encoder instance; the separate ingestion worker loads its own encoder.
+  `services/retrieval_strategy.py` validates
   retrieval metadata constraints and selects broad-document, topic-hybrid, or Q&A-hybrid paths without
   duplicating retrieval, authorization, revision, or ranking behavior.
 - `apps/api/src/ai_notes/services/mcp_knowledge.py` is an internal, transport-neutral
@@ -680,7 +683,10 @@ flowchart TD
     S -->|enqueue job| J[(Idempotent extraction job)]
     S -->|renew changes watch when configured| D
     J --> PG
-    API --> APIIMG[Slim API image: no ML/OCR libraries]
+    API --> AIE[Process-local API embedding encoder provider]
+    AIE -->|one lock-guarded local model load| S
+    AIE -->|same encoder instance| RET[Hybrid retrieval service]
+    API --> APIIMG[Slim API image with optional embedding dependencies; OCR remains in worker]
     W[Separate ML ingestion worker] -->|claim with lease, classified retry up to 3 attempts| J
     W -->|provider 401/403: permanent credential failure| J
     W --> WORKERIMG[ML worker image: OCR and embeddings]

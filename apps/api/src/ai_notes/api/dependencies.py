@@ -3,9 +3,10 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from hmac import compare_digest
+from threading import Lock
 from typing import Annotated
 
-from ai_kit.embeddings import SentenceTransformerEmbeddingEncoder
+from ai_kit.embeddings import EmbeddingEncoder, SentenceTransformerEmbeddingEncoder
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
@@ -37,6 +38,40 @@ from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
 from ai_notes.services.workspace import WorkspaceService
 
 bearer = HTTPBearer(auto_error=False)
+
+
+class _ApiEmbeddingEncoderProvider:
+    """Load one local encoder for API services, including concurrent first callers."""
+
+    def __init__(self, model_path: str) -> None:
+        self.model_path = model_path
+        self._lock = Lock()
+        self._loaded = False
+        self._encoder: EmbeddingEncoder | None = None
+
+    def get(self) -> EmbeddingEncoder | None:
+        with self._lock:
+            if not self._loaded:
+                try:
+                    self._encoder = SentenceTransformerEmbeddingEncoder(self.model_path)
+                except (FileNotFoundError, RuntimeError):
+                    self._encoder = None
+                self._loaded = True
+            return self._encoder
+
+
+_embedding_encoder_providers: dict[str, _ApiEmbeddingEncoderProvider] = {}
+_embedding_encoder_providers_lock = Lock()
+
+
+def _get_api_embedding_encoder(model_path: str) -> EmbeddingEncoder | None:
+    """Return the process-shared API encoder for a configured local model path."""
+    with _embedding_encoder_providers_lock:
+        provider = _embedding_encoder_providers.get(model_path)
+        if provider is None:
+            provider = _ApiEmbeddingEncoderProvider(model_path)
+            _embedding_encoder_providers[model_path] = provider
+    return provider.get()
 
 
 def _ingestion_card_models(settings: object) -> tuple[str, ...]:
@@ -71,15 +106,15 @@ def get_onboarding_service() -> OnboardingService:
 @lru_cache
 def get_workspace_service() -> WorkspaceService:
     settings = get_settings()
-    try:
+    encoder = _get_api_embedding_encoder(settings.content_embedding_model_path)
+    embeddings = None
+    if encoder is not None:
         embeddings = ChunkEmbeddingService(
-            encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
+            encoder=encoder,
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
             batch_size=settings.embedding_batch_size,
         )
-    except (FileNotFoundError, RuntimeError):
-        embeddings = None
     return WorkspaceService(
         onboarding=get_onboarding_service(),
         ingestion=IngestionService(
@@ -91,9 +126,12 @@ def get_workspace_service() -> WorkspaceService:
 @lru_cache
 def get_retrieval_service() -> RetrievalService | None:
     settings = get_settings()
+    encoder = _get_api_embedding_encoder(settings.content_embedding_model_path)
+    if encoder is None:
+        return None
     try:
         return RetrievalService(
-            encoder=SentenceTransformerEmbeddingEncoder(settings.content_embedding_model_path),
+            encoder=encoder,
             model_name=settings.content_embedding_model_name,
             model_revision=settings.content_embedding_model_revision,
             reranker=CrossEncoderChunkReranker(settings.create_cross_encoder_model_path),
