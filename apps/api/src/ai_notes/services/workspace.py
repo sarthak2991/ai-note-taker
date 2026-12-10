@@ -1030,16 +1030,25 @@ class WorkspaceService:
                 )
             )
         }
-        queue: list[tuple[str, str, str, str | None]] = [
-            (root.drive_file_id, "global", root.drive_file_id, None)
+        queue: list[tuple[str, str, str, str | None, bool]] = [
+            (root.drive_file_id, "global", root.drive_file_id, None, False)
         ]
         items: list[DriveItem] = []
         item_scopes: dict[str, tuple[str, str, str | None]] = {}
         while queue:
-            parent_id, inherited_scope, inherited_folder_id, inherited_owner_id = queue.pop(0)
+            (
+                parent_id,
+                inherited_scope,
+                inherited_folder_id,
+                inherited_owner_id,
+                parent_trashed,
+            ) = queue.pop(0)
             children = await self.drive.list_children(token, parent_id, include_trashed=True)
-            items.extend(children)
-            for item in children:
+            for listed_item in children:
+                # Drive does not consistently mark descendants of a trashed folder as
+                # individually trashed. Carry the ancestor state through the walk.
+                item = replace(listed_item, trashed=listed_item.trashed or parent_trashed)
+                items.append(item)
                 configured = registered_scopes.get(item.id) if item.is_folder else None
                 scope = (
                     configured.scope_type
@@ -1061,8 +1070,8 @@ class WorkspaceService:
                 )
                 owner_id = configured.owner_user_id if configured else inherited_owner_id
                 item_scopes[item.id] = (scope, folder_id, owner_id)
-                if item.is_folder and not item.trashed:
-                    queue.append((item.id, scope, folder_id, owner_id))
+                if item.is_folder:
+                    queue.append((item.id, scope, folder_id, owner_id, item.trashed))
         known_notes = {
             note.drive_file_id: note
             for note in await session.scalars(select(Note).where(Note.workspace_id == workspace.id))

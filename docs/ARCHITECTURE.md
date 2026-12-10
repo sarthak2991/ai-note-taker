@@ -543,8 +543,12 @@ Provider-specific Google
 code stays behind gateway contracts. Shared model transport and embedding
 primitives come from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
 permissions, audit records, and approvals.
-Sync fetches active and trashed metadata to reconcile known deletions, but counts
-and queues only active items; unknown trashed files are ignored.
+Sync fetches active and trashed metadata and traverses nested folders even when
+a folder is trashed. It treats every descendant of a trashed folder as trashed,
+marks known notes and attachments deleted, and never imports unseen descendants
+until the folder is restored. Counts and queues include only effectively active
+items; restoring a folder clears deletion for known descendants and imports new
+active descendants.
 
 ## Application State Flow
 
@@ -996,8 +1000,9 @@ stateDiagram-v2
     SyncRetry --> DriveSyncScheduler: retry after backoff
     Reconcile --> SyncQueue: later arrivals remain pending for the next rate-limited pass
     Reconcile --> DriveMetadata: fetch active and trashed Drive metadata
-    DriveMetadata --> DeletedState: mark known trashed records deleted; ignore unknown trashed items
-    DriveMetadata --> ActiveState: count active items only; clear deletion on restored records
+    DriveMetadata --> TrashedFolderWalk: recurse into nested folders with inherited trash state
+    TrashedFolderWalk --> DeletedState: mark known descendants deleted; do not import unseen descendants
+    DriveMetadata --> ActiveState: count active items only; clear deletion or import descendants after restore
     ActiveState --> Extract: enqueue changed active revisions only
     Library --> Recovery: interrupted approval detected
     Recovery --> Library: safely dismiss, then submit again if desired

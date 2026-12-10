@@ -703,6 +703,83 @@ async def test_sync_ignores_unknown_trashed_items_but_imports_active_items(
 
 
 @pytest.mark.anyio
+async def test_sync_reconciles_nested_contents_of_trashed_and_restored_folders(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    outer = await drive.create_folder("drive-token", parent_id="root", name="Outer")
+    inner = await drive.create_folder("drive-token", parent_id=outer.id, name="Inner")
+    known_note = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Known.md",
+        mime_type="text/markdown",
+        content=b"known",
+    )
+    known_attachment = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Known.pdf",
+        mime_type="application/pdf",
+        content=b"pdf",
+    )
+
+    initial = await service.sync(db_session, user=user, workspace=workspace)
+    assert initial.notes_added == 1
+    assert initial.attachments_added == 1
+    cached_note = await db_session.scalar(select(Note).where(Note.drive_file_id == known_note.id))
+    cached_attachment = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == known_attachment.id)
+    )
+    assert cached_note is not None and cached_attachment is not None
+
+    late_note = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Late.md",
+        mime_type="text/markdown",
+        content=b"late",
+    )
+    late_attachment = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Late.pdf",
+        mime_type="application/pdf",
+        content=b"late pdf",
+    )
+    await drive.update_metadata("drive-token", outer.id, trashed=True)
+
+    trashed = await service.sync(db_session, user=user, workspace=workspace)
+    await db_session.refresh(cached_note)
+    await db_session.refresh(cached_attachment)
+    assert cached_note.drive_trashed is True and cached_note.deleted_at is not None
+    assert cached_attachment.drive_trashed is True and cached_attachment.deleted_at is not None
+    assert trashed.notes_added == trashed.attachments_added == 0
+    assert await db_session.scalar(select(Note).where(Note.drive_file_id == late_note.id)) is None
+    assert await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == late_attachment.id)
+    ) is None
+
+    await drive.update_metadata("drive-token", outer.id, trashed=False)
+    restored = await service.sync(db_session, user=user, workspace=workspace)
+    await db_session.refresh(cached_note)
+    await db_session.refresh(cached_attachment)
+    assert cached_note.drive_trashed is False and cached_note.deleted_at is None
+    assert cached_attachment.drive_trashed is False and cached_attachment.deleted_at is None
+    assert restored.notes_added == 1
+    assert restored.attachments_added == 1
+    assert await db_session.scalar(select(Note).where(Note.drive_file_id == late_note.id)) is not None
+    assert await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == late_attachment.id)
+    ) is not None
+
+
+@pytest.mark.anyio
 async def test_attachment_viewer_returns_authorized_current_extracted_content(
     db_session: AsyncSession,
 ) -> None:
