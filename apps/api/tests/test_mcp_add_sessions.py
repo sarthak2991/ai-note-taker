@@ -333,7 +333,16 @@ async def test_browser_capability_serves_html_and_expires(
     response = await get_browser_review_page(created.browser_state or "", request, db_session)
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
-    assert "Confirm selected" in response.body.decode()
+    page = response.body.decode()
+    assert "Apply selected changes" in page
+    assert "Current section" in page
+    assert "Resulting section" in page
+    assert "function bodyText(value)" in page
+    assert "document.createTextNode(line.slice" in page
+    assert "innerHTML" not in response.body.decode()
+    assert ".comparison-label{display:block;margin-bottom:6px" in page
+    assert ".comparison-body{font-size:12px;line-height:17px" in page
+    assert "__NONCE__" not in page
     assert "script-src 'nonce-" in response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store, private"
 

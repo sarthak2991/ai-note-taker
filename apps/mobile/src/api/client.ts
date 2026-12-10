@@ -897,7 +897,7 @@ export function decideNoteApprovals(
 export function editApprovalProposal(
   sessionToken: string,
   approvalId: string,
-  values: { content?: string; name?: string },
+  values: { content?: string; name?: string; section?: string },
   fetcher: Fetcher = fetch,
 ): Promise<Approval> {
   return requestJson<Approval>(

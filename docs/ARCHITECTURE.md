@@ -180,6 +180,8 @@ ai-note-taker/
   resolves a high-entropy capability stored only as a hash plus encrypted replay copy. The page
   requires origin-bound CSRF for proposal edits and decisions, checks expiry on every request, and
   emits no-store/CSP/frame protections without exposing a Drive-write action outside explicit review.
+  Add proposals can select an existing top-level heading to append generated content, or enter a new
+  heading; the same constrained edit is available in the mobile workspace through the assistant API.
   The MCP adapter also publishes a small `ui://`
   review resource as `text/html;profile=mcp-app` and advertises it on `add_to_notes` through the
   standard `_meta.ui.resourceUri` tool metadata, with the OpenAI output-template alias. It renders
@@ -369,8 +371,10 @@ ai-note-taker/
   merging while multi-batch creates are merged into
   one cited proposal when a single call would exceed the configured batch budget; an unindexed
   selection queues or observes background ingestion and delays the proposal.
-  It executes approved operations with revision checks. Stale,
-  section-patch-only updates are rebased only when every targeted section is unchanged;
+  It executes approved operations with revision checks. An Add patch appends under its selected
+  heading when it already exists, or creates a new top-level heading; stale section-patch updates
+  rebase only when each target section snapshot is unchanged, including an existing Add destination.
+  Add appends union the section's existing provenance references with the new patch references;
   full-document or overlapping updates require a fresh proposal.
   Every non-general assistant request keeps its immutable safety, grounding, approval, and output
   contract. For note creation and updates, the current user request controls authoring scope,
@@ -483,7 +487,9 @@ ai-note-taker/
   offers note selection separately from attaching indexed documents.
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
-  proposals; each update-note group writes once with revision checks. The assistant composer
+  proposals; Add edits can append under a selected existing section or create a new heading, while
+  Replace edits preserve whole-section replacement. Each update-note group writes once with revision checks.
+  The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
   idempotency key. Its Notes panel uses passive rows with an explicit Re-index action, while
   Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
@@ -979,6 +985,11 @@ stateDiagram-v2
     LocalUpdate --> LocalProposal
     RuleCombine --> Approval: create or update proposal group with editable preview
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
+    Decision --> AddSectionChoice: edit an Add proposal
+    AddSectionChoice --> AppendSection: choose an existing top-level heading
+    AddSectionChoice --> CreateSection: enter a new heading
+    AppendSection --> Decision: append content; union section provenance refs
+    CreateSection --> Decision: create a new top-level heading
     Decision --> DurableApproval: persist execution ID and reviewed/selected IDs before Drive
     DurableApproval --> BatchByNote: group decision claims selected and unchecked IDs atomically
     BatchByNote --> Rejected: confirmed unchecked proposals become rejected
@@ -993,7 +1004,7 @@ stateDiagram-v2
     RecoveryRequired --> Rejected: user dismisses safely
     FinalizeApproval --> NoteConversationLink
     NoteWrite --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards
-    Approval --> ApprovalConflict: stale full-document or overlapping section change
+    Approval --> ApprovalConflict: stale full-document change or edited Add target section changed since proposal
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
     BatchByNote --> Recovery: uncertain cross-system outcome is recovery_required; do not automatically retry

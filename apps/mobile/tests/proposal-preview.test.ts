@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildProposalPreview } from '../src/components/proposal-preview';
+import { buildProposalPreview, markdownSectionHeadings } from '../src/components/proposal-preview';
 
 describe('buildProposalPreview', () => {
   it('adds a top-level section when no matching heading exists', () => {
@@ -51,7 +51,7 @@ describe('buildProposalPreview', () => {
     });
   });
 
-  it('rejects adding a duplicate and replacing or removing a missing heading', () => {
+  it('appends to existing headings and rejects replacing or removing a missing heading', () => {
     const currentContent = '# Plan\n\n## Summary\nCurrent summary.';
 
     expect(buildProposalPreview({
@@ -60,10 +60,10 @@ describe('buildProposalPreview', () => {
       patchContent: 'New summary.',
       currentContent,
     })).toEqual({
-      applicable: false,
+      applicable: true,
       currentContentAvailable: true,
       currentSection: '## Summary\nCurrent summary.',
-      resultingSection: null,
+      resultingSection: '## Summary\nCurrent summary.\nNew summary.',
     });
 
     for (const operation of ['replace', 'remove'] as const) {
@@ -79,6 +79,10 @@ describe('buildProposalPreview', () => {
         resultingSection: null,
       });
     }
+  });
+
+  it('offers only existing top-level sections as add destinations', () => {
+    expect(markdownSectionHeadings('# Plan\n## Summary\n# Timeline\n# Plan')).toEqual(['Plan', 'Timeline']);
   });
 
   it('does not claim an add is applicable when the current note content is unavailable', () => {

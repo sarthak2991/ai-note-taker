@@ -31,7 +31,7 @@ import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
 import { assistantFlowLabels, workspaceLibraryLabels } from './workspace-library';
-import { buildProposalPreview, type SectionPatchOperation } from './proposal-preview';
+import { buildProposalPreview, markdownSectionHeadings, type SectionPatchOperation } from './proposal-preview';
 import { markdownText } from './markdown-text';
 import { MarkdownText } from './MarkdownText';
 
@@ -84,6 +84,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [editingApproval, setEditingApproval] = useState<Approval | null>(null);
   const [editProposalContent, setEditProposalContent] = useState('');
   const [editProposalName, setEditProposalName] = useState('');
+  const [editProposalSection, setEditProposalSection] = useState('');
   const [savingProposalEdit, setSavingProposalEdit] = useState(false);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
@@ -445,15 +446,22 @@ export function WorkspacePanel({ sessionToken }: Props) {
       : typeof patch?.content === 'string' ? patch.content
         : typeof proposal.content === 'string' ? proposal.content : '');
     setEditProposalName(typeof proposal.name === 'string' ? proposal.name : '');
+    setEditProposalSection(typeof patch?.section === 'string' ? patch.section : '');
   };
 
   const saveApprovalEdit = async () => {
     if (!editingApproval) return;
     setSavingProposalEdit(true);
     try {
+      const proposal = proposalValue(editingApproval);
+      const patches = Array.isArray(proposal.patches) ? proposal.patches : [];
+      const patch = recordValue(patches[0]);
       const values = editingApproval.operation === 'create_note'
         ? { content: editProposalContent, name: editProposalName }
-        : { content: editProposalContent };
+        : {
+          content: editProposalContent,
+          ...(patch?.operation === 'add' ? { section: editProposalSection } : {}),
+        };
       await editApprovalProposal(sessionToken, editingApproval.id, values);
       setEditingApproval(null);
       notifySuccess('Save proposal edit', 'Proposal edit saved', 'Proposal edit saved.');
@@ -552,6 +560,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setAttachmentMenuOpen(false);
     setNotesPanelOpen(true);
   };
+
+  const editingProposal = editingApproval ? proposalValue(editingApproval) : null;
+  const editingPatch = editingProposal && Array.isArray(editingProposal.patches)
+    ? recordValue(editingProposal.patches[0])
+    : null;
+  const editingSectionChoices = editingProposal
+    ? markdownSectionHeadings(textValue(recordValue(editingProposal.before)?.content))
+    : [];
+  const editingAddSection = editingApproval?.operation === 'update_note' && editingPatch?.operation === 'add';
 
   return (
     <View style={styles.panel}>
@@ -735,7 +752,46 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <View style={styles.editPanelBackdrop}>
               <View style={styles.editPanel}>
                 <Text style={styles.subheading}>Edit proposal</Text>
-                <Text style={styles.helper}>Only the generated proposal content can be edited. The target, citations, and destination stay fixed.</Text>
+                <Text style={styles.helper}>
+                  {editingAddSection
+                    ? 'Choose an existing section to append this content, or create a new section. The target note and citations stay fixed.'
+                    : 'Only the generated proposal content can be edited. The target, citations, and destination stay fixed.'}
+                </Text>
+                {editingAddSection ? (
+                  <View>
+                    <Text style={styles.comparisonLabel}>Section heading · choose an existing section or enter a new one</Text>
+                    {editingSectionChoices.length ? (
+                      <View style={styles.sectionChoices} accessibilityLabel="Existing sections">
+                        {editingSectionChoices.map((section) => (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: editProposalSection === section }}
+                            key={section}
+                            onPress={() => setEditProposalSection(section)}
+                            style={[styles.sectionChoice, editProposalSection === section ? styles.sectionChoiceSelected : null]}
+                          >
+                            <Text style={[styles.sectionChoiceText, editProposalSection === section ? styles.sectionChoiceTextSelected : null]}>{section}</Text>
+                          </Pressable>
+                        ))}
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => setEditProposalSection('')}
+                          style={styles.sectionChoice}
+                        >
+                          <Text style={styles.sectionChoiceText}>Create new section</Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                    <TextInput
+                      accessibilityLabel="Section heading"
+                      maxLength={500}
+                      onChangeText={setEditProposalSection}
+                      placeholder="Create a new section"
+                      style={styles.input}
+                      value={editProposalSection}
+                    />
+                  </View>
+                ) : null}
                 {editingApproval.operation === 'create_note' ? (
                   <TextInput
                     accessibilityLabel="Proposed note name"
@@ -1096,7 +1152,7 @@ function ProposalSelectionRow({
                 : <Text style={styles.comparisonBody} testID="proposal-current-section">{sectionPreview.currentContentAvailable ? 'Section does not exist yet.' : 'Current note content is unavailable.'}</Text>}
             </View>
             <View style={[styles.proposalChange, styles.sectionProposalChange]}>
-              <Text style={styles.comparisonLabel}>Resulting section</Text>
+              <Text style={[styles.comparisonLabel, styles.resultingSectionLabel]}>Resulting section</Text>
               {sectionPreview.resultingSection
                 ? <View testID="proposal-resulting-section"><MarkdownText value={sectionPreview.resultingSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
                 : <Text style={styles.comparisonBody} testID="proposal-resulting-section">{sectionPreview.applicable ? 'This section will be absent.' : sectionPreview.currentContentAvailable ? 'This change cannot be applied to the current note.' : 'Current note content is unavailable.'}</Text>}
@@ -1317,6 +1373,11 @@ const styles = StyleSheet.create({
     padding: spacing.lg,
     width: '100%',
   },
+  sectionChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  sectionChoice: { backgroundColor: colors.paper, borderColor: colors.line, borderRadius: radius.pill, borderWidth: 1, paddingHorizontal: spacing.sm, paddingVertical: 5 },
+  sectionChoiceSelected: { backgroundColor: colors.ink, borderColor: colors.ink },
+  sectionChoiceText: { color: colors.inkSoft, fontSize: 12 },
+  sectionChoiceTextSelected: { color: colors.white, fontWeight: '700' },
   proposalEditInput: { minHeight: 220 },
   proposalChange: {
     backgroundColor: colors.paper,
@@ -1327,6 +1388,7 @@ const styles = StyleSheet.create({
   sectionPreview: { gap: spacing.xs },
   sectionProposalChange: { gap: 2, paddingHorizontal: 8, paddingVertical: 6 },
   comparisonLabel: { color: colors.inkSoft, fontSize: 10, fontWeight: '800' },
+  resultingSectionLabel: { marginBottom: 6 },
   comparisonTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' },
   comparisonBody: { color: colors.inkSoft, fontSize: 12, lineHeight: 17 },
   helper: { color: colors.inkSoft, fontSize: 12, lineHeight: 18 },

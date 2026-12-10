@@ -1796,6 +1796,7 @@ class AssistantService:
         approval_id: str,
         content: str | None = None,
         name: str | None = None,
+        section: str | None = None,
     ) -> ApprovalRequest:
         """Save only operation-specific, user-editable proposal fields."""
         expired_count = await reject_expired_pending_approvals(
@@ -1834,9 +1835,18 @@ class AssistantService:
             if content is None or not content.strip():
                 raise AssistantError("Edited proposal content is required.")
             patch = dict(patches[0])
+            if section is not None:
+                if patch.get("operation") != "add":
+                    raise AssistantError("Only add proposals accept a section selection.")
+                normalized_section = section.strip().lstrip("#").strip()
+                if not normalized_section or len(normalized_section) > 500 or "\n" in normalized_section or "\r" in normalized_section:
+                    raise AssistantError("Section heading must contain 1 to 500 characters on one line.")
+                patch["section"] = normalized_section
             patch["content"] = content
             stored["patches"] = [patch]
         elif operation == "create_note":
+            if section is not None:
+                raise AssistantError("Create proposals do not accept a section selection.")
             if content is None or name is None:
                 raise AssistantError("Create proposals require name and content.")
             if not content.strip() or not name.strip():
@@ -3397,7 +3407,11 @@ class AssistantService:
             match = pattern.search(result)
             if patch.operation == "add":
                 if match is not None:
-                    raise AssistantConflictError("A proposed target section already exists.")
+                    # A section Add appends to the selected heading; it never replaces
+                    # the section body. The stored before snapshot guards stale rebases.
+                    appended = f"{match.group(0).rstrip()}\n{patch.content.strip()}\n"
+                    result = result[: match.start()] + appended + result[match.end() :]
+                    continue
                 suffix = "\n\n" if result.strip() else ""
                 title = patch.section.lstrip("#").strip()
                 result = f"{result.rstrip()}{suffix}# {title}\n{patch.content.strip()}\n"
@@ -3420,6 +3434,8 @@ class AssistantService:
             key = patch.section.strip().lstrip("#").strip().casefold()
             if patch.operation == "remove":
                 sources.pop(key, None)
+            elif patch.operation == "add":
+                sources[key] = list(dict.fromkeys([*sources.get(key, []), *patch.source_refs]))
             else:
                 sources[key] = list(dict.fromkeys(patch.source_refs))
         return sources
@@ -3462,11 +3478,7 @@ class AssistantService:
         for patch in proposal.patches:
             base_section = AssistantService._section_snapshot(base_content, patch.section)
             current_section = AssistantService._section_snapshot(current_content, patch.section)
-            unchanged = (
-                base_section is None and current_section is None
-                if patch.operation == "add"
-                else base_section is not None and current_section == base_section
-            )
+            unchanged = current_section == base_section
             if not unchanged:
                 raise AssistantConflictError(
                     "A proposed target section changed after this proposal was created."

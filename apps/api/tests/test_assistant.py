@@ -2308,6 +2308,231 @@ async def test_pending_update_proposal_edit_preserves_immutable_fields(
 
 
 @pytest.mark.anyio
+async def test_pending_add_section_edit_preserves_citations_and_applies_edited_heading(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id,
+        requested_by_user_id=user.id,
+        operation="update_note",
+        target_type="note",
+        target_id="note-1",
+        expected_drive_revision_id="revision-1",
+        proposal={
+            "operation": "update_note",
+            "target_id": "note-1",
+            "name": None,
+            "content": None,
+            "tag_ids": [],
+            "preview": "generated preview",
+            "reason": "why",
+            "source_refs": ["source-1"],
+            "patches": [{
+                "section": "Next steps",
+                "operation": "add",
+                "content": "Old body",
+                "source_refs": ["source-1"],
+            }],
+        },
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    edited = await service.edit_approval_proposal(
+        db_session,
+        user=user,
+        workspace=workspace,
+        approval_id=approval.id,
+        section="Follow up",
+        content="Confirm the launch date.",
+    )
+
+    assert edited.edited_proposal is not None
+    proposal = edited.edited_proposal
+    assert proposal["preview"] == "generated preview"
+    assert proposal["source_refs"] == ["source-1"]
+    patch = proposal["patches"][0]  # type: ignore[index]
+    assert patch == {
+        "section": "Follow up",
+        "operation": "add",
+        "content": "Confirm the launch date.",
+        "source_refs": ["source-1"],
+    }
+
+    await service.decide_approval_group(
+        db_session,
+        user=user,
+        workspace=workspace,
+        reviewed_approval_ids=[approval.id],
+        selected_approval_ids=[approval.id],
+    )
+
+    assert workspace_service.executed
+    assert workspace_service.executed == [(
+        "update_note",
+        ("note-1", "# Plan\nShip the assistant.\n\n# Follow up\nConfirm the launch date.\n"),
+    )]
+
+
+@pytest.mark.anyio
+async def test_pending_add_section_edit_appends_to_selected_existing_section(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id,
+        requested_by_user_id=user.id,
+        operation="update_note",
+        target_type="note",
+        target_id="note-1",
+        expected_drive_revision_id="revision-1",
+        proposal={
+            "operation": "update_note",
+            "target_id": "note-1",
+            "name": None,
+            "content": None,
+            "tag_ids": [],
+            "preview": "generated preview",
+            "reason": "why",
+            "source_refs": ["source-1"],
+            "patches": [{
+                "section": "Next steps",
+                "operation": "add",
+                "content": "Original addition.",
+                "source_refs": ["source-1"],
+            }],
+        },
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    await service.edit_approval_proposal(
+        db_session,
+        user=user,
+        workspace=workspace,
+        approval_id=approval.id,
+        section="Plan",
+        content="Add this after the existing plan.",
+    )
+    await service.decide_approval_group(
+        db_session,
+        user=user,
+        workspace=workspace,
+        reviewed_approval_ids=[approval.id],
+        selected_approval_ids=[approval.id],
+    )
+
+    assert workspace_service.executed == [(
+        "update_note",
+        ("note-1", "# Plan\nShip the assistant.\nAdd this after the existing plan.\n"),
+    )]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operation", "section", "content"),
+    [
+        ("add", "", "Body"),
+        ("add", "x" * 501, "Body"),
+        ("replace", "Renamed", "Body"),
+        ("remove", "Renamed", "Body"),
+    ],
+)
+async def test_invalid_or_unsupported_section_edits_are_rejected(
+    db_session: AsyncSession,
+    operation: str,
+    section: str,
+    content: str,
+) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id,
+        requested_by_user_id=user.id,
+        operation="update_note",
+        target_type="note",
+        target_id="note-1",
+        expected_drive_revision_id="revision-1",
+        proposal={
+            "operation": "update_note",
+            "target_id": "note-1",
+            "name": None,
+            "content": None,
+            "tag_ids": [],
+            "preview": "generated preview",
+            "reason": "why",
+            "source_refs": ["source-1"],
+            "patches": [{"section": "Plan", "operation": operation, "content": "Old body"}],
+        },
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    with pytest.raises(AssistantError):
+        await service.edit_approval_proposal(
+            db_session,
+            user=user,
+            workspace=workspace,
+            approval_id=approval.id,
+            section=section,
+            content=content,
+        )
+
+
+@pytest.mark.anyio
+async def test_create_proposal_rejects_section_selection(db_session: AsyncSession) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id,
+        requested_by_user_id=user.id,
+        operation="create_note",
+        target_type="workspace",
+        target_id=workspace.id,
+        proposal={
+            "operation": "create_note",
+            "target_id": None,
+            "name": "Draft.md",
+            "content": "Original",
+            "tag_ids": [],
+            "preview": "",
+            "reason": "",
+            "source_refs": [],
+        },
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    with pytest.raises(AssistantError, match="do not accept a section selection"):
+        await service.edit_approval_proposal(
+            db_session,
+            user=user,
+            workspace=workspace,
+            approval_id=approval.id,
+            name="Edited.md",
+            content="Edited content",
+            section="Plan",
+        )
+
+
+@pytest.mark.anyio
 async def test_create_proposal_uses_edited_content_in_group_decision(
     db_session: AsyncSession,
 ) -> None:

@@ -66,6 +66,14 @@ const pendingApproval = {
   error_code: null,
   error_message: null,
 };
+const addApproval = {
+  ...pendingApproval,
+  proposal: {
+    before: { name: 'Project plan', content: '# Summary\nCurrent summary.\n\n# Timeline\nCurrent timeline.' },
+    patches: [{ operation: 'add', section: 'New section', content: 'New proposal text.' }],
+    preview: 'Add project plan content.',
+  },
+};
 
 test.describe('workspace UI contract', () => {
   test.beforeEach(async ({ page }) => {
@@ -878,6 +886,27 @@ test.describe('workspace UI contract', () => {
       reviewed_approval_ids: ['approval-1'],
       selected_approval_ids: ['approval-1'],
       decision: 'approve_selected_reject_unselected',
+    });
+  });
+
+  test('lets add proposals target an existing section or enter a new heading', async ({ page }) => {
+    let editedPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [addApproval]);
+    });
+    await page.route('**/api/v1/assistant/approvals/approval-1/proposal', async (route) => {
+      editedPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, { ...addApproval, edited_proposal: { ...addApproval.proposal, patches: [{ ...addApproval.proposal.patches[0], ...editedPayload }] } });
+    });
+    await page.reload();
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByRole('button', { name: 'Summary' })).toBeVisible();
+    await page.getByRole('button', { name: 'Summary' }).click();
+    await page.getByRole('textbox', { name: 'Proposed content' }).fill('Append under summary.');
+    await page.getByRole('button', { name: 'Save edit' }).click();
+    await expect.poll(() => editedPayload).toMatchObject({
+      content: 'Append under summary.',
+      section: 'Summary',
     });
   });
 

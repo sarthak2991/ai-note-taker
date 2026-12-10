@@ -14,6 +14,17 @@ export type SectionProposalPreview = {
   resultingSection: string | null;
 };
 
+export function markdownSectionHeadings(content: string | null): string[] {
+  if (content === null) return [];
+  const headings = new Set<string>();
+  for (const line of content.split(/\r?\n/)) {
+    const match = line.match(/^ {0,3}#[ \t]+(.+?)[ \t]*#*[ \t]*$/);
+    const heading = match?.[1]?.trim();
+    if (heading) headings.add(heading);
+  }
+  return [...headings];
+}
+
 /** Return the target section as it will look after the backend applies a patch. */
 export function buildProposalPreview({
   operation,
@@ -40,12 +51,14 @@ export function buildProposalPreview({
 
   if (operation === 'add') {
     return {
-      applicable: currentContentAvailable && currentSection === null,
+      applicable: currentContentAvailable,
       currentContentAvailable,
       currentSection,
-      resultingSection: currentContentAvailable && currentSection === null
-        ? `# ${title}\n${patchContent?.trim() ?? ''}`
-        : null,
+      resultingSection: !currentContentAvailable
+        ? null
+        : currentSection
+          ? `${currentSection.trimEnd()}\n${patchContent?.trim() ?? ''}`
+          : `# ${title}\n${patchContent?.trim() ?? ''}`,
     };
   }
 

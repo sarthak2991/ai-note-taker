@@ -190,6 +190,7 @@ class GroupApprovalDecisionRequest(BaseModel):
 class ApprovalProposalEditRequest(BaseModel):
     content: str | None = Field(default=None, max_length=100_000)
     name: str | None = Field(default=None, max_length=255)
+    section: str | None = Field(default=None, max_length=500)
 
 
 class ProviderCredentialStatus(BaseModel):
@@ -611,7 +612,7 @@ async def edit_approval_proposal(
     operations: AssistantOperations,
 ) -> ApprovalResponse:
     try:
-        if payload.content is None and payload.name is None:
+        if payload.content is None and payload.name is None and payload.section is None:
             raise AssistantError("An editable proposal field is required.")
         return _approval(
             await operations.edit_approval_proposal(
@@ -621,6 +622,7 @@ async def edit_approval_proposal(
                 approval_id=approval_id,
                 content=payload.content,
                 name=payload.name,
+                section=payload.section,
             )
         )
     except Exception as error:
