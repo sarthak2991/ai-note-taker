@@ -1183,9 +1183,12 @@ class AssistantService:
             # Drive-backed access is re-checked before exposing the candidate.
             note = verified_notes.get(chunk.note_id)
             if note is None:
-                note = await self.workspace_service.get_note(
-                    session, user=user, workspace=workspace, note_id=chunk.note_id
-                )
+                try:
+                    note = await self.workspace_service.get_note(
+                        session, user=user, workspace=workspace, note_id=chunk.note_id
+                    )
+                except WorkspaceItemNotFoundError:
+                    continue
                 verified_notes[chunk.note_id] = note
             candidates.append(
                 UpdateCandidate(

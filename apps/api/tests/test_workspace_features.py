@@ -617,6 +617,29 @@ async def test_sync_reconciles_known_trashed_items_without_reindexing(
 
 
 @pytest.mark.anyio
+async def test_note_reads_reject_live_and_cached_drive_trash(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Gone.md", content="secret text"
+    )
+    await drive.update_metadata("drive-token", note.drive_file_id, trashed=True)
+
+    with pytest.raises(WorkspaceItemNotFoundError):
+        await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+    with pytest.raises(WorkspaceItemNotFoundError):
+        await service.get_note_update_grounding(
+            db_session, user=user, workspace=workspace, note_id=note.id
+        )
+
+
+@pytest.mark.anyio
 async def test_sync_ignores_unknown_trashed_items_but_imports_active_items(
     db_session: AsyncSession,
 ) -> None:

@@ -350,6 +350,8 @@ class RetrievalService:
                 .where(
                     ContentChunk.workspace_id == workspace_id,
                     Note.id.in_(revisions_by_note_id),
+                    Note.deleted_at.is_(None),
+                    Note.drive_trashed.is_(False),
                     NoteVersion.drive_revision_id.in_(revisions_by_note_id.values()),
                 )
             )
@@ -371,6 +373,7 @@ class RetrievalService:
                     ContentChunk.workspace_id == workspace_id,
                     Attachment.id.in_(revisions_by_attachment_id),
                     Attachment.deleted_at.is_(None),
+                    Attachment.drive_trashed.is_(False),
                     ContentExtraction.source_revision_id.in_(revisions_by_attachment_id.values()),
                     ContentExtraction.status == "indexed",
                 )
@@ -419,6 +422,7 @@ class RetrievalService:
             ContentChunk.workspace_id == workspace_id,
             Note.workspace_id == workspace_id,
             Note.deleted_at.is_(None),
+            Note.drive_trashed.is_(False),
             ContentExtraction.status == "indexed",
             ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
         ]
@@ -481,6 +485,7 @@ class RetrievalService:
             ContentChunk.workspace_id == workspace_id,
             Attachment.workspace_id == workspace_id,
             Attachment.deleted_at.is_(None),
+            Attachment.drive_trashed.is_(False),
             ContentExtraction.status == "indexed",
         ]
         if viewer_user_id is not None:

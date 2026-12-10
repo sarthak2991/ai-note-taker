@@ -18,6 +18,7 @@ from ai_notes.api.routes.assistant import (
     AssistantResponse,
     _claim_request_replay,
     _complete_request_replay,
+    _raise_api_error,
 )
 from ai_notes.db.models import (
     AiConversation,
@@ -70,7 +71,11 @@ from ai_notes.services.provider_quota import (
     QuotaReservation,
 )
 from ai_notes.services.retrieval import RetrievedChunk
-from ai_notes.services.workspace import AttachmentView, NoteView
+from ai_notes.services.workspace import (
+    AttachmentView,
+    NoteView,
+    WorkspaceItemNotFoundError,
+)
 from ai_notes.services.mcp_add_sessions import McpAddSessionService, SelectedContent
 
 
@@ -91,11 +96,14 @@ class FakeWorkspaceService:
         self.rules: list[object] = []
         self.rules_file: str | None = None
         self.get_note_calls: list[str] = []
+        self.not_found_note_ids: set[str] = set()
         self.update_grounding_calls: list[str] = []
         self.conversation_messages: dict[str, list[str]] = {}
 
     async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
         self.get_note_calls.append(note_id)
+        if note_id in self.not_found_note_ids:
+            raise WorkspaceItemNotFoundError("Note not found.")
         return NoteView(
             id=note_id,
             drive_file_id=f"drive-{note_id}",
@@ -1760,6 +1768,34 @@ async def test_update_candidates_are_note_sections(db_session: AsyncSession) -> 
 
     assert [(value.note_id, value.section_path) for value in candidates] == [("note-1", ("Plan",))]
     assert workspace_service.get_note_calls == ["note-1"]
+
+
+@pytest.mark.anyio
+async def test_update_candidates_skip_notes_trashed_during_drive_verification(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.not_found_note_ids.add("note-1")
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer")),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    candidates = await service.update_candidates(
+        db_session, user=user, workspace=workspace, prompt="Update the plan"
+    )
+
+    assert candidates == []
+    assert workspace_service.get_note_calls == ["note-1"]
+
+
+def test_trashed_selected_note_maps_to_not_found() -> None:
+    with pytest.raises(HTTPException) as error:
+        _raise_api_error(WorkspaceItemNotFoundError("Note not found."))
+
+    assert error.value.status_code == 404
 
 
 @pytest.mark.anyio

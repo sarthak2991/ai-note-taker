@@ -1243,6 +1243,26 @@ async def test_hybrid_retrieval_returns_only_the_requested_current_note_revision
 
     assert len(results) == 1
     assert results[0].note_id == note.id
+
+    note.drive_trashed = True
+    assert await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Which credential needs rotation?",
+        revisions_by_note_id={note.id: version.drive_revision_id},
+    ) == []
+    note.drive_trashed = False
+    note.deleted_at = datetime.now(UTC)
+    assert await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Which credential needs rotation?",
+        revisions_by_note_id={note.id: version.drive_revision_id},
+    ) == []
     assert results[0].section_path == ("Deployment",)
     assert results[0].text == "Rotate the production API token."
 
@@ -1422,6 +1442,24 @@ async def test_workspace_retrieval_excludes_stale_note_revisions(
     assert [result.note_id for result in results] == [fresh_note.id]
     assert results[0].revision_id == "fresh-revision"
 
+    fresh_note.drive_trashed = True
+    assert await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve_workspace(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="What is the workspace roadmap?",
+    ) == []
+    fresh_note.drive_trashed = False
+    fresh_note.deleted_at = datetime.now(UTC)
+    assert await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve_workspace(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="What is the workspace roadmap?",
+    ) == []
+
 
 @pytest.mark.anyio
 async def test_update_candidate_retrieval_respects_personal_folder_and_global_scopes(
@@ -1565,6 +1603,28 @@ async def test_hybrid_retrieval_returns_only_the_requested_attachment_revision(
     assert results[0].attachment_id == attachment.id
     assert results[0].source_type == "attachment"
     assert results[0].note_id is None
+
+    attachment.drive_trashed = True
+    assert await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="When was the camera purchased?",
+        revisions_by_note_id={},
+        revisions_by_attachment_id={attachment.id: "image-revision-current"},
+    ) == []
+    attachment.drive_trashed = False
+    attachment.deleted_at = datetime.now(UTC)
+    assert await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="When was the camera purchased?",
+        revisions_by_note_id={},
+        revisions_by_attachment_id={attachment.id: "image-revision-current"},
+    ) == []
 
 
 @pytest.mark.anyio

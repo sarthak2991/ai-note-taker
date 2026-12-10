@@ -723,7 +723,7 @@ flowchart TD
     MV -->|read-only cross-encoder reranking| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Permission/scope-filtered equal-weight FTS/cosine retrieval; Q&A post-hybrid cosine ≥ 0.70]
+    PG --> H[Permission/scope-filtered retrieval of current non-trashed sources; Q&A post-hybrid cosine ≥ 0.70]
     H -->|chunk evidence and candidate notes| UC[Update candidate retrieval: note sections + selected indexed document chunks]
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
@@ -875,7 +875,7 @@ stateDiagram-v2
     Chunks --> GC: imported supported document; generate retrieval cards
     Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary
-    Chunks --> Search: hybrid retrieval for selected current revisions
+    Chunks --> Search: hybrid retrieval for selected current non-trashed revisions
     Library --> AskAI: Q&A by default, or choose Create or Update command flow
     AskAI --> AssistantPending: press Enter; synchronous client lock plus idempotency key
     AssistantPending --> AssistantReplay: exact retry is a safe conflict; active duplicate is rejected

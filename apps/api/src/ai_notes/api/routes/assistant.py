@@ -40,6 +40,7 @@ from ai_notes.services.user_ai_preferences import (
     enabled_model_map,
     parse_user_ai_preferences,
 )
+from ai_notes.services.workspace import WorkspaceItemNotFoundError
 from ai_notes.db.models import AssistantRequestReplay
 
 router = APIRouter(tags=["assistant"])
@@ -262,7 +263,7 @@ def _approval(value: object) -> ApprovalResponse:
 
 
 def _raise_api_error(error: Exception) -> None:
-    if isinstance(error, AssistantNotFoundError):
+    if isinstance(error, AssistantNotFoundError | WorkspaceItemNotFoundError):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
     if isinstance(error, AssistantConflictError):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error

@@ -564,6 +564,9 @@ class WorkspaceService:
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, note.drive_file_id)
+        self._cache_drive_item(note, item)
+        if item.trashed:
+            raise WorkspaceItemNotFoundError("Note not found.")
         if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
             content = await self.drive.get_google_document_markdown(token, note.drive_file_id)
         else:
@@ -901,6 +904,9 @@ class WorkspaceService:
     ) -> NoteView:
         """Return the latest indexed note text without a Drive read for update drafting."""
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
+        item = self._cached_drive_item(note, default_mime_type="text/markdown")
+        if item.trashed:
+            raise WorkspaceItemNotFoundError("Note not found.")
         version = await session.scalar(
             select(NoteVersion)
             .where(NoteVersion.note_id == note.id)
@@ -918,7 +924,6 @@ class WorkspaceService:
         )
         if extraction is None or extraction.extracted_text is None:
             raise WorkspaceContentError("This note has not been indexed yet.")
-        item = self._cached_drive_item(note, default_mime_type="text/markdown")
         return NoteView(
             id=note.id,
             drive_file_id=note.drive_file_id,
