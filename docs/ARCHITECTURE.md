@@ -126,6 +126,8 @@ ai-note-taker/
   answer-marker service records owner/workspace-scoped markers and
   content digests for grounded answers so Add-to-Notes can reject them. The host calls
   `add_to_notes` with supplied content; the tool returns proposals for a later review step.
+  When its result is `proposal_ready` and includes `browser_url`, the host presents that exact
+  URL as a clickable review link in the user-facing response.
   `add_to_notes.py` reads that content only for its owner, labels it as untrusted
   host-supplied data, extracts cleaned actionable content per item, and retains the original
   encrypted selection for the viewer and provenance only. Cleaned content is the only MCP content
@@ -905,6 +907,8 @@ stateDiagram-v2
     McpUpdateProposal --> McpReview: return reviewable update proposals; Q&A is not inserted or re-indexed
     McpCreate --> McpReview: return exact-title create proposal; no direct Drive write
     McpGeneral --> McpReview: return General proposal; no direct Drive write
+    state "Host presents exact browser_url as a clickable review link" as McpReviewLink
+    McpReview --> McpReviewLink: proposal_ready with browser_url
     McpReview --> McpEdit: optionally edit proposals with review_add_to_notes
     McpEdit --> McpReview: persist edits; no write
     state "Check 30-minute session deadline" as McpExpiryCheck
