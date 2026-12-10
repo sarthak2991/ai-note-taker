@@ -11,8 +11,12 @@ type Props = { value: string; style?: TextStyle; compactHeadingSpacing?: boolean
 export function MarkdownText({ value, style, compactHeadingSpacing = false }: Props) {
   if (Platform.OS !== 'web') return <Text style={style}>{markdownText(value)}</Text>;
   const headingStyle = { margin: compactHeadingSpacing ? '0' : '0 0 4px' };
+  const webStyle = {
+    ...style,
+    lineHeight: typeof style?.lineHeight === 'number' ? `${style.lineHeight}px` : style?.lineHeight,
+  } as React.CSSProperties;
   return (
-    <div className="ai-notes-markdown" style={style as React.CSSProperties}>
+    <div className="ai-notes-markdown" style={webStyle}>
       <ReactMarkdown
         remarkPlugins={[remarkMath]}
         rehypePlugins={[rehypeKatex]}
