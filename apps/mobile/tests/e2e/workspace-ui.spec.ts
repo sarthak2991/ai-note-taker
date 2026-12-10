@@ -585,8 +585,8 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue(markdown);
   });
 
-  test('renders proposal comparisons while retaining Markdown in the editor', async ({ page }) => {
-    const currentMarkdown = '## Current summary\n\nCurrent paragraph.\n\n- Current item';
+  test('reviews an update as a compact patch and retains Markdown in the editor', async ({ page }) => {
+    const currentMarkdown = 'Full current note body that should not be shown in review';
     const markdown = '## Updated summary\n\n**Ready** for review.\n\n- Proposed item\n- Follow-up';
     await page.route('**/api/v1/assistant/approvals', async (route) => {
       await json(route, [{
@@ -601,44 +601,132 @@ test.describe('workspace UI contract', () => {
     });
     await page.reload();
 
-    const currentColumn = page.getByTestId('current-proposal-column');
-    const proposedColumn = page.getByTestId('proposed-proposal-column');
-    await expect(currentColumn).toBeVisible();
-    await expect(proposedColumn).toBeVisible();
-    await expect(currentColumn.getByText('Current', { exact: true })).toBeVisible();
-    await expect(proposedColumn.getByText('Proposed', { exact: true })).toBeVisible();
-    await expect(currentColumn.getByRole('heading', { name: 'Current summary' })).toBeVisible();
-    await expect(page.getByText(/Updated summary/)).toBeVisible();
-    await expect(page.getByText(/\*\*Ready\*\*|## Updated summary|\*Review\*/)).toHaveCount(0);
-
-    // The two comparison columns sit beside each other on a wide viewport.
-    await page.setViewportSize({ width: 1280, height: 900 });
-    const desktopCurrentBox = await currentColumn.boundingBox();
-    const desktopProposedBox = await proposedColumn.boundingBox();
-    expect(desktopCurrentBox).not.toBeNull();
-    expect(desktopProposedBox).not.toBeNull();
-    expect(Math.abs(desktopCurrentBox!.y - desktopProposedBox!.y)).toBeLessThanOrEqual(2);
-    expect(desktopCurrentBox!.x + desktopCurrentBox!.width).toBeLessThanOrEqual(desktopProposedBox!.x + 2);
-
-    // Markdown headings, paragraphs, and lists use compact margins in the comparison preview.
-    const markdownBlocks = proposedColumn.locator('.ai-notes-markdown > h2, .ai-notes-markdown > p, .ai-notes-markdown > ul');
-    await expect(markdownBlocks).toHaveCount(3);
-    const blockMargins = await markdownBlocks.evaluateAll((blocks) => blocks.map((block) => {
-      const style = window.getComputedStyle(block);
-      return [Number.parseFloat(style.marginTop), Number.parseFloat(style.marginBottom)];
-    }));
-    expect(blockMargins.flat().every((margin) => margin <= 6)).toBe(true);
-
-    // At a narrow viewport the columns wrap into a vertical stack.
-    await page.setViewportSize({ width: 390, height: 844 });
-    const mobileCurrentBox = await currentColumn.boundingBox();
-    const mobileProposedBox = await proposedColumn.boundingBox();
-    expect(mobileCurrentBox).not.toBeNull();
-    expect(mobileProposedBox).not.toBeNull();
-    expect(mobileProposedBox!.y).toBeGreaterThan(mobileCurrentBox!.y + 2);
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Summary' })).toBeVisible();
+    await expect(page.getByText('Proposed change', { exact: true })).toBeVisible();
+    await expect(page.getByText('Updated summary', { exact: true })).toBeVisible();
+    await expect(page.getByText('Ready', { exact: true })).toBeVisible();
+    await expect(page.getByText(currentMarkdown, { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Current', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Proposed', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Edit' })).toBeVisible();
 
     await page.getByRole('button', { name: 'Edit' }).click();
     await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue(markdown);
+  });
+
+  test('shows section-level add, replace, and remove results with action colors', async ({ page }) => {
+    const currentContent = '# Project plan\n\n## Summary\nOld summary.\n### Details\nOld details.\n# Timeline\nOld timeline.';
+    const makeUpdateApproval = (
+      id: string,
+      section: string,
+      operation: 'add' | 'replace' | 'remove',
+      content: string,
+    ) => ({
+      ...pendingApproval,
+      id,
+      proposal: {
+        before: { name: 'Project plan', content: currentContent },
+        patches: [{ section, operation, content }],
+        preview: `Review ${operation} for ${section}.`,
+      },
+    });
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [
+        makeUpdateApproval('approval-add', 'Next steps', 'add', 'Draft the outline.'),
+        makeUpdateApproval('approval-replace', 'Summary', 'replace', 'Revised summary.'),
+        makeUpdateApproval('approval-remove', 'Timeline', 'remove', ''),
+      ]);
+    });
+    await page.reload();
+
+    const addRow = page.getByRole('checkbox', { name: 'Select proposal Next steps' }).locator('..');
+    const replaceRow = page.getByRole('checkbox', { name: 'Select proposal Summary' }).locator('..');
+    const removeRow = page.getByRole('checkbox', { name: 'Select proposal Timeline' }).locator('..');
+    const addPill = addRow.getByTestId('proposal-action-pill');
+    const replacePill = replaceRow.getByTestId('proposal-action-pill');
+    const removePill = removeRow.getByTestId('proposal-action-pill');
+    await expect(addPill).toHaveText('add');
+    await expect(replacePill).toHaveText('replace');
+    await expect(removePill).toHaveText('remove');
+    await expect(addPill).toHaveCSS('background-color', 'rgb(231, 245, 232)');
+    await expect(addPill).toHaveCSS('color', 'rgb(36, 107, 45)');
+    await expect(removePill).toHaveCSS('background-color', 'rgb(251, 232, 229)');
+    await expect(removePill).toHaveCSS('color', 'rgb(154, 51, 37)');
+    await expect(replacePill).toHaveCSS('background-color', 'rgb(255, 240, 217)');
+    await expect(replacePill).toHaveCSS('color', 'rgb(138, 83, 0)');
+
+    await expect(addRow.getByText('Section does not exist yet.', { exact: true })).toBeVisible();
+    await expect(addRow.getByTestId('proposal-resulting-section')).toContainText('Next steps');
+    await expect(addRow.getByTestId('proposal-resulting-section')).toContainText('Draft the outline.');
+
+    const currentSummary = replaceRow.getByTestId('proposal-current-section');
+    const resultingSummary = replaceRow.getByTestId('proposal-resulting-section');
+    await expect(currentSummary).toContainText('Summary');
+    await expect(currentSummary).toContainText('Old summary.');
+    await expect(currentSummary).toContainText('Details');
+    await expect(currentSummary).toContainText('Old details.');
+    await expect(currentSummary).not.toContainText('Old timeline.');
+    await expect(resultingSummary).toContainText('Summary');
+    await expect(resultingSummary).toContainText('Revised summary.');
+    await expect(resultingSummary).not.toContainText('Old details.');
+    const expectCompactHeadingBodyGap = async (preview: typeof currentSummary) => {
+      const heading = preview.locator('.ai-notes-markdown > h2').first();
+      const body = preview.locator('.ai-notes-markdown > p').first();
+      const headingBox = await heading.boundingBox();
+      const bodyBox = await body.boundingBox();
+      expect(headingBox).not.toBeNull();
+      expect(bodyBox).not.toBeNull();
+      expect(bodyBox!.y - (headingBox!.y + headingBox!.height)).toBeLessThanOrEqual(8);
+    };
+    await expectCompactHeadingBodyGap(currentSummary);
+    await expectCompactHeadingBodyGap(resultingSummary);
+    const currentCard = replaceRow.getByText('Current section', { exact: true }).locator('..');
+    const resultingCard = replaceRow.getByText('Resulting section', { exact: true }).locator('..');
+    const currentCardBox = await currentCard.boundingBox();
+    const resultingCardBox = await resultingCard.boundingBox();
+    expect(currentCardBox).not.toBeNull();
+    expect(resultingCardBox).not.toBeNull();
+    expect(resultingCardBox!.y - (currentCardBox!.y + currentCardBox!.height)).toBeLessThanOrEqual(8);
+    const markdownBlocks = replaceRow.locator(
+      '[data-testid="proposal-current-section"] .ai-notes-markdown > h2, [data-testid="proposal-current-section"] .ai-notes-markdown > h3, [data-testid="proposal-current-section"] .ai-notes-markdown > p, [data-testid="proposal-resulting-section"] .ai-notes-markdown > h2, [data-testid="proposal-resulting-section"] .ai-notes-markdown > p',
+    );
+    const markdownMargins = await markdownBlocks.evaluateAll((blocks) => blocks.map((block) => {
+      const style = window.getComputedStyle(block);
+      return [Number.parseFloat(style.marginTop), Number.parseFloat(style.marginBottom)];
+    }));
+    expect(markdownMargins.length).toBeGreaterThan(0);
+    expect(markdownMargins.flat().every((margin) => margin <= 6)).toBe(true);
+
+    await expect(removeRow.getByTestId('proposal-current-section')).toContainText('Timeline');
+    await expect(removeRow.getByTestId('proposal-current-section')).toContainText('Old timeline.');
+    await expect(removeRow.getByTestId('proposal-resulting-section')).toHaveText('This section will be absent.');
+  });
+
+  test('keeps Create proposal review free of a Current section and editable', async ({ page }) => {
+    const createApproval = {
+      ...pendingApproval,
+      id: 'approval-create',
+      operation: 'create_note',
+      target_id: null,
+      proposal: {
+        name: 'Project brief',
+        content: '## Brief\n\nA concise new note.',
+        preview: 'Create a project brief.',
+      },
+    };
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [createApproval]);
+    });
+    await page.reload();
+
+    await expect(page.getByText('Create note proposal', { exact: true })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Project brief' })).toBeVisible();
+    await expect(page.getByText('Proposed note', { exact: true })).toBeVisible();
+    await expect(page.getByText('Brief', { exact: true })).toBeVisible();
+    await expect(page.getByText('Current', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Project plan', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue('## Brief\n\nA concise new note.');
   });
 
   test('does not expose an add-to-note action for a Q&A answer', async ({ page }) => {
@@ -766,7 +854,9 @@ test.describe('workspace UI contract', () => {
       editedPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
       await json(route, { ...pendingApproval, edited_proposal: { ...pendingApproval.proposal, content: editedPayload.content } });
     });
+    let decisionPayload: Record<string, unknown> | null = null;
     await page.route('**/api/v1/assistant/approvals/group-decision', async (route) => {
+      decisionPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
       decisionMade = true;
       await json(route, []);
     });
@@ -781,9 +871,50 @@ test.describe('workspace UI contract', () => {
 
     await page.getByRole('checkbox', { name: 'Select proposal Summary' }).click();
     page.once('dialog', (dialog) => void dialog.accept());
-    await page.getByRole('button', { name: 'Approve selected (1)' }).click();
-    await expect(page.getByText('Proposal decision applied', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Apply selected changes' }).click();
+    await expect(page.getByText('Selected changes applied', { exact: true })).toBeVisible();
     await expect.poll(() => decisionMade).toBe(true);
+    expect(decisionPayload).toMatchObject({
+      reviewed_approval_ids: ['approval-1'],
+      selected_approval_ids: ['approval-1'],
+      decision: 'approve_selected_reject_unselected',
+    });
+  });
+
+  test('applies only checked proposals and rejects unchecked proposals', async ({ page }) => {
+    const secondApproval = {
+      ...pendingApproval,
+      id: 'approval-2',
+      proposal: {
+        ...pendingApproval.proposal,
+        patches: [{ operation: 'replace', section: 'Timeline', content: 'Updated timeline' }],
+      },
+    };
+    let decisionPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [pendingApproval, secondApproval]);
+    });
+    await page.route('**/api/v1/assistant/approvals/group-decision', async (route) => {
+      decisionPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, []);
+    });
+    await page.reload();
+
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Summary' })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Timeline' })).toBeVisible();
+    await page.getByRole('checkbox', { name: 'Select proposal Timeline' }).click();
+    let confirmationMessage = '';
+    page.once('dialog', (dialog) => {
+      confirmationMessage = dialog.message();
+      void dialog.accept();
+    });
+    await page.getByRole('button', { name: 'Apply selected changes' }).click();
+    await expect.poll(() => confirmationMessage).toContain('1 unchecked change(s) will be rejected');
+    await expect.poll(() => decisionPayload).toMatchObject({
+      reviewed_approval_ids: ['approval-1', 'approval-2'],
+      selected_approval_ids: ['approval-1'],
+      decision: 'approve_selected_reject_unselected',
+    });
   });
 });
 

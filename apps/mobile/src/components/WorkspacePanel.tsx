@@ -31,6 +31,7 @@ import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
 import { assistantFlowLabels, workspaceLibraryLabels } from './workspace-library';
+import { buildProposalPreview, type SectionPatchOperation } from './proposal-preview';
 import { markdownText } from './markdown-text';
 import { MarkdownText } from './MarkdownText';
 
@@ -439,9 +440,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
     const patches = Array.isArray(proposal.patches) ? proposal.patches : [];
     const patch = patches[0] && typeof patches[0] === 'object' ? patches[0] as Record<string, unknown> : null;
     setEditingApproval(approval);
-    setEditProposalContent(typeof proposal.content === 'string'
-      ? proposal.content
-      : typeof patch?.content === 'string' ? patch.content : '');
+    setEditProposalContent(approval.operation === 'create_note'
+      ? typeof proposal.content === 'string' ? proposal.content : ''
+      : typeof patch?.content === 'string' ? patch.content
+        : typeof proposal.content === 'string' ? proposal.content : '');
     setEditProposalName(typeof proposal.name === 'string' ? proposal.name : '');
   };
 
@@ -471,20 +473,20 @@ export function WorkspacePanel({ sessionToken }: Props) {
     const subject = group[0].operation === 'create_note'
       ? 'this new note'
       : group[0].operation === 'update_note' ? 'this note' : 'this change';
-    const confirmationMessage = `Approve ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`;
+    const confirmationMessage = `Apply ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`;
     const applyDecision = () => {
       void (async () => {
         setBusy(true);
         try {
           await decideApprovalGroup(sessionToken, group.map((approval) => approval.id), selected);
           notifySuccess(
-            'Apply proposal decision',
-            'Proposal decision applied',
+            'Apply selected changes',
+            'Selected changes applied',
             `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
           );
           await refresh();
         } catch (error) {
-          reportError(error, 'Apply proposal decision');
+          reportError(error, 'Apply selected changes');
           setBusy(false);
         }
       })();
@@ -497,12 +499,12 @@ export function WorkspacePanel({ sessionToken }: Props) {
       return;
     }
     Alert.alert(
-      'Confirm proposal decision',
+      'Confirm changes',
       confirmationMessage,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Confirm',
+          text: 'Apply changes',
           onPress: applyDecision,
         },
       ],
@@ -987,7 +989,7 @@ function ProposalReviewGroup({
   return (
     <View style={styles.approvalCard}>
       <Text style={styles.subheading}>{title}</Text>
-      <Text style={styles.helper}>{selectedIds.length} of {approvals.length} selected. Unchecked proposals will be rejected after confirmation.</Text>
+      <Text style={styles.helper}>{selectedIds.length} of {approvals.length} selected. Unchecked changes will be rejected after confirmation.</Text>
       <View style={styles.toolbar}>
         <SmallButton label="Select all" onPress={onSelectAll} secondary disabled={busy} />
         <SmallButton label="Clear" onPress={onClear} secondary disabled={busy} />
@@ -1003,7 +1005,7 @@ function ProposalReviewGroup({
       ))}
       <SmallButton
         disabled={busy || selectedIds.length === 0}
-        label={`Approve selected (${selectedIds.length})`}
+        label={`Apply selected changes (${selectedIds.length})`}
         onPress={onApprove}
       />
     </View>
@@ -1027,10 +1029,27 @@ function ProposalSelectionRow({
   const patch = recordValue(patches[0]);
   const patchSection = textValue(patch?.section);
   const patchContent = textValue(patch?.content);
+  const patchOperation = patch?.operation;
+  const sectionAction = patchOperation === 'add' || patchOperation === 'remove' || patchOperation === 'replace'
+    ? patchOperation
+    : null;
   const currentName = textValue(before?.name) ?? (approval.operation === 'create_note' ? 'New note' : 'Selected note');
-  const currentContent = textValue(before?.content);
   const proposedName = textValue(proposal.name) ?? currentName;
-  const proposedContent = textValue(proposal.content) ?? patchContent ?? 'No content change';
+  const sectionPreview = approval.operation === 'update_note'
+    && patchSection
+    && sectionAction
+    ? buildProposalPreview({
+      operation: sectionAction as SectionPatchOperation,
+      section: patchSection,
+      patchContent,
+      currentContent: textValue(before?.content),
+    })
+    : null;
+  const proposedContent = approval.operation === 'create_note'
+    ? textValue(proposal.content) ?? 'No note content available.'
+    : patchContent ?? (patch?.operation === 'remove'
+      ? `Remove the “${patchSection ?? 'selected'}” section from ${currentName}.`
+      : 'Patch details are unavailable.');
   const editable = approval.operation === 'create_note' || (
     approval.operation === 'update_note' && (patch?.operation === 'add' || patch?.operation === 'replace')
   );
@@ -1046,18 +1065,49 @@ function ProposalSelectionRow({
         <Text style={styles.checkboxText}>{checked ? '☑' : '☐'}</Text>
       </Pressable>
       <View style={styles.proposalCopy}>
-        <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
-        <MarkdownText value={textValue(proposal.preview) ?? 'Review this proposed change.'} style={styles.helper} />
-        <View style={styles.comparisonRow} testID="proposal-comparison">
-          <View style={styles.comparisonColumn} testID="current-proposal-column">
-            <Text style={styles.comparisonLabel}>Current</Text>
-            {currentContent ? <MarkdownText value={currentContent} style={styles.comparisonBody} /> : <Text style={styles.comparisonBody}>No content</Text>}
+        <View style={styles.proposalHeadingRow}>
+          <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
+          {sectionPreview && sectionAction ? (
+            <Text
+              accessibilityLabel={`${sectionAction} section action`}
+              testID="proposal-action-pill"
+              style={[
+                styles.actionPill,
+                sectionAction === 'add'
+                  ? styles.addActionPill
+                  : sectionAction === 'remove'
+                    ? styles.removeActionPill
+                    : styles.replaceActionPill,
+              ]}
+            >
+              {sectionAction}
+            </Text>
+          ) : null}
+        </View>
+        {approval.operation !== 'create_note' && textValue(proposal.preview) ? (
+          <MarkdownText value={textValue(proposal.preview) ?? ''} style={styles.helper} />
+        ) : null}
+        {sectionPreview ? (
+          <View style={styles.sectionPreview}>
+            <View style={[styles.proposalChange, styles.sectionProposalChange]}>
+              <Text style={styles.comparisonLabel}>Current section</Text>
+              {sectionPreview.currentSection
+                ? <View testID="proposal-current-section"><MarkdownText value={sectionPreview.currentSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                : <Text style={styles.comparisonBody} testID="proposal-current-section">{sectionPreview.currentContentAvailable ? 'Section does not exist yet.' : 'Current note content is unavailable.'}</Text>}
+            </View>
+            <View style={[styles.proposalChange, styles.sectionProposalChange]}>
+              <Text style={styles.comparisonLabel}>Resulting section</Text>
+              {sectionPreview.resultingSection
+                ? <View testID="proposal-resulting-section"><MarkdownText value={sectionPreview.resultingSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                : <Text style={styles.comparisonBody} testID="proposal-resulting-section">{sectionPreview.applicable ? 'This section will be absent.' : sectionPreview.currentContentAvailable ? 'This change cannot be applied to the current note.' : 'Current note content is unavailable.'}</Text>}
+            </View>
           </View>
-          <View style={styles.comparisonColumn} testID="proposed-proposal-column">
-            <Text style={styles.comparisonLabel}>Proposed</Text>
+        ) : (
+          <View style={styles.proposalChange}>
+            <Text style={styles.comparisonLabel}>{approval.operation === 'create_note' ? 'Proposed note' : 'Proposed change'}</Text>
             <MarkdownText value={proposedContent} style={styles.comparisonBody} />
           </View>
-        </View>
+        )}
       </View>
       {editable ? <SmallButton label="Edit" onPress={onEdit} secondary /> : null}
     </View>
@@ -1247,6 +1297,11 @@ const styles = StyleSheet.create({
   checkbox: { paddingTop: 2 },
   checkboxText: { color: colors.ink, fontSize: 22, lineHeight: 24 },
   proposalCopy: { flex: 1, gap: 3 },
+  proposalHeadingRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  actionPill: { borderRadius: radius.pill, borderWidth: 1, fontSize: 10, fontWeight: '800', overflow: 'hidden', paddingHorizontal: 9, paddingVertical: 3, textTransform: 'uppercase' },
+  addActionPill: { backgroundColor: '#E7F5E8', borderColor: '#98C99D', color: '#246B2D' },
+  removeActionPill: { backgroundColor: '#FBE8E5', borderColor: '#E7A69A', color: '#9A3325' },
+  replaceActionPill: { backgroundColor: '#FFF0D9', borderColor: '#E9BD78', color: '#8A5300' },
   editPanelBackdrop: {
     alignItems: 'center',
     backgroundColor: 'rgba(17, 24, 39, 0.45)',
@@ -1263,17 +1318,14 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   proposalEditInput: { minHeight: 220 },
-  comparisonRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
-  comparisonColumn: {
+  proposalChange: {
     backgroundColor: colors.paper,
     borderRadius: radius.md,
-    flexBasis: 220,
-    flexGrow: 1,
-    flexShrink: 0,
     gap: 4,
-    minWidth: 220,
     padding: spacing.sm,
   },
+  sectionPreview: { gap: spacing.xs },
+  sectionProposalChange: { gap: 2, paddingHorizontal: 8, paddingVertical: 6 },
   comparisonLabel: { color: colors.inkSoft, fontSize: 10, fontWeight: '800' },
   comparisonTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' },
   comparisonBody: { color: colors.inkSoft, fontSize: 12, lineHeight: 17 },
