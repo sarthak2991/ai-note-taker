@@ -70,6 +70,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   };
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [notesPanelOpen, setNotesPanelOpen] = useState(false);
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
@@ -186,9 +187,18 @@ export function WorkspacePanel({ sessionToken }: Props) {
     };
   }, [loadWorkspaceRecords, reportError]);
 
-  const selectNoteForAssistant = (note: Note) => {
-    setNotesPanelOpen(false);
-    setSelected(note);
+  const toggleNoteForAssistant = (note: Note) => {
+    const isSelected = selectedNoteIds.includes(note.id);
+    const nextIds = isSelected
+      ? selectedNoteIds.filter((id) => id !== note.id)
+      : [...selectedNoteIds, note.id];
+    setSelectedNoteIds(nextIds);
+    if (!isSelected) {
+      setSelected(note);
+    } else if (selected?.id === note.id) {
+      const fallbackId = nextIds[nextIds.length - 1];
+      setSelected(notes.find((value) => value.id === fallbackId) ?? null);
+    }
   };
 
   const openNoteViewer = async (note: Note) => {
@@ -318,7 +328,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       const result = await submitAssistantRequest(sessionToken, {
         prompt: requestPrompt.trim(),
         ...(answerToAdd ? { add_to_note_answer: answerToAdd } : {}),
-        note_ids: noteIds ?? (selected ? [selected.id] : []),
+        note_ids: noteIds ?? selectedNoteIds,
         ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
         ...(selectedChunkIds ? { selected_chunk_ids: selectedChunkIds } : {}),
         attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
@@ -407,7 +417,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       );
       return;
     }
-    if (pendingNoteAction.route === '/update' && !selected) {
+    if (pendingNoteAction.route === '/update' && !selectedNoteIds.length) {
       notify({ severity: 'warning', action: 'Choose note', title: 'Choose a note', message: 'Select at least one note to update, then try again.' });
       return;
     }
@@ -432,7 +442,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     const submitted = await askAssistant(
       pendingNoteAction.route,
       requestPrompt,
-      selected ? [selected.id] : undefined,
+      pendingNoteAction.route === '/update' ? selectedNoteIds : [],
       undefined,
       selectedAttachmentIds,
       selectedChunkIds,
@@ -448,7 +458,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     void askAssistant(
       undefined,
       assistantPrompt,
-      selected ? [selected.id] : [],
+      selectedNoteIds,
       undefined,
       selectedAttachmentIds,
     );
@@ -653,14 +663,35 @@ export function WorkspacePanel({ sessionToken }: Props) {
       <View style={styles.assistant}>
         <Text style={styles.subheading}>Assistant</Text>
         <Text style={styles.helper}>
-          {selected
-            ? `Grounding requests in ${selected.name}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`
+          {selectedNoteIds.length
+            ? `Grounding requests in ${selectedNoteIds.map((id) => notes.find((note) => note.id === id)?.name).filter(Boolean).join(', ')}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`
             : selectedAttachmentIds.length
               ? 'Grounding read-only requests in selected attachments.'
-              : 'Select a note or attachment for grounded answers and summaries.'}
+              : 'Select notes or attachments for grounded answers and summaries.'}
         </Text>
         <View style={styles.assistantComposer}>
           <View style={styles.assistantInputShell}>
+            {selectedNoteIds.length ? (
+              <View accessibilityLabel="Selected notes" style={styles.attachmentChips}>
+                {selectedNoteIds.map((noteId) => {
+                  const note = notes.find((value) => value.id === noteId);
+                  if (!note) return null;
+                  return (
+                    <View key={note.id} style={styles.attachmentChip}>
+                      <Text numberOfLines={1} style={styles.attachmentChipText}>{note.name}</Text>
+                      <Pressable
+                        accessibilityLabel={`Remove ${note.name}`}
+                        accessibilityRole="button"
+                        onPress={() => toggleNoteForAssistant(note)}
+                        style={styles.attachmentChipRemove}
+                      >
+                        <Text style={styles.attachmentChipRemoveText}>×</Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
             {selectedAttachmentIds.length ? (
               <View accessibilityLabel="Attached documents" style={styles.attachmentChips}>
                 {selectedAttachmentIds.map((attachmentId) => {
@@ -693,7 +724,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                   sendAssistantRequest();
                 }
               } : undefined}
-              placeholder="Ask about the selected note, then press Enter to send…"
+              placeholder="Ask about selected sources, then press Enter to send…"
               returnKeyType="send"
               submitBehavior="submit"
               style={[styles.input, styles.assistantInput]}
@@ -914,7 +945,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                     <Text style={styles.textButtonLabel}>Close</Text>
                   </Pressable>
                 </View>
-                <Text style={styles.helper}>Choose a note to use as the assistant’s selected source.</Text>
+                <Text style={styles.helper}>Select one or more notes to ground assistant requests. The most recently selected note is the target for Add answer.</Text>
                 <ScrollView contentContainerStyle={styles.documentsList}>
                   {notes.length ? notes.map((note) => (
                     <View key={note.id} style={styles.documentRow}>
@@ -928,8 +959,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
                       </Pressable>
                       {!note.trashed ? (
                         <View style={styles.toolbar}>
-                          <Pressable accessibilityRole="button" onPress={() => selectNoteForAssistant(note)} style={styles.textButton}>
-                            <Text style={styles.textButtonLabel}>Use</Text>
+                          <Pressable
+                            accessibilityLabel={`${selectedNoteIds.includes(note.id) ? 'Remove' : 'Select'} ${note.name}`}
+                            accessibilityRole="button"
+                            onPress={() => toggleNoteForAssistant(note)}
+                            style={styles.textButton}
+                          >
+                            <Text style={styles.textButtonLabel}>{selectedNoteIds.includes(note.id) ? 'Selected' : 'Select'}</Text>
                           </Pressable>
                           <Pressable accessibilityRole="button" disabled={busy} onPress={() => void reindex('note', note.id)} style={[styles.textButton, busy && styles.buttonDisabled]}>
                             <Text style={styles.textButtonLabel}>Re-index</Text>
@@ -1059,7 +1095,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
                             accessibilityRole="button"
                             onPress={() => {
                               setSelectedAttachmentIds((ids) => ids.includes(attachment.id) ? ids.filter((id) => id !== attachment.id) : [...ids, attachment.id]);
-                              setDocumentsPanelOpen(false);
                             }}
                             style={styles.textButton}
                           >

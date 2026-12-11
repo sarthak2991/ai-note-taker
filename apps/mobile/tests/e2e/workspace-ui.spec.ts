@@ -89,7 +89,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
 
-    const panel = page.getByText('Choose a note to use as the assistant’s selected source.').locator('..');
+    const panel = page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..');
     await expect(page.getByText('Notes', { exact: true })).toBeVisible();
     await expect(page.getByText('Project plan', { exact: true })).toBeVisible();
     await expect(panel.getByRole('button', { name: /Select/ })).toBeVisible();
@@ -97,13 +97,44 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('button', { name: 'Project plan', exact: true })).toHaveCount(0);
   });
 
-  test('selects a note through Select without tapping the note row', async ({ page }) => {
+  test('keeps the note picker open while selecting multiple notes', async ({ page }) => {
+    const secondNote = {
+      ...notes[0],
+      id: 'note-2',
+      drive_file_id: 'drive-note-2',
+      name: 'Meeting notes',
+      revision_id: 'revision-3',
+    };
+    await page.route('**/api/v1/notes', async (route) => json(route, [...notes, secondNote]));
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
 
-    await page.getByRole('button', { name: 'Select Project plan' }).click();
-    await expect(page.getByText('Grounding requests in Project plan.')).toBeVisible();
+    const panel = page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..');
+    await panel.getByRole('button', { name: 'Select Project plan' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Project plan' })).toBeVisible();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Select Meeting notes' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Project plan' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Remove Meeting notes' })).toBeVisible();
+    await panel.getByRole('button', { name: 'Remove Meeting notes' }).click();
+    await expect(panel.getByRole('button', { name: 'Select Meeting notes' })).toBeVisible();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+    await panel.getByRole('button', { name: 'Select Meeting notes' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Meeting notes' })).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Close' }).click();
     await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
+
+    let requestPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      requestPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, { kind: 'answer', answer: 'Notes selected.', citations: [] });
+    });
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Summarize both selected notes.');
+    await input.press('Enter');
+    await expect.poll(() => requestPayload).toMatchObject({ note_ids: ['note-1', 'note-2'] });
   });
 
   test('shows Re-index instead of Select from the Show notes panel', async ({ page }) => {
@@ -126,14 +157,35 @@ test.describe('workspace UI contract', () => {
     await expect.poll(() => reindexRequested).toBe(true);
   });
 
-  test('opens the indexed-document panel with Select controls only', async ({ page }) => {
+  test('keeps the indexed-document picker open while selecting multiple documents', async ({ page }) => {
+    const secondAttachment = {
+      ...attachments[0],
+      id: 'attachment-2',
+      drive_file_id: 'drive-attachment-2',
+      name: 'Planning notes.txt',
+      revision_id: 'revision-4',
+    };
+    await page.route('**/api/v1/notes/attachments', async (route) => json(route, [...attachments, secondAttachment]));
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Attach indexed document' }).click();
 
+    const panel = page.getByText('Choose indexed documents to attach to your next assistant request.').locator('..');
     await expect(page.getByText('Documents', { exact: true })).toBeVisible();
     await expect(page.getByText('Research brief.pdf', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Select Research brief.pdf' })).toBeVisible();
-    await expect(page.getByRole('button', { name: /Re-index/ })).toHaveCount(0);
+    await expect(panel.getByRole('button', { name: 'Select Research brief.pdf' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: /Re-index/ })).toHaveCount(0);
+
+    await panel.getByRole('button', { name: 'Select Research brief.pdf' }).click();
+    await expect(page.getByText('Documents', { exact: true })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Remove Research brief.pdf' })).toBeVisible();
+    await panel.getByRole('button', { name: 'Select Planning notes.txt' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Research brief.pdf' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Remove Planning notes.txt' })).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Close' }).click();
+    await expect(page.getByText('Documents', { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel('Attached documents').getByText('Research brief.pdf')).toBeVisible();
+    await expect(page.getByLabel('Attached documents').getByText('Planning notes.txt')).toBeVisible();
   });
 
   test('closes attachment, notes, and documents panels from an outside click', async ({ page }) => {
@@ -383,6 +435,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
+    await page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..').getByRole('button', { name: 'Close' }).click();
 
     await expect(page.getByText('Drive version history', { exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Revert to/ })).toHaveCount(0);
@@ -758,6 +811,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
+    await page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..').getByRole('button', { name: 'Close' }).click();
     const input = page.getByRole('textbox', { name: 'Assistant request' });
     await input.fill('Summarize the project plan.');
     await input.press('Enter');
@@ -805,6 +859,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
+    await page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..').getByRole('button', { name: 'Close' }).click();
     await page.getByRole('button', { name: 'Update' }).click();
     await page.getByRole('textbox', { name: 'Assistant request' }).fill('Update the summary.');
     await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
