@@ -183,7 +183,7 @@ class UpdateCandidateRequest(BaseModel):
 
 class GroupApprovalDecisionRequest(BaseModel):
     reviewed_approval_ids: list[str] = Field(min_length=1, max_length=100)
-    selected_approval_ids: list[str] = Field(min_length=1, max_length=100)
+    selected_approval_ids: list[str] = Field(min_length=0, max_length=100)
     decision: str = Field(pattern="^approve_selected_reject_unselected$")
 
 

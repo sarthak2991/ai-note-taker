@@ -2250,6 +2250,109 @@ async def test_group_decision_applies_selected_and_rejects_unchecked(
 
 
 @pytest.mark.anyio
+async def test_empty_group_selection_rejects_all_without_writing_to_drive(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    before = {"name": "Plan.md", "content": workspace_service.content, "revision_id": "revision-1"}
+    approvals = [
+        ApprovalRequest(
+            workspace_id=workspace.id,
+            requested_by_user_id=user.id,
+            operation="update_note",
+            target_type="note",
+            target_id="note-1",
+            expected_drive_revision_id="revision-1",
+            proposal={
+                "operation": "update_note",
+                "target_id": "note-1",
+                "name": None,
+                "content": None,
+                "tag_ids": [],
+                "preview": "",
+                "reason": "",
+                "source_refs": [],
+                "patches": [{"section": section, "operation": "replace", "content": "Updated."}],
+                "before": before,
+            },
+        )
+        for section in ("Plan", "Timeline")
+    ]
+    db_session.add_all(approvals)
+    await db_session.commit()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    result = await service.decide_approval_group(
+        db_session,
+        user=user,
+        workspace=workspace,
+        reviewed_approval_ids=[value.id for value in approvals],
+        selected_approval_ids=[],
+    )
+
+    assert [value.status for value in result] == ["rejected", "rejected"]
+    assert workspace_service.executed == []
+    assert workspace_service.get_note_calls == []
+    execution = await db_session.get(ApprovalExecution, approvals[0].execution_id)
+    assert execution is not None
+    assert execution.status == "completed"
+    assert execution.reviewed_approval_ids == [value.id for value in approvals]
+    assert execution.selected_approval_ids == []
+
+
+@pytest.mark.anyio
+async def test_empty_create_selection_rejects_proposal_without_writing_to_drive(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id,
+        requested_by_user_id=user.id,
+        operation="create_note",
+        target_type="workspace",
+        target_id=workspace.id,
+        proposal={
+            "operation": "create_note",
+            "target_id": None,
+            "name": "Draft.md",
+            "content": "A proposed note that must not be created.",
+            "tag_ids": [],
+            "preview": "",
+            "reason": "",
+            "source_refs": [],
+        },
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    result = await service.decide_approval_group(
+        db_session,
+        user=user,
+        workspace=workspace,
+        reviewed_approval_ids=[approval.id],
+        selected_approval_ids=[],
+    )
+
+    assert result[0].status == "rejected"
+    assert workspace_service.executed == []
+    assert workspace_service.get_note_calls == []
+    execution = await db_session.get(ApprovalExecution, approval.execution_id)
+    assert execution is not None
+    assert execution.status == "completed"
+    assert execution.reviewed_approval_ids == [approval.id]
+    assert execution.selected_approval_ids == []
+
+
+@pytest.mark.anyio
 async def test_group_decision_rejects_partial_update_note_review(
     db_session: AsyncSession,
 ) -> None:

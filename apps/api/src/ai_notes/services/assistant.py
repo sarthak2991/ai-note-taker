@@ -1874,8 +1874,8 @@ class AssistantService:
         require_complete_update_group: bool = True,
     ) -> list[ApprovalRequest]:
         """Apply selected proposals and reject reviewed unchecked proposals as one decision."""
-        if not reviewed_approval_ids or not selected_approval_ids:
-            raise AssistantError("At least one proposal must be selected.")
+        if not reviewed_approval_ids:
+            raise AssistantError("At least one proposal must be reviewed.")
         if len(set(reviewed_approval_ids)) != len(reviewed_approval_ids):
             raise AssistantError("Reviewed proposals must be unique.")
         if len(set(selected_approval_ids)) != len(selected_approval_ids):
@@ -1913,7 +1913,7 @@ class AssistantService:
         operations = {approval.operation for approval in ordered}
         legacy_single = len(ordered) == 1 and len(selected) == 1
         if operations == {"create_note"}:
-            if len(ordered) != 1 or len(selected) != 1:
+            if len(ordered) != 1 or len(selected) > 1:
                 raise AssistantError("A create proposal must be reviewed by itself.")
         elif operations != {"update_note"} and not legacy_single:
             raise AssistantError("A group must contain update proposals or one create proposal.")
@@ -1989,6 +1989,16 @@ class AssistantService:
             await session.rollback()
             raise AssistantConflictError("An approval is already being processed.")
         await session.commit()
+        if not selected:
+            # A confirmed reject-all decision is database-only. Complete it before
+            # proposal validation or any workspace/Drive operation can run.
+            for approval in ordered:
+                approval.status = "rejected"
+            execution.status = "completed"
+            execution.completed_at = datetime.now(UTC)
+            await session.commit()
+            self._log("Proposal group rejection completed", workspace, user, ordered[0].id)
+            return ordered
         try:
             proposals = [
                 self._validated_stored_proposal(approval.edited_proposal or approval.proposal)
