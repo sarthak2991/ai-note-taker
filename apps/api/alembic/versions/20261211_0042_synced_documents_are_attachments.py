@@ -142,19 +142,6 @@ def upgrade() -> None:
         ).scalar_one_or_none()
         attachment_id = existing_id or note["id"]
         attachment_by_note[note["id"]] = attachment_id
-        connection.execute(
-            sa.text(
-                "INSERT INTO legacy_note_attachment_references "
-                "(legacy_note_id, workspace_id, attachment_id, attachment_created) "
-                "VALUES (:legacy_note_id, :workspace_id, :attachment_id, :attachment_created)"
-            ),
-            {
-                "legacy_note_id": note["id"],
-                "workspace_id": note["workspace_id"],
-                "attachment_id": attachment_id,
-                "attachment_created": existing_id is None,
-            },
-        )
         if existing_id is None:
             connection.execute(
                 sa.text(
@@ -181,6 +168,19 @@ def upgrade() -> None:
                 ),
                 {**dict(note), "attachment_id": attachment_id},
             )
+        connection.execute(
+            sa.text(
+                "INSERT INTO legacy_note_attachment_references "
+                "(legacy_note_id, workspace_id, attachment_id, attachment_created) "
+                "VALUES (:legacy_note_id, :workspace_id, :attachment_id, :attachment_created)"
+            ),
+            {
+                "legacy_note_id": note["id"],
+                "workspace_id": note["workspace_id"],
+                "attachment_id": attachment_id,
+                "attachment_created": existing_id is None,
+            },
+        )
 
     for note_id, attachment_id in attachment_by_note.items():
         connection.execute(
