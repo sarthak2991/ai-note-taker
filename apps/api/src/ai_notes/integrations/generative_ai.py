@@ -45,7 +45,16 @@ def assistant_system_prompt(*, route: AssistantRoute) -> str:
 
 
 class GenerativeAiError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.metadata = metadata or {}
 
 
 class GenerativeAiAuthenticationError(GenerativeAiError):
@@ -478,6 +487,8 @@ class BestFitGenerativeAiProvider:
                 )
             raise GenerativeAiConfigurationError("No configured provider can fit this request.")
         failures: list[str] = []
+        last_error_code: str | None = None
+        last_error_metadata: dict[str, object] = {}
         for _, _, provider in sorted(candidates, key=lambda value: (value[0], value[1])):
             reservation = None
             if self.quota_service is not None and isinstance(quota_session, AsyncSession):
@@ -535,6 +546,9 @@ class BestFitGenerativeAiProvider:
                 raise
             except GenerativeAiError as error:
                 self._record_attempt(provider, error)
+                last_error_code = error.error_code or last_error_code
+                if error.metadata:
+                    last_error_metadata = error.metadata
                 if reservation is not None:
                     persisted = await self._fail_reservation(
                         quota_session, reservation=reservation, provider_name=provider.provider_name
@@ -571,7 +585,11 @@ class BestFitGenerativeAiProvider:
                 # errors, but never mistake them for provider failures.
                 self._record_attempt(provider, error)
                 raise
-        raise GenerativeAiError("All eligible assistant providers failed.")
+        raise GenerativeAiError(
+            "All eligible assistant providers failed.",
+            error_code=last_error_code,
+            metadata=last_error_metadata,
+        )
 
     async def _fail_reservation(
         self,

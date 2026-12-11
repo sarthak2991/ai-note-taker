@@ -153,10 +153,9 @@ class Settings(BaseSettings):
     )
     create_rerank_retention_fraction: float = Field(default=0.15, gt=0, le=1)
     create_topic_reranker_max_ratio: float = Field(default=0.7, ge=0, le=1)
-    # Create batches are packed from the serialized chat request, not raw source
-    # characters. Action completions reserve the ingestion card budget per source.
+    # Create batches use serialized chat input and a per-source output reserve.
     create_target_total_tokens: int = Field(default=50_000, ge=1_024, le=1_000_000)
-    create_reserved_completion_tokens: int = Field(default=160, ge=128, le=16_384)
+    create_reserved_completion_tokens: int = Field(default=300, ge=128, le=16_384)
     extracted_update_reserved_completion_tokens: int = Field(default=400, ge=128, le=16_384)
     create_safety_margin_tokens: int = Field(default=512, ge=0, le=8_192)
     ingestion_worker_poll_seconds: float = 180.0

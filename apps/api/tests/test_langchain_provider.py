@@ -7,7 +7,10 @@ import pytest
 
 from ai_notes.integrations.langchain_models import LangChainModelConfig
 from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
-from ai_notes.integrations.generative_ai import GenerativeAiAuthenticationError
+from ai_notes.integrations.generative_ai import (
+    GenerativeAiAuthenticationError,
+    GenerativeAiError,
+)
 from ai_notes.services.assistant_routes import AssistantRoute
 
 
@@ -107,6 +110,55 @@ async def test_gateway_maps_malformed_response_to_application_error() -> None:
     with pytest.raises(Exception, match="invalid structured"):
         await provider.generate(prompt="Question", route=AssistantRoute.GENERAL_ANSWER, sources=[], instructions=[], safety_identifier="id", api_key="secret")
     assert provider.last_response == {"model": "model", "usage": {}, "finish_reason": "stop", "content": '{"bad": true}'}
+
+
+@pytest.mark.anyio
+async def test_gateway_classifies_length_finish_reason_when_parsed_output_is_absent() -> None:
+    class TruncatedModel:
+        def with_structured_output(self, _: object, **__: object) -> "TruncatedModel":
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            return {
+                "raw": Response('{"kind":"proposal"', {
+                    "token_usage": {"completion_tokens": 256},
+                    "finish_reason": "length",
+                }),
+                "parsed": None,
+                "parsing_error": ValueError("truncated JSON"),
+            }
+
+    class TruncatedFactory:
+        def create(self, **_: object) -> TruncatedModel:
+            return TruncatedModel()
+
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig(
+            "groq", "model", "https://provider.test/v1", 12, 256
+        ),
+        factory=TruncatedFactory(),  # type: ignore[arg-type]
+    )
+    provider.capture_raw_response = True
+
+    with pytest.raises(GenerativeAiError, match="incomplete response") as raised:
+        await provider.generate(
+            prompt="Question",
+            route=AssistantRoute.CREATE_NOTE,
+            sources=[],
+            instructions=[],
+            safety_identifier="id",
+            api_key="secret",
+        )
+
+    assert raised.value.error_code == "provider_truncated"
+    assert raised.value.metadata == {"finish_reason": "length"}
+    assert provider.last_response == {
+        "model": "model",
+        "usage": {"completion_tokens": 256},
+        "finish_reason": "length",
+        "error_code": "provider_truncated",
+        "content": '{"kind":"proposal"',
+    }
 
 
 @pytest.mark.anyio

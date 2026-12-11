@@ -38,6 +38,7 @@ from ai_notes.services.ai_credentials import (
     AiCredentialService,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.llm_audit import LlmAuditService
@@ -224,6 +225,43 @@ class _AuditedProvider:
             raise
         finally:
             attempts = getattr(self.provider, "last_attempts", ())
+            if isinstance(attempts, list):
+                normalized_email = self.user.email.strip().casefold()
+                for attempt in attempts:
+                    if not isinstance(attempt, dict):
+                        continue
+                    validation = attempt.get("validation")
+                    response = attempt.get("response")
+                    if not isinstance(validation, dict) or validation.get("status") != "error":
+                        continue
+                    if not isinstance(response, dict):
+                        continue
+                    finish_reason = response.get("finish_reason")
+                    if not isinstance(finish_reason, str) or not finish_reason:
+                        continue
+                    safe_finish_reason = re.sub(
+                        r"[^a-zA-Z0-9_-]", "_", finish_reason[:64]
+                    )
+                    error_code = response.get("error_code")
+                    safe_error_code = (
+                        error_code
+                        if error_code in {"provider_truncated", "provider_incomplete"}
+                        else "unknown"
+                    )
+                    provider_name = attempt.get("provider")
+                    provider_model = attempt.get("model")
+                    logger.info(
+                        "Assistant provider attempt failed household_id=%s "
+                        "actor_email=%s run_id=%s provider=%s model=%s "
+                        "finish_reason=%s error_code=%s",
+                        self.workspace.id,
+                        normalized_email,
+                        self.run.id,
+                        provider_name if isinstance(provider_name, str) else "unknown",
+                        provider_model if isinstance(provider_model, str) else "unknown",
+                        safe_finish_reason or "unknown",
+                        safe_error_code,
+                    )
             if self.audit is not None and isinstance(attempts, list):
                 await self.audit.record_attempts(
                     self.session,
@@ -294,7 +332,7 @@ class AssistantService:
         rule_context_characters: int = 10_000,
         card_context_builder: CardContextBuilder | None = None,
         create_target_total_tokens: int = 50_000,
-        create_reserved_completion_tokens: int = 160,
+        create_reserved_completion_tokens: int = 300,
         extracted_update_reserved_completion_tokens: int = 400,
         create_safety_margin_tokens: int = 512,
         create_evidence_batch_characters: int | None = None,
@@ -794,12 +832,24 @@ class AssistantService:
                     else "notes"
                 ),
             )
-        except GenerativeAiError:
+        except GenerativeAiError as error:
             run.status = "failed"
-            run.error_code = "provider_error"
+            run.error_code = error.error_code or "provider_error"
             run.completed_at = datetime.now(UTC)
             await session.commit()
-            self._log("Assistant provider request failed", workspace, user, run.id)
+            logger.info(
+                "Assistant provider request failed household_id=%s actor_email=%s "
+                "run_id=%s error_code=%s finish_reason=%s",
+                workspace.id,
+                user.email.strip().casefold(),
+                run.id,
+                run.error_code,
+                re.sub(
+                    r"[^a-zA-Z0-9_-]",
+                    "_",
+                    str(error.metadata.get("finish_reason", "unknown"))[:64],
+                ),
+            )
             raise
         except Exception:
             run.status = "failed"
@@ -865,6 +915,10 @@ class AssistantService:
             prompt=prompt,
             instructions=instructions,
             conversation_context=conversation_context,
+            route=AssistantRoute.CREATE_NOTE,
+            max_source_count=max(1, 16_384 // self.create_reserved_completion_tokens),
+            completion_tokens_per_source=self.create_reserved_completion_tokens,
+            include_default_create_guidance=include_default_create_guidance,
         )
         if len(batches) == 1:
             return await provider.generate(
@@ -876,7 +930,7 @@ class AssistantService:
                 api_key=api_key,
                 api_keys=api_keys or {},
                 conversation_context=conversation_context,
-                max_completion_tokens=self._action_completion_tokens(len(sources)),
+                max_completion_tokens=self._create_action_completion_tokens(len(sources)),
                 include_default_create_guidance=include_default_create_guidance,
             )
         drafts: list[GeneratedProposal] = []
@@ -891,7 +945,7 @@ class AssistantService:
                 api_key=api_key,
                 api_keys=api_keys or {},
                 conversation_context=[],
-                max_completion_tokens=self._action_completion_tokens(len(batch)),
+                max_completion_tokens=self._create_action_completion_tokens(len(batch)),
                 include_default_create_guidance=include_default_create_guidance,
             )
             if result.kind != "proposal" or result.proposal is None:
@@ -920,6 +974,7 @@ class AssistantService:
             prompt=merge_prompt,
             instructions=instructions,
             conversation_context=conversation_context,
+            route=AssistantRoute.MERGE_NOTE,
         )
         merged = await provider.generate(
             prompt=merge_prompt,
@@ -930,9 +985,10 @@ class AssistantService:
             api_key=api_key,
             api_keys=api_keys or {},
             conversation_context=conversation_context,
-            max_completion_tokens=min(
-                self._action_completion_tokens(len(merge_sources)),
-                max(1, merge_input_tokens // 2),
+            max_completion_tokens=self._create_completion_capacity(
+                provider,
+                requested_tokens=self._create_action_completion_tokens(len(sources)),
+                input_tokens=merge_input_tokens,
             ),
         )
         if merged.kind != "proposal" or merged.proposal is None:
@@ -985,6 +1041,10 @@ class AssistantService:
         prompt: str,
         instructions: list[str],
         conversation_context: list[str],
+        max_source_count: int | None = None,
+        completion_tokens_per_source: int = 160,
+        route: AssistantRoute = AssistantRoute.CREATE_NOTE,
+        include_default_create_guidance: bool = False,
     ) -> list[list[GroundingSource]]:
         """Pack complete source records within a serialized-request token budget."""
         if not sources:
@@ -999,13 +1059,20 @@ class AssistantService:
                 > self.create_evidence_batch_characters
             )
             if batch and (
-                exceeds_legacy_character_budget
+                (max_source_count is not None and len(candidate) > max_source_count)
+                or exceeds_legacy_character_budget
                 or self._create_request_tokens(
                     candidate,
                     prompt=prompt,
                     instructions=instructions,
                     conversation_context=conversation_context,
-                ) > self._create_input_budget(provider, source_count=len(candidate))
+                    route=route,
+                    include_default_create_guidance=include_default_create_guidance,
+                ) > self._create_input_budget(
+                    provider,
+                    source_count=len(candidate),
+                    completion_tokens_per_source=completion_tokens_per_source,
+                )
             ):
                 batches.append(batch)
                 batch = []
@@ -1015,7 +1082,13 @@ class AssistantService:
                 prompt=prompt,
                 instructions=instructions,
                 conversation_context=conversation_context,
-            ) > self._create_input_budget(provider, source_count=len(batch)):
+                route=route,
+                include_default_create_guidance=include_default_create_guidance,
+            ) > self._create_input_budget(
+                provider,
+                source_count=len(batch),
+                completion_tokens_per_source=completion_tokens_per_source,
+            ):
                 # A single source is kept intact for citation integrity; the provider
                 # receives a clear bounded error instead of silently truncating it.
                 raise AssistantContextLimitError(
@@ -1025,13 +1098,51 @@ class AssistantService:
             batches.append(batch)
         return batches
 
+    def _create_completion_capacity(
+        self,
+        provider: GenerativeAiProvider,
+        *,
+        requested_tokens: int,
+        input_tokens: int,
+    ) -> int:
+        """Require the full create reserve to fit provider context and quota."""
+        requested_tokens = min(16_384, requested_tokens)
+        capacity = getattr(provider, "create_input_token_capacity", None)
+        if not callable(capacity):
+            return requested_tokens
+        try:
+            available_input = int(
+                capacity(
+                    completion_tokens=requested_tokens,
+                    safety_margin_tokens=self.create_safety_margin_tokens,
+                )
+            )
+        except AttributeError:
+            return requested_tokens
+        if available_input < input_tokens:
+            raise AssistantCapacityError(
+                "The active provider cannot fit the merged create-note output."
+            )
+        return requested_tokens
+
     def _action_completion_tokens(self, source_count: int) -> int:
-        """Reserve the ingestion-sized completion budget per grounded source."""
+        """Retain the existing update completion budget per source."""
         # Match the provider setting's maximum completion-token contract.
-        return min(16_384, max(1, source_count) * self.create_reserved_completion_tokens)
+        return min(16_384, max(1, source_count) * 160)
+
+    def _create_action_completion_tokens(self, source_count: int) -> int:
+        """Reserve the configured create completion budget per source."""
+        return min(
+            16_384,
+            max(1, source_count) * self.create_reserved_completion_tokens,
+        )
 
     def _create_input_budget(
-        self, provider: GenerativeAiProvider, *, source_count: int = 1
+        self,
+        provider: GenerativeAiProvider,
+        *,
+        source_count: int = 1,
+        completion_tokens_per_source: int = 160,
     ) -> int:
         """Respect the configured cap plus an adapter's live request capacity.
 
@@ -1042,7 +1153,7 @@ class AssistantService:
         """
         configured_budget = (
             self.create_target_total_tokens
-            - self._action_completion_tokens(source_count)
+            - min(16_384, max(1, source_count) * completion_tokens_per_source)
             - self.create_safety_margin_tokens
         )
         provider_capacity = getattr(provider, "create_input_token_capacity", None)
@@ -1052,7 +1163,10 @@ class AssistantService:
                     configured_budget,
                     int(
                         provider_capacity(
-                            completion_tokens=self._action_completion_tokens(source_count),
+                            completion_tokens=min(
+                                16_384,
+                                max(1, source_count) * completion_tokens_per_source,
+                            ),
                             safety_margin_tokens=self.create_safety_margin_tokens,
                         )
                     ),
@@ -1073,36 +1187,28 @@ class AssistantService:
         prompt: str,
         instructions: list[str],
         conversation_context: list[str],
+        route: AssistantRoute = AssistantRoute.CREATE_NOTE,
+        include_default_create_guidance: bool = False,
     ) -> int:
-        """Conservative estimate of the exact chat-message structure sent to a provider."""
-        payload = {
-            "messages": [
-                {"role": "system", "content": "AI Notes create JSON instruction"},
-                {
-                    "role": "user",
-                    "content": {
-                        "route": AssistantRoute.CREATE_NOTE.value,
-                        "rules": instructions,
-                        "sources": [
-                            {
-                                "ref": source.ref,
-                                "name": source.name,
-                                "note_id": source.note_id,
-                                "revision": source.revision_id,
-                                "section": source.section_path,
-                                "lines": [source.line_start, source.line_end],
-                                "content": source.content,
-                            }
-                            for source in sources
-                        ],
-                        "conversation": conversation_context,
-                        "request": prompt,
-                    },
-                },
+        """Estimate tokens from the same serialized messages sent by provider adapters."""
+        messages = build_legacy_messages(
+            route=route,
+            prompt=prompt,
+            sources=sources,
+            instructions=instructions,
+            conversation_context=conversation_context,
+            images=None,
+            include_default_create_guidance=include_default_create_guidance,
+        )
+        serialized_messages = json.dumps(
+            [
+                {"role": "system", "content": messages.system},
+                {"role": "user", "content": messages.user},
             ],
-            "response_format": {"type": "json_object"},
-        }
-        return max(1, len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) // 4)
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return max(1, len(serialized_messages) // 4)
 
     @staticmethod
     def _build_add_to_note_prompt(answer: str) -> str:

@@ -497,7 +497,7 @@ ai-note-taker/
   progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
   `Show documents` open their respective lists in reduced-motion-aware page modals; the full note reader
   and citation viewer use the same policy. `Show notes` exposes note re-index controls, while the assistant `+` menu
-  offers note selection separately from attaching indexed documents.
+  offers multi-note selection separately from attaching indexed documents.
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals. Clear group confirms rejection of every pending proposal and uses a database-only
@@ -506,8 +506,12 @@ ai-note-taker/
   The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
   idempotency key. Its Notes panel uses passive rows with an explicit Re-index action, while
-  Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
-  next request. Q&A answers remain read-only in the composer; Drive-backed citation taps open a
+  Choose note toggles multiple notes without closing the panel; the `+` picker also toggles indexed
+  Drive documents without closing its panel. Selected note and document chips are removable in the
+  composer, and selected source IDs are sent with compatible assistant requests. Create uses its
+  selected documents only; the most recently selected note is the deterministic target for Add
+  answer, while Update targets every selected note. Q&A answers remain read-only in the composer;
+  Drive-backed citation taps open a
   separate read-only Markdown viewer through note or attachment IDs, with pending, unavailable,
   unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
   flow and its visible prompt; candidate retrieval and other long actions show contextual progress.
@@ -590,10 +594,15 @@ for current selected sources or workspace-wide indexed revisions. Workspace resu
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
 Create-note evidence batches use the smaller of the configured request target and the active
-chat adapter's context-window/per-minute-token capacity, reserving a default of 160 completion tokens per
-grounded source chunk and a 512-token safety margin; multiple draft batches are merged into one cited
-proposal through an internal `merge_note` prompt that retains the original draft content and
-returns only its original chunk refs as citations. Conversation transcript content is written
+chat adapter's context-window/per-minute-token capacity, reserving a default of 300 completion tokens per
+grounded source chunk and a 512-token safety margin. Input estimates serialize the same route-specific
+system and user messages sent to providers, including optional default CREATE guidance. Each CREATE batch
+also holds its requested output within the 16,384-token ceiling (54 source chunks at the default reserve); update batching remains governed
+by its serialized input budget. Multiple create drafts are merged into one cited proposal through an
+internal `merge_note` prompt that retains the original draft content, sizes completion from the original
+source count up to 16,384 tokens, and fails with a capacity error if the provider cannot fit that reserve;
+it returns only original chunk refs as citations.
+Conversation transcript content is written
 only to marked per-note Drive companion files; PostgreSQL retains opaque conversation/provenance
 metadata and does not store prompts or replies. Completed idempotency retries are rejected rather
 rather than replaying a response stored in PostgreSQL. Approval decisions additionally persist a
@@ -675,14 +684,16 @@ flowchart TD
     M -->|Sync Drive: reconcile then reload cached lists| API
     M -->|Show notes: reduced-motion-aware page modal| NL[Notes panel and note re-index controls]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
-    M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
-    NS -->|Select note| M
+    M -->|+ → Choose note; rows toggle Select / Selected| NS[Multi-note selection panel]
+    NS -->|Toggle notes; panel stays open| NS
+    NS -->|Close or backdrop| M
     NL -->|Re-index note| API
     M -->|Show documents: reduced-motion-aware page modal| DL[Documents panel]
     NL -->|open note: reader transition| NR[Full note reader]
     RT -->|open Drive citation: viewer transition| CV[Read-only citation viewer]
-    M -->|+ → Attach indexed document; Select only| DS[Indexed document selection panel]
-    DS -->|Select document| M
+    M -->|+ → Attach indexed document; indexed rows toggle Select / Selected| DS[Indexed document selection panel]
+    DS -->|Toggle indexed documents; panel stays open| DS
+    DS -->|Close or backdrop| M
     M -->|Approve selected: platform confirmation, then grouped decision| A
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
@@ -780,7 +791,7 @@ flowchart TD
     SQ --> LQ[Selected grounded chunks]
     RA --> LQ
     RR --> LQ
-    LQ -->|serialized token pack: configured model context and quota capacity; 4,096-token draft reservation| AK
+    LQ -->|serialized input pack plus CREATE output cap: 54 chunks × 300 default tokens; provider capacity| AK
     M --> WS[Drive folder context]
     WS --> RF{Selected sources span folders?}
     RF -->|yes| WR[AI Notes/RULES.md]
@@ -869,7 +880,11 @@ stateDiagram-v2
     NotesPanel --> Reindex: explicit Re-index action
     Reindex --> NotesPanel: queued; refresh note status
     Library --> NoteSelection: Choose note from the assistant add menu
-    NoteSelection --> AskAI: selected note grounds assistant requests
+    NoteSelection --> NoteSelection: toggle multiple notes; selection remains open
+    NoteSelection --> AskAI: all selected note IDs ground assistant requests; most recently selected note is Add answer target
+    Library --> DocumentSelection: Attach indexed document from the assistant add menu
+    DocumentSelection --> DocumentSelection: toggle indexed documents; selection remains open
+    DocumentSelection --> AskAI: selected attachment IDs ground assistant requests
     PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}
     ExistingPersonalFolder -->|yes| PersonalFolder[Reuse and register folder]
     ExistingPersonalFolder -->|no| PersonalFolderCreate[Create and register folder]
@@ -983,8 +998,8 @@ stateDiagram-v2
     TopicSelect --> CrossEncoder: broad document metadata filter and full rerank
     TopicSelect --> TopicRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
     TopicRank --> CrossEncoder: Combined-score ranking, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
-    CrossEncoder --> RuleCombine: token-bounded evidence batches
-    RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
+    CrossEncoder --> RuleCombine: input-budget batches; CREATE caps output at 16,384 tokens (54 chunks × 300 default)
+    RuleCombine --> RuleCombine: best-fit provider drafts; merge reserves from original source count up to provider capacity and returns cited original chunks
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
     ProviderSetup --> CredentialConfirm: confirm encrypted LlamaParse/provider save

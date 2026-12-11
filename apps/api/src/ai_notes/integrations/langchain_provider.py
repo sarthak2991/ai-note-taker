@@ -121,18 +121,33 @@ class LangChainGenerativeAiProvider:
                 response_metadata = {}
             usage = response_metadata.get("token_usage", {})
             finish_reason = response_metadata.get("finish_reason")
+            finish_reason = finish_reason if isinstance(finish_reason, str) else None
             self.last_response = {
                 "model": self.model,
                 "usage": usage if isinstance(usage, dict) else {},
                 **(
                     {"finish_reason": finish_reason}
-                    if isinstance(finish_reason, str)
+                    if finish_reason
                     else {}
                 ),
                 **({"content": raw} if self.capture_raw_response else {}),
             }
+            if finish_reason and finish_reason.casefold() not in {"stop", "stop_sequence"}:
+                code = (
+                    "provider_truncated"
+                    if finish_reason.casefold() in {"length", "max_tokens"}
+                    else "provider_incomplete"
+                )
+                self.last_response["error_code"] = code
+                raise GenerativeAiError(
+                    f"{self.provider_name} returned an incomplete response.",
+                    error_code=code,
+                    metadata={"finish_reason": finish_reason},
+                )
             if output is None:
                 raise ValueError("Provider did not return a parseable structured response.")
+        except GenerativeAiError:
+            raise
         except (ValueError, TypeError) as error:
             raise GenerativeAiError(f"{self.provider_name} returned an invalid structured response.") from error
         except Exception as error:

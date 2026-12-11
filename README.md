@@ -309,8 +309,8 @@ AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
 AI_NOTES_ASSISTANT_MODEL_CONTEXT_WINDOWS={"groq:openai/gpt-oss-20b":131072}
 AI_NOTES_QA_POST_RRF_COSINE_THRESHOLD=0.70
 AI_NOTES_CREATE_EVIDENCE_BATCH_CHARACTERS=40000
-# Create/update reserve 160 completion tokens per grounded source chunk by default.
-AI_NOTES_CREATE_RESERVED_COMPLETION_TOKENS=160
+# Create reserves 300 completion tokens per grounded source chunk by default.
+AI_NOTES_CREATE_RESERVED_COMPLETION_TOKENS=300
 ```
 
 New notes are native Google Docs. Markdown `#` through `######` headings are
@@ -327,8 +327,9 @@ and embeddings for direct retrieval; they do not receive generated cards. Indexe
 attachments form the derived knowledge index used by `/create`: the API ranks topic-aware
 candidates against the request and sends matching canonical PDF chunks to Groq. Topic-aware
 ranking contributes only nearby `core` and `supporting` chunks; when no topic signal matches,
-all such PDF chunks are covered. The API packs selected evidence into bounded Groq drafts and merges
-them into one cited approval proposal when necessary. For `/update`, the API sends
+all such PDF chunks are covered. The API packs selected evidence into Groq drafts within the
+serialized input budget and 16,384-token output ceiling (54 source chunks at the default 300-token
+reserve), then merges them into one cited approval proposal when necessary. For `/update`, the API sends
 the deterministic global, folder, and note rule order directly to Groq, which
 generates cited section-patch proposals, including upload enrichment.
 Users save their own provider and LlamaParse keys in the authenticated workspace;

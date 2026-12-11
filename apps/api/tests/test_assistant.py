@@ -54,7 +54,10 @@ from ai_notes.integrations.generative_ai import (
     assistant_system_prompt,
 )
 from ai_notes.services.ai_credentials import AiCredentialService
+from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant import (
+    _AuditedProvider,
+    AssistantCapacityError,
     AssistantConflictError,
     AssistantError,
     AssistantService,
@@ -1008,6 +1011,128 @@ async def context(session: AsyncSession) -> tuple[User, Workspace]:
     session.add_all([user, workspace])
     await session.commit()
     return user, workspace
+
+
+@pytest.mark.anyio
+async def test_provider_truncation_is_logged_and_saved_on_assistant_run(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="ai_notes.services.assistant")
+    user, workspace = await context(db_session)
+
+    class TruncatedProvider(FakeProvider):
+        async def generate(self, **_: object) -> GeneratedResult:
+            raise GenerativeAiError(
+                "Provider returned an incomplete response.",
+                error_code="provider_truncated",
+                metadata={"finish_reason": "length"},
+            )
+
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=TruncatedProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    with pytest.raises(GenerativeAiError) as raised:
+        await service.submit(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="What is the answer?",
+            note_ids=[],
+            explicit_route=AssistantRoute.GENERAL_ANSWER.value,
+        )
+
+    run = await db_session.scalar(select(AiRun).order_by(AiRun.created_at.desc()))
+    assert run is not None
+    assert run.status == "failed"
+    assert run.error_code == "provider_truncated"
+    assert raised.value.metadata["finish_reason"] == "length"
+    assert (
+        f"household_id={workspace.id} actor_email=person@example.com "
+        f"run_id={run.id} error_code=provider_truncated finish_reason=length"
+    ) in caplog.text
+
+
+@pytest.mark.anyio
+async def test_fallback_success_logs_truncated_provider_attempt_with_household_context(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="ai_notes.services.assistant")
+    user, workspace = await context(db_session)
+    run = AiRun(
+        workspace_id=workspace.id,
+        conversation_id=None,
+        requested_by_user_id=user.id,
+        operation=AssistantRoute.GENERAL_ANSWER.value,
+        status="running",
+        provider="best_fit",
+        model="best-fit",
+        input_references=[],
+    )
+    db_session.add(run)
+    await db_session.commit()
+
+    class Candidate:
+        supports_vision = False
+        api_key = None
+
+        def __init__(self, name: str, capacity: int, fail: bool = False) -> None:
+            self.provider_name = name
+            self.model = f"{name}-model"
+            self.capacity = capacity
+            self.fail = fail
+            self.last_response: dict[str, object] | None = None
+
+        def create_input_token_capacity(
+            self, *, completion_tokens: int, safety_margin_tokens: int
+        ) -> int:
+            return self.capacity
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            if self.fail:
+                self.last_response = {
+                    "finish_reason": "length",
+                    "error_code": "provider_truncated",
+                }
+                raise GenerativeAiError(
+                    "Provider returned an incomplete response.",
+                    error_code="provider_truncated",
+                    metadata={"finish_reason": "length"},
+                )
+            return GeneratedResult(
+                kind="answer", answer="Fallback answer.", metadata={"model": self.model}
+            )
+
+    dispatcher = BestFitGenerativeAiProvider(
+        [Candidate("groq", 10_000, fail=True), Candidate("openrouter", 20_000)]  # type: ignore[list-item]
+    )
+    audited = _AuditedProvider(
+        provider=dispatcher,
+        audit=None,
+        session=db_session,
+        workspace=workspace,
+        user=user,
+        run=run,
+    )
+
+    result = await audited.generate(
+        prompt="Answer this general question.",
+        route=AssistantRoute.GENERAL_ANSWER,
+        sources=[],
+        instructions=[],
+        safety_identifier="test",
+        api_keys={"groq": "secret", "openrouter": "secret"},
+    )
+
+    assert result.answer == "Fallback answer."
+    assert result.metadata["selected_provider"] == "openrouter"
+    assert result.metadata["fallback_count"] == 1
+    assert (
+        f"household_id={workspace.id} actor_email=person@example.com "
+        f"run_id={run.id} provider=groq model=groq-model "
+        "finish_reason=length error_code=provider_truncated"
+    ) in caplog.text
 
 
 @pytest.mark.anyio
@@ -2978,7 +3103,7 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
-        create_target_total_tokens=110,
+        create_evidence_batch_characters=8,
         create_reserved_completion_tokens=1,
         create_safety_margin_tokens=0,
     )
@@ -3009,6 +3134,7 @@ async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> No
         prompt=merge_call["prompt"],  # type: ignore[arg-type]
         instructions=merge_call["instructions"],  # type: ignore[arg-type]
         conversation_context=merge_call["conversation_context"],  # type: ignore[arg-type]
+        route=AssistantRoute.MERGE_NOTE,
     )
     assert merge_call["max_completion_tokens"] <= max(1, merge_input_tokens // 2)
     assert [source.ref for source in merge_call["sources"]] == ["batch-1", "batch-2"]
@@ -3046,7 +3172,7 @@ async def test_create_note_batches_accepts_original_chunk_citations_from_merge()
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
-        create_target_total_tokens=110,
+        create_evidence_batch_characters=8,
         create_reserved_completion_tokens=1,
         create_safety_margin_tokens=0,
     )
@@ -3067,6 +3193,271 @@ async def test_create_note_batches_accepts_original_chunk_citations_from_merge()
 
     assert result.proposal is not None
     assert result.proposal.source_refs == ("chunk-2",)
+
+
+class CreateBatchCaptureProvider(FakeProvider):
+    async def generate(self, **values: object) -> GeneratedResult:
+        self.sources = values["sources"]  # type: ignore[assignment]
+        self.calls.append(values)
+        sources = values["sources"]
+        assert isinstance(sources, list)
+        refs = tuple(source.ref for source in sources)
+        route = values["route"]
+        cited_refs = refs if route == AssistantRoute.MERGE_NOTE else refs[:1]
+        return GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="create_note",
+                target_id=None,
+                name="Generated.md",
+                content="Draft grounded in the supplied sources.",
+                tag_ids=(),
+                preview="Create a note.",
+                reason="Requested.",
+                source_refs=cited_refs,
+            ),
+        )
+
+
+@pytest.mark.anyio
+async def test_create_note_default_completion_reservation_is_300_per_source() -> None:
+    provider = CreateBatchCaptureProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    await service._generate_create_proposal(
+        provider=provider,
+        prompt="Create a note",
+        sources=[GroundingSource("chunk-1", "note", "drive", "Note", "r1", "tiny")],
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        conversation_context=[],
+    )
+
+    assert len(provider.calls) == 1
+    assert provider.calls[0]["max_completion_tokens"] == 300
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("source_count", "expected_batches"),
+    [(54, [54]), (55, [54, 1])],
+)
+async def test_create_note_batch_boundary_respects_16384_output_cap(
+    source_count: int, expected_batches: list[int]
+) -> None:
+    provider = CreateBatchCaptureProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    sources = [
+        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x")
+        for value in range(source_count)
+    ]
+
+    await service._generate_create_proposal(
+        provider=provider,
+        prompt="Create a note",
+        sources=sources,
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        conversation_context=[],
+    )
+
+    draft_calls = [call for call in provider.calls if call["route"] == AssistantRoute.CREATE_NOTE]
+    assert [len(call["sources"]) for call in draft_calls] == expected_batches  # type: ignore[arg-type]
+    assert [call["max_completion_tokens"] for call in draft_calls] == [
+        batch_size * 300 for batch_size in expected_batches
+    ]
+    assert all(call["max_completion_tokens"] <= 16_384 for call in draft_calls)
+
+
+@pytest.mark.anyio
+async def test_create_note_180_sources_are_packed_without_losing_citations() -> None:
+    provider = CreateBatchCaptureProvider(GeneratedResult(kind="proposal"))
+    provider.max_completion_tokens = 4_096  # type: ignore[attr-defined]
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    sources = [
+        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x")
+        for value in range(180)
+    ]
+
+    result = await service._generate_create_proposal(
+        provider=provider,
+        prompt="Create a note",
+        sources=sources,
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        conversation_context=[],
+    )
+
+    draft_calls = [call for call in provider.calls if call["route"] == AssistantRoute.CREATE_NOTE]
+    draft_batches = [call["sources"] for call in draft_calls]
+    assert len(draft_calls) == 4
+    assert all(len(batch) <= 54 for batch in draft_batches)  # type: ignore[arg-type]
+    assert [call["max_completion_tokens"] for call in draft_calls] == [
+        len(batch) * 300 for batch in draft_batches  # type: ignore[arg-type]
+    ]
+    assert all(call["max_completion_tokens"] <= 16_384 for call in draft_calls)
+    observed_refs = [source.ref for batch in draft_batches for source in batch]  # type: ignore[union-attr]
+    expected_refs = [source.ref for source in sources]
+    assert sorted(observed_refs) == sorted(expected_refs)
+    assert len(observed_refs) == len(set(observed_refs))
+    assert result.proposal is not None
+    assert sorted(result.proposal.source_refs) == sorted(expected_refs)
+    assert result.metadata["create_evidence_batches"] == 4
+    merge_call = provider.calls[-1]
+    assert merge_call["route"] == AssistantRoute.MERGE_NOTE
+    assert merge_call["max_completion_tokens"] == 16_384
+
+
+@pytest.mark.parametrize(
+    ("route", "include_default_create_guidance"),
+    [
+        (AssistantRoute.CREATE_NOTE, False),
+        (AssistantRoute.CREATE_NOTE, True),
+        (AssistantRoute.MERGE_NOTE, False),
+    ],
+)
+def test_create_request_estimator_counts_exact_route_specific_messages(
+    route: AssistantRoute, include_default_create_guidance: bool
+) -> None:
+    sources = [
+        GroundingSource(
+            "chunk-1", "note-1", "drive-1", "Source note", "rev-1", "Evidence text."
+        )
+    ]
+    prompt = "Create a concise note from the evidence."
+    instructions = ["Prefer short headings."]
+    conversation_context = ["Earlier create request.", "Earlier assistant proposal."]
+
+    estimate = AssistantService._create_request_tokens(
+        sources,
+        prompt=prompt,
+        instructions=instructions,
+        conversation_context=conversation_context,
+        route=route,
+        include_default_create_guidance=include_default_create_guidance,
+    )
+    messages = build_legacy_messages(
+        route=route,
+        prompt=prompt,
+        sources=sources,
+        instructions=instructions,
+        conversation_context=conversation_context,
+        images=None,
+        include_default_create_guidance=include_default_create_guidance,
+    )
+    serialized_messages = json.dumps(
+        [
+            {"role": "system", "content": messages.system},
+            {"role": "user", "content": messages.user},
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    assert estimate == max(1, len(serialized_messages) // 4)
+    if include_default_create_guidance:
+        assert "DEFAULT CREATE GUIDANCE" in messages.system
+    if route == AssistantRoute.MERGE_NOTE:
+        assert "draft-merging assistant" in messages.system
+
+
+def test_create_batch_packing_counts_default_guidance_in_system_prompt() -> None:
+    provider = FakeProvider(GeneratedResult(kind="proposal"))
+    sources = [
+        GroundingSource(
+            f"chunk-{index}", "note-1", "drive-1", "Source note", "rev-1", "Evidence text " * 12
+        )
+        for index in range(2)
+    ]
+    prompt = "Create a note from these sources."
+    guidance = True
+    two_source_tokens = AssistantService._create_request_tokens(
+        sources,
+        prompt=prompt,
+        instructions=[],
+        conversation_context=[],
+        include_default_create_guidance=guidance,
+    )
+    one_source_tokens = AssistantService._create_request_tokens(
+        sources[:1],
+        prompt=prompt,
+        instructions=[],
+        conversation_context=[],
+        include_default_create_guidance=guidance,
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        create_target_total_tokens=two_source_tokens + 2 * 300 + 512 - 1,
+    )
+
+    batches = service._source_batches(
+        provider,
+        sources,
+        prompt=prompt,
+        instructions=[],
+        conversation_context=[],
+        include_default_create_guidance=guidance,
+        completion_tokens_per_source=300,
+    )
+
+    assert one_source_tokens <= service._create_input_budget(
+        provider, source_count=1, completion_tokens_per_source=300
+    )
+    assert two_source_tokens > service._create_input_budget(
+        provider, source_count=2, completion_tokens_per_source=300
+    )
+    assert [[source.ref for source in batch] for batch in batches] == [
+        ["chunk-0"],
+        ["chunk-1"],
+    ]
+
+
+@pytest.mark.anyio
+async def test_create_note_merge_fails_when_provider_cannot_fit_reserved_output() -> None:
+    class MergeCapacityLimitedProvider(CreateBatchCaptureProvider):
+        def create_input_token_capacity(
+            self, *, completion_tokens: int, safety_margin_tokens: int
+        ) -> int:
+            if completion_tokens == 16_384:
+                return 0
+            return 50_000 - completion_tokens - safety_margin_tokens
+
+    provider = MergeCapacityLimitedProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    sources = [
+        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x")
+        for value in range(180)
+    ]
+
+    with pytest.raises(AssistantCapacityError):
+        await service._generate_create_proposal(
+            provider=provider,
+            prompt="Create a note",
+            sources=sources,
+            instructions=[],
+            safety_identifier="test",
+            api_key=None,
+            conversation_context=[],
+        )
+
+    assert sum(call["route"] == AssistantRoute.CREATE_NOTE for call in provider.calls) == 4
+    assert not any(call["route"] == AssistantRoute.MERGE_NOTE for call in provider.calls)
 
 
 def test_create_batch_budget_honors_provider_context_and_quota_capacity() -> None:
