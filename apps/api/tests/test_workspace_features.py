@@ -684,12 +684,12 @@ async def test_sync_ignores_unknown_trashed_items_but_imports_active_items(
     result = await service.sync(db_session, user=user, workspace=workspace)
 
     assert result.items_seen == 2
-    assert result.notes_added == 1
-    assert result.attachments_added == 1
+    assert result.notes_added == 0
+    assert result.attachments_added == 2
     assert result.notes_updated == 0
     assert result.attachments_updated == 0
     assert await db_session.scalar(
-        select(Note).where(Note.drive_file_id == active_note.id)
+        select(Attachment).where(Attachment.drive_file_id == active_note.id)
     ) is not None
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == active_attachment.id)
@@ -730,9 +730,9 @@ async def test_sync_reconciles_nested_contents_of_trashed_and_restored_folders(
     )
 
     initial = await service.sync(db_session, user=user, workspace=workspace)
-    assert initial.notes_added == 1
-    assert initial.attachments_added == 1
-    cached_note = await db_session.scalar(select(Note).where(Note.drive_file_id == known_note.id))
+    assert initial.notes_added == 0
+    assert initial.attachments_added == 2
+    cached_note = await db_session.scalar(select(Attachment).where(Attachment.drive_file_id == known_note.id))
     cached_attachment = await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == known_attachment.id)
     )
@@ -771,9 +771,9 @@ async def test_sync_reconciles_nested_contents_of_trashed_and_restored_folders(
     await db_session.refresh(cached_attachment)
     assert cached_note.drive_trashed is False and cached_note.deleted_at is None
     assert cached_attachment.drive_trashed is False and cached_attachment.deleted_at is None
-    assert restored.notes_added == 1
-    assert restored.attachments_added == 1
-    assert await db_session.scalar(select(Note).where(Note.drive_file_id == late_note.id)) is not None
+    assert restored.notes_added == 0
+    assert restored.attachments_added == 2
+    assert await db_session.scalar(select(Attachment).where(Attachment.drive_file_id == late_note.id)) is not None
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == late_attachment.id)
     ) is not None
@@ -1009,7 +1009,9 @@ async def test_default_personal_scope_reuses_existing_my_notes_folder(
 
 
 @pytest.mark.anyio
-async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> None:
+async def test_manual_sync_registers_user_documents_only_as_attachments(
+    db_session: AsyncSession,
+) -> None:
     user, workspace = await workspace_context(db_session)
     drive = FakeDrive()
     folder = await drive.create_folder("drive-token", parent_id="root", name="Research")
@@ -1019,6 +1021,19 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
         name="Imported.md",
         mime_type="text/markdown",
         content=b"Imported",
+    )
+    await drive.create_google_document(
+        "drive-token",
+        parent_id="root",
+        name="Imported Google Doc",
+        content="# Google source\n\nImported source text.",
+    )
+    await drive.create_file(
+        "drive-token",
+        parent_id="root",
+        name="Imported.txt",
+        mime_type="text/plain",
+        content=b"Plain text source",
     )
     await drive.create_file(
         "drive-token",
@@ -1042,14 +1057,47 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
 
     result = await service.sync(db_session, user=user, workspace=workspace)
 
-    assert result.notes_added == 1
-    assert result.attachments_added == 1
-    assert result.items_seen == 4
-    imported_note = await db_session.scalar(
-        select(Note).where(Note.drive_file_id != "root")
+    assert result.notes_added == 0
+    assert result.attachments_added == 4
+    assert result.items_seen == 6
+    assert await db_session.scalar(
+        select(Note).where(Note.is_app_created.is_(False))
+    ) is None
+
+    imported_ids = {
+        item.id
+        for item in drive.items.values()
+        if (
+            item.mime_type
+            in {
+                GOOGLE_DOCUMENT_MIME_TYPE,
+                "text/markdown",
+                "text/plain",
+                "application/pdf",
+            }
+            and item.name != "looks-like-a-document.md"
+        )
+    }
+    attachments = list(
+        await db_session.scalars(
+            select(Attachment).where(Attachment.drive_file_id.in_(imported_ids))
+        )
     )
-    assert imported_note is not None
-    assert imported_note.is_app_created is False
+    assert {attachment.drive_file_id for attachment in attachments} == imported_ids
+    jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(
+                ExtractionJob.attachment_id.in_([attachment.id for attachment in attachments])
+            )
+        )
+    )
+    assert len(jobs) == 4
+    assert {job.mime_type for job in jobs} == {
+        GOOGLE_DOCUMENT_MIME_TYPE,
+        "text/markdown",
+        "text/plain",
+        "application/pdf",
+    }
 
 
 @pytest.mark.anyio

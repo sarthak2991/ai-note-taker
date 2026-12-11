@@ -16,10 +16,13 @@ from ai_notes.db.models import (
     DriveRoot,
     ExtractionJob,
     KnowledgeScopeFolder,
+    LegacyNoteAttachmentReference,
     Note,
     NoteConversationLink,
     NoteLink,
     NoteVersion,
+    WorkspaceItemConversationLink,
+    WorkspaceItemLink,
     User,
     Workspace,
     WorkspaceMember,
@@ -45,7 +48,6 @@ from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.user_ai_preferences import DEFAULT_OCR_TIER, parse_user_ai_preferences
 
 logger = logging.getLogger(__name__)
-TEXT_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown", GOOGLE_DOCUMENT_MIME_TYPE}
 KNOWLEDGE_SCOPES = {"personal", "folder", "global"}
 RULES_FILE_NAME = "RULES.md"
 _GENERATED_SOURCE_CITATION = re.compile(
@@ -368,6 +370,7 @@ class WorkspaceService:
                 select(Note)
                 .where(
                     Note.workspace_id == workspace.id,
+                    Note.is_app_created.is_(True),
                     or_(Note.knowledge_scope != "personal", Note.created_by_user_id == user.id),
                 )
                 .order_by(Note.updated_at.desc())
@@ -421,9 +424,17 @@ class WorkspaceService:
         attachment_id: str,
     ) -> AttachmentView:
         attachment = await session.scalar(
-            select(Attachment).where(
-                Attachment.id == attachment_id,
+            select(Attachment)
+            .outerjoin(
+                LegacyNoteAttachmentReference,
+                LegacyNoteAttachmentReference.attachment_id == Attachment.id,
+            )
+            .where(
                 Attachment.workspace_id == workspace.id,
+                or_(
+                    Attachment.id == attachment_id,
+                    LegacyNoteAttachmentReference.legacy_note_id == attachment_id,
+                ),
                 or_(
                     Attachment.knowledge_scope != "personal",
                     Attachment.created_by_user_id == user.id,
@@ -601,6 +612,13 @@ class WorkspaceService:
                 )
             )
         )
+        legacy_links = list(
+            await session.scalars(
+                select(WorkspaceItemConversationLink).where(
+                    WorkspaceItemConversationLink.note_id == note_id
+                )
+            )
+        )
         parent_id = note.scope_folder_id or (
             note.drive_parent_ids[0] if note.drive_parent_ids else None
         )
@@ -614,7 +632,51 @@ class WorkspaceService:
         )
         if item is None:
             return []
+        linked_ids = {link.conversation_id for link in (*links, *legacy_links)}
+        return self._conversation_views(transcripts, linked_ids)
+
+    async def list_attachment_conversations(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_id: str,
+    ) -> list[NoteConversationView]:
+        attachment = await self.get_attachment(
+            session, user=user, workspace=workspace, attachment_id=attachment_id
+        )
+        owner = await session.get(User, attachment.created_by_user_id)
+        if owner is None:
+            raise WorkspaceItemNotFoundError("Attachment not found.")
+        token = await self.onboarding.get_drive_access_token(session, user=owner)
+        links = list(
+            await session.scalars(
+                select(WorkspaceItemConversationLink).where(
+                    WorkspaceItemConversationLink.attachment_id == attachment.id
+                )
+            )
+        )
+        parent_id = attachment.scope_folder_id or (
+            attachment.drive_parent_ids[0] if attachment.drive_parent_ids else None
+        )
+        if parent_id is None:
+            return []
+        item, transcripts = await self.conversations.read_file(
+            token,
+            parent_id,
+            marker=CONVERSATION_FILE_MARKER,
+            target_id=attachment.id,
+        )
+        if item is None:
+            return []
         linked_ids = {link.conversation_id for link in links}
+        return self._conversation_views(transcripts, linked_ids)
+
+    @staticmethod
+    def _conversation_views(
+        transcripts: list[dict[str, object]], linked_ids: set[str]
+    ) -> list[NoteConversationView]:
         result = []
         for transcript in transcripts:
             if transcript.get("id") not in linked_ids:
@@ -1098,7 +1160,7 @@ class WorkspaceService:
                         self._cache_drive_item(existing_attachment, item)
                 continue
             existing_note = known_notes.get(item.id)
-            if existing_note is not None:
+            if existing_note is not None and existing_note.is_app_created:
                 scope, folder_id, _ = item_scopes[item.id]
                 self._cache_drive_item(existing_note, item)
                 existing_note.knowledge_scope = scope
@@ -1127,37 +1189,20 @@ class WorkspaceService:
                 continue
             if item.trashed:
                 continue
-            if item.mime_type in TEXT_MIME_TYPES:
-                scope, folder_id, owner_id = item_scopes[item.id]
-                note = Note(
-                    workspace_id=workspace.id,
-                    drive_file_id=item.id,
-                    created_by_user_id=owner_id or user.id,
-                    is_app_created=False,
-                    knowledge_scope=scope,
-                    scope_folder_id=folder_id,
-                    deleted_at=datetime.now(UTC) if item.trashed else None,
-                )
-                self._cache_drive_item(note, item)
-                session.add(note)
-                if not item.trashed:
-                    notes_to_index.append((note, item, None))
-                notes_added += 1
-            else:
-                scope, folder_id, owner_id = item_scopes[item.id]
-                attachment = Attachment(
-                    workspace_id=workspace.id,
-                    drive_file_id=item.id,
-                    created_by_user_id=owner_id or user.id,
-                    knowledge_scope=scope,
-                    scope_folder_id=folder_id,
-                    deleted_at=datetime.now(UTC) if item.trashed else None,
-                )
-                self._cache_drive_item(attachment, item)
-                session.add(attachment)
-                if not item.trashed:
-                    attachments_to_index.append((attachment, item))
-                attachments_added += 1
+            scope, folder_id, owner_id = item_scopes[item.id]
+            attachment = Attachment(
+                workspace_id=workspace.id,
+                drive_file_id=item.id,
+                created_by_user_id=owner_id or user.id,
+                knowledge_scope=scope,
+                scope_folder_id=folder_id,
+                deleted_at=datetime.now(UTC) if item.trashed else None,
+            )
+            self._cache_drive_item(attachment, item)
+            session.add(attachment)
+            if not item.trashed:
+                attachments_to_index.append((attachment, item))
+            attachments_added += 1
         await session.flush()
         for note, item, existing_version in notes_to_index:
             version = existing_version or self._record_version(session, note, item)
@@ -1335,9 +1380,17 @@ class WorkspaceService:
         self, session: AsyncSession, *, user: User, workspace: Workspace, attachment_id: str
     ) -> AttachmentView:
         attachment = await session.scalar(
-            select(Attachment).where(
-                Attachment.id == attachment_id,
+            select(Attachment)
+            .outerjoin(
+                LegacyNoteAttachmentReference,
+                LegacyNoteAttachmentReference.attachment_id == Attachment.id,
+            )
+            .where(
                 Attachment.workspace_id == workspace.id,
+                or_(
+                    Attachment.id == attachment_id,
+                    LegacyNoteAttachmentReference.legacy_note_id == attachment_id,
+                ),
                 or_(
                     Attachment.knowledge_scope != "personal",
                     Attachment.created_by_user_id == user.id,
@@ -1440,21 +1493,76 @@ class WorkspaceService:
         self._log("Note link creation completed", workspace, user, link.id)
         return link
 
-    async def list_links(
-        self, session: AsyncSession, *, workspace: Workspace, note_id: str
-    ) -> list[NoteLink]:
-        await self._note(session, workspace.id, note_id)
+    async def list_attachment_links(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        attachment_id: str,
+    ) -> list[WorkspaceItemLink]:
+        attachment = await session.scalar(
+            select(Attachment)
+            .outerjoin(
+                LegacyNoteAttachmentReference,
+                LegacyNoteAttachmentReference.attachment_id == Attachment.id,
+            )
+            .where(
+                Attachment.workspace_id == workspace.id,
+                or_(
+                    Attachment.id == attachment_id,
+                    LegacyNoteAttachmentReference.legacy_note_id == attachment_id,
+                ),
+                or_(
+                    Attachment.knowledge_scope != "personal",
+                    Attachment.created_by_user_id == user.id,
+                ),
+            )
+        )
+        if attachment is None:
+            raise WorkspaceItemNotFoundError("Attachment not found.")
+        attachment_id = attachment.id
         return list(
             await session.scalars(
-                select(NoteLink).where(
-                    NoteLink.workspace_id == workspace.id,
+                select(WorkspaceItemLink).where(
+                    WorkspaceItemLink.workspace_id == workspace.id,
                     or_(
-                        NoteLink.source_note_id == note_id,
-                        NoteLink.target_note_id == note_id,
+                        WorkspaceItemLink.source_attachment_id == attachment_id,
+                        WorkspaceItemLink.target_attachment_id == attachment_id,
                     ),
                 )
             )
         )
+
+    async def list_links(
+        self, session: AsyncSession, *, workspace: Workspace, note_id: str
+    ) -> list[NoteLink | WorkspaceItemLink]:
+        await self._note(session, workspace.id, note_id)
+        legacy_links = list(
+            await session.scalars(
+                select(WorkspaceItemLink).where(
+                    WorkspaceItemLink.workspace_id == workspace.id,
+                    or_(
+                        WorkspaceItemLink.source_note_id == note_id,
+                        WorkspaceItemLink.target_note_id == note_id,
+                    ),
+                )
+            )
+        )
+        return [
+            *list(
+                await session.scalars(
+                    select(NoteLink).where(
+                        NoteLink.workspace_id == workspace.id,
+                        or_(
+                            NoteLink.source_note_id == note_id,
+                            NoteLink.target_note_id == note_id,
+                        ),
+                    )
+                )
+            ),
+            *legacy_links,
+        ]
 
     async def delete_link(
         self, session: AsyncSession, *, user: User, workspace: Workspace, link_id: str
@@ -1462,6 +1570,13 @@ class WorkspaceService:
         link = await session.scalar(
             select(NoteLink).where(NoteLink.id == link_id, NoteLink.workspace_id == workspace.id)
         )
+        if link is None:
+            link = await session.scalar(
+                select(WorkspaceItemLink).where(
+                    WorkspaceItemLink.id == link_id,
+                    WorkspaceItemLink.workspace_id == workspace.id,
+                )
+            )
         if link is None:
             raise WorkspaceItemNotFoundError("Note link not found.")
         await session.delete(link)

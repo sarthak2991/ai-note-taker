@@ -52,13 +52,15 @@ ai-note-taker/
   exposes an authenticated SSE status stream, and provides a token-protected claim/update protocol
   for the VM-side controller. The API itself never receives Docker daemon access.
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
-  records plus personal/folder/global Drive scope metadata, app-owned note references,
+  records plus personal/folder/global Drive scope metadata, app-created note references,
   versions/extractions, idempotent ingestion jobs,
   citation-aware chunks, embedding state, and revision-scoped heading-aware card metadata,
   links, AI audit
   records, and approvals. Conversation rows retain only opaque IDs and
   provenance; transcript content is stored in per-note Drive companion files,
   not PostgreSQL. It intentionally has no general Drive file/folder mirror;
+  legacy IDs map to promoted attachments, and typed workspace-item relationship records preserve
+  imported-document links and conversation provenance without dangling note foreign keys.
   Drive subscriptions retain received and processed watermarks, coalescing deadlines, retry state,
   and an expiring scheduler lease. `db/session.py` owns the async SQLAlchemy engine and session factory.
 - `apps/api/src/ai_notes/api/dependencies.py` authenticates bearer sessions,
@@ -82,10 +84,10 @@ ai-note-taker/
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
   idempotent jobs, and local embedding persistence. App-created notes are mutable output
-  artifacts and keep only canonical chunks and embeddings for direct retrieval. Imported
-  supported documents (including synced Google Docs, Markdown, plain text, and attachments)
-  enter the derived knowledge index through citation-aware chunks and local embeddings. For
-  imported documents, the background worker also creates section cards using the smallest eligible
+  artifacts and keep only canonical chunks and embeddings for direct retrieval. Every user-origin
+  supported document (including synced Google Docs, Markdown, plain text, and uploaded files) is an
+  attachment and enters the derived knowledge index through citation-aware chunks and local embeddings.
+  For user-origin attachments, the background worker also creates section cards using the smallest eligible
   capacity among the source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, and Groq credentials.
   Card metadata stores the extensionless source filename plus the first root heading as document title (when present)
   and the chunk heading path as section topic;
@@ -288,7 +290,9 @@ ai-note-taker/
   global knowledge, folder inheritance, organization ownership, relationships, and direct
   Drive `RULES.md` reads without rule inheritance or resolution. Citation attachment reads reuse
   its workspace and personal ownership checks, refresh Drive metadata, and return extraction text
-  only when the stored extraction matches the current Drive revision.
+  only when the stored extraction matches the current Drive revision. The notes list contains only
+  app-created notes. Every user-origin Drive file, including synced Google Docs, Markdown, and plain
+  text, is an attachment; imported-note history and associations migrate to attachment-scoped records.
 - `apps/api/src/ai_notes/services/assistant_routes.py` defines the small set of typed
   assistant operations. `services/assistant.py` routes all read-only requests through Q&A
   (including requests to summarize or identify tasks), and accepts only explicit `/create` and `/update`
@@ -456,10 +460,15 @@ ai-note-taker/
 - `apps/mobile/AGENTS.md` contains SDK-specific contribution rules inherited
   from the official Expo template. `LICENSE` retains the template license.
 - `apps/mobile/src/app/_layout.tsx` is the Expo Router root and provides native
-  safe-area context plus shared stack configuration.
+  safe-area context plus a reduced-motion-aware transition policy for every visible
+  route push and pop. OAuth callback handling remains instantaneous; transition
+  policy lives in `src/navigation/transitions.ts`, and `use-reduced-motion.ts` tracks
+  the platform setting and updates it when the preference changes.
 - `apps/mobile/src/app/index.tsx` is the current home route. It renders the combined
   signed-out login hero with the Drive CTA and workflow cards, replaces that surface with
   the connected workspace and retained notification control after Drive setup succeeds,
+  fades deliberate signed-out and connected surface changes when platform motion is allowed,
+  and leaves initial restoration and loading/status changes immediate,
   offers local sign-out that clears the application session and notification state without
   revoking the stored Google Drive connection, deduplicates the page-load health check, and
   performs a fresh health call only when the user selects Retry.
@@ -475,7 +484,9 @@ ai-note-taker/
   notification button, unread count, and accessible notification panel.
 - `apps/mobile/src/auth/use-google-onboarding.ts` runs Google authorization-code
   PKCE, exchanges the result through FastAPI, resumes sessions, and provisions
-  the Drive root. `session-storage.ts` uses native secure storage and web
+  the Drive root. OAuth requests offline access and incrementally granted scopes
+  without forcing a repeated consent prompt. `google-oauth-config.ts` owns those
+  authorization parameters. `session-storage.ts` uses native secure storage and web
   session-only storage for the application token.
 - `apps/mobile/src/components/StatusCard.tsx` presents API availability as a compact
   status control with accessible text and a retry action when unavailable, shared by mobile and web.
@@ -484,7 +495,8 @@ ai-note-taker/
   an operational summary, selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Completed workspace actions use the shared top-right success toast, while
   progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
-  `Show documents` open their respective lists in modals; `Show notes` exposes note re-index controls, while the assistant `+` menu
+  `Show documents` open their respective lists in reduced-motion-aware page modals; the full note reader
+  and citation viewer use the same policy. `Show notes` exposes note re-index controls, while the assistant `+` menu
   offers note selection separately from attaching indexed documents.
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
@@ -561,7 +573,10 @@ a folder is trashed. It treats every descendant of a trashed folder as trashed,
 marks known notes and attachments deleted, and never imports unseen descendants
 until the folder is restored. Counts and queues include only effectively active
 items; restoring a folder clears deletion for known descendants and imports new
-active descendants.
+active descendants. Sync creates notes only for app-created files; every other supported file is
+registered as an attachment, including native Google Docs, Markdown, and plain text. The migration
+promotes previously synced non-app-created notes while retaining source, extraction, job, chunk,
+embedding, card, relationship, and provenance IDs.
 
 ## Application State Flow
 
@@ -595,6 +610,10 @@ key reuse with a different payload before a second model call or proposal can be
 ```mermaid
 flowchart TD
     U[User on iOS, Android, or web] --> M[Expo React Native client]
+    M -->|read platform reduced-motion preference| MOT[Shared navigation motion policy]
+    MOT -->|all visible route pushes and pops: short fade or none| M
+    MOT -->|home surface and page modals: fade or slide or none| M
+    M -->|OAuth callback route: no transition| OAUTH[OAuth callback handler]
     M -->|synchronous in-flight lock + opaque idempotency key| ID[Assistant request replay guard]
     ID -->|first matching request| API
     ID -->|completed exact retry: safe conflict; no stored response| M
@@ -654,12 +673,14 @@ flowchart TD
     MCP -->|confirm_add_to_notes: stored IDs + token| A
     M -->|workspace open/refresh: cached notes and attachments| API
     M -->|Sync Drive: reconcile then reload cached lists| API
-    M -->|Show notes| NL[Notes panel and note re-index controls]
+    M -->|Show notes: reduced-motion-aware page modal| NL[Notes panel and note re-index controls]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
     M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
     NS -->|Select note| M
     NL -->|Re-index note| API
-    M -->|Show documents| DL[Documents panel]
+    M -->|Show documents: reduced-motion-aware page modal| DL[Documents panel]
+    NL -->|open note: reader transition| NR[Full note reader]
+    RT -->|open Drive citation: viewer transition| CV[Read-only citation viewer]
     M -->|+ → Attach indexed document; Select only| DS[Indexed document selection panel]
     DS -->|Select document| M
     M -->|Approve selected: platform confirmation, then grouped decision| A
@@ -832,14 +853,16 @@ stateDiagram-v2
     Retry --> ServiceCheck
     LoginSurface --> SignIn: user connects Google Drive
     Library --> SignOut: user signs out; clear app token and in-memory notifications
-    SignOut --> LoginSurface: preserve Google Drive connection; next sign-in restores app session
-    SignIn --> TokenExchange: authorization code + PKCE
+    SignOut --> SurfaceTransition: clear app state; preserve Google Drive connection
+    SurfaceTransition --> LoginSurface: fade signed-out surface when motion is allowed; otherwise immediate
+    SignIn --> TokenExchange: authorization code + PKCE; offline access; incremental scopes; no forced consent
     TokenExchange --> DriveSetup: verified identity + encrypted connection
     DriveSetup --> Conflict: AI Notes folder already exists
     DriveSetup --> Reconcile: root created
     Conflict --> DriveSetup: user resolves name conflict
-    Reconcile --> Library: current Drive tree and revisions checked
-    Library --> KeySettings: Configure keys beside Sync Drive
+    Reconcile --> SurfaceTransition: current Drive tree and revisions checked
+    SurfaceTransition --> Library: fade workspace when motion is allowed; otherwise immediate
+    Library --> KeySettings: Configure keys beside Sync Drive; shared reduced-motion-aware route transition
     KeySettings --> ProviderSetup: open key configuration page
     ProviderSetup --> Library: return to workspace; statuses remain masked
     Library --> NotesPanel: Show notes; rows are passive with Re-index
@@ -890,7 +913,7 @@ stateDiagram-v2
     IngestionExclusion --> Library
     Library --> Reindex: inspect current extraction status
     Reindex --> Extract: discard derived current revision and retry
-    Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Extract --> Chunks: current unindexed note or attachment revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
     Chunks --> Checkpoint: persist extraction and chunks before embeddings/cards
     Checkpoint --> RetryStage: transient stage failure; resume from checkpoint
     RetryStage --> Checkpoint: reuse completed extraction, embeddings, and cards
@@ -899,7 +922,7 @@ stateDiagram-v2
     Extract --> Library: current revision already indexed; skip duplicate work
     Chunks --> Retention: newer revision indexed, then 24-hour grace period
     Retention --> Chunks: delete stale derived extraction, chunks, embeddings, and cards
-    Chunks --> GC: imported supported document; generate retrieval cards
+    Chunks --> GC: supported user-origin attachment; generate retrieval cards
     Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current non-trashed revisions
@@ -1015,7 +1038,7 @@ stateDiagram-v2
     RecoveryRequired --> ReconcileApproval: explicit user reconcile and retry
     RecoveryRequired --> Rejected: user dismisses safely
     FinalizeApproval --> NoteConversationLink
-    NoteWrite --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards
+    NoteWrite --> Sync: app-created note revision; update and re-ingest chunks and embeddings
     Approval --> ApprovalConflict: stale full-document change or edited Add target section changed since proposal
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
@@ -1032,7 +1055,10 @@ stateDiagram-v2
     DriveMetadata --> TrashedFolderWalk: recurse into nested folders with inherited trash state
     TrashedFolderWalk --> DeletedState: mark known descendants deleted; do not import unseen descendants
     DriveMetadata --> ActiveState: count active items only; clear deletion or import descendants after restore
-    ActiveState --> Extract: enqueue changed active revisions only
+    ActiveState --> ItemKind{App-created note?}
+    ItemKind -->|yes| Extract: enqueue changed note revision
+    ItemKind -->|no; supported user-origin file| AttachmentRecord[Create or refresh attachment]
+    AttachmentRecord --> Extract: enqueue attachment revision, including Google Docs and text
     Library --> Recovery: interrupted approval detected
     Recovery --> Library: safely dismiss, then submit again if desired
 ```

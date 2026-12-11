@@ -13,6 +13,7 @@ import {
 } from '../api/client';
 import { clearSessionToken, getSessionToken, saveSessionToken } from './session-storage';
 import { PublicApiError } from '../notification-model';
+import { googleOnboardingExtraParams } from './google-oauth-config';
 
 const discovery: AuthSession.DiscoveryDocument = {
   authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
@@ -56,11 +57,7 @@ export function useGoogleOnboarding(apiAvailable: boolean) {
       responseType: AuthSession.ResponseType.Code,
       scopes,
       usePKCE: true,
-      extraParams: {
-        access_type: 'offline',
-        prompt: 'consent',
-        include_granted_scopes: 'true',
-      },
+      extraParams: googleOnboardingExtraParams,
     },
     discovery,
   );

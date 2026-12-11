@@ -277,6 +277,31 @@ async def get_attachment_content(
         _raise_api_error(error)
 
 
+@router.get(
+    "/attachments/{attachment_id}/conversations",
+    response_model=list[NoteConversationResponse],
+)
+async def list_attachment_conversations(
+    attachment_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> list[NoteConversationResponse]:
+    try:
+        conversations: list[NoteConversationView] = await operations.list_attachment_conversations(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            attachment_id=attachment_id,
+        )
+        return [
+            NoteConversationResponse.model_validate(value, from_attributes=True)
+            for value in conversations
+        ]
+    except Exception as error:
+        _raise_api_error(error)
+
+
 @router.get("/operations/metrics", response_model=OperationMetricsResponse)
 async def get_operation_metrics(
     auth: CurrentAuth,

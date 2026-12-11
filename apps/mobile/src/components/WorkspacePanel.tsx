@@ -27,6 +27,8 @@ import {
   type NoteConversation,
 } from '../api/client';
 import { router } from 'expo-router';
+import { pageModalAnimation } from '../navigation/transitions';
+import { useReducedMotion } from '../navigation/use-reduced-motion';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
@@ -60,6 +62,8 @@ function createIdempotencyKey(): string {
 }
 
 export function WorkspacePanel({ sessionToken }: Props) {
+  const reducedMotion = useReducedMotion();
+  const pageAnimation = pageModalAnimation(reducedMotion);
   const { notify, reportError } = useNotifications();
   const notifySuccess = (action: string, title: string, successMessage: string) => {
     notify({ severity: 'success', action, title, message: successMessage });
@@ -892,7 +896,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ) : null}
         {notesPanelOpen ? (
           <Modal
-            animationType="slide"
+            animationType={pageAnimation}
             onRequestClose={() => setNotesPanelOpen(false)}
             transparent
             visible
@@ -940,7 +944,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
           </Modal>
         ) : null}
         {noteViewer ? (
-          <Modal animationType="slide" onRequestClose={closeNoteViewer} visible>
+          <Modal animationType={pageAnimation} onRequestClose={closeNoteViewer} visible>
               <View style={styles.noteReaderBackdrop}>
                 <View style={styles.noteReaderPanel}>
                 <View style={[styles.headingRow, styles.noteReaderHeader]}>
@@ -990,7 +994,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
           </Modal>
         ) : null}
         {citationViewer ? (
-          <Modal animationType="slide" onRequestClose={closeCitationViewer} transparent visible>
+          <Modal animationType={pageAnimation} onRequestClose={closeCitationViewer} transparent visible>
             <Pressable onPress={closeCitationViewer} style={styles.documentsBackdrop}>
               <View accessibilityRole="dialog" onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
                 <View style={styles.headingRow}>
@@ -1020,7 +1024,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ) : null}
         {documentsPanelOpen ? (
           <Modal
-            animationType="slide"
+            animationType={pageAnimation}
             onRequestClose={() => setDocumentsPanelOpen(false)}
             transparent
             visible

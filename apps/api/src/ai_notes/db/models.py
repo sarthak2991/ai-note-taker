@@ -304,11 +304,20 @@ class NoteVersion(Base):
     __tablename__ = "note_versions"
     __table_args__ = (
         UniqueConstraint("note_id", "drive_revision_id", name="uq_note_versions_revision"),
+        CheckConstraint(
+            "(note_id IS NOT NULL AND attachment_id IS NULL) OR "
+            "(note_id IS NULL AND attachment_id IS NOT NULL)",
+            name="ck_note_versions_one_source",
+        ),
         Index("ix_note_versions_note_created", "note_id", "created_at"),
+        Index("ix_note_versions_attachment_created", "attachment_id", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    note_id: Mapped[str] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
+    note_id: Mapped[str | None] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
+    attachment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("attachments.id", ondelete="CASCADE"), index=True
+    )
     drive_revision_id: Mapped[str] = mapped_column(String(255))
     content_checksum: Mapped[str | None] = mapped_column(String(128))
     section_sources: Mapped[dict[str, list[str]] | None] = mapped_column(JSON)
@@ -349,6 +358,17 @@ class Attachment(Base):
     drive_revision_id: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LegacyNoteAttachmentReference(Base):
+    """Stable mapping for historical note IDs after their source becomes an attachment."""
+
+    __tablename__ = "legacy_note_attachment_references"
+
+    legacy_note_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    attachment_id: Mapped[str] = mapped_column(ForeignKey("attachments.id", ondelete="CASCADE"))
+    attachment_created: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
 
 class ContentExtraction(Base):
@@ -575,6 +595,82 @@ class NoteLink(Base):
     source_note_id: Mapped[str] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
     target_note_id: Mapped[str] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
     link_type: Mapped[str] = mapped_column(String(30), default="related")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class WorkspaceItemLink(Base):
+    """Preserved relationship whose endpoints may be notes or attachments."""
+
+    __tablename__ = "workspace_item_links"
+    __table_args__ = (
+        CheckConstraint(
+            "(source_note_id IS NOT NULL AND source_attachment_id IS NULL) OR "
+            "(source_note_id IS NULL AND source_attachment_id IS NOT NULL)",
+            name="ck_workspace_item_links_source",
+        ),
+        CheckConstraint(
+            "(target_note_id IS NOT NULL AND target_attachment_id IS NULL) OR "
+            "(target_note_id IS NULL AND target_attachment_id IS NOT NULL)",
+            name="ck_workspace_item_links_target",
+        ),
+        CheckConstraint(
+            "COALESCE(source_note_id, source_attachment_id) <> "
+            "COALESCE(target_note_id, target_attachment_id)",
+            name="ck_workspace_item_links_not_self",
+        ),
+        Index("ix_workspace_item_links_source_note", "source_note_id"),
+        Index("ix_workspace_item_links_target_note", "target_note_id"),
+        Index("ix_workspace_item_links_source_attachment", "source_attachment_id"),
+        Index("ix_workspace_item_links_target_attachment", "target_attachment_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    source_note_id: Mapped[str | None] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
+    source_attachment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("attachments.id", ondelete="CASCADE")
+    )
+    target_note_id: Mapped[str | None] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
+    target_attachment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("attachments.id", ondelete="CASCADE")
+    )
+    link_type: Mapped[str] = mapped_column(String(30), default="related")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    @property
+    def source_id(self) -> str:
+        return self.source_note_id or self.source_attachment_id or ""
+
+    @property
+    def target_id(self) -> str:
+        return self.target_note_id or self.target_attachment_id or ""
+
+
+class WorkspaceItemConversationLink(Base):
+    """Conversation provenance attached to a note or imported attachment."""
+
+    __tablename__ = "workspace_item_conversation_links"
+    __table_args__ = (
+        CheckConstraint(
+            "(note_id IS NOT NULL AND attachment_id IS NULL) OR "
+            "(note_id IS NULL AND attachment_id IS NOT NULL)",
+            name="ck_workspace_item_conversation_links_source",
+        ),
+        UniqueConstraint(
+            "note_id", "attachment_id", "conversation_id",
+            name="uq_workspace_item_conversation_links_edge",
+        ),
+        Index("ix_workspace_item_conversation_links_conversation", "conversation_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    note_id: Mapped[str | None] = mapped_column(ForeignKey("notes.id", ondelete="CASCADE"))
+    attachment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("attachments.id", ondelete="CASCADE")
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("ai_conversations.id", ondelete="CASCADE")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
