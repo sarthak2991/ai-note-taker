@@ -983,7 +983,7 @@ async def test_create_retrieval_router_extracts_topics_without_title_context() -
         "has_equation": True, "has_table": False,
         "retrieval_path": "topic_hybrid", "topics": ["relativity equation"],
     }
-    assert provider.calls[0]["max_completion_tokens"] == 160
+    assert provider.calls[0]["max_completion_tokens"] == 1600
     assert "AVAILABLE DOCUMENT TITLES" not in str(provider.calls[0]["prompt"])
 
 

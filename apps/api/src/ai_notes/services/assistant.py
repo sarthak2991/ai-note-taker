@@ -831,7 +831,7 @@ class AssistantService:
             api_key=api_key,
             api_keys=api_keys,
             allow_general_knowledge=False,
-            max_completion_tokens=160,
+            max_completion_tokens=1600,
         )
         try:
             decision = RetrievalStrategyRouter.from_untrusted_output(
