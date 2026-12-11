@@ -1,4 +1,5 @@
 import logging
+import json
 from pathlib import Path
 
 from alembic import command
@@ -194,9 +195,10 @@ def test_imported_note_migration_preserves_index_and_moves_links(tmp_path, monke
                     row[0] for row in connection.execute(text("SELECT id FROM notes"))
                 }
                 attachment = connection.execute(
-                    text("SELECT id, drive_file_id FROM attachments WHERE id = 'imported-note'")
+                    text("SELECT id, drive_file_id, drive_parent_ids FROM attachments WHERE id = 'imported-note'")
                 ).one()
-                assert attachment == ("imported-note", "drive-imported")
+                assert attachment[:2] == ("imported-note", "drive-imported")
+                assert json.loads(attachment[2]) == []
                 assert connection.execute(
                     text("SELECT note_id, attachment_id FROM note_versions WHERE id = 'version-1'")
                 ).one() == (None, "imported-note")

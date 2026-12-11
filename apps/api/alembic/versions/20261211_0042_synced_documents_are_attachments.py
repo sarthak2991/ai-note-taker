@@ -5,6 +5,7 @@ Revises: 20261210_0041
 """
 
 from collections.abc import Sequence
+import json
 
 import sqlalchemy as sa
 from alembic import op
@@ -132,6 +133,9 @@ def upgrade() -> None:
     legacy_ids: set[str] = set()
     attachment_by_note: dict[str, str] = {}
     for note in legacy_notes:
+        note = dict(note)
+        if isinstance(note["drive_parent_ids"], str):
+            note["drive_parent_ids"] = json.loads(note["drive_parent_ids"])
         legacy_ids.add(note["id"])
         existing_id = connection.execute(
             sa.text(
@@ -153,7 +157,7 @@ def upgrade() -> None:
                     ":knowledge_scope, :scope_folder_id, :drive_name, :drive_mime_type, "
                     ":drive_parent_ids, :drive_trashed, :drive_modified_at, :drive_revision_id, "
                     ":created_at, :deleted_at)"
-                ),
+                ).bindparams(sa.bindparam("drive_parent_ids", type_=sa.JSON())),
                 {**dict(note), "id": attachment_id},
             )
         else:
@@ -165,7 +169,7 @@ def upgrade() -> None:
                     "drive_modified_at = COALESCE(drive_modified_at, :drive_modified_at), "
                     "drive_revision_id = COALESCE(drive_revision_id, :drive_revision_id) "
                     "WHERE id = :attachment_id"
-                ),
+                ).bindparams(sa.bindparam("drive_parent_ids", type_=sa.JSON())),
                 {**dict(note), "attachment_id": attachment_id},
             )
         connection.execute(
