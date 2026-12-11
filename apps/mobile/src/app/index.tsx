@@ -46,7 +46,13 @@ function loadInitialApiState(): Promise<LoadState> {
 export default function App() {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const google = useGoogleOnboarding(state.kind === 'ready');
-  const { reportError } = useNotifications();
+  const { reportError, clear } = useNotifications();
+  const logoutGoogle = google.logout;
+
+  const logout = useCallback(async () => {
+    clear();
+    await logoutGoogle();
+  }, [clear, logoutGoogle]);
 
   const checkApi = useCallback(async () => {
     setState({ kind: 'loading' });
@@ -150,6 +156,9 @@ export default function App() {
         {google.state.kind === 'complete' ? (
           <View style={styles.connectedToolbar}>
             <NotificationButton />
+            <Pressable accessibilityRole="button" onPress={() => void logout()} style={styles.signOutButton}>
+              <Text style={styles.signOutText}>Sign out</Text>
+            </Pressable>
           </View>
         ) : null}
 
@@ -357,11 +366,22 @@ const styles = StyleSheet.create({
     paddingVertical: 40,
   },
   connectedToolbar: {
-    alignItems: 'flex-end',
+    alignItems: 'center',
     backgroundColor: colors.paper,
+    flexDirection: 'row',
+    gap: spacing.sm,
+    justifyContent: 'flex-end',
     paddingHorizontal: spacing.lg,
     paddingTop: spacing.md,
   },
+  signOutButton: {
+    borderColor: colors.line,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+  },
+  signOutText: { color: colors.inkMuted, fontSize: 11, fontWeight: '800' },
   workspacePanel: {
     marginTop: 40,
   },

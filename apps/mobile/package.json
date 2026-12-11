@@ -39,7 +39,7 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --exclude tests/e2e/**",
+    "test": "vitest run --exclude '**/tests/e2e/**'",
     "test:e2e": "playwright test"
   },
   "private": true

@@ -543,6 +543,26 @@ describe('API client', () => {
     );
   });
 
+  it('sends an empty selection for an explicit reject-all group decision', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify([]), { status: 200 }),
+    );
+
+    await decideApprovalGroup('app-session', ['approval-1', 'approval-2'], [], fetcher);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/assistant/approvals/group-decision',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          reviewed_approval_ids: ['approval-1', 'approval-2'],
+          selected_approval_ids: [],
+          decision: 'approve_selected_reject_unselected',
+        }),
+      }),
+    );
+  });
+
   it('requests reconciliation before retrying an interrupted approval', async () => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(
       new Response(JSON.stringify([]), { status: 200 }),

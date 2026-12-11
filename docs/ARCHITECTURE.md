@@ -460,8 +460,9 @@ ai-note-taker/
 - `apps/mobile/src/app/index.tsx` is the current home route. It renders the combined
   signed-out login hero with the Drive CTA and workflow cards, replaces that surface with
   the connected workspace and retained notification control after Drive setup succeeds,
-  deduplicates the page-load health check, and performs a fresh health call only when the user
-  selects Retry.
+  offers local sign-out that clears the application session and notification state without
+  revoking the stored Google Drive connection, deduplicates the page-load health check, and
+  performs a fresh health call only when the user selects Retry.
 - `apps/mobile/src/app/keys.tsx` is the authenticated key-management route opened beside
   Sync Drive. It restores the session token from platform-secure storage and hosts the focused
   provider, LlamaParse credential, model-selection, and OCR-tier preference screen.
@@ -487,7 +488,8 @@ ai-note-taker/
   offers note selection separately from attaching indexed documents.
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
-  proposals; Add edits can append under a selected existing section or create a new heading, while
+  proposals. Clear group confirms rejection of every pending proposal and uses a database-only
+  group decision without writing to Drive. Add edits can append under a selected existing section or create a new heading, while
   Replace edits preserve whole-section replacement. Each update-note group writes once with revision checks.
   The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
@@ -496,7 +498,9 @@ ai-note-taker/
   next request. Q&A answers remain read-only in the composer; Drive-backed citation taps open a
   separate read-only Markdown viewer through note or attachment IDs, with pending, unavailable,
   unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
-  flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
+  flow and its visible prompt; candidate retrieval and other long actions show contextual progress.
+  Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection.
+  Read-only assistant answers and proposal previews and comparisons
   display Markdown as readable text; proposal editors retain the original Markdown.
   Trash actions are not exposed in the workspace UI. Drive revision history/revert and
   trashed-note restore are not part of the product surface.
@@ -827,6 +831,8 @@ stateDiagram-v2
     ServiceCheck --> Retry: API unavailable
     Retry --> ServiceCheck
     LoginSurface --> SignIn: user connects Google Drive
+    Library --> SignOut: user signs out; clear app token and in-memory notifications
+    SignOut --> LoginSurface: preserve Google Drive connection; next sign-in restores app session
     SignIn --> TokenExchange: authorization code + PKCE
     TokenExchange --> DriveSetup: verified identity + encrypted connection
     DriveSetup --> Conflict: AI Notes folder already exists
@@ -855,7 +861,7 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: direct file text is selected; no resolution
-    UpdateSource[Explicit Update request] --> CandidateSearch: visible update prompt retrieves note sections and selected indexed document chunks
+    UpdateSource[Explicit Update request] --> CandidateSearch: show Finding update targets while visible prompt retrieves note sections and indexed document chunks
     CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
     ScopeFilter --> UpdateEvidence: current note sections plus source-document chunks
     ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
@@ -867,8 +873,13 @@ stateDiagram-v2
     ActionBudget --> Approval: one independent update proposal per note
     Approval -->|accepted after Drive write| NoteConversationLink[Persist note ↔ conversation link]
     Approval -->|rejected/conflict/recovery| NoConversationLink[No provenance link]
-    NoteConversationLink --> NoteViewer[Authenticated note viewer side panel]
-    NoteViewer --> ConversationCards[Conversation cards and opened messages]
+    NoteConversationLink --> NoteViewer[Authenticated full-viewport note reader]
+    NoteViewer --> NoteLoad{Load note and linked conversations}
+    NoteLoad -->|current request| ConversationCards[Markdown note and conversation cards]
+    NoteLoad -->|failure| NoteLoadError[Local error and retry action]
+    NoteLoadError --> NoteLoad: retry current note
+    NoteLoad -->|stale request or closed reader| IgnoreNoteResponse[Ignore late response]
+    NoteViewer -->|close| Library
     NoteViewer -->|authorized note access| ConversationDrive[Read per-note Drive conversation file]
     ConversationDrive --> ConversationCards
     ConversationDrive -.->|marked appProperties| IngestionExclusion[Skip conversation artifact]
@@ -986,6 +997,7 @@ stateDiagram-v2
     RuleCombine --> Approval: create or update proposal group with editable preview
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
     Decision --> AddSectionChoice: edit an Add proposal
+    Decision --> RejectGroup: clear group; confirm reject all pending proposals without Drive write
     AddSectionChoice --> AppendSection: choose an existing top-level heading
     AddSectionChoice --> CreateSection: enter a new heading
     AppendSection --> Decision: append content; union section provenance refs

@@ -50,6 +50,7 @@ type CitationViewer = {
   content: string | null;
   detail: string | null;
 };
+type NoteViewer = { note: Note; status: 'loading' | 'ready' | 'failed' };
 
 function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -71,7 +72,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [selected, setSelected] = useState<Note | null>(null);
-  const [noteViewer, setNoteViewer] = useState<Note | null>(null);
+  const [noteViewer, setNoteViewer] = useState<NoteViewer | null>(null);
   const [citationViewer, setCitationViewer] = useState<CitationViewer | null>(null);
   const [noteConversations, setNoteConversations] = useState<NoteConversation[]>([]);
   const [openConversation, setOpenConversation] = useState<NoteConversation | null>(null);
@@ -88,9 +89,12 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [savingProposalEdit, setSavingProposalEdit] = useState(false);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
+  const [busyMessage, setBusyMessage] = useState('Loading workspace…');
   const [message, setMessage] = useState<string | null>(null);
   const assistantRequestInFlight = useRef(false);
+  const updateCandidateRequestInFlight = useRef(false);
   const citationViewerRequest = useRef(0);
+  const noteViewerRequest = useRef(0);
 
   const closeCitationViewer = () => {
     citationViewerRequest.current += 1;
@@ -147,12 +151,14 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
   const refresh = useCallback(async () => {
     setBusy(true);
+    setBusyMessage('Refreshing workspace…');
     try {
       await loadWorkspaceRecords();
     } catch (error) {
       reportError(error, 'Load workspace');
     } finally {
       setBusy(false);
+      setBusyMessage('');
     }
   }, [loadWorkspaceRecords, reportError]);
 
@@ -166,7 +172,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
         }
       })
       .finally(() => {
-        if (active) setBusy(false);
+        if (active) {
+          setBusy(false);
+          setBusyMessage('');
+        }
       });
     return () => {
       active = false;
@@ -179,23 +188,37 @@ export function WorkspacePanel({ sessionToken }: Props) {
   };
 
   const openNoteViewer = async (note: Note) => {
-    setNoteViewer(note);
+    const requestId = noteViewerRequest.current + 1;
+    noteViewerRequest.current = requestId;
+    setNotesPanelOpen(false);
+    setNoteViewer({ note, status: 'loading' });
+    setNoteConversations([]);
     setOpenConversation(null);
     try {
       const [detail, conversations] = await Promise.all([
         getNote(sessionToken, note.id),
         listNoteConversations(sessionToken, note.id),
       ]);
-      setNoteViewer(detail);
+      if (noteViewerRequest.current !== requestId) return;
+      setNoteViewer({ note: detail, status: 'ready' });
       setNoteConversations(conversations);
-    } catch (error) {
-      reportError(error, 'Load note conversations');
-      setNoteConversations([]);
+    } catch {
+      if (noteViewerRequest.current === requestId) {
+        setNoteViewer({ note, status: 'failed' });
+        setNoteConversations([]);
+      }
     }
+  };
+
+  const closeNoteViewer = () => {
+    noteViewerRequest.current += 1;
+    setNoteViewer(null);
+    setOpenConversation(null);
   };
 
   const sync = async () => {
     setBusy(true);
+    setBusyMessage('Syncing Google Drive…');
     try {
       const result = await synchronizeNotes(sessionToken);
       notifySuccess(
@@ -207,11 +230,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Sync Google Drive');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
   const reindex = async (kind: 'note' | 'attachment', id: string) => {
     setBusy(true);
+    setBusyMessage(`Queueing ${kind} for indexing…`);
     try {
       if (kind === 'note') {
         await reindexNote(sessionToken, id);
@@ -227,6 +252,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Re-index file');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -235,6 +261,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true, type: 'image/*' });
     if (result.canceled) return;
     setBusy(true);
+    setBusyMessage('Uploading attachment…');
     try {
       const asset = result.assets[0];
       const response = await fetch(asset.uri);
@@ -252,9 +279,11 @@ export function WorkspacePanel({ sessionToken }: Props) {
       }
       notifySuccess('Add image', 'Image added', `${asset.name} added to the assistant.`);
       setBusy(false);
+      setBusyMessage('');
     } catch (error) {
       reportError(error, 'Add image');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -280,6 +309,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       message: 'Preparing your response…',
     });
     setBusy(true);
+    setBusyMessage('Sending assistant request…');
     try {
       const result = await submitAssistantRequest(sessionToken, {
         prompt: requestPrompt.trim(),
@@ -308,6 +338,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       reportError(error, 'Assistant request');
       setAssistantRequestStatus({ kind: 'idle' });
       setBusy(false);
+      setBusyMessage('');
       return false;
     } finally {
       assistantRequestInFlight.current = false;
@@ -331,6 +362,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`${source.name} is still indexing. You can create a note when indexing finishes.`);
       return;
     }
+    setBusy(true);
+    setBusyMessage(`Queueing ${kind} for indexing…`);
     try {
       if (kind === 'note') {
         const indexedNote = await reindexNote(sessionToken, source.id);
@@ -346,6 +379,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`${source.name} is being indexed. You can create a note when indexing finishes.`);
     } catch (error) {
       reportError(error, 'Queue file for indexing');
+    } finally {
+      setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -373,13 +409,21 @@ export function WorkspacePanel({ sessionToken }: Props) {
     }
     let selectedChunkIds: string[] | undefined;
     if (pendingNoteAction.route === '/update') {
+      if (updateCandidateRequestInFlight.current || assistantRequestInFlight.current) return;
+      updateCandidateRequestInFlight.current = true;
+      setBusy(true);
+      setBusyMessage('Finding update targets…');
       try {
         const candidates = await retrieveUpdateCandidates(sessionToken, requestPrompt);
         selectedChunkIds = candidates.map((candidate) => candidate.chunk_id);
       } catch (error) {
         reportError(error, 'Load update targets');
+        updateCandidateRequestInFlight.current = false;
+        setBusy(false);
+        setBusyMessage('');
         return;
       }
+      updateCandidateRequestInFlight.current = false;
     }
     const submitted = await askAssistant(
       pendingNoteAction.route,
@@ -452,6 +496,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const saveApprovalEdit = async () => {
     if (!editingApproval) return;
     setSavingProposalEdit(true);
+    setBusy(true);
+    setBusyMessage('Saving proposal edit…');
     try {
       const proposal = proposalValue(editingApproval);
       const patches = Array.isArray(proposal.patches) ? proposal.patches : [];
@@ -470,32 +516,40 @@ export function WorkspacePanel({ sessionToken }: Props) {
       reportError(error, 'Save proposal edit');
     } finally {
       setSavingProposalEdit(false);
+      setBusy(false);
+      setBusyMessage('');
     }
   };
 
-  const approveProposalGroup = (group: Approval[]) => {
+  const approveProposalGroup = (group: Approval[], rejectAll = false) => {
     const key = proposalGroupKey(group[0]);
-    const selected = selectedApprovalIds[key] ?? [];
-    if (!selected.length) return;
+    const selected = rejectAll ? [] : selectedApprovalIds[key] ?? [];
+    if (!rejectAll && !selected.length) return;
     const unchecked = group.length - selected.length;
     const subject = group[0].operation === 'create_note'
       ? 'this new note'
       : group[0].operation === 'update_note' ? 'this note' : 'this change';
-    const confirmationMessage = `Apply ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`;
+    const confirmationMessage = rejectAll
+      ? `Reject all ${group.length} pending changes for ${subject}? This cannot be undone.`
+      : `Apply ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`;
     const applyDecision = () => {
       void (async () => {
         setBusy(true);
+        setBusyMessage(rejectAll ? 'Rejecting proposal group…' : 'Applying selected changes…');
         try {
           await decideApprovalGroup(sessionToken, group.map((approval) => approval.id), selected);
           notifySuccess(
-            'Apply selected changes',
-            'Selected changes applied',
-            `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
+            rejectAll ? 'Reject proposal group' : 'Apply selected changes',
+            rejectAll ? 'Proposal group rejected' : 'Selected changes applied',
+            rejectAll
+              ? `Rejected all ${group.length} pending changes.`
+              : `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
           );
           await refresh();
         } catch (error) {
           reportError(error, 'Apply selected changes');
           setBusy(false);
+          setBusyMessage('');
         }
       })();
     };
@@ -521,6 +575,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
   const dismissInterrupted = async (approvalId: string) => {
     setBusy(true);
+    setBusyMessage('Dismissing interrupted proposal…');
     try {
       await dismissInterruptedApproval(sessionToken, approvalId);
       notifySuccess(
@@ -532,11 +587,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Dismiss proposal');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
   const retryInterrupted = async (approvalId: string) => {
     setBusy(true);
+    setBusyMessage('Reconciling Drive changes…');
     try {
       await retryInterruptedApproval(sessionToken, approvalId);
       notifySuccess(
@@ -548,6 +605,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Retry proposal');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -576,12 +634,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
         <View>
           <Text style={styles.kicker}>YOUR LIBRARY</Text>
           <Text style={styles.heading}>Notes workspace</Text>
+          {busy && busyMessage ? <Text accessibilityLiveRegion="polite" style={styles.helper}>{busyMessage}</Text> : null}
         </View>
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
       <View style={styles.toolbar}>
-        <SmallButton label="Sync Drive" onPress={sync} secondary />
-        <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary />
+        <SmallButton label={busy && busyMessage === 'Syncing Google Drive…' ? 'Syncing Drive…' : 'Sync Drive'} onPress={sync} secondary disabled={busy} />
+        <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary disabled={busy} />
         <SmallButton label={workspaceLibraryLabels.showNotes} onPress={() => openNotes()} secondary />
         <SmallButton label={workspaceLibraryLabels.showDocuments} onPress={() => openDocuments(false)} secondary />
       </View>
@@ -727,7 +786,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
               onEdit={openApprovalEdit}
               onToggle={toggleApprovalSelection}
               onSelectAll={() => setSelectedApprovalIds((current) => ({ ...current, [key]: group.map((approval) => approval.id) }))}
-              onClear={() => setSelectedApprovalIds((current) => ({ ...current, [key]: [] }))}
+              onClear={() => approveProposalGroup(group, true)}
             />
           );
         })}
@@ -823,7 +882,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <Pressable onPress={() => setAttachmentMenuOpen(false)} style={styles.attachmentMenuBackdrop}>
               <View onStartShouldSetResponder={() => true} style={styles.attachmentMenu}>
                 <Text style={styles.subheading}>Add to assistant</Text>
-                <SmallButton label="Upload image" onPress={() => void addImage()} secondary />
+                <SmallButton label="Upload image" onPress={() => void addImage()} secondary disabled={busy} />
                 <SmallButton label={workspaceLibraryLabels.chooseNote} onPress={openNotes} secondary />
                 <SmallButton label={workspaceLibraryLabels.attachIndexedDocument} onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
                 <SmallButton label="Cancel" onPress={() => setAttachmentMenuOpen(false)} secondary />
@@ -868,7 +927,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                           <Pressable accessibilityRole="button" onPress={() => selectNoteForAssistant(note)} style={styles.textButton}>
                             <Text style={styles.textButtonLabel}>Use</Text>
                           </Pressable>
-                          <Pressable accessibilityRole="button" onPress={() => void reindex('note', note.id)} style={styles.textButton}>
+                          <Pressable accessibilityRole="button" disabled={busy} onPress={() => void reindex('note', note.id)} style={[styles.textButton, busy && styles.buttonDisabled]}>
                             <Text style={styles.textButtonLabel}>Re-index</Text>
                           </Pressable>
                         </View>
@@ -881,48 +940,53 @@ export function WorkspacePanel({ sessionToken }: Props) {
           </Modal>
         ) : null}
         {noteViewer ? (
-          <Modal animationType="slide" onRequestClose={() => setNoteViewer(null)} transparent visible>
-            <Pressable onPress={() => setNoteViewer(null)} style={styles.documentsBackdrop}>
-              <View onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
-                <View style={styles.headingRow}>
-                  <Text style={styles.subheading}>{noteViewer.name}</Text>
-                  <Pressable accessibilityRole="button" onPress={() => setNoteViewer(null)} style={styles.textButton}>
+          <Modal animationType="slide" onRequestClose={closeNoteViewer} visible>
+              <View style={styles.noteReaderBackdrop}>
+                <View style={styles.noteReaderPanel}>
+                <View style={[styles.headingRow, styles.noteReaderHeader]}>
+                  <Text style={styles.subheading}>{noteViewer.note.name}</Text>
+                  <Pressable accessibilityRole="button" onPress={closeNoteViewer} style={styles.textButton}>
                     <Text style={styles.textButtonLabel}>Close</Text>
                   </Pressable>
                 </View>
-                {noteViewer.content ? (
-                  <ScrollView style={styles.noteViewerContent}>
-                    <MarkdownText value={noteViewer.content} style={styles.resultText} />
-                  </ScrollView>
-                ) : null}
-                <Text style={styles.helper}>Conversations used to create or update this note</Text>
-                <ScrollView contentContainerStyle={styles.documentsList}>
-                  {noteConversations.length ? noteConversations.map((conversation) => (
-                    <Pressable
-                      accessibilityRole="button"
-                      key={conversation.id}
-                      onPress={() => setOpenConversation(conversation)}
-                      style={styles.approvalCard}
-                    >
-                      <Text style={styles.noteName}>{conversation.title ?? 'Assistant conversation'}</Text>
-                      <Text style={styles.helper}>{conversation.messages.length} messages · Open conversation</Text>
-                    </Pressable>
-                  )) : <Text style={styles.empty}>No approved assistant conversations are linked to this note.</Text>}
-                </ScrollView>
-                {openConversation ? (
-                  <View style={styles.approvalCard}>
-                    <Text style={styles.subheading}>{openConversation.title ?? 'Assistant conversation'}</Text>
-                    {openConversation.messages.map((message) => (
-                      <View key={message.id}>
-                        <Text style={styles.helper}>{message.role}</Text>
-                        <MarkdownText value={message.content} style={styles.resultText} />
+                <ScrollView contentContainerStyle={styles.noteReaderScrollContent} style={styles.noteReaderContent}>
+                  {noteViewer.status === 'loading' ? (
+                    <View style={styles.citationState}><ActivityIndicator color={colors.coral} /><Text style={styles.helper}>Loading note…</Text></View>
+                  ) : noteViewer.status === 'failed' ? (
+                    <View style={styles.citationState}>
+                      <Text style={styles.citationStateText}>This note could not be loaded.</Text>
+                      <SmallButton label="Retry" onPress={() => void openNoteViewer(noteViewer.note)} secondary />
+                    </View>
+                  ) : <>
+                    <MarkdownText value={noteViewer.note.content ?? ''} style={styles.resultText} />
+                    <Text style={styles.helper}>Conversations used to create or update this note</Text>
+                    {noteConversations.length ? noteConversations.map((conversation) => (
+                      <Pressable
+                        accessibilityRole="button"
+                        key={conversation.id}
+                        onPress={() => setOpenConversation(conversation)}
+                        style={styles.approvalCard}
+                      >
+                        <Text style={styles.noteName}>{conversation.title ?? 'Assistant conversation'}</Text>
+                        <Text style={styles.helper}>{conversation.messages.length} messages · Open conversation</Text>
+                      </Pressable>
+                    )) : <Text style={styles.empty}>No approved assistant conversations are linked to this note.</Text>}
+                    {openConversation ? (
+                      <View style={styles.approvalCard}>
+                        <Text style={styles.subheading}>{openConversation.title ?? 'Assistant conversation'}</Text>
+                        {openConversation.messages.map((message) => (
+                          <View key={message.id}>
+                            <Text style={styles.helper}>{message.role}</Text>
+                            <MarkdownText value={message.content} style={styles.resultText} />
+                          </View>
+                        ))}
+                        <SmallButton label="Close conversation" onPress={() => setOpenConversation(null)} secondary />
                       </View>
-                    ))}
-                    <SmallButton label="Close conversation" onPress={() => setOpenConversation(null)} secondary />
-                  </View>
-                ) : null}
+                    ) : null}
+                  </>}
+                </ScrollView>
               </View>
-            </Pressable>
+            </View>
           </Modal>
         ) : null}
         {citationViewer ? (
@@ -999,7 +1063,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                           </Pressable>
                         ) : null}
                         {!documentsSelectionMode && status !== 'unsupported' ? (
-                          <Pressable accessibilityRole="button" onPress={() => void reindex('attachment', attachment.id)} style={styles.textButton}>
+                          <Pressable accessibilityRole="button" disabled={busy} onPress={() => void reindex('attachment', attachment.id)} style={[styles.textButton, busy && styles.buttonDisabled]}>
                             <Text style={styles.textButtonLabel}>Re-index</Text>
                           </Pressable>
                         ) : null}
@@ -1048,7 +1112,7 @@ function ProposalReviewGroup({
       <Text style={styles.helper}>{selectedIds.length} of {approvals.length} selected. Unchecked changes will be rejected after confirmation.</Text>
       <View style={styles.toolbar}>
         <SmallButton label="Select all" onPress={onSelectAll} secondary disabled={busy} />
-        <SmallButton label="Clear" onPress={onClear} secondary disabled={busy} />
+        <SmallButton label="Clear group" onPress={onClear} secondary disabled={busy} />
       </View>
       {approvals.map((approval) => (
         <ProposalSelectionRow
@@ -1308,6 +1372,11 @@ const styles = StyleSheet.create({
     maxHeight: '82%',
     padding: spacing.lg,
   },
+  noteReaderBackdrop: { backgroundColor: colors.paper, flex: 1 },
+  noteReaderPanel: { flex: 1, gap: spacing.sm, padding: spacing.lg },
+  noteReaderHeader: { backgroundColor: colors.paper, elevation: 2, position: 'relative', zIndex: 2 },
+  noteReaderContent: { flex: 1 },
+  noteReaderScrollContent: { gap: spacing.md, paddingBottom: spacing.lg },
   noteViewerContent: { maxHeight: 220 },
   documentsList: { gap: spacing.sm, paddingBottom: spacing.lg },
   documentRow: {

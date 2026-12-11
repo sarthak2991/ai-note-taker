@@ -945,6 +945,192 @@ test.describe('workspace UI contract', () => {
       decision: 'approve_selected_reject_unselected',
     });
   });
+
+  test('Clear confirms rejection of the whole proposal group without a note write', async ({ page }) => {
+    const secondApproval = {
+      ...pendingApproval,
+      id: 'approval-2',
+      proposal: {
+        ...pendingApproval.proposal,
+        patches: [{ operation: 'replace', section: 'Timeline', content: 'Updated timeline' }],
+      },
+    };
+    let decisionPayload: Record<string, unknown> | null = null;
+    let decisionMade = false;
+    const noteWrites: string[] = [];
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, decisionMade ? [] : [pendingApproval, secondApproval]);
+    });
+    await page.route('**/api/v1/assistant/approvals/group-decision', async (route) => {
+      decisionPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      decisionMade = true;
+      await json(route, []);
+    });
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      if (route.request().method() !== 'GET') noteWrites.push(route.request().method());
+      await json(route, { ...notes[0], content: 'Current project plan' });
+    });
+    await page.reload();
+
+    await expect(page.getByRole('button', { name: 'Select all' })).toBeVisible();
+    let confirmationMessage = '';
+    page.once('dialog', (dialog) => {
+      confirmationMessage = dialog.message();
+      void dialog.accept();
+    });
+    await page.getByRole('button', { name: /Clear( group)?/i }).click();
+
+    await expect.poll(() => confirmationMessage).toMatch(/reject all/i);
+    await expect.poll(() => decisionPayload).toMatchObject({
+      reviewed_approval_ids: ['approval-1', 'approval-2'],
+      selected_approval_ids: [],
+      decision: 'approve_selected_reject_unselected',
+    });
+    expect(noteWrites).toEqual([]);
+    await expect(page.getByRole('button', { name: 'Select all' })).toHaveCount(0);
+  });
+
+  test('shows note loading, ignores an older note response, and closes the reader', async ({ page }) => {
+    const secondNote = {
+      ...notes[0],
+      id: 'note-2',
+      drive_file_id: 'drive-note-2',
+      name: 'Roadmap',
+      content: '# Roadmap',
+    };
+    let releaseFirstNote: (() => void) | undefined;
+    let noteListRequestSeen = false;
+    await page.route(/\/api\/v1\/notes\?include_trashed=/, async (route) => {
+      noteListRequestSeen = true;
+      await json(route, [...notes, secondNote]);
+    });
+    await page.route('**/api/v1/notes/*/conversations', async (route) => {
+      await json(route, []);
+    });
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      await new Promise<void>((resolve) => { releaseFirstNote = resolve; });
+      await json(route, { ...notes[0], content: '# Older note response' });
+    });
+    await page.route('**/api/v1/notes/note-2', async (route) => {
+      await json(route, { ...secondNote, content: '# Latest roadmap' });
+    });
+
+    await page.reload();
+    await expect.poll(() => noteListRequestSeen).toBe(true);
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await expect(page.getByText('Roadmap', { exact: true })).toBeVisible();
+    await page.getByText('Project plan', { exact: true }).click();
+    const reader = page.getByRole('dialog').last();
+    const closeButton = reader.getByRole('button', { name: 'Close' });
+    await expect(closeButton).toBeVisible();
+    await expect(page.getByText(/loading note/i)).toBeVisible();
+    const readerBounds = await reader.boundingBox();
+    expect(readerBounds).not.toBeNull();
+    expect(readerBounds!.height).toBeGreaterThanOrEqual((page.viewportSize()?.height ?? 0) * 0.9);
+    await closeButton.click();
+
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Notes workspace', { exact: true })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+    await page.getByText('Roadmap', { exact: true }).click();
+    await expect(page.getByText('Latest roadmap', { exact: true })).toBeVisible();
+    releaseFirstNote?.();
+    await expect(page.getByText('Latest roadmap', { exact: true })).toBeVisible();
+    await expect(page.getByText('Older note response', { exact: true })).toHaveCount(0);
+    await page.getByRole('dialog').last().getByRole('button', { name: 'Close' }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Notes workspace', { exact: true })).toBeVisible();
+    await expect(page.getByText('Latest roadmap', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+    await expect(page.getByText('Roadmap', { exact: true })).toBeVisible();
+  });
+
+  test('keeps assistant request context visible while the API is pending', async ({ page }) => {
+    let releaseRequest: (() => void) | undefined;
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      await new Promise<void>((resolve) => { releaseRequest = resolve; });
+      await json(route, {
+        conversation_id: 'conversation-pending',
+        run_id: 'run-pending',
+        route: 'qa',
+        kind: 'answer',
+        answer: 'The requested context is ready.',
+        citations: [],
+        approval_id: null,
+        proposal: null,
+        response_mode: 'notes',
+      });
+    });
+
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Summarize the selected workspace context.');
+    await input.press('Enter');
+    await expect(page.getByText(/Preparing your response/i)).toBeVisible();
+    await expect(page.getByText('Sending assistant request…', { exact: true })).toBeVisible();
+    await expect(input).toHaveValue('Summarize the selected workspace context.');
+    await expect(page.getByRole('button', { name: 'Send assistant request' })).toBeDisabled();
+
+    releaseRequest?.();
+    await expect(page.getByText('The requested context is ready.', { exact: true })).toBeVisible();
+  });
+
+  test('shows update-target loading before sending the assistant request', async ({ page }) => {
+    let releaseCandidates: (() => void) | undefined;
+    let assistantRequestSent = false;
+    let assistantPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/requests/update-candidates', async (route) => {
+      await new Promise<void>((resolve) => { releaseCandidates = resolve; });
+      await json(route, [{ chunk_id: 'update-chunk-1' }]);
+    });
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      assistantRequestSent = true;
+      assistantPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, {
+        conversation_id: 'conversation-update-pending',
+        run_id: 'run-update-pending',
+        route: 'update',
+        kind: 'answer',
+        answer: 'The update is ready for review.',
+        citations: [],
+        approval_id: null,
+        proposal: null,
+        response_mode: 'notes',
+      });
+    });
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Choose note' }).click();
+    await page.getByRole('button', { name: 'Use', exact: true }).click();
+    await page.getByRole('button', { name: 'Update', exact: true }).click();
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Update the project summary.');
+    await input.press('Enter');
+
+    await expect(page.getByText('Finding update targets…', { exact: true })).toBeVisible();
+    expect(assistantRequestSent).toBe(false);
+    releaseCandidates?.();
+    await expect(page.getByText('The update is ready for review.', { exact: true })).toBeVisible();
+    await expect.poll(() => assistantPayload).toMatchObject({
+      route: '/update',
+      note_ids: ['note-1'],
+      selected_chunk_ids: ['update-chunk-1'],
+    });
+  });
+
+  test('signing out clears the local application session token', async ({ page }) => {
+    await page.getByRole('button', { name: /sign out|log out/i }).click();
+
+    await expect(page.getByRole('button', { name: 'Connect Google Drive' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() =>
+      window.sessionStorage.getItem('ai-notes-session-token'),
+    )).toBeNull();
+    await expect(page.getByText('Notes workspace', { exact: true })).toHaveCount(0);
+  });
 });
 
 async function installApiFixture(page: Page): Promise<void> {
