@@ -636,7 +636,17 @@ class BestFitGenerativeAiProvider:
             "response": response,
             "request": request,
             "validation": (
-                {"status": "error", "error": {"type": type(error).__name__}}
+                {
+                    "status": "error",
+                    "error": {
+                        "type": type(error).__name__,
+                        **(
+                            {"code": error.error_code}
+                            if isinstance(error, GenerativeAiError) and error.error_code
+                            else {}
+                        ),
+                    },
+                }
                 if error is not None
                 else {"status": "success"}
             ),

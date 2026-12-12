@@ -1114,7 +1114,8 @@ async def test_fallback_success_logs_truncated_provider_attempt_with_household_c
     assert (
         f"household_id={workspace.id} actor_email=person@example.com "
         f"run_id={run.id} provider=groq model=groq-model "
-        "finish_reason=length error_code=provider_truncated"
+        "disposition=fallback reason=provider_truncated "
+        "error_code=provider_truncated finish_reason=length"
     ) in caplog.text
 
 
@@ -1248,8 +1249,121 @@ async def test_langchain_length_finish_reason_falls_back_and_logs_provider_attem
     assert (
         f"household_id={workspace.id} actor_email=person@example.com "
         f"run_id={run.id} provider=groq model=groq-model "
-        "finish_reason=length error_code=provider_truncated"
+        "disposition=fallback reason=provider_truncated "
+        "error_code=provider_truncated finish_reason=length"
     ) in caplog.text
+
+
+@pytest.mark.anyio
+async def test_http_200_invalid_structured_response_is_logged_before_fallback(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="ai_notes.services.assistant")
+    user, workspace = await context(db_session)
+    run = AiRun(
+        workspace_id=workspace.id,
+        conversation_id=None,
+        requested_by_user_id=user.id,
+        operation=AssistantRoute.GENERAL_ANSWER.value,
+        status="running",
+        provider="best_fit",
+        model="best-fit",
+        input_references=[],
+    )
+    db_session.add(run)
+    await db_session.commit()
+    secret_marker = "private-schema-response-marker"
+
+    async def invalid_response(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-invalid-schema",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "groq-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": f'{{"unexpected":"{secret_marker}"}}'},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+            },
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(invalid_response))
+
+    class HttpFactory:
+        def create(self, *, config: LangChainModelConfig, api_key: str) -> ChatOpenAI:
+            return ChatOpenAI(
+                model=config.model,
+                api_key=api_key,
+                base_url=config.base_url,
+                http_async_client=http_client,
+                timeout=config.timeout_seconds,
+                max_completion_tokens=config.max_completion_tokens,
+                max_retries=0,
+                temperature=0,
+                use_responses_api=False,
+            )
+
+    class FallbackCandidate:
+        provider_name = "openrouter"
+        model = "openrouter-model"
+        api_key = None
+        supports_vision = False
+
+        def create_input_token_capacity(
+            self, *, completion_tokens: int, safety_margin_tokens: int
+        ) -> int:
+            return 30_000
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            return GeneratedResult(
+                kind="answer", answer="Fallback answer.", metadata={"model": self.model}
+            )
+
+    invalid_provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig(
+            "groq", "groq-model", "https://provider.test/v1", 12, 256,
+            structured_output="json_schema", context_window_tokens=20_000,
+        ),
+        factory=HttpFactory(),  # type: ignore[arg-type]
+    )
+    audited = _AuditedProvider(
+        provider=BestFitGenerativeAiProvider(
+            [invalid_provider, FallbackCandidate()]  # type: ignore[list-item]
+        ),
+        audit=None,
+        session=db_session,
+        workspace=workspace,
+        user=user,
+        run=run,
+    )
+    try:
+        result = await audited.generate(
+            prompt=f"Question containing {secret_marker}",
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier="test",
+            api_keys={"groq": "private-api-key", "openrouter": "private-api-key"},
+        )
+    finally:
+        await http_client.aclose()
+
+    assert result.answer == "Fallback answer."
+    assert result.metadata["selected_provider"] == "openrouter"
+    assert result.metadata["fallback_count"] == 1
+    assert "disposition=fallback reason=invalid_structured_response" in caplog.text
+    assert "error_code=invalid_structured_response finish_reason=none" in caplog.text
+    assert "disposition=selected" in caplog.text
+    assert "provider=openrouter model=openrouter-model fallback_count=1" in caplog.text
+    assert f"household_id={workspace.id} actor_email=person@example.com run_id={run.id}" in caplog.text
+    assert secret_marker not in caplog.text
+    assert "private-api-key" not in caplog.text
 
 
 @pytest.mark.anyio

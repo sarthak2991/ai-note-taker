@@ -213,11 +213,26 @@ class _AuditedProvider:
         )
 
     async def generate(self, **kwargs: object) -> GeneratedResult:
+        result: GeneratedResult | None = None
         try:
             kwargs["quota_session"] = self.session
             if self.enabled_models is not None:
                 kwargs["enabled_models"] = self.enabled_models
-            return await self.provider.generate(**kwargs)  # type: ignore[arg-type]
+            result = await self.provider.generate(**kwargs)  # type: ignore[arg-type]
+            selected_provider = result.metadata.get("selected_provider", self.provider_name)
+            selected_model = result.metadata.get("model", self.model)
+            fallback_count = result.metadata.get("fallback_count", 0)
+            logger.info(
+                "Assistant response provider selected household_id=%s actor_email=%s "
+                "run_id=%s provider=%s model=%s fallback_count=%s",
+                self.workspace.id,
+                self.user.email.strip().casefold(),
+                self.run.id,
+                selected_provider if isinstance(selected_provider, str) else "unknown",
+                selected_model if isinstance(selected_model, str) else "unknown",
+                fallback_count if isinstance(fallback_count, int) else 0,
+            )
+            return result
         except GenerativeAiConfigurationError as error:
             if self.enabled_models is not None:
                 logger.info(
@@ -236,35 +251,74 @@ class _AuditedProvider:
                         continue
                     validation = attempt.get("validation")
                     response = attempt.get("response")
-                    if not isinstance(validation, dict) or validation.get("status") != "error":
+                    if not isinstance(validation, dict):
                         continue
-                    if not isinstance(response, dict):
+                    validation_status = validation.get("status")
+                    if validation_status not in {"error", "success"}:
                         continue
+                    response = response if isinstance(response, dict) else {}
                     finish_reason = response.get("finish_reason")
-                    if not isinstance(finish_reason, str) or not finish_reason:
-                        continue
-                    safe_finish_reason = re.sub(
-                        r"[^a-zA-Z0-9_-]", "_", finish_reason[:64]
+                    safe_finish_reason = (
+                        re.sub(r"[^a-zA-Z0-9_-]", "_", finish_reason[:64])
+                        if isinstance(finish_reason, str) and finish_reason
+                        else "none"
                     )
-                    error_code = response.get("error_code")
+                    error = validation.get("error")
+                    error = error if isinstance(error, dict) else {}
+                    error_code = response.get("error_code", error.get("code"))
                     safe_error_code = (
                         error_code
-                        if error_code in {"provider_truncated", "provider_incomplete"}
-                        else "unknown"
+                        if error_code in {
+                            "provider_truncated",
+                            "provider_incomplete",
+                            "invalid_structured_response",
+                        }
+                        else "none"
+                    )
+                    error_type = error.get("type")
+                    safe_error_type = (
+                        error_type
+                        if error_type in {
+                            "GenerativeAiError",
+                            "GenerativeAiAuthenticationError",
+                            "TimeoutError",
+                            "HTTPStatusError",
+                            "ConnectError",
+                            "ReadTimeout",
+                            "OSError",
+                        }
+                        else "none"
                     )
                     provider_name = attempt.get("provider")
                     provider_model = attempt.get("model")
+                    is_selected = (
+                        validation_status == "success"
+                        and result is not None
+                        and result.metadata.get("selected_provider", self.provider_name)
+                        == provider_name
+                    )
+                    disposition = (
+                        "selected"
+                        if is_selected
+                        else "fallback"
+                        if validation_status == "error" and result is not None
+                        else "failed"
+                        if validation_status == "error"
+                        else "completed"
+                    )
                     logger.info(
-                        "Assistant provider attempt failed household_id=%s "
+                        "Assistant provider attempt resolved household_id=%s "
                         "actor_email=%s run_id=%s provider=%s model=%s "
-                        "finish_reason=%s error_code=%s",
+                        "disposition=%s reason=%s error_code=%s finish_reason=%s",
                         self.workspace.id,
                         normalized_email,
                         self.run.id,
                         provider_name if isinstance(provider_name, str) else "unknown",
                         provider_model if isinstance(provider_model, str) else "unknown",
-                        safe_finish_reason or "unknown",
+                        disposition,
+                        safe_error_code if safe_error_code != "none" else safe_error_type,
                         safe_error_code,
+                        safe_finish_reason,
                     )
             if self.audit is not None and isinstance(attempts, list):
                 await self.audit.record_attempts(

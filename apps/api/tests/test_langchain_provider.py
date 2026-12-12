@@ -127,7 +127,13 @@ async def test_gateway_maps_malformed_response_to_application_error() -> None:
     provider.capture_raw_response = True
     with pytest.raises(Exception, match="invalid structured"):
         await provider.generate(prompt="Question", route=AssistantRoute.GENERAL_ANSWER, sources=[], instructions=[], safety_identifier="id", api_key="secret")
-    assert provider.last_response == {"model": "model", "usage": {}, "finish_reason": "stop", "content": '{"bad": true}'}
+    assert provider.last_response == {
+        "model": "model",
+        "usage": {},
+        "finish_reason": "stop",
+        "content": '{"bad": true}',
+        "error_code": "invalid_structured_response",
+    }
 
 
 @pytest.mark.anyio

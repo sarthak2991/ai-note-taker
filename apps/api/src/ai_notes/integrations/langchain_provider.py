@@ -146,7 +146,14 @@ class LangChainGenerativeAiProvider:
                     error_code=code,
                     metadata={"finish_reason": finish_reason},
                 )
+            if structured.get("parsing_error") is not None:
+                self.last_response["error_code"] = "invalid_structured_response"
+                raise GenerativeAiError(
+                    f"{self.provider_name} returned an invalid structured response.",
+                    error_code="invalid_structured_response",
+                )
             if output is None:
+                self.last_response["error_code"] = "invalid_structured_response"
                 raise ValueError("Provider did not return a parseable structured response.")
         except GenerativeAiError:
             raise
@@ -171,7 +178,12 @@ class LangChainGenerativeAiProvider:
                 metadata={"finish_reason": finish_reason},
             ) from error
         except (ValueError, TypeError) as error:
-            raise GenerativeAiError(f"{self.provider_name} returned an invalid structured response.") from error
+            if self.last_response is not None:
+                self.last_response.setdefault("error_code", "invalid_structured_response")
+            raise GenerativeAiError(
+                f"{self.provider_name} returned an invalid structured response.",
+                error_code="invalid_structured_response",
+            ) from error
         except Exception as error:
             status_code, provider_code = _provider_error_details(error)
             self.last_response = {

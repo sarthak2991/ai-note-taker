@@ -618,9 +618,11 @@ are re-checked through Drive-backed access before becoming model context. Attach
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
 When an OpenAI-compatible client raises `LengthFinishReasonError` before LangChain returns its raw
 response, the provider adapter records the safe `length` finish reason, classifies the attempt as
-`provider_truncated`, and lets BestFit continue to the next eligible provider. The assistant logs
-the failed attempt with household ID, normalized actor email, and run ID, including when a later
-fallback succeeds; provider response content and credentials stay out of application logs.
+`provider_truncated`, and lets BestFit continue to the next eligible provider. HTTP 200 responses
+that fail structured parsing are classified as `invalid_structured_response`, so they also enter
+bounded fallback. The assistant logs each attempt's disposition and safe reason with household ID,
+normalized actor email, and run ID, then records the selected provider, model, and fallback count
+after success; provider response content and credentials stay out of application logs.
 Create-note evidence batches use the smaller of the configured request target and the active
 chat adapter's context-window/per-minute-token capacity, reserving a default of 300 completion tokens per
 grounded source chunk and a 512-token safety margin. Input estimates serialize the same route-specific
@@ -842,7 +844,10 @@ flowchart TD
     PX -->|model failure: bounded dispatcher fallback| PX
     PX -->|OpenAI LengthFinishReasonError before raw response| TRUNC[Classify provider_truncated; retain length + integer usage]
     TRUNC -->|record failed attempt; household_id + normalized actor_email + run_id| PX
+    PX -->|HTTP 200 structured parse or validation failure| INVALID[Classify invalid_structured_response]
+    INVALID -->|record disposition + safe reason; no response body| PX
     PX -->|structured answer; create proposal with generated title normalized before approval| S
+    PX -->|success: selected provider, model, fallback count| LCX
     Q -->|/update note| UC
     UC -->|selected note revisions + selected indexed attachment revisions| UT[Verified update targets and source evidence]
     UT --> UM[Internal 50/50 semantic + lexical mapping; score ≥ 0.70]
