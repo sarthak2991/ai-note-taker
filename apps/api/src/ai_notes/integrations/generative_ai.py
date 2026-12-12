@@ -282,7 +282,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         include_default_create_guidance: bool = False,
     ) -> GeneratedResult:
         self.last_request = None
-        active_key = api_key or (api_keys or {}).get(self.provider_name) or self.api_key
+        active_key = (api_keys or {}).get(self.provider_name) or api_key or self.api_key
         if not active_key:
             raise GenerativeAiConfigurationError(f"{self.provider_name} API key is not configured.")
         if not self.models:
@@ -491,8 +491,8 @@ class BestFitGenerativeAiProvider:
         last_error_metadata: dict[str, object] = {}
         for _, _, provider in sorted(candidates, key=lambda value: (value[0], value[1])):
             reservation = None
+            active_key = api_keys.get(provider.provider_name) or provider.api_key
             if self.quota_service is not None and isinstance(quota_session, AsyncSession):
-                active_key = api_keys.get(provider.provider_name) or provider.api_key
                 if active_key:
                     try:
                         reservation = await self.quota_service.reserve(
@@ -510,7 +510,7 @@ class BestFitGenerativeAiProvider:
                         continue
             try:
                 self.last_provider = provider
-                result = await provider.generate(**kwargs)
+                result = await provider.generate(**{**kwargs, "api_key": active_key})
                 self._record_attempt(provider)
                 if reservation is not None:
                     total_tokens = result.metadata.get("total_tokens")

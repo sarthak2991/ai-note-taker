@@ -78,7 +78,7 @@ class LangChainGenerativeAiProvider:
         return self.context_window_tokens - completion_tokens - safety_margin_tokens
 
     async def generate(self, *, prompt: str, route: AssistantRoute, sources: list[GroundingSource], instructions: list[str], safety_identifier: str, api_key: str | None = None, api_keys: dict[str, str] | None = None, conversation_context: list[str] | None = None, allow_general_knowledge: bool = False, images: list[ImageInput] | None = None, max_completion_tokens: int | None = None, include_default_create_guidance: bool = False) -> GeneratedResult:
-        key = api_key or (api_keys or {}).get(self.provider_name)
+        key = (api_keys or {}).get(self.provider_name) or api_key
         if not key:
             raise GenerativeAiConfigurationError(f"{self.provider_name} API key is not configured.")
         messages = build_legacy_messages(route=route, prompt=prompt, sources=sources, instructions=instructions, conversation_context=conversation_context, images=images, include_default_create_guidance=include_default_create_guidance)

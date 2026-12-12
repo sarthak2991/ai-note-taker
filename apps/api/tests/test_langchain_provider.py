@@ -43,6 +43,24 @@ class Factory:
 
 
 @pytest.mark.anyio
+async def test_nvidia_gateway_prefers_its_provider_key() -> None:
+    class CapturingFactory(Factory):
+        def create(self, **kwargs: object) -> Model:
+            assert kwargs["api_key"] == "nvidia-key"
+            return super().create(**kwargs)
+
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig("nvidia_nim", "model", "https://provider.test/v1", 12, 256),
+        factory=CapturingFactory(),  # type: ignore[arg-type]
+    )
+    await provider.generate(
+        prompt="Question", route=AssistantRoute.GENERAL_ANSWER, sources=[],
+        instructions=[], safety_identifier="id", api_key="groq-key",
+        api_keys={"groq": "groq-key", "nvidia_nim": "nvidia-key"},
+    )
+
+
+@pytest.mark.anyio
 async def test_gateway_converts_answer_without_exposing_key() -> None:
     factory = Factory()
     provider = LangChainGenerativeAiProvider(config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256), factory=factory)  # type: ignore[arg-type]
