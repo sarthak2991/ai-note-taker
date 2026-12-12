@@ -47,7 +47,7 @@ async def test_add_to_notes_uses_fresh_idempotency_key_for_same_request_id(
             return SimpleNamespace(
                 reused=True,
                 session=SimpleNamespace(id=f"session-{len(keys)}"),
-                browser_state=None,
+                browser_state="opaque-capability",
             )
 
     def authorized():
@@ -66,7 +66,7 @@ async def test_add_to_notes_uses_fresh_idempotency_key_for_same_request_id(
 
     server = mcp_server.create_mcp_server(
         Settings(
-            mcp_canonical_url="https://notes.example.test/mcp",
+            mcp_canonical_url="https://notes.example.test/mcp/",
             mcp_auth0_issuer="https://tenant.example.test/",
             mcp_auth0_audience="https://notes.example.test/mcp",
             mcp_auth0_jwks_url="https://tenant.example.test/.well-known/jwks.json",
@@ -89,6 +89,9 @@ async def test_add_to_notes_uses_fresh_idempotency_key_for_same_request_id(
 
     assert first["status"] == second["status"] == "proposal_ready"
     assert first["request_id"] == second["request_id"] == "same-mcp-request"
+    expected_review_url = "https://notes.example.test/api/v1/mcp/reviews/opaque-capability/page"
+    assert first["browser_url"] == expected_review_url
+    assert first["review"]["browser_url"] == expected_review_url
     assert len(keys) == 2
     assert keys[0] != keys[1]
 

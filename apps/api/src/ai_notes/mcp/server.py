@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from functools import wraps
 from inspect import signature
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
@@ -42,6 +42,7 @@ from ai_notes.services.mcp_auth import (
 )
 from ai_notes.services.mcp_knowledge import McpKnowledgeService
 from ai_notes.services.retrieval_strategy import RetrievalStrategy
+from ai_notes.services.proposal_markdown import proposal_markdown_core
 
 logger = logging.getLogger(__name__)
 _mcp_log_principal: ContextVar[Any] = ContextVar("mcp_log_principal", default=None)
@@ -220,6 +221,16 @@ def create_mcp_server(settings: Settings) -> FastMCP:
         allowed_hosts.append(f"{canonical_host}:*")
     allowed_origins = [f"{canonical_url.scheme}://{canonical_host}"]
     allowed_origins.extend(settings.mcp_allowed_host_origins)
+
+    def browser_review_url(browser_state: str | None) -> str | None:
+        if not browser_state:
+            return None
+        path = canonical_url.path.rstrip("/")
+        if path.endswith("/mcp"):
+            path = path[:-4]
+        review_path = f"{path}/api/v1/mcp/reviews/{browser_state}/page"
+        return urlunsplit((canonical_url.scheme, canonical_url.netloc, review_path, "", ""))
+
     server = FastMCP(
         "AI Notes MCP",
         instructions="Answer from the authenticated user's AI Notes evidence only.",
@@ -247,35 +258,22 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     def add_to_notes_review_app() -> str:
         """MCP App review that delegates durable actions to authenticated MCP tools."""
         return r"""<!doctype html><meta charset="utf-8"><title>AI Notes review</title>
-<style>body{font:14px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#172033}article{border:1px solid #d8dee9;border-radius:10px;padding:12px;margin:10px 0}article p{white-space:pre-wrap}label{display:block;margin:8px 0;font-weight:700}textarea,input{box-sizing:border-box;width:100%;padding:8px;border:1px solid #b8c2d1;border-radius:6px}button{padding:9px 14px;border:0;border-radius:6px;background:#172033;color:white;font-weight:700}button.secondary{background:white;color:#172033;border:1px solid #b8c2d1}.proposal-edit{display:none;margin-top:10px}</style>
+<style>body{font:14px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#172033}article{border:1px solid #d8dee9;border-radius:10px;padding:12px;margin:10px 0}.preview{white-space:pre-wrap}.preview>*{margin:0 0 4px}.preview ul,.preview ol{padding-left:20px}.preview .align-left{text-align:left}.preview .align-center{text-align:center}.preview .align-right{text-align:right}label{display:block;margin:8px 0;font-weight:700}textarea,input{box-sizing:border-box;width:100%;padding:8px;border:1px solid #b8c2d1;border-radius:6px}button{padding:9px 14px;border:0;border-radius:6px;background:#172033;color:white;font-weight:700}button.secondary{background:white;color:#172033;border:1px solid #b8c2d1}.proposal-edit{display:none;margin-top:10px}</style>
 <main aria-live="polite"><h1>Review note proposals</h1><p id="status">Loading proposals…</p><section id="proposals"></section><button id="approve" disabled>Approve selected</button><p><a id="secure" rel="noreferrer">Open secure review</a></p></main>
 <script>
+__PROPOSAL_MARKDOWN_CORE__
 let output=window.openai&&window.openai.toolOutput||null; let review=output&&output.review; let proposals=output&&output.proposals||[]; const selected=new Set(); const pendingCalls=new Map(); let rpcId=0;
 const status=document.querySelector('#status'); const list=document.querySelector('#proposals'); const approve=document.querySelector('#approve'); const secure=document.querySelector('#secure');
 function normalizeResult(value){ if(value&&value.structuredContent)return value.structuredContent; if(value&&value.result&&value.result.structuredContent)return value.result.structuredContent; const text=value&&value.content&&value.content.find(item=>item.type==='text'); if(text&&typeof text.text==='string'){try{return JSON.parse(text.text);}catch(_error){}} return value||{}; }
-function applyOutput(value){ output=normalizeResult(value); review=output.review||{}; proposals=Array.isArray(output.proposals)?output.proposals:[]; if(review.browser_url||output.browser_url) secure.href=review.browser_url||output.browser_url; if(proposals.length){status.textContent='Select proposals, optionally edit them, then confirm. Unchecked proposals will be rejected.';render();}else status.textContent='Open the secure review link to continue.'; }
+function applyOutput(value){ output=normalizeResult(value); review=output.review||{}; proposals=Array.isArray(output.proposals)?output.proposals:[]; const browserUrl=typeof review.browser_url==='string'?review.browser_url:typeof output.browser_url==='string'?output.browser_url:''; if(browserUrl){secure.href=browserUrl;secure.hidden=false;}else secure.hidden=true; if(proposals.length){status.textContent='Select proposals, optionally edit them, then confirm. Unchecked proposals will be rejected.';render();}else status.textContent='Open the secure review link to continue.'; }
 window.addEventListener('message',event=>{ const message=event.data; if(!message||message.jsonrpc!=='2.0')return; if(message.id&&pendingCalls.has(message.id)){const pending=pendingCalls.get(message.id);pendingCalls.delete(message.id);message.error?pending.reject(new Error(message.error.message||'MCP App request failed.')):pending.resolve(normalizeResult(message.result));return;} if(message.method==='ui/notifications/tool-result')applyOutput(message.params); });
 function connectMcpApp(){ if(window.parent===window)return; window.parent.postMessage({jsonrpc:'2.0',id:++rpcId,method:'ui/initialize',params:{protocolVersion:'2026-01-26',capabilities:{},clientInfo:{name:'AI Notes review',version:'1.0.0'}}},'*'); window.parent.postMessage({jsonrpc:'2.0',method:'notifications/initialized',params:{}},'*'); }
-function markdownText(value){
-  const code=[]; const protect=text=>{const index=code.push(text)-1;return `\u0000${index}\u0000`;};
-  return value.replace(/```[^\n]*\n([\s\S]*?)(?:\n```|$)|~~~[^\n]*\n([\s\S]*?)(?:\n~~~|$)/g,(_,a,b)=>protect(a??b))
-    .replace(/(`+)([^\n]*?)\1/g,(_,marker,content)=>protect(content))
-    .replace(/^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm,'$1')
-    .replace(/^ {0,3}(?:=+|-{3,})[ \t]*$/gm,'').replace(/^[ \t]*>[ \t]?/gm,'')
-    .replace(/^([ \t]*)[-+*][ \t]+\[([ xX])\][ \t]+/gm,(_,indent,checked)=>indent+(checked.toLowerCase()==='x'?'☑':'☐')+' ')
-    .replace(/^([ \t]*)[-+*][ \t]+/gm,'$1• ').replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g,'$1').replace(/\[([^\]]+)\]\[[^\]]*\]/g,'$1')
-    .replace(/^\s*\[[^\]]+\]:\s*\S+.*$/gm,'').replace(/(\*\*|__|~~)(?=\S)([\s\S]*?\S)\1/g,'$2')
-    .replace(/(^|[^\w])([*_])(?=\S)([^\n]*?\S)\2(?!\w)/g,'$1$3').replace(/\\([\\`*{}\[\]()#+.!_>~-])/g,'$1')
-    .replace(/\u0000(\d+)\u0000/g,(_,index)=>code[Number(index)]);
-}
-function mathNode(source){ const math=document.createElementNS('http://www.w3.org/1998/Math/MathML','math'); const frac=source.match(/^\\frac\{([^{}]+)\}\{([^{}]+)\}$/); if(frac){const node=document.createElementNS(math.namespaceURI,'mfrac'); for(const value of frac.slice(1)) {const mi=document.createElementNS(math.namespaceURI,'mi'); mi.textContent=value; node.append(mi);} math.append(node); return math;} const power=source.match(/^([A-Za-z0-9])\^\{?([^{}]+)\}?$/); if(power){const node=document.createElementNS(math.namespaceURI,'msup'); for(const value of power.slice(1)){const mi=document.createElementNS(math.namespaceURI,'mi'); mi.textContent=value; node.append(mi);} math.append(node); return math;} const mi=document.createElementNS(math.namespaceURI,'mi'); mi.textContent=source; math.append(mi); return math; }
-function renderMarkdown(value){ const fragment=document.createDocumentFragment(); const pattern=/\$\$([\s\S]+?)\$\$|\$([^$\n]+)\$/g; let cursor=0; for(const match of markdownText(value).matchAll(pattern)){ if(match.index>cursor) fragment.append(document.createTextNode(markdownText(value).slice(cursor,match.index))); fragment.append(mathNode((match[1]||match[2]).trim())); cursor=match.index+match[0].length; } if(cursor<markdownText(value).length) fragment.append(document.createTextNode(markdownText(value).slice(cursor))); return fragment; }
-function render(){ list.replaceChildren(...proposals.map((item,index)=>{ const p=item.proposal||{}; const article=document.createElement('article'); const id=item.approval_id; const check=document.createElement('input'); check.type='checkbox'; check.id='check-'+id; check.onchange=()=>{check.checked?selected.add(id):selected.delete(id); approve.disabled=!selected.size;}; const heading=document.createElement('label'); heading.htmlFor=check.id; heading.append(check,document.createTextNode(' Select proposal '+id)); article.append(heading); const preview=document.createElement('p'); preview.append(renderMarkdown(typeof p.preview==='string'&&p.preview||'Review this proposal.')); article.append(preview); const edit=document.createElement('button'); edit.className='secondary'; edit.textContent='Edit'; const panel=document.createElement('div'); panel.className='proposal-edit'; const name=document.createElement('input'); name.value=typeof p.name==='string'?p.name:''; name.setAttribute('aria-label','Proposed note name'); const content=document.createElement('textarea'); content.value=typeof p.content==='string'?p.content:(p.patches&&p.patches[0]&&p.patches[0].content)||''; content.setAttribute('aria-label','Proposed content'); panel.append(name,content); edit.onclick=()=>{panel.style.display=panel.style.display==='block'?'none':'block';}; article.append(edit,panel); return article;})); }
+function renderMarkdown(value){const root=document.createElement('div');root.className='preview';root.append(AINotesProposalMarkdown.renderDOM(value,document));return root;}
+function render(){ list.replaceChildren(...proposals.map((item,index)=>{ const p=item.proposal||{}; const patch=Array.isArray(p.patches)?p.patches[0]||{}:{}; const operation=typeof p.operation==='string'?p.operation:patch.operation; const article=document.createElement('article'); const id=item.approval_id; const check=document.createElement('input'); check.type='checkbox'; check.id='check-'+id; check.onchange=()=>{check.checked?selected.add(id):selected.delete(id); approve.disabled=!selected.size;}; const heading=document.createElement('label'); heading.htmlFor=check.id; heading.append(check,document.createTextNode(' Select')); article.append(heading); article.append(renderMarkdown(typeof p.preview==='string'&&p.preview||'Review this proposal.')); const edit=document.createElement('button'); edit.className='secondary'; edit.textContent='Edit'; const panel=document.createElement('div'); panel.className='proposal-edit'; const name=document.createElement('input'); name.value=typeof p.name==='string'?p.name:''; name.setAttribute('aria-label','Proposed note name'); name.hidden=operation!=='create_note'; const section=document.createElement('input'); section.value=typeof patch.section==='string'?patch.section:''; section.setAttribute('aria-label','Section heading'); section.hidden=operation!=='add'; const content=document.createElement('textarea'); content.value=typeof p.content==='string'?p.content:(typeof patch.content==='string'?patch.content:''); content.setAttribute('aria-label','Proposed content'); content.hidden=!['create_note','add','replace'].includes(operation); panel.append(name,section,content); edit.setAttribute('aria-expanded','false'); edit.onclick=()=>{const open=panel.style.display!=='block';panel.style.display=open?'block':'none';edit.setAttribute('aria-expanded',String(open));}; article.append(edit,panel); article.dataset.approvalId=id; article._editFields={name,section,content,originalName:name.value,originalSection:section.value,originalContent:content.value,hasName:operation==='create_note',hasSection:operation==='add',hasContent:['create_note','add','replace'].includes(operation)}; return article;})); }
 async function call(name,args){if(window.openai&&window.openai.callTool)return normalizeResult(await window.openai.callTool(name,args)); if(window.parent===window)throw new Error('This host cannot execute review actions. Open the secure review link.'); const id=++rpcId; const result=new Promise((resolve,reject)=>pendingCalls.set(id,{resolve,reject})); window.parent.postMessage({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}},'*'); return result;}
-approve.onclick=async()=>{const ids=proposals.map(item=>item.approval_id), chosen=[...selected], unchecked=ids.length-chosen.length; if(!confirm('Approve '+chosen.length+' selected change(s)? '+unchecked+' unchecked change(s) will be rejected. Continue?')) return; try{status.textContent='Preparing confirmation…';const prepared=await call('review_add_to_notes',{session_id:output.session_id,action:'prepare_confirmation',reviewed_approval_ids:ids,selected_approval_ids:chosen});const token=prepared.confirmation_token;if(!token)throw new Error('Confirmation could not be prepared.');status.textContent='Applying reviewed selection…';const result=await call('confirm_add_to_notes',{session_id:output.session_id,confirmation_token:token,reviewed_approval_ids:ids,selected_approval_ids:chosen});status.textContent=result.status==='completed'?'Decision completed.':(result.error||'Decision needs attention.');}catch(error){status.textContent=error instanceof Error?error.message:'Review action failed.';}};
+approve.onclick=async()=>{const ids=proposals.map(item=>item.approval_id), chosen=[...selected], unchecked=ids.length-chosen.length; if(!confirm('Approve '+chosen.length+' selected change(s)? '+unchecked+' unchecked change(s) will be rejected. Continue?')) return; try{status.textContent='Saving proposal edits…';for(const card of list.querySelectorAll('article')){const id=card.dataset.approvalId;if(!selected.has(id))continue;const fields=card._editFields;if(!fields)continue;const changed=(fields.hasContent&&fields.content.value!==fields.originalContent)||(fields.hasName&&fields.name.value!==fields.originalName)||(fields.hasSection&&fields.section.value!==fields.originalSection);if(!changed)continue;const args={session_id:output.session_id,action:'edit',approval_id:id};if(fields.hasContent)args.content=fields.content.value;if(fields.hasName)args.name=fields.name.value;if(fields.hasSection)args.section=fields.section.value;const result=await call('review_add_to_notes',args);if(result.status!=='proposal_saved')throw new Error(result.error||'A proposal edit could not be saved.');}status.textContent='Preparing confirmation…';const prepared=await call('review_add_to_notes',{session_id:output.session_id,action:'prepare_confirmation',reviewed_approval_ids:ids,selected_approval_ids:chosen});const token=prepared.confirmation_token;if(!token)throw new Error(prepared.error||'Confirmation could not be prepared.');status.textContent='Applying reviewed selection…';const result=await call('confirm_add_to_notes',{session_id:output.session_id,confirmation_token:token,reviewed_approval_ids:ids,selected_approval_ids:chosen});status.textContent=result.status==='completed'?'Decision completed.':(result.error||'Decision needs attention.');}catch(error){status.textContent=error instanceof Error?error.message:'Review action failed.';}};
 if(output)applyOutput(output); else {status.textContent='Connecting to MCP host…';connectMcpApp();}
-</script>"""
+</script>""".replace("__PROPOSAL_MARKDOWN_CORE__", proposal_markdown_core())
 
     @server.tool(
         description=(
@@ -467,22 +465,12 @@ if(output)applyOutput(output); else {status.textContent='Connecting to MCP host�
                 "origin": "ai_notes.add_to_notes",
                 "session_id": created.session.id,
                 "approval_required": True,
-                "browser_url": (
-                    f"{(settings.mcp_canonical_url or '').removesuffix('/mcp')}/api/v1/mcp/reviews/"
-                    f"{created.browser_state}/page"
-                    if created.browser_state
-                    else None
-                ),
+                "browser_url": browser_review_url(created.browser_state),
                 "next_action": "Review the proposals in the embedded app or open browser_url.",
                 "filtered_content_count": filtered_count,
                 "review": {
                     "resource_uri": "ui://ai-notes/add-to-notes-review.html",
-                    "browser_url": (
-                        f"{(settings.mcp_canonical_url or '').removesuffix('/mcp')}/api/v1/mcp/reviews/"
-                        f"{created.browser_state}/page"
-                        if created.browser_state
-                        else None
-                    ),
+                    "browser_url": browser_review_url(created.browser_state),
                     "execution_available": False,
                 },
                 "proposals": proposals,
@@ -511,6 +499,7 @@ if(output)applyOutput(output); else {status.textContent='Connecting to MCP host�
         approval_id: str | None = None,
         content: str | None = None,
         name: str | None = None,
+        section: str | None = None,
         reviewed_approval_ids: list[str] | None = None,
         selected_approval_ids: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -534,7 +523,7 @@ if(output)applyOutput(output); else {status.textContent='Connecting to MCP host�
                         raise McpSessionError("mcp_review_approval_unavailable")
                     approval = await get_assistant_service().edit_approval_proposal(
                         session, user=principal.user, workspace=principal.workspace,
-                        approval_id=approval_id, content=content, name=name,
+                        approval_id=approval_id, content=content, name=name, section=section,
                     )
                     await session.commit()
                     return {"status": "proposal_saved", "origin": "ai_notes.review_add_to_notes", "approval_id": approval.id}
