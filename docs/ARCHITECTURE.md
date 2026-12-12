@@ -414,7 +414,10 @@ ai-note-taker/
   `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
   for that same contract. It creates a model per credential-bearing attempt, enforces the configured
   route-specific structured-output strategy, disables reasoning for structured NVIDIA NIM and OpenRouter
-  routes, and retains provider finish metadata for audit diagnosis; the general-answer route leaves
+  routes, and retains provider finish metadata for audit diagnosis. It classifies OpenAI's
+  `LengthFinishReasonError` before LangChain can return its raw response as `provider_truncated`,
+  preserving only the `length` finish reason and integer usage totals for BestFit fallback and the
+  household-scoped run log; the general-answer route leaves
   provider reasoning enabled;
   it declares explicit vision capability while the existing dispatcher continues to own model selection, quota, and
   fallback. Every
@@ -593,6 +596,11 @@ and a per-card completion cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
+When an OpenAI-compatible client raises `LengthFinishReasonError` before LangChain returns its raw
+response, the provider adapter records the safe `length` finish reason, classifies the attempt as
+`provider_truncated`, and lets BestFit continue to the next eligible provider. The assistant logs
+the failed attempt with household ID, normalized actor email, and run ID, including when a later
+fallback succeeds; provider response content and credentials stay out of application logs.
 Create-note evidence batches use the smaller of the configured request target and the active
 chat adapter's context-window/per-minute-token capacity, reserving a default of 300 completion tokens per
 grounded source chunk and a 512-token safety margin. Input estimates serialize the same route-specific
@@ -805,6 +813,8 @@ flowchart TD
     PX --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
     QL --> PX
     PX -->|model failure: bounded dispatcher fallback| PX
+    PX -->|OpenAI LengthFinishReasonError before raw response| TRUNC[Classify provider_truncated; retain length + integer usage]
+    TRUNC -->|record failed attempt; household_id + normalized actor_email + run_id| PX
     PX -->|structured proposal or answer| S
     Q -->|/update note| UC
     UC -->|selected note revisions + selected indexed attachment revisions| UT[Verified update targets and source evidence]

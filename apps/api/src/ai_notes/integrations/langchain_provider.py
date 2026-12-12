@@ -6,6 +6,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
+from openai import LengthFinishReasonError
+
 from ai_notes.integrations.generative_ai import (
     GeneratedCitation,
     GeneratedProposal,
@@ -148,6 +150,26 @@ class LangChainGenerativeAiProvider:
                 raise ValueError("Provider did not return a parseable structured response.")
         except GenerativeAiError:
             raise
+        except LengthFinishReasonError as error:
+            completion = getattr(error, "completion", None)
+            finish_reason = "length"
+            raw_usage = getattr(completion, "usage", None)
+            usage = {
+                key: value
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance((value := getattr(raw_usage, key, None)), int)
+            }
+            self.last_response = {
+                "model": self.model,
+                "usage": usage,
+                "finish_reason": finish_reason,
+                "error_code": "provider_truncated",
+            }
+            raise GenerativeAiError(
+                f"{self.provider_name} returned an incomplete response.",
+                error_code="provider_truncated",
+                metadata={"finish_reason": finish_reason},
+            ) from error
         except (ValueError, TypeError) as error:
             raise GenerativeAiError(f"{self.provider_name} returned an invalid structured response.") from error
         except Exception as error:

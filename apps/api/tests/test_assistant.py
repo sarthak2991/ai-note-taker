@@ -7,6 +7,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from langchain_openai import ChatOpenAI
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -53,6 +54,8 @@ from ai_notes.integrations.generative_ai import (
     SectionPatch,
     assistant_system_prompt,
 )
+from ai_notes.integrations.langchain_models import LangChainModelConfig
+from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant import (
@@ -1128,6 +1131,140 @@ async def test_fallback_success_logs_truncated_provider_attempt_with_household_c
     assert result.answer == "Fallback answer."
     assert result.metadata["selected_provider"] == "openrouter"
     assert result.metadata["fallback_count"] == 1
+    assert (
+        f"household_id={workspace.id} actor_email=person@example.com "
+        f"run_id={run.id} provider=groq model=groq-model "
+        "finish_reason=length error_code=provider_truncated"
+    ) in caplog.text
+
+
+@pytest.mark.anyio
+async def test_langchain_length_finish_reason_falls_back_and_logs_provider_attempt(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="ai_notes.services.assistant")
+    user, workspace = await context(db_session)
+    run = AiRun(
+        workspace_id=workspace.id,
+        conversation_id=None,
+        requested_by_user_id=user.id,
+        operation=AssistantRoute.GENERAL_ANSWER.value,
+        status="running",
+        provider="best_fit",
+        model="best-fit",
+        input_references=[],
+    )
+    db_session.add(run)
+    await db_session.commit()
+
+    async def truncated_response(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert request.url.path == "/v1/chat/completions"
+        assert payload["model"] == "groq-model"
+        assert payload["response_format"]["type"] == "json_schema"
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-truncated",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "groq-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"kind":"answer","answer":"partial"',
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 256,
+                    "total_tokens": 259,
+                },
+            },
+        )
+
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(truncated_response)
+    )
+
+    class HttpFactory:
+        def create(self, *, config: LangChainModelConfig, api_key: str) -> ChatOpenAI:
+            return ChatOpenAI(
+                model=config.model,
+                api_key=api_key,
+                base_url=config.base_url,
+                http_async_client=http_client,
+                timeout=config.timeout_seconds,
+                max_completion_tokens=config.max_completion_tokens,
+                max_retries=0,
+                temperature=0,
+                use_responses_api=False,
+            )
+
+    class FallbackCandidate:
+        provider_name = "openrouter"
+        model = "openrouter-model"
+        api_key = None
+        supports_vision = False
+
+        def create_input_token_capacity(
+            self, *, completion_tokens: int, safety_margin_tokens: int
+        ) -> int:
+            return 30_000
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            return GeneratedResult(
+                kind="answer", answer="Fallback answer.", metadata={"model": self.model}
+            )
+
+    truncated_provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig(
+            "groq", "groq-model", "https://provider.test/v1", 12, 256,
+            structured_output="json_schema", context_window_tokens=20_000,
+        ),
+        factory=HttpFactory(),  # type: ignore[arg-type]
+    )
+    dispatcher = BestFitGenerativeAiProvider(
+        [truncated_provider, FallbackCandidate()]  # type: ignore[list-item]
+    )
+    audited = _AuditedProvider(
+        provider=dispatcher,
+        audit=None,
+        session=db_session,
+        workspace=workspace,
+        user=user,
+        run=run,
+    )
+
+    try:
+        result = await audited.generate(
+            prompt="Answer this general question.",
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier="test",
+            api_keys={"groq": "groq-secret", "openrouter": "openrouter-secret"},
+        )
+    finally:
+        await http_client.aclose()
+
+    assert result.answer == "Fallback answer."
+    assert result.metadata["selected_provider"] == "openrouter"
+    assert result.metadata["fallback_count"] == 1
+    assert truncated_provider.last_response == {
+        "model": "groq-model",
+        "usage": {
+            "prompt_tokens": 3,
+            "completion_tokens": 256,
+            "total_tokens": 259,
+        },
+        "finish_reason": "length",
+        "error_code": "provider_truncated",
+    }
     assert (
         f"household_id={workspace.id} actor_email=person@example.com "
         f"run_id={run.id} provider=groq model=groq-model "
