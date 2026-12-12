@@ -81,6 +81,7 @@ from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
     WorkspaceItemNotFoundError,
+    WorkspaceService,
 )
 from ai_notes.services.mcp_add_sessions import McpAddSessionService, SelectedContent
 
@@ -2914,6 +2915,194 @@ async def test_create_proposal_uses_edited_content_in_group_decision(
 
     assert result[0].status == "executed"
     assert workspace_service.executed == [("create_note", ("Edited.md", "Edited content"))]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("title", ["Bad/Title.md", "Bad\x00Title.md"])
+async def test_group_create_with_invalid_title_fails_before_execution_claim(
+    db_session: AsyncSession,
+    title: str,
+) -> None:
+    user, workspace = await context(db_session)
+    approval = ApprovalRequest(
+        workspace_id=workspace.id,
+        requested_by_user_id=user.id,
+        operation="create_note",
+        target_type="workspace",
+        target_id=workspace.id,
+        proposal={
+            "operation": "create_note",
+            "target_id": None,
+            "name": title,
+            "content": "Content remains available for a corrected retry.",
+            "tag_ids": [],
+            "preview": "",
+            "reason": "",
+            "source_refs": [],
+        },
+    )
+    db_session.add(approval)
+    await db_session.commit()
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    with pytest.raises(AssistantError, match="unsupported characters"):
+        await service.decide_approval_group(
+            db_session,
+            user=user,
+            workspace=workspace,
+            reviewed_approval_ids=[approval.id],
+            selected_approval_ids=[approval.id],
+        )
+
+    await db_session.refresh(approval)
+    assert approval.status == "pending"
+    assert approval.execution_id is None
+    assert list(await db_session.scalars(select(ApprovalExecution))) == []
+    assert workspace_service.executed == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_name", "raw_heading", "normalized_name", "normalized_heading"),
+    [
+        ("Bad/Title.md", "Bad/Title", "Bad - Title.md", "Bad - Title"),
+        ("Bad\x00Title.md", "Bad\x00Title", "BadTitle.md", "BadTitle"),
+        ("Valid title", "Valid title", "Valid title", "Valid title"),
+    ],
+)
+async def test_generated_create_title_is_normalized_before_pending_approval_persists(
+    db_session: AsyncSession,
+    raw_name: str,
+    raw_heading: str,
+    normalized_name: str,
+    normalized_heading: str,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note",
+                    target_id=None,
+                    name=raw_name,
+                    content=f"# {raw_heading}\nGenerated content.",
+                    tag_ids=(),
+                    preview="Create generated note.",
+                    reason="Requested.",
+                ),
+            )
+        ),
+    )
+
+    result = await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Create a note.",
+        note_ids=[],
+        explicit_route="create_note",
+    )
+
+    assert result.kind == "proposal"
+    assert result.proposal is not None
+    assert result.approval_id is not None
+    assert result.proposal["name"] == normalized_name
+    assert result.proposal["content"] == f"# {normalized_heading}\nGenerated content."
+    approval = await db_session.get(ApprovalRequest, result.approval_id)
+    assert approval is not None
+    assert approval.status == "pending"
+    assert approval.proposal["name"] == normalized_name
+    assert approval.proposal["content"] == result.proposal["content"]
+    assert WorkspaceService.validate_note_name(normalized_name) == normalized_heading
+    assert workspace_service.executed == []
+
+
+@pytest.mark.anyio
+async def test_explicit_named_create_preserves_valid_expected_title_exactly(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    exact_name = "Exact title.md"
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note",
+                    target_id=None,
+                    name=exact_name,
+                    content="# Exact title\nGenerated content.",
+                    tag_ids=(),
+                    preview="Create exact title note.",
+                    reason="Explicit destination.",
+                ),
+            )
+        ),
+    )
+
+    result = await service.submit_named_create(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Generated content.",
+        name=exact_name,
+    )
+
+    assert result.kind == "proposal"
+    assert result.proposal is not None
+    assert result.approval_id is not None
+    assert result.proposal["name"] == exact_name
+    approval = await db_session.get(ApprovalRequest, result.approval_id)
+    assert approval is not None
+    assert approval.status == "pending"
+    assert approval.proposal["name"] == exact_name
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("invalid_name", ["Bad/Title.md", "Bad\x00Title.md"])
+async def test_explicit_named_create_rejects_invalid_expected_title_before_proposal(
+    db_session: AsyncSession,
+    invalid_name: str,
+) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="create_note",
+                target_id=None,
+                name=invalid_name,
+                content="# Bad title\nGenerated content.",
+                tag_ids=(),
+                preview="Create invalid title note.",
+                reason="Explicit destination.",
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    with pytest.raises(AssistantError, match="unsupported characters"):
+        await service.submit_named_create(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Generated content.",
+            name=invalid_name,
+        )
+
+    assert len(provider.calls) == 1
+    assert list(await db_session.scalars(select(ApprovalRequest))) == []
 
 
 @pytest.mark.anyio

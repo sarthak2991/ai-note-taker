@@ -1860,9 +1860,14 @@ class WorkspaceService:
         return clean
 
     @classmethod
-    def _google_document_name(cls, value: str) -> str:
+    def validate_note_name(cls, value: str | None) -> str:
+        """Validate and normalize a proposed Google Docs note title."""
         name = cls._clean_name(value, "Untitled note")
         return name[:-3] if name.casefold().endswith(".md") else name
+
+    @classmethod
+    def _google_document_name(cls, value: str) -> str:
+        return cls.validate_note_name(value)
 
     @staticmethod
     def _log(message: str, workspace: Workspace, user: User, item_id: str) -> None:

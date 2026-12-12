@@ -61,6 +61,7 @@ from ai_notes.services.user_ai_preferences import (
 from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
+    WorkspaceContentError,
     WorkspaceItemNotFoundError,
     WorkspaceService,
 )
@@ -2220,6 +2221,15 @@ class AssistantService:
                     "The proposal group changed. Refresh it before confirming."
                 )
 
+        if operations == {"create_note"} and selected:
+            stored_proposal = selected[0].edited_proposal or selected[0].proposal
+            raw_name = stored_proposal.get("name")
+            if isinstance(raw_name, str):
+                try:
+                    WorkspaceService.validate_note_name(raw_name)
+                except WorkspaceContentError as error:
+                    raise AssistantError(str(error)) from error
+
         request_hash = hashlib.sha256(
             json.dumps(
                 {"reviewed": reviewed_approval_ids, "selected": selected_approval_ids},
@@ -2579,6 +2589,36 @@ class AssistantService:
                 raise GenerativeAiError("The requested named note was not returned as a create proposal.")
             if proposal.name != expected_create_name:
                 raise GenerativeAiError("The create proposal did not preserve the requested note name.")
+            try:
+                WorkspaceService.validate_note_name(expected_create_name)
+            except WorkspaceContentError as error:
+                raise AssistantError(str(error)) from error
+        elif proposal.operation == "create_note":
+            original_name = proposal.name or ""
+            normalized_name = re.sub(
+                r"\s+",
+                " ",
+                original_name.replace("/", " - ").replace("\x00", ""),
+            ).strip()
+            normalized_name = normalized_name or "Untitled note"
+            WorkspaceService.validate_note_name(normalized_name)
+            if normalized_name != proposal.name:
+                content = proposal.content
+                if content is not None:
+                    first_line, separator, remainder = content.partition("\n")
+                    heading = first_line.removesuffix("\r")
+                    heading_titles = {f"# {original_name}": normalized_name}
+                    if original_name.casefold().endswith(".md"):
+                        normalized_stem = (
+                            normalized_name[:-3]
+                            if normalized_name.casefold().endswith(".md")
+                            else normalized_name
+                        )
+                        heading_titles[f"# {original_name[:-3]}"] = normalized_stem
+                    rewritten_heading = heading_titles.get(heading)
+                    if rewritten_heading is not None:
+                        content = f"# {rewritten_heading}{separator}{remainder}"
+                proposal = replace(proposal, name=normalized_name, content=content)
         if proposal.operation == "update_note":
             proposal = replace(
                 proposal,

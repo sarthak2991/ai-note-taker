@@ -206,6 +206,8 @@ ai-note-taker/
   still requires only `notes:read`, while proposal tools enforce `notes:propose` themselves.
   Complete pending
   update-note groups are required; stale conflicts return a replayable, privacy-safe MCP result.
+  Selected create proposal titles use the same workspace validation as note creation before the durable
+  approval execution claim; unsupported slash or NUL characters leave the proposal pending for correction.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
@@ -398,6 +400,11 @@ ai-note-taker/
   proposals, and combined answers each use a least-privileged route-specific
   system prompt; create/update prompts include only the immediately prior
   compatible create/update exchange.
+  Before saving a generated create proposal, the shared persistence path replaces `/` with ` - `,
+  removes NUL, collapses whitespace, and falls back to `Untitled note`; it preserves a generated
+  `.md` suffix and updates the leading `#` heading only when that heading exactly matches the
+  generated title or its `.md` stem. Explicit requested titles are kept exact and validated before
+  proposal persistence. Approval-time title validation remains a guard for edited or legacy proposals.
   Interrupted executions are recovered to an explicit safe-dismiss state rather
   than replayed automatically.
 - `apps/api/src/ai_notes/integrations/google_oauth.py` and `google_drive.py` are
@@ -707,7 +714,8 @@ flowchart TD
     M -->|+ → Attach indexed document; indexed rows toggle Select / Selected| DS[Indexed document selection panel]
     DS -->|Toggle indexed documents; panel stays open| DS
     DS -->|Close or backdrop| M
-    M -->|Approve selected: platform confirmation, then grouped decision| A
+    M -->|Approve selected: platform confirmation, then grouped decision| A[Approval service]
+    A -->|selected create title invalid: controlled error; proposal remains pending| M
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
     S --> K{Knowledge scope}
@@ -820,7 +828,7 @@ flowchart TD
     PX -->|model failure: bounded dispatcher fallback| PX
     PX -->|OpenAI LengthFinishReasonError before raw response| TRUNC[Classify provider_truncated; retain length + integer usage]
     TRUNC -->|record failed attempt; household_id + normalized actor_email + run_id| PX
-    PX -->|structured proposal or answer| S
+    PX -->|structured answer; create proposal with generated title normalized before approval| S
     Q -->|/update note| UC
     UC -->|selected note revisions + selected indexed attachment revisions| UT[Verified update targets and source evidence]
     UT --> UM[Internal 50/50 semantic + lexical mapping; score ≥ 0.70]
@@ -859,8 +867,8 @@ flowchart TD
     MG -->|proposal only| A
     MG -->|pending grouped proposals; no write| HREV
     MC -->|pending exact-title proposal; no write| HREV
-    MCPCONFIRM -->|selected proposals apply; unchecked reviewed proposals reject| A[Approval service]
-    A -->|atomically claim group; one Docs write per selected note patches| S
+    MCPCONFIRM -->|selected proposals apply; unchecked reviewed proposals reject| A
+    A -->|valid group: atomically claim; one Docs write per selected note patches| S
 ```
 
 ### Current and planned user journey
