@@ -713,27 +713,6 @@ async def test_unmapped_update_routing_rejects_invalid_refs_and_destinations(
         )
 
 
-class BatchedCreateProvider(FakeProvider):
-    async def generate(self, **values: object) -> GeneratedResult:
-        self.sources = values["sources"]  # type: ignore[assignment]
-        self.calls.append(values)
-        call_number = len(self.calls)
-        refs = tuple(source.ref for source in self.sources)
-        return GeneratedResult(
-            kind="proposal",
-            proposal=GeneratedProposal(
-                operation="create_note",
-                target_id=None,
-                name="Generated.md",
-                content=f"# Draft {call_number}\n\nSOURCE {refs[0]}",
-                tag_ids=(),
-                preview="Create a note.",
-                reason="Requested.",
-                source_refs=(refs[0],) if call_number < 3 else ("batch-1", "batch-2"),
-            ),
-        )
-
-
 class PerSelectedNoteUpdateProvider(FakeProvider):
     async def generate(self, **values: object) -> GeneratedResult:
         sources = values["sources"]
@@ -3235,101 +3214,254 @@ async def test_create_note_proposal_requires_approval_in_the_single_mode(
 
 
 @pytest.mark.anyio
-async def test_create_note_batches_evidence_and_rewrites_merge_citations() -> None:
-    provider = BatchedCreateProvider(GeneratedResult(kind="proposal"))
+async def test_create_note_oversized_section_continues_with_draft_and_appends_deterministically() -> None:
+    class ContinuationProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            sources = values["sources"]
+            context = values["conversation_context"]
+            assert isinstance(sources, list)
+            assert isinstance(context, list)
+            self.calls.append(values)
+            call_number = len(self.calls)
+            if call_number == 1:
+                assert [source.ref for source in sources] == [
+                    "chunk-1", "chunk-2", "chunk-3", "chunk-4"
+                ]
+                assert context == []
+                return GeneratedResult(
+                    kind="proposal",
+                    proposal=GeneratedProposal(
+                        operation="create_note", target_id=None, name="Generated.md",
+                        content="## Plan\nFirst sentence.", tag_ids=(), preview="Create a note.",
+                        reason="Requested.",
+                        source_refs=("chunk-1", "chunk-2", "chunk-3", "chunk-4"),
+                    ),
+                )
+
+            assert [source.ref for source in sources] == ["continuation-draft", "chunk-5"]
+            assert sources[0].source_type == "draft"
+            assert "UNFINISHED SECTION DRAFT" in sources[0].content
+            assert "## Plan\nFirst sentence." in sources[0].content
+            assert "ORIGINAL SOURCE REFS:\nchunk-1" in sources[0].content
+            assert all(
+                raw_text not in source.content
+                for source in sources
+                for raw_text in (
+                    "raw chunk one", "raw chunk two", "raw chunk three", "raw chunk four"
+                )
+            )
+            assert sources[1].content == "raw chunk five"
+            assert context == []
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note", target_id=None, name="Generated.md",
+                    content="## Plan\nFirst sentence.\nSecond sentence.", tag_ids=(),
+                    preview="Create a note.", reason="Requested.",
+                    source_refs=("chunk-1", "chunk-2", "chunk-3", "chunk-4", "chunk-5"),
+                ),
+            )
+
+    provider = ContinuationProvider(GeneratedResult(kind="proposal"))
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
-        create_evidence_batch_characters=8,
-        create_reserved_completion_tokens=1,
+        create_reserved_completion_tokens=4_096,
         create_safety_margin_tokens=0,
     )
     sources = [
-        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x" * 8)
-        for value in range(1, 3)
+        GroundingSource(
+            f"chunk-{value}", "note", "drive", "Note", "r1",
+            f"raw chunk {['one', 'two', 'three', 'four', 'five'][value - 1]}",
+            section_path=("Plan",),
+        )
+        for value in range(1, 6)
     ]
 
     result = await service._generate_create_proposal(
+        provider=provider, prompt="Create a note", sources=sources, instructions=[],
+        safety_identifier="test", api_key=None, conversation_context=[],
+    )
+
+    assert [call["route"] for call in provider.calls] == [
+        AssistantRoute.CREATE_NOTE, AssistantRoute.CREATE_NOTE
+    ]
+    assert result.proposal is not None
+    assert result.proposal.source_refs == (
+        "chunk-1", "chunk-2", "chunk-3", "chunk-4", "chunk-5"
+    )
+    assert result.proposal.content == (
+        "# Generated.md\n\n## Plan\n\nFirst sentence.\nSecond sentence."
+    )
+
+
+@pytest.mark.anyio
+async def test_create_note_sections_group_in_stable_first_seen_and_source_order() -> None:
+    class StableSectionProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            self.calls.append(values)
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            refs = tuple(source.ref for source in sources if source.source_type != "draft")
+            assert values["conversation_context"] == []
+            if len(self.calls) == 1:
+                assert refs == ("a-1", "a-2")
+                return GeneratedResult(
+                    kind="proposal",
+                    proposal=GeneratedProposal(
+                        operation="create_note", target_id=None, name="Generated.md",
+                        content="## A\nCompleted A.", tag_ids=(), preview="Create a note.",
+                        reason="Requested.", source_refs=refs,
+                    ),
+                )
+            assert refs == ("b-1",)
+            assert all("Completed A." not in source.content for source in sources)
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note", target_id=None, name="Generated.md",
+                    content="## B\nCompleted B.", tag_ids=(), preview="Create a note.",
+                    reason="Requested.", source_refs=refs,
+                ),
+            )
+
+    provider = StableSectionProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type],
         provider=provider,
-        prompt="Create a note",
-        sources=sources,
-        instructions=[],
-        safety_identifier="test",
-        api_key=None,
-        conversation_context=[],
+        create_reserved_completion_tokens=8_192,
+    )
+    sources = [
+        GroundingSource("a-1", "note", "drive", "Note", "r1", "first", section_path=("A",)),
+        GroundingSource("b-1", "note", "drive", "Note", "r1", "second", section_path=("B",)),
+        GroundingSource("a-2", "note", "drive", "Note", "r1", "third", section_path=("A",)),
+    ]
+
+    result = await service._generate_create_proposal(
+        provider=provider, prompt="Create a note", sources=sources, instructions=[],
+        safety_identifier="test", api_key=None, conversation_context=[],
+    )
+
+    assert len(provider.calls) == 2
+    assert result.proposal is not None
+    assert result.proposal.content.index("## A") < result.proposal.content.index("## B")
+
+
+@pytest.mark.anyio
+async def test_create_note_same_section_path_in_different_documents_has_independent_drafts() -> None:
+    class DocumentSectionProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            self.calls.append(values)
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            if len(self.calls) == 1:
+                assert [source.ref for source in sources] == [
+                    "doc-1-chunk-1", "doc-1-chunk-2", "doc-1-chunk-3", "doc-1-chunk-4"
+                ]
+                return GeneratedResult(
+                    kind="proposal",
+                    proposal=GeneratedProposal(
+                        operation="create_note", target_id=None, name="Generated.md",
+                        content="## Plan\nDoc one unfinished.", tag_ids=(),
+                        preview="Create a note.", reason="Requested.",
+                        source_refs=tuple(source.ref for source in sources),
+                    ),
+                )
+            if len(self.calls) == 2:
+                assert [source.ref for source in sources] == [
+                    "continuation-draft", "doc-1-chunk-5"
+                ]
+                assert "Doc one unfinished." in sources[0].content
+                assert "doc-1-chunk-1" in sources[0].content
+                return GeneratedResult(
+                    kind="proposal",
+                    proposal=GeneratedProposal(
+                        operation="create_note", target_id=None, name="Generated.md",
+                        content="## Plan\nDoc one completed.", tag_ids=(),
+                        preview="Create a note.", reason="Requested.",
+                        source_refs=(
+                            "doc-1-chunk-1", "doc-1-chunk-2", "doc-1-chunk-3",
+                            "doc-1-chunk-4", "doc-1-chunk-5",
+                        ),
+                    ),
+                )
+
+            assert len(self.calls) == 3
+            assert [source.ref for source in sources] == ["doc-2-chunk-1"]
+            assert all(source.source_type != "draft" for source in sources)
+            assert all("Doc one" not in source.content for source in sources)
+            assert all("doc-1-chunk-1" not in source.content for source in sources)
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note", target_id=None, name="Generated.md",
+                    content="## Plan\nDoc two draft.", tag_ids=(), preview="Create a note.",
+                    reason="Requested.", source_refs=("doc-2-chunk-1",),
+                ),
+            )
+
+    provider = DocumentSectionProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        create_reserved_completion_tokens=4_096,
+    )
+    sources = [
+        GroundingSource(
+            f"doc-1-chunk-{index}", "doc-1", "drive-doc-1", "Doc 1", "r1", "evidence",
+            section_path=("Plan",),
+        )
+        for index in range(1, 6)
+    ] + [
+        GroundingSource(
+            "doc-2-chunk-1", "doc-2", "drive-doc-2", "Doc 2", "r1", "other evidence",
+            section_path=("Plan",),
+        )
+    ]
+
+    result = await service._generate_create_proposal(
+        provider=provider, prompt="Create a note", sources=sources, instructions=[],
+        safety_identifier="test", api_key=None, conversation_context=[],
     )
 
     assert len(provider.calls) == 3
     assert result.proposal is not None
-    assert result.proposal.source_refs == ("chunk-1", "chunk-2")
-    assert result.metadata["create_evidence_batches"] == 2
-    merge_call = provider.calls[-1]
-    assert [call["max_completion_tokens"] for call in provider.calls] == [1, 1, 2]
-    assert merge_call["route"] == AssistantRoute.MERGE_NOTE
-    merge_input_tokens = service._create_request_tokens(
-        merge_call["sources"],  # type: ignore[arg-type]
-        prompt=merge_call["prompt"],  # type: ignore[arg-type]
-        instructions=merge_call["instructions"],  # type: ignore[arg-type]
-        conversation_context=merge_call["conversation_context"],  # type: ignore[arg-type]
-        route=AssistantRoute.MERGE_NOTE,
-    )
-    assert merge_call["max_completion_tokens"] <= max(1, merge_input_tokens // 2)
-    assert [source.ref for source in merge_call["sources"]] == ["batch-1", "batch-2"]
-    assert all("SOURCE REFS (" not in source.content for source in merge_call["sources"])
-    assert [source.content for source in merge_call["sources"]] == [
-        "DRAFT:\n# Draft 1\n\nSOURCE chunk-1",
-        "DRAFT:\n# Draft 2\n\nSOURCE chunk-2",
-    ]
+    assert "Doc one completed." in result.proposal.content
+    assert "Doc two draft." in result.proposal.content
 
 
 @pytest.mark.anyio
-async def test_create_note_batches_accepts_original_chunk_citations_from_merge() -> None:
-    class OriginalChunkCitationProvider(BatchedCreateProvider):
+async def test_create_note_rejects_unknown_refs_during_section_continuation() -> None:
+    class InvalidContinuationProvider(FakeProvider):
         async def generate(self, **values: object) -> GeneratedResult:
-            result = await super().generate(**values)
-            if len(self.calls) == 3:
-                assert result.proposal is not None
-                return GeneratedResult(
-                    kind="proposal",
-                    proposal=GeneratedProposal(
-                        operation=result.proposal.operation,
-                        target_id=result.proposal.target_id,
-                        name=result.proposal.name,
-                        content=result.proposal.content,
-                        tag_ids=result.proposal.tag_ids,
-                        preview=result.proposal.preview,
-                        reason=result.proposal.reason,
-                        source_refs=("chunk-2",),
-                        patches=result.proposal.patches,
-                    ),
-                )
-            return result
+            self.calls.append(values)
+            refs = ("chunk-1",) if len(self.calls) == 1 else ("untrusted-ref",)
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note", target_id=None, name="Generated.md",
+                    content="## Plan\nDraft.", tag_ids=(), preview="Create a note.",
+                    reason="Requested.", source_refs=refs,
+                ),
+            )
 
-    provider = OriginalChunkCitationProvider(GeneratedResult(kind="proposal"))
+    provider = InvalidContinuationProvider(GeneratedResult(kind="proposal"))
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
-        create_evidence_batch_characters=8,
-        create_reserved_completion_tokens=1,
-        create_safety_margin_tokens=0,
+        create_reserved_completion_tokens=4_096,
     )
     sources = [
-        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x" * 8)
-        for value in range(1, 3)
+        GroundingSource(f"chunk-{value}", "note", "drive", "Note", "r1", "x" * 8,
+                        section_path=("Plan",))
+        for value in range(1, 6)
     ]
 
-    result = await service._generate_create_proposal(
-        provider=provider,
-        prompt="Create a note",
-        sources=sources,
-        instructions=[],
-        safety_identifier="test",
-        api_key=None,
-        conversation_context=[],
-    )
-
-    assert result.proposal is not None
-    assert result.proposal.source_refs == ("chunk-2",)
+    with pytest.raises(GenerativeAiError, match="unknown create-note source"):
+        await service._generate_create_proposal(
+            provider=provider, prompt="Create a note", sources=sources, instructions=[],
+            safety_identifier="test", api_key=None, conversation_context=[],
+        )
 
 
 class CreateBatchCaptureProvider(FakeProvider):
@@ -3338,9 +3470,15 @@ class CreateBatchCaptureProvider(FakeProvider):
         self.calls.append(values)
         sources = values["sources"]
         assert isinstance(sources, list)
-        refs = tuple(source.ref for source in sources)
-        route = values["route"]
-        cited_refs = refs if route == AssistantRoute.MERGE_NOTE else refs[:1]
+        carried_refs = tuple(
+            line.strip()
+            for source in sources
+            if source.source_type == "draft"
+            for line in source.content.split("ORIGINAL SOURCE REFS:\n", 1)[-1].splitlines()
+            if line.strip()
+        )
+        raw_refs = tuple(source.ref for source in sources if source.source_type != "draft")
+        cited_refs = tuple(dict.fromkeys((*carried_refs, *raw_refs)))
         return GeneratedResult(
             kind="proposal",
             proposal=GeneratedProposal(
@@ -3379,6 +3517,38 @@ async def test_create_note_default_completion_reservation_is_300_per_source() ->
 
 
 @pytest.mark.anyio
+async def test_create_note_single_batch_returns_generated_proposal_unchanged() -> None:
+    generated = GeneratedResult(
+        kind="proposal",
+        proposal=GeneratedProposal(
+            operation="create_note", target_id=None, name="Original title",
+            content="# Original title\n\nBody.", tag_ids=("tag-1",),
+            preview="Original preview.", reason="Original reason.",
+            source_refs=("chunk-1",),
+        ),
+        metadata={"provider_field": "preserved"},
+    )
+    provider = FakeProvider(generated)
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    result = await service._generate_create_proposal(
+        provider=provider,
+        prompt="Create a note",
+        sources=[GroundingSource("chunk-1", "note", "drive", "Note", "r1", "tiny")],
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        conversation_context=[],
+    )
+
+    assert result is generated
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("source_count", "expected_batches"),
     [(54, [54]), (55, [54, 1])],
@@ -3407,11 +3577,12 @@ async def test_create_note_batch_boundary_respects_16384_output_cap(
     )
 
     draft_calls = [call for call in provider.calls if call["route"] == AssistantRoute.CREATE_NOTE]
-    assert [len(call["sources"]) for call in draft_calls] == expected_batches  # type: ignore[arg-type]
-    assert [call["max_completion_tokens"] for call in draft_calls] == [
-        batch_size * 300 for batch_size in expected_batches
-    ]
+    assert [
+        sum(source.source_type != "draft" for source in call["sources"])
+        for call in draft_calls
+    ] == expected_batches
     assert all(call["max_completion_tokens"] <= 16_384 for call in draft_calls)
+    assert len(provider.calls) == len(draft_calls)
 
 
 @pytest.mark.anyio
@@ -3441,20 +3612,26 @@ async def test_create_note_180_sources_are_packed_without_losing_citations() -> 
     draft_batches = [call["sources"] for call in draft_calls]
     assert len(draft_calls) == 4
     assert all(len(batch) <= 54 for batch in draft_batches)  # type: ignore[arg-type]
-    assert [call["max_completion_tokens"] for call in draft_calls] == [
-        len(batch) * 300 for batch in draft_batches  # type: ignore[arg-type]
-    ]
+    assert all(
+        call["max_completion_tokens"] <= 16_384
+        and call["max_completion_tokens"] >= len(batch) * 300
+        for call, batch in zip(draft_calls, draft_batches, strict=True)
+    )
     assert all(call["max_completion_tokens"] <= 16_384 for call in draft_calls)
-    observed_refs = [source.ref for batch in draft_batches for source in batch]  # type: ignore[union-attr]
+    observed_refs = [
+        source.ref
+        for batch in draft_batches
+        for source in batch
+        if source.source_type != "draft"
+    ]  # type: ignore[union-attr]
     expected_refs = [source.ref for source in sources]
     assert sorted(observed_refs) == sorted(expected_refs)
     assert len(observed_refs) == len(set(observed_refs))
     assert result.proposal is not None
     assert sorted(result.proposal.source_refs) == sorted(expected_refs)
     assert result.metadata["create_evidence_batches"] == 4
-    merge_call = provider.calls[-1]
-    assert merge_call["route"] == AssistantRoute.MERGE_NOTE
-    assert merge_call["max_completion_tokens"] == 16_384
+    assert len(provider.calls) == len(draft_calls) == 4
+    assert all(call["route"] == AssistantRoute.CREATE_NOTE for call in provider.calls)
 
 
 @pytest.mark.parametrize(
@@ -3563,16 +3740,14 @@ def test_create_batch_packing_counts_default_guidance_in_system_prompt() -> None
 
 
 @pytest.mark.anyio
-async def test_create_note_merge_fails_when_provider_cannot_fit_reserved_output() -> None:
-    class MergeCapacityLimitedProvider(CreateBatchCaptureProvider):
+async def test_create_note_is_batched_without_a_merge_request() -> None:
+    class CapacityLimitedProvider(CreateBatchCaptureProvider):
         def create_input_token_capacity(
             self, *, completion_tokens: int, safety_margin_tokens: int
         ) -> int:
-            if completion_tokens == 16_384:
-                return 0
             return 50_000 - completion_tokens - safety_margin_tokens
 
-    provider = MergeCapacityLimitedProvider(GeneratedResult(kind="proposal"))
+    provider = CapacityLimitedProvider(GeneratedResult(kind="proposal"))
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
@@ -3582,19 +3757,19 @@ async def test_create_note_merge_fails_when_provider_cannot_fit_reserved_output(
         for value in range(180)
     ]
 
-    with pytest.raises(AssistantCapacityError):
-        await service._generate_create_proposal(
-            provider=provider,
-            prompt="Create a note",
-            sources=sources,
-            instructions=[],
-            safety_identifier="test",
-            api_key=None,
-            conversation_context=[],
-        )
+    result = await service._generate_create_proposal(
+        provider=provider,
+        prompt="Create a note",
+        sources=sources,
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        conversation_context=[],
+    )
 
     assert sum(call["route"] == AssistantRoute.CREATE_NOTE for call in provider.calls) == 4
     assert not any(call["route"] == AssistantRoute.MERGE_NOTE for call in provider.calls)
+    assert result.proposal is not None
 
 
 def test_create_batch_budget_honors_provider_context_and_quota_capacity() -> None:

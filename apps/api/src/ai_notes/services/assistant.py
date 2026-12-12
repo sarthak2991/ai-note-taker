@@ -38,7 +38,10 @@ from ai_notes.services.ai_credentials import (
     AiCredentialService,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.assistant_prompts import build_legacy_messages
+from ai_notes.services.assistant_prompts import (
+    CREATE_SECTION_DRAFT_GUIDANCE,
+    build_legacy_messages,
+)
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.llm_audit import LlmAuditService
@@ -908,7 +911,7 @@ class AssistantService:
         api_keys: dict[str, str] | None = None,
         include_default_create_guidance: bool = False,
     ) -> GeneratedResult:
-        """Draft bounded evidence batches, then merge them into one approvable proposal."""
+        """Draft oversized create requests section by section within provider budgets."""
         batches = self._source_batches(
             provider,
             sources,
@@ -933,105 +936,297 @@ class AssistantService:
                 max_completion_tokens=self._create_action_completion_tokens(len(sources)),
                 include_default_create_guidance=include_default_create_guidance,
             )
-        drafts: list[GeneratedProposal] = []
-        batch_refs: dict[str, tuple[str, ...]] = {}
-        for index, batch in enumerate(batches, start=1):
-            result = await provider.generate(
-                prompt=prompt,
-                route=AssistantRoute.CREATE_NOTE,
-                sources=batch,
-                instructions=instructions,
-                safety_identifier=safety_identifier,
-                api_key=api_key,
-                api_keys=api_keys or {},
-                conversation_context=[],
-                max_completion_tokens=self._create_action_completion_tokens(len(batch)),
-                include_default_create_guidance=include_default_create_guidance,
+        section_groups: dict[
+            tuple[str, str | None, tuple[str, ...]], list[GroundingSource]
+        ] = {}
+        for source in sources:
+            document_id = (
+                source.attachment_id
+                or source.drive_file_id
+                or source.note_id
+                or source.ref
             )
-            if result.kind != "proposal" or result.proposal is None:
-                raise GenerativeAiError("Groq did not return a create-note draft.")
-            drafts.append(result.proposal)
-            batch_refs[f"batch-{index}"] = tuple(source.ref for source in batch)
-        merge_sources = [
-            GroundingSource(
-                ref=f"batch-{index}",
-                note_id=None,
-                drive_file_id="generated-batch",
-                name=f"Grounded draft {index}",
-                revision_id="draft",
-                content=f"DRAFT:\n{draft.content or draft.preview or ''}",
-                source_type="draft",
-            )
-            for index, draft in enumerate(drafts, start=1)
-        ]
-        merge_prompt = (
-            f"Create one coherent note for this request: {prompt}\n"
-            "Merge the grounded drafts without adding unsupported facts. Cite the original "
-            "source refs embedded in draft content; Avoid citing batch refs."
-        )
-        merge_input_tokens = self._create_request_tokens(
-            merge_sources,
-            prompt=merge_prompt,
-            instructions=instructions,
-            conversation_context=conversation_context,
-            route=AssistantRoute.MERGE_NOTE,
-        )
-        merged = await provider.generate(
-            prompt=merge_prompt,
-            route=AssistantRoute.MERGE_NOTE,
-            sources=merge_sources,
-            instructions=instructions,
-            safety_identifier=safety_identifier,
-            api_key=api_key,
-            api_keys=api_keys or {},
-            conversation_context=conversation_context,
-            max_completion_tokens=self._create_completion_capacity(
-                provider,
-                requested_tokens=self._create_action_completion_tokens(len(sources)),
-                input_tokens=merge_input_tokens,
+            group_key = (document_id, source.revision_id, tuple(source.section_path))
+            section_groups.setdefault(group_key, []).append(source)
+
+        completed_sections: list[
+            tuple[tuple[str, str | None], tuple[str, ...], GeneratedProposal]
+        ] = []
+        draft_call_count = 0
+        last_call_metadata: dict[str, object] = {}
+        for group_key, section_sources in section_groups.items():
+            document_identity = group_key[:2]
+            section_path = group_key[2]
+            section_prompt = self._create_section_prompt(prompt, section_path)
+            remaining = list(section_sources)
+            unfinished_content: str | None = None
+            carried_refs: tuple[str, ...] = ()
+            section_proposal: GeneratedProposal | None = None
+            while remaining:
+                request_prompt = (
+                    f"{section_prompt}\n\nContinue only this unfinished section. "
+                    "Return its complete revised content; do not repeat any other section."
+                    if unfinished_content is not None
+                    else section_prompt
+                )
+                continuation_source = None
+                request_sources = list(remaining)
+                continuation_output_reserve = 0
+                if unfinished_content is not None:
+                    continuation_source = GroundingSource(
+                        ref="continuation-draft",
+                        note_id=None,
+                        drive_file_id="generated-section-draft",
+                        name=f"Unfinished section: {' > '.join(section_path) or 'Document'}",
+                        revision_id="draft",
+                        content=(
+                            "UNFINISHED SECTION DRAFT; revise and return this section in full:\n"
+                            f"{unfinished_content}\n\n"
+                            "ORIGINAL SOURCE REFS:\n" + "\n".join(carried_refs)
+                        ),
+                        source_type="draft",
+                        section_path=section_path,
+                    )
+                    request_sources.insert(0, continuation_source)
+                    continuation_output_reserve = (len(unfinished_content) + 3) // 4
+                    if (
+                        continuation_output_reserve
+                        + 2 * self.create_reserved_completion_tokens
+                        > 16_384
+                    ):
+                        raise AssistantCapacityError(
+                            "The unfinished create section and one new source exceed output capacity."
+                        )
+                max_source_count = max(
+                    1,
+                    (16_384 - continuation_output_reserve)
+                    // self.create_reserved_completion_tokens,
+                )
+                next_batches = self._source_batches(
+                    provider,
+                    request_sources,
+                    prompt=request_prompt,
+                    instructions=instructions,
+                    conversation_context=[],
+                    max_source_count=max_source_count,
+                    completion_tokens_per_source=self.create_reserved_completion_tokens,
+                    completion_tokens_overhead=continuation_output_reserve,
+                    include_default_create_guidance=include_default_create_guidance,
+                )
+                batch = next_batches[0]
+                raw_batch = (
+                    batch[1:]
+                    if continuation_source is not None and batch and batch[0] is continuation_source
+                    else batch
+                )
+                if not raw_batch:
+                    raise AssistantContextLimitError(
+                        "A new create evidence chunk cannot fit with its unfinished section draft."
+                    )
+                result = await provider.generate(
+                    prompt=request_prompt,
+                    route=AssistantRoute.CREATE_NOTE,
+                    sources=batch,
+                    instructions=instructions,
+                    safety_identifier=safety_identifier,
+                    api_key=api_key,
+                    api_keys=api_keys or {},
+                    conversation_context=[],
+                    max_completion_tokens=min(
+                        16_384,
+                        len(batch) * self.create_reserved_completion_tokens
+                        + continuation_output_reserve,
+                    ),
+                    include_default_create_guidance=include_default_create_guidance,
+                )
+                draft_call_count += 1
+                last_call_metadata = dict(result.metadata)
+                if result.kind != "proposal" or result.proposal is None:
+                    raise GenerativeAiError("Provider did not return a create-note section draft.")
+                if result.proposal.operation != "create_note":
+                    raise GenerativeAiError(
+                        "Provider returned an invalid create-note section operation."
+                    )
+                allowed_refs = set(carried_refs) | {source.ref for source in raw_batch}
+                if continuation_source is not None:
+                    allowed_refs.add(continuation_source.ref)
+                unknown_refs = set(result.proposal.source_refs) - allowed_refs
+                if unknown_refs:
+                    raise GenerativeAiError("Provider cited an unknown create-note source.")
+                resolved_refs = tuple(
+                    dict.fromkeys(
+                        reference
+                        for item_ref in result.proposal.source_refs
+                        for reference in (
+                            carried_refs if item_ref == "continuation-draft" else (item_ref,)
+                        )
+                    )
+                )
+                carried_refs = resolved_refs
+                unfinished_content = result.proposal.content or result.proposal.preview
+                if not unfinished_content.strip():
+                    raise GenerativeAiError("Provider returned an empty create-note section.")
+                section_proposal = result.proposal
+                remaining = remaining[len(raw_batch):]
+            if section_proposal is not None:
+                completed_sections.append(
+                    (
+                        document_identity,
+                        section_path,
+                        replace(
+                            section_proposal,
+                            content=unfinished_content,
+                            source_refs=carried_refs,
+                        ),
+                    )
+                )
+
+        first_proposal = completed_sections[0][2]
+        name = next(
+            (
+                proposal.name.strip()
+                for _, _, proposal in completed_sections
+                if proposal.name and proposal.name.strip()
             ),
+            "Untitled note",
         )
-        if merged.kind != "proposal" or merged.proposal is None:
-            raise GenerativeAiError("Groq did not return a merged create-note proposal.")
-        original_source_refs = {
-            reference for references in batch_refs.values() for reference in references
-        }
-        unknown_refs = set(merged.proposal.source_refs) - set(batch_refs) - original_source_refs
-        if unknown_refs:
-            raise GenerativeAiError("Groq cited an unknown create-note draft.")
-        original_refs = tuple(
-            dict.fromkeys(
-                resolved_ref
-                for reference in merged.proposal.source_refs
-                for resolved_ref in (
-                    batch_refs[reference] if reference in batch_refs else (reference,)
+        suppress_title = bool(
+            re.search(r"\b(no|without|omit|skip)\s+(?:a\s+)?title\b", prompt, re.IGNORECASE)
+        )
+        suppress_headings = bool(
+            re.search(
+                r"\b(no|without|omit|skip)\s+(?:any\s+)?(?:section\s+)?headings\b",
+                prompt,
+                re.IGNORECASE,
+            )
+        )
+        content_sections: list[str] = []
+        previous_path: tuple[str, ...] = ()
+        previous_document: tuple[str, str | None] | None = None
+        for document_identity, path, item in completed_sections:
+            if document_identity != previous_document:
+                previous_path = ()
+            content_sections.append(
+                self._format_create_section(
+                    path,
+                    item.content or "",
+                    name=name,
+                    previous_path=previous_path,
+                    include_heading=not suppress_headings,
                 )
             )
+            previous_path = path
+            previous_document = document_identity
+        source_refs = tuple(
+            dict.fromkeys(
+                reference
+                for _, _, proposal in completed_sections
+                for reference in proposal.source_refs
+            )
         )
-        logger.info(
-            "Resolved merged create citations scope=system operation_id=create_note "
-            "batch_count=%s source_ref_count=%s",
-            len(batch_refs),
-            len(original_refs),
+        content_body = "\n\n".join(content_sections)
+        content = (
+            f"# {name}\n\n{content_body}"
+            if not suppress_title
+            else content_body
         )
         proposal = GeneratedProposal(
-            operation=merged.proposal.operation,
-            target_id=merged.proposal.target_id,
-            name=merged.proposal.name,
-            content=merged.proposal.content,
-            tag_ids=merged.proposal.tag_ids,
-            preview=merged.proposal.preview,
-            reason=merged.proposal.reason,
-            source_refs=original_refs,
-            patches=merged.proposal.patches,
+            operation="create_note",
+            target_id=None,
+            name=name,
+            content=content,
+            tag_ids=tuple(dict.fromkeys(
+                tag for _, _, item in completed_sections for tag in item.tag_ids
+            )),
+            preview=" ".join(
+                dict.fromkeys(
+                    item.preview.strip()
+                    for _, _, item in completed_sections
+                    if item.preview.strip()
+                )
+            ),
+            reason=first_proposal.reason,
+            source_refs=source_refs,
         )
         return GeneratedResult(
-            kind=merged.kind,
-            answer=merged.answer,
-            citations=merged.citations,
+            kind="proposal",
             proposal=proposal,
-            metadata={**merged.metadata, "create_evidence_batches": len(batches)},
+            metadata={
+                **last_call_metadata,
+                "create_evidence_batches": draft_call_count,
+                "create_sections": len(completed_sections),
+            },
         )
+
+    @staticmethod
+    def _create_section_prompt(prompt: str, section_path: tuple[str, ...]) -> str:
+        path = " > ".join(section_path) or "Document"
+        format_override = []
+        if re.search(r"\b(no|without|omit|skip)\s+(?:a\s+)?title\b", prompt, re.IGNORECASE):
+            format_override.append("Do not add a document title.")
+        if re.search(
+            r"\b(no|without|omit|skip)\s+(?:any\s+)?(?:section\s+)?headings\b",
+            prompt,
+            re.IGNORECASE,
+        ):
+            format_override.append(
+                "Do not add section headings; return only the requested body format."
+            )
+        overrides = "\n".join(format_override)
+        return (
+            f"{prompt}\n\n{CREATE_SECTION_DRAFT_GUIDANCE}\n"
+            f"SECTION PATH TO DRAFT: {path}"
+            + (f"\nFORMAT OVERRIDE FROM USER REQUEST:\n{overrides}" if overrides else "")
+        )
+
+    @staticmethod
+    def _format_create_section(
+        section_path: tuple[str, ...],
+        content: str,
+        *,
+        name: str,
+        previous_path: tuple[str, ...] = (),
+        include_heading: bool = True,
+    ) -> str:
+        """Add deterministic section headings while retaining generated body headings."""
+        lines = content.strip().splitlines()
+        path_labels = set(section_path) | {name}
+        while lines:
+            heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", lines[0])
+            heading_level = re.match(r"^\s{0,3}(#{1,6})", lines[0]) if heading else None
+            if heading and (
+                (heading_level is not None and len(heading_level.group(1)) == 1)
+                or heading.group(1).strip() in path_labels
+            ):
+                lines.pop(0)
+                while lines and not lines[0].strip():
+                    lines.pop(0)
+                continue
+            break
+        common_prefix_length = 0
+        for previous, current in zip(previous_path, section_path):
+            if previous != current:
+                break
+            common_prefix_length += 1
+        heading_lines = (
+            [
+                f"{'#' * min(6, index + 2)} {label}"
+                for index, label in enumerate(
+                    section_path[common_prefix_length:], start=common_prefix_length
+                )
+            ]
+            if include_heading
+            else []
+        )
+        if include_heading and not section_path:
+            heading_lines = ["## Content"]
+        body = "\n".join(lines).strip()
+        parts = []
+        if heading_lines:
+            parts.append("\n".join(heading_lines))
+        if body:
+            parts.append(body)
+        return "\n\n".join(parts)
 
     def _source_batches(
         self,
@@ -1043,6 +1238,7 @@ class AssistantService:
         conversation_context: list[str],
         max_source_count: int | None = None,
         completion_tokens_per_source: int = 160,
+        completion_tokens_overhead: int = 0,
         route: AssistantRoute = AssistantRoute.CREATE_NOTE,
         include_default_create_guidance: bool = False,
     ) -> list[list[GroundingSource]]:
@@ -1072,6 +1268,7 @@ class AssistantService:
                     provider,
                     source_count=len(candidate),
                     completion_tokens_per_source=completion_tokens_per_source,
+                    completion_tokens_overhead=completion_tokens_overhead,
                 )
             ):
                 batches.append(batch)
@@ -1088,6 +1285,7 @@ class AssistantService:
                 provider,
                 source_count=len(batch),
                 completion_tokens_per_source=completion_tokens_per_source,
+                completion_tokens_overhead=completion_tokens_overhead,
             ):
                 # A single source is kept intact for citation integrity; the provider
                 # receives a clear bounded error instead of silently truncating it.
@@ -1097,33 +1295,6 @@ class AssistantService:
         if batch:
             batches.append(batch)
         return batches
-
-    def _create_completion_capacity(
-        self,
-        provider: GenerativeAiProvider,
-        *,
-        requested_tokens: int,
-        input_tokens: int,
-    ) -> int:
-        """Require the full create reserve to fit provider context and quota."""
-        requested_tokens = min(16_384, requested_tokens)
-        capacity = getattr(provider, "create_input_token_capacity", None)
-        if not callable(capacity):
-            return requested_tokens
-        try:
-            available_input = int(
-                capacity(
-                    completion_tokens=requested_tokens,
-                    safety_margin_tokens=self.create_safety_margin_tokens,
-                )
-            )
-        except AttributeError:
-            return requested_tokens
-        if available_input < input_tokens:
-            raise AssistantCapacityError(
-                "The active provider cannot fit the merged create-note output."
-            )
-        return requested_tokens
 
     def _action_completion_tokens(self, source_count: int) -> int:
         """Retain the existing update completion budget per source."""
@@ -1143,6 +1314,7 @@ class AssistantService:
         *,
         source_count: int = 1,
         completion_tokens_per_source: int = 160,
+        completion_tokens_overhead: int = 0,
     ) -> int:
         """Respect the configured cap plus an adapter's live request capacity.
 
@@ -1151,9 +1323,14 @@ class AssistantService:
         this optional preserves the generic provider contract for local/test
         adapters while letting hosted adapters constrain evidence batches.
         """
+        completion_tokens = min(
+            16_384,
+            max(1, source_count) * completion_tokens_per_source
+            + completion_tokens_overhead,
+        )
         configured_budget = (
             self.create_target_total_tokens
-            - min(16_384, max(1, source_count) * completion_tokens_per_source)
+            - completion_tokens
             - self.create_safety_margin_tokens
         )
         provider_capacity = getattr(provider, "create_input_token_capacity", None)
@@ -1163,10 +1340,7 @@ class AssistantService:
                     configured_budget,
                     int(
                         provider_capacity(
-                            completion_tokens=min(
-                                16_384,
-                                max(1, source_count) * completion_tokens_per_source,
-                            ),
+                            completion_tokens=completion_tokens,
                             safety_margin_tokens=self.create_safety_margin_tokens,
                         )
                     ),

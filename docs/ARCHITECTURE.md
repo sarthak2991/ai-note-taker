@@ -371,9 +371,11 @@ ai-note-taker/
   rather than sending unrelated evidence. Evidence is packed from the serialized create request into
   the full set of selected attachment revisions, rather than the preliminary eight-result Q&A
   retrieval, and then
-  token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
-  merging while multi-batch creates are merged into
-  one cited proposal when a single call would exceed the configured batch budget; an unindexed
+  token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create keeps its
+  direct path, while oversized creates draft sections in stable source order. A continued section
+  carries only its unfinished generated draft, its original refs, and new raw evidence; completed
+  sections and prior raw chunks are omitted from subsequent calls. Sections are appended
+  deterministically into one cited proposal without a final merge call; an unindexed
   selection queues or observes background ingestion and delays the proposal.
   It executes approved operations with revision checks. An Add patch appends under its selected
   heading when it already exists, or creates a new top-level heading; stale section-patch updates
@@ -606,10 +608,13 @@ chat adapter's context-window/per-minute-token capacity, reserving a default of 
 grounded source chunk and a 512-token safety margin. Input estimates serialize the same route-specific
 system and user messages sent to providers, including optional default CREATE guidance. Each CREATE batch
 also holds its requested output within the 16,384-token ceiling (54 source chunks at the default reserve); update batching remains governed
-by its serialized input budget. Multiple create drafts are merged into one cited proposal through an
-internal `merge_note` prompt that retains the original draft content, sizes completion from the original
-source count up to 16,384 tokens, and fails with a capacity error if the provider cannot fit that reserve;
-it returns only original chunk refs as citations.
+by its serialized input budget. Oversized creates group sources by document revision and section path,
+then draft groups in stable first-seen order. A continuation sends the unfinished generated section as a synthetic grounding
+source with its original refs and only the next raw chunk batch; its serialized request budget includes
+the carried draft, and output reserve includes room for the revised draft. A section that cannot fit
+with even one new chunk fails with a capacity error. Completed sections are appended deterministically
+with a title and stable path headings when the user's requested format allows them; CREATE makes no
+final merge call and citations remain original source refs.
 Conversation transcript content is written
 only to marked per-note Drive companion files; PostgreSQL retains opaque conversation/provenance
 metadata and does not store prompts or replies. Completed idempotency retries are rejected rather
@@ -1009,7 +1014,11 @@ stateDiagram-v2
     TopicSelect --> TopicRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
     TopicRank --> CrossEncoder: Combined-score ranking, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
     CrossEncoder --> RuleCombine: input-budget batches; CREATE caps output at 16,384 tokens (54 chunks × 300 default)
-    RuleCombine --> RuleCombine: best-fit provider drafts; merge reserves from original source count up to provider capacity and returns cited original chunks
+    RuleCombine --> CreateSectionGroups: multi-batch CREATE groups by document revision + section path in first-seen order; one batch keeps direct path
+    CreateSectionGroups --> CreateSectionDraft: sequential CREATE section draft over that section's raw chunks
+    CreateSectionDraft --> CreateSectionDraft: oversized section carries unfinished draft + original refs and only new raw chunks; budget includes continuation and output reserve
+    CreateSectionDraft --> CreateAppend: completed section; no prior raw chunks or completed sections are resent
+    CreateAppend --> Approval: deterministic section append and original refs; no final merge call
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
     ProviderSetup --> CredentialConfirm: confirm encrypted LlamaParse/provider save
@@ -1042,7 +1051,8 @@ stateDiagram-v2
     LocalGroqWait --> LocalApproval: retry delay elapses; write next request and wait for y
     LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown
     LocalUpdate --> LocalProposal
-    RuleCombine --> Approval: create or update proposal group with editable preview
+    RuleCombine --> Approval: single-batch CREATE or UPDATE proposal
+    Approval --> Decision: create or update proposal group with editable preview
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
     Decision --> AddSectionChoice: edit an Add proposal
     Decision --> RejectGroup: clear group; confirm reject all pending proposals without Drive write
