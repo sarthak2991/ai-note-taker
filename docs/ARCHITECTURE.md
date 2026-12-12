@@ -76,6 +76,10 @@ ai-note-taker/
   `organization.py`
   exposes read-only folder listing and link/backlink operations; `assistant.py`
   exposes grounded assistant requests and approval decisions.
+- `apps/api/src/ai_notes/services/best_fit_chunk_cards.py` selects the smallest eligible
+  per-model chunk-card adapter and retries eligible providers after quota or runtime failures.
+  It keeps authentication failures terminal, splits batches only after provider attempts fail,
+  and tags each card with the provider that produced it.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus LlamaParse PDF-to-Markdown extraction. Before chunks or embeddings are created,
   the shared document layer removes document wrapper tags and collapses layout whitespace.
@@ -92,10 +96,10 @@ ai-note-taker/
   Card metadata stores the extensionless source filename plus the first root heading as document title (when present)
   and the chunk heading path as section topic;
   description embeddings prefix that heading metadata before the generated description. It packs
-  larger-provider batches to a 45K-token input target and falls back after quota or
-  provider failures. The fallback wrapper records the provider that actually produced each card
-  alongside the selected model revision; legacy cards use the wrapper identity `sequential` and
-  remain readable by API create retrieval;
+  larger-provider batches to a 45K-token input target and uses best-fit provider selection,
+  falling back after quota or runtime failures. The dispatcher records the provider that actually
+  produced each card alongside the selected model revision; legacy cards use the wrapper identity
+  `sequential` and remain readable by API create retrieval;
   if no key is
   configured, imported-document ingestion fails with `missing_provider_key`; no shared server credential is used.
   `worker.py` is the separately
@@ -219,7 +223,7 @@ ai-note-taker/
   limited database role; it has no Drive/OAuth access and retains its activity
   records for seven days.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
-  command-line harness. It reuses production extraction, chunking, embedding, the sequential
+  command-line harness. It reuses production extraction, chunking, embedding, the best-fit
   Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
   that survive restarts, dynamically packed input-plus-output card payloads, router-selected retrieval without exposing index metadata to the router, optional create-source-path filtering, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its local chunk metadata
@@ -610,7 +614,7 @@ embedding, card, relationship, and provenance IDs.
 The current implementation indexes native text plus LlamaParse PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
 embeddings when the bundled local model is available, generates revision-scoped heading-aware cards
-through the sequential Gemini/NVIDIA NIM/OpenRouter/Groq fallback from each chunk's scoped heading
+through the best-fit Gemini/NVIDIA NIM/OpenRouter/Groq fallback from each chunk's scoped heading
 path and complete sections, dynamically packing requests from their serialized prompt and configured quota with 400-character card descriptions
 and a per-card completion cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
@@ -801,7 +805,7 @@ flowchart TD
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
     LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
     LL -->|record card candidates and every local LLM request's content-free packing| LCP[.local/chunk_card_packing.json]
-    LA -->|approved request| LGC[Sequential cards: Gemini minimal thinking → NIM/OpenRouter reasoning off → Groq]
+    LA -->|approved request| LGC[Best-fit card models: Gemini minimal thinking → NIM/OpenRouter reasoning off → Groq]
     LGC -->|immediately record raw reply and validation outcome| LAR[.local/llm_api_response.json + transcript]
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal with request-scoped configured keys]
@@ -823,7 +827,7 @@ flowchart TD
     CR --> TH[Extract ≤5 topics; lexical topics top 20 + semantic top 20]
     TH --> RR[Combined-score sort; cross-encoder threshold; max 10 chunks]
     TC -->|no| SQ[Normal create source path]
-    DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback; persist selected provider + model]
+    DL --> GC[Best-fit card dispatcher: per-model smallest eligible quota/context; retry quota/runtime failures; authentication is terminal; persist selected provider + model]
     GC -->|quota unavailable| J
     SQ --> LQ[Selected grounded chunks]
     RA --> LQ

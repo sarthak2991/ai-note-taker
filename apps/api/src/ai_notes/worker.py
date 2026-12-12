@@ -65,7 +65,7 @@ from ai_notes.services.ingestion import (
 )
 from ai_notes.services.onboarding import OnboardingError, OnboardingService
 from ai_notes.services.retrieval import ChunkEmbeddingService
-from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
+from ai_notes.services.best_fit_chunk_cards import BestFitChunkCardProvider
 
 logger = logging.getLogger(__name__)
 
@@ -645,16 +645,17 @@ def build_worker(settings: Settings) -> ExtractionWorker:
         )
         providers: list[object] = []
         if gemini_key:
-            providers.append(
+            providers.extend(
                 GeminiChunkCardProvider(
                     api_key=gemini_key,
-                    models=settings.gemini_ingestion_models,
+                    models=[model],
                     tokens_per_minute=settings.gemini_ingestion_tokens_per_minute,
                     requests_per_minute=settings.gemini_ingestion_requests_per_minute,
                     requests_per_day=settings.gemini_ingestion_requests_per_day,
                     target_input_tokens=settings.gemini_ingestion_target_input_tokens,
                     output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
                 )
+                for model in settings.gemini_ingestion_models
             )
         if nvidia_key:
             providers.extend(
@@ -691,10 +692,10 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                 for model in settings.openrouter_ingestion_models
             )
         if groq_key:
-            providers.append(
+            providers.extend(
                 GroqChunkCardProvider(
                     api_key=groq_key,
-                    models=settings.groq_ingestion_models,
+                    models=[model],
                     base_url=settings.groq_base_url,
                     timeout_seconds=settings.groq_timeout_seconds,
                     tokens_per_minute=settings.groq_free_tokens_per_minute,
@@ -703,6 +704,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                     requests_per_day=settings.groq_free_requests_per_day,
                     output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
                 )
+                for model in settings.groq_ingestion_models
             )
         if not providers:
             logger.info(
@@ -712,7 +714,7 @@ def build_worker(settings: Settings) -> ExtractionWorker:
                 user.email.strip().casefold(),
             )
             return None
-        return ChunkCardService(provider=SequentialChunkCardProvider(providers))
+        return ChunkCardService(provider=BestFitChunkCardProvider(providers))
 
     async def document_converter_for_user(
         session: AsyncSession, user: User, workspace_id: str, job: ExtractionJob
