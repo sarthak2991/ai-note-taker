@@ -36,6 +36,7 @@ import { assistantFlowLabels, workspaceLibraryLabels } from './workspace-library
 import { buildProposalPreview, markdownSectionHeadings, type SectionPatchOperation } from './proposal-preview';
 import { markdownText } from './markdown-text';
 import { MarkdownText } from './MarkdownText';
+import { ProposalMarkdown } from './ProposalMarkdown';
 
 type Props = {
   sessionToken: string;
@@ -1244,27 +1245,27 @@ function ProposalSelectionRow({
           ) : null}
         </View>
         {approval.operation !== 'create_note' && textValue(proposal.preview) ? (
-          <MarkdownText value={textValue(proposal.preview) ?? ''} style={styles.helper} />
+          <ProposalMarkdown value={textValue(proposal.preview) ?? ''} style={styles.helper} />
         ) : null}
         {sectionPreview ? (
           <View style={styles.sectionPreview}>
             <View style={[styles.proposalChange, styles.sectionProposalChange]}>
               <Text style={styles.comparisonLabel}>Current section</Text>
               {sectionPreview.currentSection
-                ? <View testID="proposal-current-section"><MarkdownText value={sectionPreview.currentSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                ? <View testID="proposal-current-section"><ProposalMarkdown value={sectionPreview.currentSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
                 : <Text style={styles.comparisonBody} testID="proposal-current-section">{sectionPreview.currentContentAvailable ? 'Section does not exist yet.' : 'Current note content is unavailable.'}</Text>}
             </View>
             <View style={[styles.proposalChange, styles.sectionProposalChange]}>
               <Text style={[styles.comparisonLabel, styles.resultingSectionLabel]}>Resulting section</Text>
               {sectionPreview.resultingSection
-                ? <View testID="proposal-resulting-section"><MarkdownText value={sectionPreview.resultingSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                ? <View testID="proposal-resulting-section"><ProposalMarkdown value={sectionPreview.resultingSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
                 : <Text style={styles.comparisonBody} testID="proposal-resulting-section">{sectionPreview.applicable ? 'This section will be absent.' : sectionPreview.currentContentAvailable ? 'This change cannot be applied to the current note.' : 'Current note content is unavailable.'}</Text>}
             </View>
           </View>
         ) : (
           <View style={styles.proposalChange}>
             <Text style={styles.comparisonLabel}>{approval.operation === 'create_note' ? 'Proposed note' : 'Proposed change'}</Text>
-            <MarkdownText value={proposedContent} style={styles.comparisonBody} />
+            <ProposalMarkdown value={proposedContent} style={styles.comparisonBody} />
           </View>
         )}
       </View>

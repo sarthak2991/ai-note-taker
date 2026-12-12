@@ -30,7 +30,7 @@ ai-note-taker/
   changes do not reinstall API or ML dependencies. The shared
   `AI_NOTES_INSTALL_ML_DEPS` build flag independently enables the sentence-transformers
   optional group for both `api` and `worker`; the worker always retains its document/OCR
-  dependencies.
+  dependencies. The API wheel includes the shared proposal Markdown JavaScript asset.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
   correlation, and mounts versioned routers. It maps all failures to a stable,
   privacy-safe public error contract while retaining correlated server diagnostics.
@@ -190,6 +190,11 @@ ai-note-taker/
   the same checkbox/edit/confirmation flow when
   a host supports MCP Apps;
   its proposal previews show readable Markdown and MathML text while the edit fields retain the source.
+  Changed fields on selected MCP App proposals, including Add section choices, are saved before
+  confirmation; a failed save stops the confirmation path. Workspace proposal previews, the MCP
+  App, and the browser fallback parse Markdown with the same packaged JavaScript core. The browser
+  pages build text-only DOM nodes, while the workspace maps the shared nodes to React. Native
+  proposal previews retain the plain-text fallback.
   The secure browser route remains the fallback and uses the opaque browser capability in its URL,
   so the originating invocation can return a usable link. Service-level idempotency still reuses
   proposals when the same internal key is retried, though each host invocation gets a fresh key.
@@ -548,6 +553,12 @@ ai-note-taker/
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded readable chunk previews.
 - `apps/mobile/src/components/markdown-text.ts` provides the native-safe plain-text fallback;
   `MarkdownText.tsx` uses react-markdown, remark-math, and rehype-katex on web for Markdown and LaTeX.
+- `apps/api/src/ai_notes/static/proposal-markdown-core.js` parses proposal Markdown for the
+  MCP App and secure browser review; `services/proposal_markdown.py` reads it for inlining under
+  the secure page CSP. `apps/mobile/src/proposal-markdown/proposal-markdown-core.js` carries the
+  same dependency-free parser inside the Vercel mobile project root; its focused test enforces
+  byte-for-byte parity with the API asset. `ProposalMarkdown.tsx` maps safe nodes to React, while
+  the API review pages use the DOM adapter. `apps/mobile/metro.config.js` allows monorepo imports.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
   and allowlisted Docker maintenance behind mobile-friendly internal-tool tabs; each list uses
   bounded server-side pagination, including per-document ingestion chunks.
@@ -692,6 +703,9 @@ flowchart TD
     MCP -->|add_to_notes: notes:propose + supplied content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
     ATN -->|proposal result + stable opaque-capability review URL; no Drive write| H
+    PMM[Parity-checked mobile Markdown core] -->|React proposal preview| M
+    PMA[API proposal Markdown core] -->|safe DOM preview| MR
+    PMA -->|safe DOM preview| BR
     H -->|later review in MCP App; readable proposal previews| MR[ui:// grouped review]
     H -->|HTTPS fallback link with browser capability| BR[CSRF-protected grouped review page]
     MR -->|edit; prepare token for reviewed/selected IDs| MCP
@@ -997,8 +1011,8 @@ stateDiagram-v2
     McpGeneral --> McpReview: return General proposal; no direct Drive write
     state "Host presents exact browser_url as a clickable review link" as McpReviewLink
     McpReview --> McpReviewLink: proposal_ready with browser_url
-    McpReview --> McpEdit: optionally edit proposals with review_add_to_notes
-    McpEdit --> McpReview: persist edits; no write
+    McpReview --> McpEdit: selected MCP App edits use review_add_to_notes before confirmation
+    McpEdit --> McpReview: persist changed fields, including Add section; no Drive write
     state "Check 30-minute session deadline" as McpExpiryCheck
     state "Reject expired MCP drafts" as McpRejectExpired
     state "Periodic MCP expiry worker" as McpExpiryWorker
