@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +21,7 @@ from ai_notes.db.models import (
     Workspace,
 )
 from ai_notes.integrations.generative_ai import (
+    BestFitGenerativeAiProvider,
     GeneratedCitation,
     GeneratedProposal,
     GeneratedResult,
@@ -218,6 +220,12 @@ class _AuditedProvider:
             kwargs["quota_session"] = self.session
             if self.enabled_models is not None:
                 kwargs["enabled_models"] = self.enabled_models
+            if isinstance(self.provider, BestFitGenerativeAiProvider):
+                kwargs["log_context"] = {
+                    "household_id": self.workspace.id,
+                    "actor_email": self.user.email.strip().casefold(),
+                    "operation_id": self.run.id,
+                }
             result = await self.provider.generate(**kwargs)  # type: ignore[arg-type]
             selected_provider = result.metadata.get("selected_provider", self.provider_name)
             selected_model = result.metadata.get("model", self.model)
@@ -1627,6 +1635,7 @@ class AssistantService:
         from ai_notes.services.assistant_outputs import UpdateTargetExtractionOutput
 
         extracted_batches = []
+        extraction_operation_id = f"mcp_add_to_notes_update_extraction:{uuid4().hex}"
 
         async def extract_batch(
             batch: list[GroundingSource],
@@ -1634,6 +1643,13 @@ class AssistantService:
             instructions: list[str],
             completion_tokens: int,
         ) -> UpdateTargetExtractionOutput:
+            provider_kwargs: dict[str, object] = {}
+            if isinstance(self.provider, BestFitGenerativeAiProvider):
+                provider_kwargs["log_context"] = {
+                    "household_id": workspace.id,
+                    "actor_email": user.email.strip().casefold(),
+                    "operation_id": extraction_operation_id,
+                }
             result = await self.provider.generate(
                 prompt=prompt,
                 route=AssistantRoute.EXTRACT_UPDATE_TARGETS,
@@ -1644,6 +1660,7 @@ class AssistantService:
                 api_keys=keys,
                 conversation_context=[],
                 max_completion_tokens=completion_tokens,
+                **provider_kwargs,
             )
             try:
                 extracted = UpdateTargetExtractionOutput.model_validate_json(result.answer or "{}")

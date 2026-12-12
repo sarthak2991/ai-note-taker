@@ -321,6 +321,131 @@ async def test_update_extraction_uses_one_call_without_note_candidates_and_keeps
 
 
 @pytest.mark.anyio
+async def test_add_to_notes_extraction_logs_scoped_provider_fallback(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    user, workspace = await context(db_session)
+    caplog.set_level("INFO", logger="ai_notes.integrations.generative_ai")
+    caplog.set_level("INFO", logger="ai_notes.integrations.langchain_provider")
+
+    class Candidate:
+        supports_vision = False
+        api_key = None
+        max_completion_tokens = 800
+
+        def __init__(self, provider_name: str) -> None:
+            self.provider_name = provider_name
+            self.model = f"{provider_name}-model"
+            self.last_response: dict[str, object] | None = None
+
+        def create_input_token_capacity(
+            self, *, completion_tokens: int, safety_margin_tokens: int
+        ) -> int:
+            return 200_000
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            self.last_response = {"finish_reason": "stop"}
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        "items": [
+                            {
+                                "item_ref": "host-session-session-1-1",
+                                "content": "PostgreSQL decision.",
+                                "destination_note_names": [],
+                            }
+                        ],
+                    }
+                ),
+                metadata={"model": self.model},
+            )
+
+    class ProviderFailure(Exception):
+        status_code = 200
+        body = {
+            "error": {
+                "code": "invalid_request_error",
+                "message": "private provider response content",
+            }
+        }
+
+    class FailingModel:
+        def with_structured_output(self, _: object, **__: object) -> "FailingModel":
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            raise ProviderFailure()
+
+    class FailingFactory:
+        def create(self, **_: object) -> FailingModel:
+            return FailingModel()
+
+    failing_provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig("groq", "groq-model", "https://provider.test/v1", 12, 256),
+        factory=FailingFactory(),  # type: ignore[arg-type]
+    )
+
+    class CredentialKeys:
+        async def provider_key(
+            self, *_: object, provider: str, **__: object
+        ) -> str | None:
+            return "test-key" if provider in {"groq", "openrouter"} else None
+
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        credential_service=CredentialKeys(),  # type: ignore[arg-type]
+        provider=BestFitGenerativeAiProvider(
+            [failing_provider, Candidate("openrouter")]  # type: ignore[list-item]
+        ),
+    )
+    source = GroundingSource(
+        ref="host-session-session-1-1",
+        note_id=None,
+        attachment_id=None,
+        drive_file_id="mcp-host-selected-content",
+        name="Architecture Q&A",
+        revision_id="session-1",
+        source_type="host_selected_content",
+        content="Question: Which database? Answer: PostgreSQL",
+    )
+
+    extracted = await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Add the database decision.",
+        additional_sources=[source],
+    )
+
+    assert extracted.item_contents == (
+        ("host-session-session-1-1", "PostgreSQL decision.", ()),
+    )
+    assert f"household_id={workspace.id} actor_email=person@example.com" in caplog.text
+    assert "operation_id=mcp_add_to_notes_update_extraction:" in caplog.text
+    assert "provider=groq model=groq-model disposition=fallback" in caplog.text
+    assert (
+        "error_code=invalid_request_error status=200 finish_reason=unknown "
+        "raw_response=not_captured"
+    ) in caplog.text
+    assert "provider=openrouter model=openrouter-model" in caplog.text
+    assert (
+        "disposition=selected fallback_count=1 status=unknown finish_reason=stop "
+        "raw_response=not_captured"
+    ) in caplog.text
+    assert "private provider response content" not in caplog.text
+    assert not any(
+        record.name == "ai_notes.integrations.langchain_provider"
+        and "LLM provider request failed" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.anyio
 async def test_update_extraction_batches_sources_with_budgeted_structured_results(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,

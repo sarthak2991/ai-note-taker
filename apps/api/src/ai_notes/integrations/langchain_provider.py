@@ -9,6 +9,7 @@ from dataclasses import replace
 from openai import LengthFinishReasonError
 
 from ai_notes.integrations.generative_ai import (
+    _best_fit_manages_provider_failure_logs,
     GeneratedCitation,
     GeneratedProposal,
     GeneratedResult,
@@ -49,6 +50,29 @@ def _provider_error_details(error: Exception) -> tuple[int | None, str | None]:
     return status_code, code if isinstance(code, str) else None
 
 
+def _completion_fields(completion: object, *, include_content: bool) -> dict[str, object]:
+    """Extract bounded completion metadata; response text is opt-in for local audit only."""
+    usage = getattr(completion, "usage", None)
+    result: dict[str, object] = {
+        "usage": {
+            key: value
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if isinstance((value := getattr(usage, key, None)), int)
+        }
+    }
+    choices = getattr(completion, "choices", None)
+    if isinstance(choices, (list, tuple)) and choices:
+        choice = choices[0]
+        finish_reason = getattr(choice, "finish_reason", None)
+        if isinstance(finish_reason, str) and finish_reason:
+            result["finish_reason"] = finish_reason
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None)
+        if include_content and isinstance(content, str):
+            result["content"] = content
+    return result
+
+
 class LangChainGenerativeAiProvider:
     """Provider adapter with no retries; dispatcher retains quota and fallback ownership."""
 
@@ -78,6 +102,7 @@ class LangChainGenerativeAiProvider:
         return self.context_window_tokens - completion_tokens - safety_margin_tokens
 
     async def generate(self, *, prompt: str, route: AssistantRoute, sources: list[GroundingSource], instructions: list[str], safety_identifier: str, api_key: str | None = None, api_keys: dict[str, str] | None = None, conversation_context: list[str] | None = None, allow_general_knowledge: bool = False, images: list[ImageInput] | None = None, max_completion_tokens: int | None = None, include_default_create_guidance: bool = False) -> GeneratedResult:
+        self.last_response = None
         key = (api_keys or {}).get(self.provider_name) or api_key
         if not key:
             raise GenerativeAiConfigurationError(f"{self.provider_name} API key is not configured.")
@@ -160,15 +185,12 @@ class LangChainGenerativeAiProvider:
         except LengthFinishReasonError as error:
             completion = getattr(error, "completion", None)
             finish_reason = "length"
-            raw_usage = getattr(completion, "usage", None)
-            usage = {
-                key: value
-                for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                if isinstance((value := getattr(raw_usage, key, None)), int)
-            }
             self.last_response = {
                 "model": self.model,
-                "usage": usage,
+                **_completion_fields(
+                    completion,
+                    include_content=self.capture_raw_response,
+                ),
                 "finish_reason": finish_reason,
                 "error_code": "provider_truncated",
             }
@@ -186,19 +208,30 @@ class LangChainGenerativeAiProvider:
             ) from error
         except Exception as error:
             status_code, provider_code = _provider_error_details(error)
+            completion = getattr(error, "completion", None)
             self.last_response = {
                 "model": self.model,
                 "error_status": status_code,
+                **(
+                    _completion_fields(
+                        completion,
+                        include_content=self.capture_raw_response,
+                    )
+                    if completion is not None
+                    else {}
+                ),
                 **({"error_code": provider_code} if provider_code else {}),
             }
-            logger.warning(
-                "LLM provider request failed scope=system operation_id=assistant_generation "
-                "provider=%s model=%s status=%s error_code=%s",
-                self.provider_name,
-                self.model,
-                status_code if status_code is not None else "unknown",
-                provider_code or "unknown",
-            )
+            if not _best_fit_manages_provider_failure_logs.get():
+                logger.warning(
+                    "LLM provider request failed scope=system operation_id=assistant_generation "
+                    "provider=%s model=%s error_type=%s status=%s error_code=%s",
+                    self.provider_name,
+                    self.model,
+                    type(error).__name__,
+                    status_code if status_code is not None else "unknown",
+                    provider_code or "unknown",
+                )
             diagnostic = (
                 f" (HTTP {status_code}{f', {provider_code}' if provider_code else ''})"
                 if status_code is not None

@@ -626,7 +626,11 @@ response, the provider adapter records the safe `length` finish reason, classifi
 that fail structured parsing are classified as `invalid_structured_response`, so they also enter
 bounded fallback. The assistant logs each attempt's disposition and safe reason with household ID,
 normalized actor email, and run ID, then records the selected provider, model, and fallback count
-after success; provider response content and credentials stay out of application logs.
+after success; provider response content and credentials stay out of application logs. MCP
+`add_to_notes` target extraction runs before an assistant run is created, so its dispatcher logs
+carry household ID, normalized actor email, and a generated operation ID instead of a run ID.
+Dispatcher events include disposition, safe provider reason, and available status/finish metadata;
+raw response content is retained only when the local capture flag is explicitly enabled.
 Create-note evidence batches use the smaller of the configured request target and the active
 chat adapter's context-window/per-minute-token capacity, reserving a default of 300 completion tokens per
 grounded source chunk and a 512-token safety margin. Input estimates serialize the same route-specific
@@ -848,6 +852,8 @@ flowchart TD
     PX -->|model failure: bounded dispatcher fallback| PX
     PX -->|OpenAI LengthFinishReasonError before raw response| TRUNC[Classify provider_truncated; retain length + integer usage]
     TRUNC -->|record failed attempt; household_id + normalized actor_email + run_id| PX
+    PX -->|MCP add_to_notes pre-run extraction| MLOG[Scoped provider logs: household + actor + operation ID]
+    MLOG -->|safe reason/status/finish; raw content opt-in only| PX
     PX -->|HTTP 200 structured parse or validation failure| INVALID[Classify invalid_structured_response]
     INVALID -->|record disposition + safe reason; no response body| PX
     PX -->|structured answer; create proposal with generated title normalized before approval| S

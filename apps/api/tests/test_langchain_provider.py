@@ -2,8 +2,10 @@
 
 import json
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
+from openai import LengthFinishReasonError
 
 from ai_notes.integrations.langchain_models import LangChainModelConfig
 from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
@@ -182,6 +184,97 @@ async def test_gateway_classifies_length_finish_reason_when_parsed_output_is_abs
         "finish_reason": "length",
         "error_code": "provider_truncated",
         "content": '{"kind":"proposal"',
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("capture_raw_response", [False, True])
+async def test_gateway_length_exception_captures_content_only_when_enabled(
+    capture_raw_response: bool,
+) -> None:
+    completion = SimpleNamespace(
+        usage=SimpleNamespace(completion_tokens=256),
+        choices=[
+            SimpleNamespace(
+                finish_reason="length",
+                message=SimpleNamespace(content="private partial model reply"),
+            )
+        ],
+    )
+
+    class LengthModel:
+        def with_structured_output(self, _: object, **__: object) -> "LengthModel":
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            raise LengthFinishReasonError(completion=completion)  # type: ignore[arg-type]
+
+    class LengthFactory:
+        def create(self, **_: object) -> LengthModel:
+            return LengthModel()
+
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256),
+        factory=LengthFactory(),  # type: ignore[arg-type]
+    )
+    provider.capture_raw_response = capture_raw_response
+
+    with pytest.raises(GenerativeAiError, match="incomplete response"):
+        await provider.generate(
+            prompt="Question",
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier="id",
+            api_key="secret",
+        )
+
+    assert provider.last_response == {
+        "model": "model",
+        "usage": {"completion_tokens": 256},
+        "finish_reason": "length",
+        **({"content": "private partial model reply"} if capture_raw_response else {}),
+        "error_code": "provider_truncated",
+    }
+
+
+@pytest.mark.anyio
+async def test_gateway_clears_stale_response_when_ainvoke_raises_before_return() -> None:
+    class ProviderFailure(Exception):
+        status_code = 200
+        body = {"error": {"code": "invalid_request_error", "message": "private error detail"}}
+
+    class FailingModel:
+        def with_structured_output(self, _: object, **__: object) -> "FailingModel":
+            return self
+
+        async def ainvoke(self, _: object) -> dict[str, object]:
+            raise ProviderFailure()
+
+    class FailingFactory:
+        def create(self, **_: object) -> FailingModel:
+            return FailingModel()
+
+    provider = LangChainGenerativeAiProvider(
+        config=LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256),
+        factory=FailingFactory(),  # type: ignore[arg-type]
+    )
+    provider.last_response = {"model": "old-model", "content": "stale reply"}
+
+    with pytest.raises(GenerativeAiError, match="HTTP 200, invalid_request_error"):
+        await provider.generate(
+            prompt="Question",
+            route=AssistantRoute.GENERAL_ANSWER,
+            sources=[],
+            instructions=[],
+            safety_identifier="id",
+            api_key="secret",
+        )
+
+    assert provider.last_response == {
+        "model": "model",
+        "error_status": 200,
+        "error_code": "invalid_request_error",
     }
 
 
