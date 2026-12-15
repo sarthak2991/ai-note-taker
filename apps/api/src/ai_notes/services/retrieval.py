@@ -47,6 +47,7 @@ class RetrievedChunk:
     card_topics: tuple[str, ...] = ()
     card_section_topic: str = ""
     card_description_embedding: tuple[float, ...] = ()
+    score: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -328,6 +329,7 @@ class RetrievalService:
         revisions_by_note_id: dict[str, str],
         revisions_by_attachment_id: dict[str, str] | None = None,
         limit: int | None = 8,
+        min_score: float | None = None,
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
@@ -388,6 +390,7 @@ class RetrievalService:
             rows,
             prompt=prompt,
             limit=limit,
+            min_score=min_score,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
             rerank=rerank,
         )
@@ -399,6 +402,7 @@ class RetrievalService:
         workspace_id: str,
         prompt: str,
         limit: int = 8,
+        min_score: float | None = None,
         viewer_user_id: str | None = None,
         candidate_scope: str | None = None,
         scope_folder_id: str | None = None,
@@ -537,6 +541,7 @@ class RetrievalService:
             + [("attachment", *row) for row in attachment_rows],
             prompt=prompt,
             limit=limit,
+            min_score=min_score,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
             rerank=rerank,
         )
@@ -549,6 +554,7 @@ class RetrievalService:
         *,
         prompt: str,
         limit: int | None,
+        min_score: float | None = None,
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
@@ -557,34 +563,38 @@ class RetrievalService:
         except Exception:
             query_vector = ()
         by_id = {row[1].id: row for row in rows}
-        selected = [
-            chunk_id
-            for chunk_id, _ in sorted(
+        scored = sorted(
+            (
                 (
-                    (
-                        row[1].id,
-                        0.5 * lexical_score
-                        + 0.5
-                        * max(
-                            0.0,
-                            self._cosine(
-                                query_vector,
-                                tuple(row[2].vector_data or ()),
-                            )
-                            if row[2]
-                            else 0.0,
-                        ),
-                    )
-                    for row, lexical_score in zip(
-                        rows,
-                        _bm25_scores(prompt, [_retrieval_text(row[1]) for row in rows]),
-                        strict=True,
-                    )
-                ),
-                key=lambda item: (item[1], item[0]),
-                reverse=True,
-            )[:limit]
-        ]
+                    row[1].id,
+                    0.5 * lexical_score
+                    + 0.5
+                    * max(
+                        0.0,
+                        self._cosine(
+                            query_vector,
+                            tuple(row[2].vector_data or ()),
+                        )
+                        if row[2]
+                        else 0.0,
+                    ),
+                )
+                for row, lexical_score in zip(
+                    rows,
+                    _bm25_scores(prompt, [_retrieval_text(row[1]) for row in rows]),
+                    strict=True,
+                )
+            ),
+            key=lambda item: (item[1], item[0]),
+            reverse=True,
+        )
+        if min_score is not None:
+            if not 0 <= min_score <= 1:
+                raise ValueError("min_score_must_be_between_zero_and_one")
+            scored = [item for item in scored if item[1] >= min_score]
+        selected_scores = scored if limit is None else scored[:limit]
+        scores_by_id = dict(selected_scores)
+        selected = [chunk_id for chunk_id, _ in selected_scores]
         if post_rrf_cosine_threshold is not None:
             if query_vector:
                 selected = [
@@ -624,6 +634,7 @@ class RetrievalService:
                         else revision.source_revision_id
                     ),
                     text=chunk.text,
+                    score=scores_by_id[chunk_id],
                     section_path=tuple(chunk.section_path or ()),
                     line_start=chunk.line_start,
                     line_end=chunk.line_end,

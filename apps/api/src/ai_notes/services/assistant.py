@@ -485,6 +485,7 @@ class AssistantService:
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
+        selected_document_chunk_ids: list[str] | None = None,
         create_knowledge_scope: str | None = None,
         grounding_scope: str = "selected",
         explicit_route: str | None = None,
@@ -567,7 +568,12 @@ class AssistantService:
                     raise AssistantError(
                         "Only indexed supported attachments can be used as create sources."
                     )
-        if len(unique_source_note_ids) + len(unique_attachment_ids) > 10:
+        source_count = (
+            len(dict.fromkeys(source_note_ids or [])) + len(unique_attachment_ids)
+            if route == AssistantRoute.UPDATE_NOTE
+            else len(unique_source_note_ids) + len(unique_attachment_ids)
+        )
+        if source_count > 10:
             raise AssistantError("Select at most 10 sources per assistant request.")
         if route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}:
             # Note context is implicit: selected sources win, otherwise search the workspace.
@@ -618,6 +624,7 @@ class AssistantService:
             route=route,
             target_note_ids=set(unique_note_ids),
             selected_chunk_ids=set(selected_chunk_ids or ()),
+            selected_document_chunk_ids=set(selected_document_chunk_ids or ()),
             require_indexed=route == AssistantRoute.CREATE_NOTE,
             retrieval_strategy=retrieval_strategy,
             additional_sources=additional_sources if route == AssistantRoute.UPDATE_NOTE else None,
@@ -1660,6 +1667,8 @@ class AssistantService:
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
+        selected_document_chunk_ids: list[str] | None = None,
+        selected_document_chunk_ids_by_note: dict[str, list[str]] | None = None,
         additional_sources: list[GroundingSource] | None = None,
         defer_conversation_persistence: bool = False,
     ) -> list[AssistantReply]:
@@ -1675,7 +1684,9 @@ class AssistantService:
                 defer_conversation_persistence=defer_conversation_persistence,
             )
         unique_source_note_ids = list(dict.fromkeys(source_note_ids or []))
-        if len(unique_note_ids) + len(unique_source_note_ids) + len(attachment_ids or []) > 10:
+        if len(unique_note_ids) > 10 or (
+            len(unique_source_note_ids) + len(attachment_ids or []) > 10
+        ):
             raise AssistantError("Select at most 10 sources per assistant request.")
 
         replies: list[AssistantReply] = []
@@ -1690,6 +1701,10 @@ class AssistantService:
                     source_note_ids=unique_source_note_ids,
                     attachment_ids=attachment_ids,
                     selected_chunk_ids=selected_chunk_ids,
+                    selected_document_chunk_ids=(
+                        (selected_document_chunk_ids_by_note or {}).get(note_id)
+                        or selected_document_chunk_ids
+                    ),
                     grounding_scope="selected",
                     explicit_route=AssistantRoute.UPDATE_NOTE.value,
                     additional_sources=additional_sources,
@@ -1698,6 +1713,187 @@ class AssistantService:
             )
         self._log("Selected note updates proposed", workspace, user, workspace.id)
         return replies
+
+    async def submit_update_flow(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        prompt: str,
+        note_ids: list[str],
+        source_note_ids: list[str] | None = None,
+        attachment_ids: list[str] | None = None,
+        selected_chunk_ids: list[str] | None = None,
+    ) -> list[AssistantReply]:
+        """Resolve UI Update targets and return one reviewable proposal per note."""
+        targets = list(dict.fromkeys(note_ids))
+        attachments = list(dict.fromkeys(attachment_ids or []))
+        selected_document_ids_by_note: dict[str, list[str]] | None = None
+        target_chunk_ids = selected_chunk_ids
+        if attachments:
+            # Explicitly selected targets are the allowlist for document mapping.
+            targets, selected_document_ids_by_note = await self._update_targets_from_attachments(
+                session,
+                user=user,
+                workspace=workspace,
+                prompt=prompt,
+                attachment_ids=attachments,
+                selected_target_ids=set(targets) if targets else None,
+            )
+            if not targets:
+                raise AssistantError(
+                    "No selected notes matched the update sources."
+                    if note_ids
+                    else "No matching notes were found for this update."
+                )
+        else:
+            if self.retrieval_service is None:
+                raise AssistantUnavailableError(
+                    "Update target retrieval is unavailable on this server."
+                )
+            chunks = await self.retrieval_service.retrieve_workspace(
+                session,
+                workspace_id=workspace.id,
+                prompt=prompt,
+                limit=8,
+                min_score=0.75,
+                viewer_user_id=user.id,
+                note_only=True,
+            )
+            matched_targets = list(
+                dict.fromkeys(chunk.note_id for chunk in chunks if chunk.note_id)
+            )
+            targets = (
+                [note_id for note_id in matched_targets if note_id in set(note_ids)]
+                if note_ids
+                else matched_targets
+            )
+            target_chunk_ids = [
+                chunk.chunk_id for chunk in chunks if chunk.note_id in set(targets)
+            ]
+            if not targets:
+                raise AssistantError("No matching notes were found for this update.")
+            self._log("Update workspace targets resolved", workspace, user, str(len(targets)))
+        return await self.submit_note_updates(
+            session,
+            user=user,
+            workspace=workspace,
+            prompt=prompt,
+            note_ids=targets,
+            source_note_ids=source_note_ids,
+            attachment_ids=attachments,
+            selected_chunk_ids=target_chunk_ids,
+            selected_document_chunk_ids_by_note=selected_document_ids_by_note,
+        )
+
+    async def _update_targets_from_attachments(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        prompt: str,
+        attachment_ids: list[str],
+        selected_target_ids: set[str] | None,
+    ) -> tuple[list[str], dict[str, list[str]]]:
+        if self.retrieval_service is None:
+            raise AssistantUnavailableError(
+                "Update target retrieval is unavailable on this server."
+            )
+        selected_attachments = [
+            await self.workspace_service.get_attachment(
+                session, user=user, workspace=workspace, attachment_id=attachment_id
+            )
+            for attachment_id in attachment_ids
+        ]
+        if any(attachment.mime_type.startswith("image/") for attachment in selected_attachments):
+            raise AssistantError("Images cannot be used as update sources.")
+        unindexed = next(
+            (
+                attachment
+                for attachment in selected_attachments
+                if attachment.extraction_status != "indexed"
+            ),
+            None,
+        )
+        if unindexed:
+            raise AssistantIndexingError(
+                f"{unindexed.name} is still indexing. Wait for indexing to finish "
+                "before using it in an update."
+            )
+        revisions = {
+            attachment.id: attachment.revision_id
+            for attachment in selected_attachments
+            if attachment.revision_id
+        }
+        document_chunks = await self.retrieval_service.retrieve(
+            session,
+            workspace_id=workspace.id,
+            prompt=prompt,
+            revisions_by_note_id={},
+            revisions_by_attachment_id=revisions,
+            limit=8,
+            min_score=0.75,
+        )
+        if not document_chunks:
+            document_chunks = [
+                chunk
+                for chunk in await self.retrieval_service.retrieve(
+                    session,
+                    workspace_id=workspace.id,
+                    prompt=prompt,
+                    revisions_by_note_id={},
+                    revisions_by_attachment_id=revisions,
+                    limit=None,
+                )
+                if chunk.card_importance in {"core", "supporting"}
+            ]
+            self._log(
+                "Update document fallback selected", workspace, user, str(len(document_chunks))
+            )
+        if not document_chunks:
+            return [], {}
+
+        note_chunks_by_id: dict[str, RetrievedChunk] = {}
+        for document_chunk in document_chunks:
+            candidates = await self.retrieval_service.retrieve_workspace(
+                session,
+                workspace_id=workspace.id,
+                prompt=document_chunk.text,
+                limit=8,
+                viewer_user_id=user.id,
+                note_only=True,
+            )
+            for candidate in candidates:
+                if candidate.note_id and (
+                    selected_target_ids is None or candidate.note_id in selected_target_ids
+                ):
+                    note_chunks_by_id.setdefault(candidate.chunk_id, candidate)
+        mappings = map_update_chunks(document_chunks, list(note_chunks_by_id.values()))
+        document_ids_by_note: dict[str, list[str]] = {}
+        for mapping in mappings:
+            if mapping.note_chunk.note_id:
+                note_chunk_ids = document_ids_by_note.setdefault(mapping.note_chunk.note_id, [])
+                if mapping.document_chunk.chunk_id not in note_chunk_ids:
+                    note_chunk_ids.append(mapping.document_chunk.chunk_id)
+        mapped_ids = list(document_ids_by_note)
+        authorized_ids: list[str] = []
+        for note_id in mapped_ids:
+            try:
+                await self.workspace_service.get_note(
+                    session, user=user, workspace=workspace, note_id=note_id
+                )
+            except WorkspaceItemNotFoundError:
+                continue
+            authorized_ids.append(note_id)
+            if len(authorized_ids) == 10:
+                break
+        document_ids_by_note = {
+            note_id: document_ids_by_note[note_id] for note_id in authorized_ids
+        }
+        self._log("Update document targets mapped", workspace, user, str(len(authorized_ids)))
+        return authorized_ids, document_ids_by_note
 
     async def extract_update_context(
         self,
@@ -3109,6 +3305,7 @@ class AssistantService:
         route: AssistantRoute = AssistantRoute.ANSWER_FROM_NOTES,
         target_note_ids: set[str] | None = None,
         selected_chunk_ids: set[str] | None = None,
+        selected_document_chunk_ids: set[str] | None = None,
         require_indexed: bool = False,
         retrieval_strategy: RetrievalStrategy | None = None,
         additional_sources: list[GroundingSource] | None = None,
@@ -3246,7 +3443,7 @@ class AssistantService:
                 workspace_id=workspace.id,
                 prompt=prompt,
                 revisions_by_note_id=note_revisions,
-                limit=8,
+                limit=None if selected_chunk_ids else 8,
             )
             attachment_chunks = await self.retrieval_service.retrieve(
                 session,
@@ -3254,7 +3451,7 @@ class AssistantService:
                 prompt=prompt,
                 revisions_by_note_id={},
                 revisions_by_attachment_id=attachment_revisions,
-                limit=retrieval_limit,
+                limit=None if selected_document_chunk_ids else retrieval_limit,
             )
             if not attachment_chunks:
                 current_attachment_chunks = await self.retrieval_service.retrieve(
@@ -3276,7 +3473,14 @@ class AssistantService:
                 retrieved = [
                     chunk
                     for chunk in retrieved
-                    if chunk.attachment_id is not None or chunk.chunk_id in selected_chunk_ids
+                    if chunk.note_id is None or chunk.chunk_id in selected_chunk_ids
+                ]
+            if selected_document_chunk_ids:
+                retrieved = [
+                    chunk
+                    for chunk in retrieved
+                    if chunk.attachment_id is None
+                    or chunk.chunk_id in selected_document_chunk_ids
                 ]
             relevant_chunks: dict[str, list[RetrievedChunk]] = {}
             relevant_attachment_chunks: list[RetrievedChunk] = []

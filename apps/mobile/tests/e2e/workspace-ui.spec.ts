@@ -959,7 +959,7 @@ test.describe('workspace UI contract', () => {
     expect(requests[0]).toMatchObject({ prompt: 'Summarize the project plan.' });
   });
 
-  test('submits Create and Update assistant actions with their selected context', async ({ page }) => {
+  test('submits Update with selected note and document context as a batch', async ({ page }) => {
     const requests: Record<string, unknown>[] = [];
     await page.route('**/api/v1/assistant/requests', async (route) => {
       requests.push(JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>);
@@ -975,16 +975,19 @@ test.describe('workspace UI contract', () => {
         response_mode: 'notes',
       });
     });
-    await page.route('**/api/v1/assistant/requests/update-candidates', async (route) => {
-      await json(route, [{
-        chunk_id: 'chunk-1',
-        note_id: 'note-1',
-        name: 'Project plan',
-        section_path: ['Summary'],
-        line_start: 1,
-        line_end: 2,
-        excerpt: 'Current project plan',
-      }]);
+    await page.route('**/api/v1/assistant/requests/updates', async (route) => {
+      requests.push(JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>);
+      await json(route, { results: [{
+        conversation_id: 'conversation-update',
+        run_id: 'run-update',
+        route: '/update',
+        kind: 'proposal',
+        answer: null,
+        citations: [],
+        approval_id: 'approval-update',
+        proposal: { preview: 'Proposal ready' },
+        response_mode: 'notes',
+      }] });
     });
 
     await page.getByRole('button', { name: 'Create' }).click();
@@ -996,16 +999,20 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
     await page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..').getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Attach indexed document' }).click();
+    const documentPanel = page.getByText('Choose indexed documents to attach to your next assistant request.').locator('..');
+    await documentPanel.getByRole('button', { name: 'Select Research brief.pdf' }).click();
+    await documentPanel.getByRole('button', { name: 'Close' }).click();
     await page.getByRole('button', { name: 'Update' }).click();
     await page.getByRole('textbox', { name: 'Assistant request' }).fill('Update the summary.');
     await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
     await expect.poll(() => requests.length).toBe(2);
     expect(requests[0]).toMatchObject({ route: '/create', prompt: 'Create a project brief.' });
     expect(requests[1]).toMatchObject({
-      route: '/update',
       prompt: 'Update the summary.',
       note_ids: ['note-1'],
-      selected_chunk_ids: ['chunk-1'],
+      attachment_ids: ['attachment-1'],
     });
   });
 
@@ -1270,46 +1277,33 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText('The requested context is ready.', { exact: true })).toBeVisible();
   });
 
-  test('shows update-target loading before sending the assistant request', async ({ page }) => {
-    let releaseCandidates: (() => void) | undefined;
-    let assistantRequestSent = false;
+  test('submits Update without a selected note directly to the batch endpoint', async ({ page }) => {
     let assistantPayload: Record<string, unknown> | null = null;
-    await page.route('**/api/v1/assistant/requests/update-candidates', async (route) => {
-      await new Promise<void>((resolve) => { releaseCandidates = resolve; });
-      await json(route, [{ chunk_id: 'update-chunk-1' }]);
-    });
-    await page.route('**/api/v1/assistant/requests', async (route) => {
-      assistantRequestSent = true;
+    await page.route('**/api/v1/assistant/requests/updates', async (route) => {
       assistantPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
-      await json(route, {
+      await json(route, { results: [{
         conversation_id: 'conversation-update-pending',
         run_id: 'run-update-pending',
         route: 'update',
-        kind: 'answer',
-        answer: 'The update is ready for review.',
+        kind: 'proposal',
+        answer: null,
         citations: [],
-        approval_id: null,
-        proposal: null,
+        approval_id: 'approval-update-pending',
+        proposal: { preview: 'The update is ready for review.' },
         response_mode: 'notes',
-      });
+      }] });
     });
 
     await page.getByRole('button', { name: 'Add attachment' }).click();
-    await page.getByRole('button', { name: 'Choose note' }).click();
-    await page.getByRole('button', { name: 'Use', exact: true }).click();
     await page.getByRole('button', { name: 'Update', exact: true }).click();
     const input = page.getByRole('textbox', { name: 'Assistant request' });
     await input.fill('Update the project summary.');
     await input.press('Enter');
 
-    await expect(page.getByText('Finding update targets…', { exact: true })).toBeVisible();
-    expect(assistantRequestSent).toBe(false);
-    releaseCandidates?.();
-    await expect(page.getByText('The update is ready for review.', { exact: true })).toBeVisible();
+    await expect(page.getByText('1 update proposal ready', { exact: true })).toBeVisible();
     await expect.poll(() => assistantPayload).toMatchObject({
-      route: '/update',
-      note_ids: ['note-1'],
-      selected_chunk_ids: ['update-chunk-1'],
+      note_ids: [],
+      prompt: 'Update the project summary.',
     });
   });
 

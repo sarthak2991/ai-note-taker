@@ -80,7 +80,7 @@ from ai_notes.services.provider_quota import (
     ProviderQuotaUnavailableError,
     QuotaReservation,
 )
-from ai_notes.services.retrieval import RetrievedChunk
+from ai_notes.services.retrieval import RetrievedChunk, map_update_chunks
 from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
@@ -315,6 +315,403 @@ async def test_selected_attachment_context_includes_all_selected_documents(
         "document-two": "attachment-revision-1",
     }
     assert set(metadata) == {"document-one", "document-two"}
+
+
+def _update_flow_chunk(
+    chunk_id: str,
+    *,
+    note_id: str | None,
+    attachment_id: str | None = None,
+    text: str = "Launch plan approved Friday",
+    importance: str = "core",
+    score: float = 0.9,
+    embedding: tuple[float, float] = (1.0, 0.0),
+) -> RetrievedChunk:
+    return RetrievedChunk(
+        chunk_id=chunk_id,
+        note_id=note_id,
+        attachment_id=attachment_id,
+        source_type="attachment" if attachment_id else "note",
+        drive_file_id=f"drive-{attachment_id or note_id}",
+        name=f"{attachment_id or note_id}.md",
+        revision_id="revision-1",
+        text=text,
+        section_path=("Launch",),
+        line_start=1,
+        line_end=2,
+        score=score,
+        embedding=embedding,
+        card_importance=importance,
+    )
+
+
+class FakeUpdateRetrieval:
+    def __init__(
+        self,
+        *,
+        selected_chunks: list[RetrievedChunk] | None = None,
+        fallback_chunks: list[RetrievedChunk] | None = None,
+        note_chunks: list[RetrievedChunk] | None = None,
+        workspace_chunks: list[RetrievedChunk] | None = None,
+    ) -> None:
+        self.selected_chunks = selected_chunks or []
+        self.fallback_chunks = fallback_chunks or []
+        self.note_chunks = note_chunks or []
+        self.workspace_chunks = workspace_chunks or []
+        self.retrieve_calls: list[dict[str, object]] = []
+        self.workspace_calls: list[dict[str, object]] = []
+
+    async def retrieve(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+        self.retrieve_calls.append(kwargs)
+        return self.selected_chunks if kwargs.get("min_score") == 0.75 else self.fallback_chunks
+
+    async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+        self.workspace_calls.append(kwargs)
+        chunks = self.note_chunks or self.workspace_chunks
+        minimum = kwargs.get("min_score")
+        if isinstance(minimum, (int, float)):
+            return [chunk for chunk in chunks if chunk.score >= minimum]
+        return chunks
+
+
+@pytest.mark.anyio
+async def test_update_flow_maps_selected_documents_only_to_selected_notes(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    retrieval = FakeUpdateRetrieval(
+        selected_chunks=[_update_flow_chunk("doc-1", note_id=None, attachment_id="attachment-1")],
+        note_chunks=[
+            _update_flow_chunk("target-1", note_id="note-1"),
+            _update_flow_chunk("target-2", note_id="note-2"),
+            _update_flow_chunk("outside-target", note_id="note-3"),
+        ],
+    )
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update launch notes",
+        note_ids=["note-1", "note-2"],
+        attachment_ids=["attachment-1"],
+    )
+
+    assert len(submitted) == 1
+    assert set(submitted[0]["note_ids"]) == {"note-1", "note-2"}
+    assert retrieval.retrieve_calls[0]["min_score"] == 0.75
+    assert retrieval.retrieve_calls[0]["revisions_by_attachment_id"] == {
+        "attachment-1": "attachment-revision-1"
+    }
+    assert all(call["note_only"] for call in retrieval.workspace_calls)
+    assert submitted[0]["selected_document_chunk_ids_by_note"] == {
+        "note-1": ["doc-1"],
+        "note-2": ["doc-1"],
+    }
+
+
+@pytest.mark.anyio
+async def test_update_flow_falls_back_to_all_core_and_supporting_document_chunks(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    retrieval = FakeUpdateRetrieval(
+        fallback_chunks=[
+            _update_flow_chunk("core", note_id=None, attachment_id="attachment-1", importance="core"),
+            _update_flow_chunk("support", note_id=None, attachment_id="attachment-1", importance="supporting"),
+            _update_flow_chunk("ancillary", note_id=None, attachment_id="attachment-1", importance="ancillary"),
+        ],
+        note_chunks=[_update_flow_chunk("target-1", note_id="note-1")],
+        workspace_chunks=[_update_flow_chunk("target-1", note_id="note-1")],
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update launch notes",
+        note_ids=[],
+        attachment_ids=["attachment-1"],
+    )
+
+    assert [call.get("min_score") for call in retrieval.retrieve_calls] == [0.75, None]
+    assert retrieval.retrieve_calls[1]["limit"] is None
+    assert [call["prompt"] for call in retrieval.workspace_calls] == [
+        "Launch plan approved Friday",
+        "Launch plan approved Friday",
+    ]
+    assert [call["note_ids"] for call in submitted] == [["note-1"]]
+    assert submitted[0]["selected_document_chunk_ids_by_note"] == {
+        "note-1": ["core", "support"]
+    }
+
+
+@pytest.mark.anyio
+async def test_update_flow_with_documents_and_no_selected_notes_resolves_workspace_targets(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    retrieval = FakeUpdateRetrieval(
+        selected_chunks=[
+            _update_flow_chunk("doc-1", note_id=None, attachment_id="attachment-1"),
+        ],
+        note_chunks=[
+            _update_flow_chunk("target-1", note_id="note-1"),
+            _update_flow_chunk("target-2", note_id="note-2"),
+        ],
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update launch notes",
+        note_ids=[],
+        attachment_ids=["attachment-1"],
+    )
+
+    assert set(submitted[0]["note_ids"]) == {"note-1", "note-2"}
+    assert submitted[0]["selected_document_chunk_ids_by_note"] == {
+        "note-1": ["doc-1"],
+        "note-2": ["doc-1"],
+    }
+
+
+@pytest.mark.anyio
+async def test_update_flow_accepts_nine_selected_documents_with_one_note_target(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    attachment_ids = [f"attachment-{index}" for index in range(1, 10)]
+    retrieval = FakeUpdateRetrieval(
+        selected_chunks=[
+            _update_flow_chunk(
+                f"doc-{index}",
+                note_id=None,
+                attachment_id=attachment_id,
+            )
+            for index, attachment_id in enumerate(attachment_ids, start=1)
+        ],
+        note_chunks=[_update_flow_chunk("target-1", note_id="note-1")],
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update launch notes",
+        note_ids=["note-1"],
+        attachment_ids=attachment_ids,
+    )
+
+    assert submitted[0]["note_ids"] == ["note-1"]
+    assert submitted[0]["attachment_ids"] == attachment_ids
+    assert submitted[0]["selected_document_chunk_ids_by_note"] == {
+        "note-1": [f"doc-{index}" for index in range(1, 10)]
+    }
+
+
+@pytest.mark.anyio
+async def test_update_flow_limits_each_note_to_its_mapped_document_chunks(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    attachment_ids = ["attachment-1", "attachment-2"]
+    retrieval = FakeUpdateRetrieval(
+        selected_chunks=[
+            _update_flow_chunk(
+                "doc-alpha",
+                note_id=None,
+                attachment_id="attachment-1",
+                text="alpha release strategy",
+                embedding=(1.0, 0.0),
+            ),
+            _update_flow_chunk(
+                "doc-budget",
+                note_id=None,
+                attachment_id="attachment-2",
+                text="budget forecast details",
+                embedding=(0.0, 1.0),
+            ),
+        ],
+        note_chunks=[
+            _update_flow_chunk(
+                "note-alpha",
+                note_id="note-1",
+                text="alpha release strategy",
+                embedding=(1.0, 0.0),
+            ),
+            _update_flow_chunk(
+                "note-budget",
+                note_id="note-2",
+                text="budget forecast details",
+                embedding=(0.0, 1.0),
+            ),
+        ],
+    )
+    mappings = map_update_chunks(retrieval.selected_chunks, retrieval.note_chunks)
+    assert {
+        mapping.note_chunk.note_id: mapping.document_chunk.chunk_id
+        for mapping in mappings
+    } == {"note-1": "doc-alpha", "note-2": "doc-budget"}
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the relevant notes",
+        note_ids=[],
+        attachment_ids=attachment_ids,
+    )
+
+    assert submitted[0]["selected_document_chunk_ids_by_note"] == {
+        "note-1": ["doc-alpha"],
+        "note-2": ["doc-budget"],
+    }
+
+
+@pytest.mark.anyio
+async def test_update_flow_without_selected_documents_uses_workspace_note_retrieval(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    retrieval = FakeUpdateRetrieval(
+        workspace_chunks=[
+            _update_flow_chunk("target-1", note_id="note-1", text="needle launch Friday"),
+            _update_flow_chunk("target-2", note_id="note-2"),
+            _update_flow_chunk(
+                "low-score-target",
+                note_id="note-3",
+                text="unrelated background material",
+                score=0.5,
+            ),
+        ],
+        note_chunks=[
+            _update_flow_chunk("target-1", note_id="note-1", text="needle launch Friday"),
+            _update_flow_chunk("target-2", note_id="note-2"),
+            _update_flow_chunk(
+                "low-score-target",
+                note_id="note-3",
+                text="unrelated background material",
+                score=0.5,
+            ),
+        ],
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="needle launch Friday",
+        note_ids=[],
+    )
+
+    assert retrieval.workspace_calls == [
+        {
+            "workspace_id": workspace.id,
+                "prompt": "needle launch Friday",
+            "limit": 8,
+            "min_score": 0.75,
+            "viewer_user_id": user.id,
+            "note_only": True,
+        }
+    ]
+    assert submitted[0]["note_ids"] == ["note-1", "note-2"]
+    assert submitted[0]["selected_chunk_ids"] == ["target-1", "target-2"]
+
+
+@pytest.mark.anyio
+async def test_update_flow_raises_safe_error_when_no_notes_match(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=FakeUpdateRetrieval(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AssistantError, match="No matching notes were found"):
+        await service.submit_update_flow(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="A request with no matching notes",
+            note_ids=[],
+        )
 
 
 @pytest.mark.anyio

@@ -17,7 +17,7 @@ import {
   listNotes,
   reindexAttachment,
   reindexNote,
-  retrieveUpdateCandidates,
+  submitSelectedNoteUpdates,
   submitAssistantRequest,
   synchronizeNotes,
   uploadFile,
@@ -121,7 +121,6 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [busyMessage, setBusyMessage] = useState('Loading workspace…');
   const [message, setMessage] = useState<string | null>(null);
   const assistantRequestInFlight = useRef(false);
-  const updateCandidateRequestInFlight = useRef(false);
   const citationViewerRequest = useRef(0);
   const noteViewerRequest = useRef(0);
   const draftExtractionRequest = useRef(0);
@@ -415,6 +414,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     sourceAttachmentIds?: string[],
     selectedChunkIds?: string[],
     addToNoteAnswer?: string,
+    batchUpdate = false,
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
     const answerToAdd = addToNoteAnswer?.trim();
@@ -431,23 +431,31 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setBusy(true);
     setBusyMessage('Sending assistant request…');
     try {
-      const result = await submitAssistantRequest(sessionToken, {
+      const payload = {
         prompt: requestPrompt.trim(),
         ...(answerToAdd ? { add_to_note_answer: answerToAdd } : {}),
         note_ids: noteIds ?? selectedNoteIds,
         ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
         ...(selectedChunkIds ? { selected_chunk_ids: selectedChunkIds } : {}),
         attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
-        grounding_scope: 'selected',
+        grounding_scope: 'selected' as const,
         ...(route ? { route } : {}),
         ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
-      }, createIdempotencyKey());
+      };
+      const results = batchUpdate
+        ? (await submitSelectedNoteUpdates(sessionToken, payload)).results
+        : [await submitAssistantRequest(sessionToken, payload, createIdempotencyKey())];
+      const result = results[0];
+      if (!result) throw new Error('No update proposals were returned.');
       setAssistantResult(result);
       setAssistantPrompt('');
       notifySuccess(
         'Assistant request',
-        result.kind === 'proposal' ? 'Proposal ready' : 'Assistant response ready',
-        result.kind === 'proposal'
+        batchUpdate ? `${results.length} update proposal${results.length === 1 ? '' : 's'} ready`
+          : result.kind === 'proposal' ? 'Proposal ready' : 'Assistant response ready',
+        batchUpdate
+          ? `Review all ${results.length} update proposals in Approvals.`
+          : result.kind === 'proposal'
           ? 'Review the assistant proposal before approving it.'
           : 'Assistant response completed.',
       );
@@ -523,35 +531,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
       );
       return;
     }
-    if (pendingNoteAction.route === '/update' && !selectedNoteIds.length) {
-      notify({ severity: 'warning', action: 'Choose note', title: 'Choose a note', message: 'Select at least one note to update, then try again.' });
-      return;
-    }
-    let selectedChunkIds: string[] | undefined;
-    if (pendingNoteAction.route === '/update') {
-      if (updateCandidateRequestInFlight.current || assistantRequestInFlight.current) return;
-      updateCandidateRequestInFlight.current = true;
-      setBusy(true);
-      setBusyMessage('Finding update targets…');
-      try {
-        const candidates = await retrieveUpdateCandidates(sessionToken, requestPrompt);
-        selectedChunkIds = candidates.map((candidate) => candidate.chunk_id);
-      } catch (error) {
-        reportError(error, 'Load update targets');
-        updateCandidateRequestInFlight.current = false;
-        setBusy(false);
-        setBusyMessage('');
-        return;
-      }
-      updateCandidateRequestInFlight.current = false;
-    }
     const submitted = await askAssistant(
       pendingNoteAction.route,
       requestPrompt,
       pendingNoteAction.route === '/update' ? selectedNoteIds : [],
       undefined,
       selectedAttachmentIds,
-      selectedChunkIds,
+      undefined,
+      undefined,
+      pendingNoteAction.route === '/update',
     );
     if (submitted) setPendingNoteAction(null);
   };

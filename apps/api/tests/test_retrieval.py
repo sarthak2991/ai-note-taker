@@ -293,6 +293,63 @@ async def test_update_mapping_excludes_embeddings_from_trashed_notes(
     assert map_update_chunks([document], trashed_note_chunks) == []
 
 
+@pytest.mark.anyio
+async def test_hybrid_min_score_filters_chunks_and_records_score_before_limit() -> None:
+    class Encoder:
+        def encode(self, _text: str) -> tuple[float, float]:
+            return (1.0, 0.0)
+
+    class RetrievalWithoutCards(RetrievalService):
+        async def _cards_for_chunks(
+            self, _session: object, _chunk_ids: list[str]
+        ) -> dict[str, ChunkCard]:
+            return {}
+
+    class Session:
+        async def execute(self, *_: object, **__: object) -> object:
+            raise AssertionError("card lookup is overridden")
+
+    retrieval = RetrievalWithoutCards(
+        encoder=Encoder(), model_name="test-model", model_revision="test-v1"
+    )
+    rows = []
+    for chunk_id, text in (
+        ("exact", "needle appears here"),
+        ("related", "needle appears there"),
+        ("unrelated", "background information"),
+    ):
+        chunk = SimpleNamespace(
+            id=chunk_id,
+            text=text,
+            search_text=text,
+            section_path=(),
+            line_start=1,
+            line_end=1,
+        )
+        embedding = SimpleNamespace(
+            vector_data=(
+                [0.5, 3**0.5 / 2]
+                if chunk_id == "exact"
+                else [1.0, 0.0]
+            )
+        )
+        source = SimpleNamespace(id="note-1", drive_file_id="drive-note-1")
+        revision = SimpleNamespace(drive_revision_id="revision-1")
+        rows.append(("note", chunk, embedding, source, revision))
+
+    selected = await retrieval._rank(  # type: ignore[arg-type]
+        Session(),  # type: ignore[arg-type]
+        rows,
+        prompt="needle appears here",
+        limit=10,
+        min_score=0.75,
+    )
+
+    assert [chunk.chunk_id for chunk in selected] == ["exact"]
+    assert selected[0].score == pytest.approx(0.75)
+    assert all(chunk.score >= 0.75 for chunk in selected)
+
+
 def test_card_description_embedding_reencodes_when_models_do_not_match() -> None:
     class Encoder:
         def encode(self, text: str) -> tuple[float, float]:

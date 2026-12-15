@@ -450,7 +450,7 @@ async def submit_selected_note_updates(
     operations: AssistantOperations,
 ) -> AssistantBatchResponse:
     try:
-        results = await operations.submit_note_updates(
+        results = await operations.submit_update_flow(
             session,
             user=auth.user,
             workspace=auth.workspace,

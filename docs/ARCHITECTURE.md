@@ -318,11 +318,10 @@ ai-note-taker/
   assistant operations. `services/assistant.py` routes all read-only requests through Q&A
   (including requests to summarize or identify tasks), and accepts only explicit `/create` and `/update`
   commands for note changes, supplying a safe default instruction when their prompt is
-  blank; the mobile UI has users select up to ten sources before an
-  action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
-  the direct query or Add-to-Note context, then resolves one or more target notes. Semantic and
-  lexical scores are combined equally, sorted directly, and note retrieval is capped at eight
-  chunks. Source chunks map to target chunks at a combined score of at least `0.70`, while
+  blank; the mobile UI lets users select up to ten sources and may leave update targets empty;
+  `/update` retrieves workspace-wide, permission-checked note-section candidates using a 50/50
+  semantic and lexical score, filters at `0.75` before the eight-chunk limit, and resolves one or
+  more target notes. Source chunks map to target chunks at a combined score of at least `0.70`, while
   section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
   updates are rejected;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
@@ -338,16 +337,19 @@ ai-note-taker/
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
-  `/update` accepts indexed non-image documents as supporting sources, retrieves their
-  prompt-matched chunks alongside selected note sections. If document retrieval returns no
-  chunks, it uses all current indexed core/supporting chunks from the selected documents.
-  Document chunks also retrieve sections from the selected target notes, including sections
-  missed by prompt-only candidate retrieval. It then inverts qualifying document-to-note matches
-  into note-section groups, and packs those indivisible groups into bounded provider calls.
+  `/update` accepts indexed non-image documents as supporting sources and retrieves prompt-matched
+  chunks at a hybrid score of at least `0.75` before limiting results. If document retrieval returns
+  no chunks, it uses all current indexed core/supporting chunks from the selected documents.
+  Document chunks retrieve workspace note candidates; explicitly selected note IDs restrict that
+  candidate set. With no selected documents, the prompt retrieves workspace note sections at `0.75`
+  or above, and explicit note IDs restrict the final targets. Each resolved target gets a separately
+  approvable proposal; a no-match result returns a clear error without creating a General proposal.
+  Document chunks also retrieve sections from each resolved target note, including sections missed
+  by prompt-only candidate retrieval. It then inverts qualifying document-to-note matches into
+  note-section groups, and packs those indivisible groups into bounded provider calls.
   Each provider-visible group contains the source note section heading/path and content followed
   by mapped document chunks; mapping scores remain internal retrieval metadata. Unmapped source
-  chunks are grouped as shared update context; when no suitable target exists they update or propose
-  the shared `General` note. MCP Add-to-Notes chunks cleaned extraction output for mapping and
+  chunks are grouped as shared update context for the resolved target. MCP Add-to-Notes chunks cleaned extraction output for mapping and
   provider evidence; original selected content remains encrypted for viewer display and provenance.
   Explicit target IDs remain authoritative. Unnamed items without explicit targets search
   permission-checked, non-trashed workspace note chunks, group mapped evidence by note, and route
@@ -544,7 +546,8 @@ ai-note-taker/
   Drive documents without closing its panel. Selected note and document chips are removable in the
   composer, and selected source IDs are sent with compatible assistant requests. Create uses its
   selected documents only; the most recently selected note is the deterministic target for Add
-  answer, while Update targets every selected note. Q&A answers remain read-only in the composer;
+  answer. Update retrieves matching workspace targets from the prompt or selected documents, with
+  selected note IDs restricting the target set. Q&A answers remain read-only in the composer;
   Drive-backed citation taps open a
   separate read-only Markdown viewer through note or attachment IDs, with pending, unavailable,
   unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
@@ -560,7 +563,8 @@ ai-note-taker/
   three flows: Q&A (the default), Create, and Update; legacy Notes, General, and Combined mode
   controls are not rendered. The active flow is shown with the primary control styling; Create
   uses the documents already attached in the composer rather than destination or source panels.
-  Update targets the currently selected note, and Create uses the backend default destination.
+  Update may use selected notes as target restrictions or resolve matching workspace notes when no
+  note target is selected; Create uses the backend default destination.
   Selected documents appear as removable chips inside the composer above the prompt, and assistant
   progress/completion copy is delivered through the shared notification surface.
 - `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
@@ -997,14 +1001,16 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: direct file text is selected; no resolution
-    UpdateSource[Explicit Update request] --> CandidateSearch: show Finding update targets while visible prompt retrieves note sections
-    CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
-    ScopeFilter --> UpdateEvidence: query selected document chunks; if none, load all indexed core/supporting chunks
-    ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
-    UpdateEvidence --> UpdateMapper: retrieve target sections per document chunk; map with 50/50 semantic + lexical score ≥ 0.70
+    UpdateSource[Explicit Update request] --> ScopeFilter: submit prompt and selected note/document chips without target preflight
+    ScopeFilter --> UpdateEvidence: retrieve selected document chunks at hybrid score ≥ 0.75; if none, load all indexed core/supporting chunks
+    ScopeFilter --> UpdateWorkspaceSearch: no documents; retrieve workspace note chunks at hybrid score ≥ 0.75
+    UpdateEvidence --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk
+    UpdateWorkspaceSearch --> UpdateMapper: selected note IDs restrict targets; map document evidence at 50/50 score ≥ 0.70
+    UpdateWorkspaceSearch --> UpdateGroups: no documents; selected note IDs restrict matching workspace targets
     UpdateMapper --> UpdateGroups: invert by note section; keep document refs in registry
-    UpdateGroups --> GroqJudge: target heading/path and content plus mapped document evidence
-    VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
+    UpdateGroups --> GroqJudge: one bounded proposal per resolved note target
+    UpdateWorkspaceSearch --> UpdateNoMatch: no note matches; return a safe clear error, no General fallback
+    ScopeFilter --> UpdateSourceError: image selected; reject unsupported update source
     GroqJudge --> ActionBudget: 400 completion tokens per extracted update item (~1600 characters)
     ActionBudget --> Approval: one independent update proposal per note
     Approval -->|accepted after Drive write| NoteConversationLink[Persist note ↔ conversation link]
@@ -1087,7 +1093,7 @@ stateDiagram-v2
     McpConfirm --> McpRejectExpired: direct decision gate rejects expired drafts
     McpConfirm -->|accepted proposal only; after Drive write| NoteConversationLink
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
-    ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
+    ActionSelection --> UpdateSource: /update sends visible prompt and optional target/source selections through batch proposals
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window
