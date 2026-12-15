@@ -188,6 +188,123 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByLabel('Attached documents').getByText('Planning notes.txt')).toBeVisible();
   });
 
+  test('creates a note from pasted content only after explicit submit', async ({ page }) => {
+    let createPayload: Record<string, unknown> | null = null;
+    const createdNote = { ...notes[0], id: 'note-pasted', name: 'Meeting notes', content: 'Decisions from the meeting.' };
+    await page.route('**/api/v1/notes', async (route) => {
+      if (route.request().method() === 'POST') {
+        createPayload = route.request().postDataJSON() as Record<string, unknown>;
+        await json(route, createdNote);
+        return;
+      }
+      await json(route, [...notes, ...(createPayload ? [createdNote] : [])]);
+    });
+
+    await page.getByRole('button', { name: 'Create note' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('textbox', { name: 'Note title' }).fill('Meeting notes');
+    await dialog.getByRole('textbox', { name: 'Note content' }).fill('Decisions from the meeting.');
+    expect(createPayload).toBeNull();
+
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(createPayload).toBeNull();
+
+    await page.getByRole('button', { name: 'Create note' }).click();
+    const reopenedDialog = page.getByRole('dialog');
+    await reopenedDialog.getByRole('textbox', { name: 'Note title' }).fill('Meeting notes');
+    await reopenedDialog.getByRole('textbox', { name: 'Note content' }).fill('Decisions from the meeting.');
+    await reopenedDialog.getByRole('button', { name: 'Create note' }).click();
+
+    await expect.poll(() => createPayload).toEqual({ name: 'Meeting notes', content: 'Decisions from the meeting.' });
+    await expect(reopenedDialog).toHaveCount(0);
+    await expect(page.getByText('Note created', { exact: true })).toBeVisible();
+  });
+
+  test('extracts an uploaded file into an editable draft without saving it to Drive', async ({ page }) => {
+    const extractedText = '# Meeting notes\n\nDecisions from the meeting.';
+    let previewRequest: { name: string; mimeType: string; bytes: Buffer } | null = null;
+    let createPayload: Record<string, unknown> | null = null;
+    let driveUploadRequested = false;
+    const createdNote = { ...notes[0], id: 'note-uploaded-draft', name: 'Updated meeting title', content: 'Edited extracted content.' };
+
+    await page.route('**/api/v1/notes/files/extract-preview', async (route) => {
+      const request = route.request();
+      previewRequest = {
+        name: request.headers()['x-file-name'] ?? '',
+        mimeType: request.headers()['content-type'] ?? '',
+        bytes: request.postDataBuffer() ?? Buffer.alloc(0),
+      };
+      await json(route, { name: 'meeting-notes.md', mime_type: 'text/markdown', content: extractedText });
+    });
+    await page.route('**/api/v1/notes/files/upload**', async (route) => {
+      driveUploadRequested = true;
+      await route.abort();
+    });
+    await page.route('**/api/v1/notes', async (route) => {
+      if (route.request().method() === 'POST') {
+        createPayload = route.request().postDataJSON() as Record<string, unknown>;
+        await json(route, createdNote);
+        return;
+      }
+      await json(route, [...notes, ...(createPayload ? [createdNote] : [])]);
+    });
+
+    await page.getByRole('button', { name: 'Create note' }).click();
+    const dialog = page.getByRole('dialog');
+    const chooser = page.waitForEvent('filechooser');
+    await dialog.getByRole('button', { name: 'Upload supported file' }).click();
+    await (await chooser).setFiles({
+      name: 'meeting-notes.md',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from('# Meeting notes\n\nOriginal extraction input.'),
+    });
+
+    await expect.poll(() => previewRequest).not.toBeNull();
+    expect(previewRequest).toMatchObject({ name: 'meeting-notes.md', mimeType: 'text/markdown' });
+    expect((previewRequest as { name: string; mimeType: string; bytes: Buffer } | null)?.bytes.toString())
+      .toBe('# Meeting notes\n\nOriginal extraction input.');
+    await expect(dialog.getByRole('textbox', { name: 'Note title' })).toHaveValue('meeting-notes');
+    await expect(dialog.getByRole('textbox', { name: 'Note content' })).toHaveValue(extractedText);
+    expect(createPayload).toBeNull();
+    expect(driveUploadRequested).toBe(false);
+
+    await dialog.getByRole('textbox', { name: 'Note title' }).fill('Updated meeting title');
+    await dialog.getByRole('textbox', { name: 'Note content' }).fill('Edited extracted content.');
+    expect(createPayload).toBeNull();
+    await dialog.getByRole('button', { name: 'Create note' }).click();
+
+    await expect.poll(() => createPayload).toEqual({ name: 'Updated meeting title', content: 'Edited extracted content.' });
+    expect(driveUploadRequested).toBe(false);
+  });
+
+  test('keeps an extraction error in the draft and does not create a note', async ({ page }) => {
+    let createRequested = false;
+    await page.route('**/api/v1/notes/files/extract-preview', async (route) => {
+      await json(route, { detail: 'This file type does not support extraction.' }, 400);
+    });
+    await page.route('**/api/v1/notes', async (route) => {
+      if (route.request().method() === 'POST') createRequested = true;
+      await json(route, notes);
+    });
+
+    await page.getByRole('button', { name: 'Create note' }).click();
+    const dialog = page.getByRole('dialog');
+    const chooser = page.waitForEvent('filechooser');
+    await dialog.getByRole('button', { name: 'Upload supported file' }).click();
+    await (await chooser).setFiles({
+      name: 'unsupported.bin',
+      mimeType: 'application/octet-stream',
+      buffer: Buffer.from('unsupported bytes'),
+    });
+
+    await expect(dialog.getByRole('alert')).toBeVisible();
+    await expect(dialog.getByRole('alert')).toContainText('Something went wrong. Please try again shortly.');
+    expect(createRequested).toBe(false);
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+  });
+
   test('closes attachment, notes, and documents panels from an outside click', async ({ page }) => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await expect(page.getByText('Add to assistant', { exact: true })).toBeVisible();
@@ -1229,8 +1346,8 @@ async function installApiFixture(page: Page): Promise<void> {
   });
 }
 
-async function json(route: Route, body: unknown): Promise<void> {
-  await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+async function json(route: Route, body: unknown, status = 200): Promise<void> {
+  await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 }
 
 function escapeRegExp(value: string): string {

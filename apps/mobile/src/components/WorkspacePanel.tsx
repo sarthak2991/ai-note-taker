@@ -4,6 +4,8 @@ import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollVi
 
 import {
   decideApprovalGroup,
+  createNote,
+  extractFilePreview,
   editApprovalProposal,
   getAttachmentViewer,
   getNote,
@@ -62,6 +64,21 @@ function createIdempotencyKey(): string {
   return `assistant-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+function resolveDraftMimeType(name: string, mimeType?: string | null): string {
+  const normalizedMimeType = mimeType?.split(';', 1)[0].trim().toLowerCase();
+  if (normalizedMimeType && normalizedMimeType !== 'application/octet-stream') return normalizedMimeType;
+  const lowerName = name.toLowerCase();
+  if (lowerName.endsWith('.md') || lowerName.endsWith('.markdown')) return 'text/markdown';
+  if (lowerName.endsWith('.txt')) return 'text/plain';
+  return normalizedMimeType || 'application/octet-stream';
+}
+
+function draftNoteTitle(filename: string): string {
+  const basename = filename.replace(/\\/g, '/').split('/').pop()?.trim() ?? '';
+  const stem = basename.replace(/\.(?:md|txt)$/i, '').trim();
+  return stem || 'Untitled note';
+}
+
 export function WorkspacePanel({ sessionToken }: Props) {
   const reducedMotion = useReducedMotion();
   const pageAnimation = pageModalAnimation(reducedMotion);
@@ -76,6 +93,12 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [notesPanelOpen, setNotesPanelOpen] = useState(false);
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
+  const [createNoteModalOpen, setCreateNoteModalOpen] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftContent, setDraftContent] = useState('');
+  const [draftExtractionBusy, setDraftExtractionBusy] = useState(false);
+  const [draftSaveBusy, setDraftSaveBusy] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [selected, setSelected] = useState<Note | null>(null);
   const [noteViewer, setNoteViewer] = useState<NoteViewer | null>(null);
@@ -101,6 +124,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const updateCandidateRequestInFlight = useRef(false);
   const citationViewerRequest = useRef(0);
   const noteViewerRequest = useRef(0);
+  const draftExtractionRequest = useRef(0);
+  const draftSaveInFlight = useRef(false);
 
   const closeCitationViewer = () => {
     citationViewerRequest.current += 1;
@@ -167,6 +192,86 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setBusyMessage('');
     }
   }, [loadWorkspaceRecords, reportError]);
+
+  const openCreateNote = () => {
+    draftExtractionRequest.current += 1;
+    setDraftTitle('');
+    setDraftContent('');
+    setDraftError(null);
+    setCreateNoteModalOpen(true);
+  };
+
+  const closeCreateNote = () => {
+    if (draftSaveInFlight.current) return;
+    draftExtractionRequest.current += 1;
+    setCreateNoteModalOpen(false);
+    setDraftExtractionBusy(false);
+    setDraftError(null);
+  };
+
+  const uploadDraftSource = async () => {
+    const requestId = draftExtractionRequest.current + 1;
+    draftExtractionRequest.current = requestId;
+    setDraftError(null);
+    let result: DocumentPicker.DocumentPickerResult;
+    try {
+      result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+        type: ['text/markdown', 'text/plain', 'text/x-markdown'],
+      });
+    } catch (error) {
+      if (draftExtractionRequest.current === requestId) {
+        setDraftError(error instanceof Error ? error.message : 'The file could not be selected.');
+      }
+      return;
+    }
+    if (result.canceled || draftExtractionRequest.current !== requestId) return;
+    const asset = result.assets[0];
+    const name = asset.name.trim() || 'Untitled source';
+    if (!/\.(?:md|txt)$/i.test(name)) {
+      setDraftError('Only .md and .txt files are supported.');
+      return;
+    }
+    const mimeType = resolveDraftMimeType(name, asset.mimeType);
+    setDraftExtractionBusy(true);
+    try {
+      const response = await fetch(asset.uri);
+      const extracted = await extractFilePreview(sessionToken, {
+        name,
+        mimeType,
+        content: await response.arrayBuffer(),
+      });
+      if (draftExtractionRequest.current !== requestId) return;
+      setDraftTitle(draftNoteTitle(extracted.name));
+      setDraftContent(extracted.content);
+    } catch (error) {
+      if (draftExtractionRequest.current === requestId) {
+        setDraftError(error instanceof Error ? error.message : 'The file could not be extracted.');
+      }
+    } finally {
+      if (draftExtractionRequest.current === requestId) setDraftExtractionBusy(false);
+    }
+  };
+
+  const saveDraftNote = async () => {
+    const name = draftTitle.trim();
+    if (!name || draftSaveInFlight.current || draftExtractionBusy) return;
+    draftSaveInFlight.current = true;
+    setDraftSaveBusy(true);
+    setDraftError(null);
+    try {
+      await createNote(sessionToken, { name, content: draftContent });
+      draftSaveInFlight.current = false;
+      closeCreateNote();
+      notifySuccess('Create note', 'Note created', `${name} was created.`);
+      await refresh();
+    } catch (error) {
+      setDraftError(error instanceof Error ? error.message : 'The note could not be created.');
+    } finally {
+      draftSaveInFlight.current = false;
+      setDraftSaveBusy(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -654,12 +759,68 @@ export function WorkspacePanel({ sessionToken }: Props) {
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
       <View style={styles.toolbar}>
+        <SmallButton label="Create note" onPress={openCreateNote} />
         <SmallButton label={busy && busyMessage === 'Syncing Google Drive…' ? 'Syncing Drive…' : 'Sync Drive'} onPress={sync} secondary disabled={busy} />
         <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary disabled={busy} />
         <SmallButton label={workspaceLibraryLabels.showNotes} onPress={() => openNotes()} secondary />
         <SmallButton label={workspaceLibraryLabels.showDocuments} onPress={() => openDocuments(false)} secondary />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
+
+      {createNoteModalOpen ? (
+        <Modal
+          animationType={pageAnimation}
+          onRequestClose={closeCreateNote}
+          transparent
+          visible
+        >
+          <Pressable onPress={closeCreateNote} style={styles.documentsBackdrop}>
+            <View accessibilityRole="dialog" onStartShouldSetResponder={() => true} style={styles.createNotePanel}>
+              <View style={styles.headingRow}>
+                <Text style={styles.subheading}>Create note</Text>
+                <Pressable accessibilityRole="button" onPress={closeCreateNote} style={styles.textButton}>
+                  <Text style={styles.textButtonLabel}>Close</Text>
+                </Pressable>
+              </View>
+              <Text style={styles.helper}>Write a note or upload a supported file to extract its text into this draft. Only .md and .txt files are supported. Uploads are not saved to Drive or indexed.</Text>
+              <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.createNoteFields}>
+                <TextInput
+                  accessibilityLabel="Note title"
+                  editable={!draftExtractionBusy && !draftSaveBusy}
+                  onChangeText={setDraftTitle}
+                  placeholder="Note title"
+                  style={styles.input}
+                  value={draftTitle}
+                />
+                <TextInput
+                  accessibilityLabel="Note content"
+                  editable={!draftExtractionBusy && !draftSaveBusy}
+                  multiline
+                  onChangeText={setDraftContent}
+                  placeholder="Paste or write note content"
+                  style={[styles.input, styles.createNoteContent]}
+                  textAlignVertical="top"
+                  value={draftContent}
+                />
+                <View style={styles.toolbar}>
+                  <SmallButton label="Upload supported file" onPress={() => void uploadDraftSource()} secondary disabled={draftExtractionBusy || draftSaveBusy} />
+                  {draftExtractionBusy ? (
+                    <View style={styles.citationState}>
+                      <ActivityIndicator color={colors.coral} />
+                      <Text accessibilityLiveRegion="polite" style={styles.helper}>Extracting file…</Text>
+                    </View>
+                  ) : null}
+                </View>
+                {draftError ? <Text accessibilityRole="alert" style={styles.citationStateText}>{draftError}</Text> : null}
+                <View style={styles.toolbar}>
+                  <SmallButton label="Cancel" onPress={closeCreateNote} secondary disabled={draftSaveBusy} />
+                  <SmallButton label="Create note" onPress={() => void saveDraftNote()} disabled={!draftTitle.trim() || draftExtractionBusy || draftSaveBusy} />
+                </View>
+              </ScrollView>
+            </View>
+          </Pressable>
+        </Modal>
+      ) : null}
 
       <View style={styles.assistant}>
         <Text style={styles.subheading}>Assistant</Text>
@@ -1412,6 +1573,16 @@ const styles = StyleSheet.create({
     maxHeight: '82%',
     padding: spacing.lg,
   },
+  createNotePanel: {
+    backgroundColor: colors.paper,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    gap: spacing.sm,
+    maxHeight: '90%',
+    padding: spacing.lg,
+  },
+  createNoteFields: { gap: spacing.sm, paddingBottom: spacing.lg },
+  createNoteContent: { minHeight: 220 },
   noteReaderBackdrop: { backgroundColor: colors.paper, flex: 1 },
   noteReaderPanel: { flex: 1, gap: spacing.sm, padding: spacing.lg },
   noteReaderHeader: { backgroundColor: colors.paper, elevation: 2, position: 'relative', zIndex: 2 },

@@ -552,6 +552,32 @@ export function createNote(
   );
 }
 
+export type FileExtractPreview = {
+  name: string;
+  mime_type: string;
+  content: string;
+};
+
+export function extractFilePreview(
+  sessionToken: string,
+  file: { name: string; mimeType: string; content: ArrayBuffer },
+  fetcher: Fetcher = fetch,
+): Promise<FileExtractPreview> {
+  return requestJson<FileExtractPreview>(
+    '/api/v1/notes/files/extract-preview',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+        'Content-Type': file.mimeType,
+        'X-File-Name': file.name,
+      },
+      body: file.content,
+    },
+    fetcher,
+  );
+}
+
 export function updateNote(
   sessionToken: string,
   noteId: string,

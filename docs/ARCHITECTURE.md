@@ -70,7 +70,9 @@ ai-note-taker/
   settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows. Change
   webhooks validate channel identity and commit a monotonic receipt watermark without calling Drive.
 - `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note creation and update,
-  raw file upload, trash, manual synchronization, current extraction status, explicit re-index
+  raw Drive-backed file upload and a transient `/files/extract-preview` route that returns
+  extracted draft text without creating Drive, database, or index records; it also exposes trash,
+  manual synchronization, current extraction status, explicit re-index
   controls, authorized current-revision attachment text reads for citation viewing, and
   workspace-scoped operational metrics.
   `organization.py`
@@ -545,7 +547,7 @@ ai-note-taker/
   unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
   flow and its visible prompt; candidate retrieval and other long actions show contextual progress.
   Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection.
-  The Documents review panel converts indexed Markdown attachments by reading authorized content for the current revision and creating a separate note; duplicate requests are blocked, progress and errors are shown, and the source attachment remains intact.
+  Create note opens an editable title/body draft. Upload supported file sends Markdown or plain-text bytes to an authenticated transient extraction endpoint; native formats are UTF-8 validated while preserving their original Markdown line breaks, and  Extraction returns text without writing to Drive, the database, or the index. The user can review and edit the draft, cancel it, or explicitly create a note; only explicit creation persists a Drive note and queues its own indexing. A canceled draft leaves no uploaded source item.
   Read-only assistant answers and proposal previews and comparisons
   display Markdown as readable text; proposal editors retain the original Markdown.
   Trash actions are not exposed in the workspace UI. Drive revision history/revert and
@@ -741,11 +743,14 @@ flowchart TD
     NS -->|Toggle notes; panel stays open| NS
     NS -->|Close or backdrop| M
     NL -->|Re-index note| API
+    M -->|Create note| NM[Editable title and body draft modal]
+    NM -->|Upload supported file: authenticated raw bytes| API
+    API -->|validate and preserve Markdown/text| EX[Transient extraction]
+    EX -->|draft content; no Drive, DB, or index write| NM
+    NM -->|edit/review, Cancel, or explicit Create note| M
+    NM -->|explicit Create note only| API
+    API -->|create Drive note and enqueue indexing| M
     M -->|Show documents: reduced-motion-aware page modal| DL[Documents panel]
-    DL -->|Convert indexed Markdown: authorized current-revision viewer GET| API
-    API -->|current indexed Markdown content| DL
-    DL -->|create separate note from current content| API
-    API -->|create note and enqueue its own indexing; source attachment retained| DL
     NL -->|open note: reader transition| NR[Full note reader]
     RT -->|open Drive citation: viewer transition| CV[Read-only citation viewer]
     M -->|+ → Attach indexed document; indexed rows toggle Select / Selected| DS[Indexed document selection panel]
@@ -964,13 +969,15 @@ stateDiagram-v2
     Library --> DocumentSelection: Attach indexed document from the assistant add menu
     DocumentSelection --> DocumentSelection: toggle indexed documents; selection remains open
     DocumentSelection --> AskAI: selected attachment IDs ground assistant requests
+    Library --> NoteDraft: Create note; edit title and body
+    NoteDraft --> TransientExtraction: upload Markdown or plain text
+    TransientExtraction --> NoteDraft: extracted text returned; no persisted source
+    NoteDraft --> NoteDraft: review and edit; upload errors stay in draft
+    NoteDraft --> Library: Cancel; discard draft and uploaded bytes
+    NoteDraft --> CreateNote: explicit Create note
+    CreateNote --> WorkspaceRefresh: create Drive note, enqueue indexing, refresh workspace
+    WorkspaceRefresh --> Library
     Library --> DocumentsReview: Show documents; review attachment status
-    DocumentsReview --> AttachmentViewer: Convert indexed Markdown; authorized current-revision read
-    AttachmentViewer --> DocumentsReview: current indexed content available; create separate note
-    AttachmentViewer --> ConversionError: content unavailable or viewer/create request fails
-    ConversionError --> DocumentsReview: show inline error; allow retry
-    DocumentsReview --> WorkspaceRefresh: note created; refresh notes and attachments; source retained
-    WorkspaceRefresh --> DocumentsReview
     PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}
     ExistingPersonalFolder -->|yes| PersonalFolder[Reuse and register folder]
     ExistingPersonalFolder -->|no| PersonalFolderCreate[Create and register folder]

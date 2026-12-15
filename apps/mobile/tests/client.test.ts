@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   createNote,
+  extractFilePreview,
   decideApprovalGroup,
   retryInterruptedApproval,
   exchangeGoogleCode,
@@ -97,6 +98,39 @@ describe('API client', () => {
       }),
     );
     expect(fetcher.mock.calls[0]?.[0]).not.toContain('drive-file-1');
+  });
+
+  it('extracts a temporary file preview from raw bytes without using a Drive upload route', async () => {
+    const previewResponse = {
+      name: 'meeting-notes.md',
+      mime_type: 'text/markdown',
+      content: '# Meeting notes\n\nExtracted text.',
+    };
+    const bytes = new Uint8Array([35, 32, 72, 105]).buffer;
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify(previewResponse), { status: 200 }),
+    );
+
+    await expect(extractFilePreview(
+      'app-session',
+      { name: 'meeting-notes.md', mimeType: 'text/markdown', content: bytes },
+      fetcher,
+    )).resolves.toEqual(previewResponse);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/notes/files/extract-preview',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer app-session',
+          'Content-Type': 'text/markdown',
+          'X-File-Name': 'meeting-notes.md',
+        },
+        body: bytes,
+      }),
+    );
+    expect(fetcher.mock.calls[0]?.[0]).not.toContain('/files/upload');
   });
 
   it('surfaces a non-successful API response', async () => {
