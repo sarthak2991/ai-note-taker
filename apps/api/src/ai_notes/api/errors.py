@@ -60,6 +60,10 @@ _SAFE_CUSTOM_ERRORS: dict[str, tuple[str, str]] = {
         "unsupported_action",
         "That assistant action is not supported. Choose a supported action and try again.",
     ),
+    "missing_supporting_citations": (
+        "missing_supporting_citations",
+        "The note was not changed because this update could not be verified. Retry the update.",
+    ),
 }
 
 

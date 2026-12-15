@@ -189,6 +189,16 @@ class AssistantUnsupportedError(AssistantError):
     """The requested assistant action or response mode is unsupported."""
 
 
+class MissingSupportingCitationsError(GenerativeAiError):
+    """An update proposal cannot be used without validated supporting citations."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "A note update proposal requires supporting citations.",
+            error_code="missing_supporting_citations",
+        )
+
+
 @dataclass
 class _AuditedProvider:
     provider: GenerativeAiProvider
@@ -3832,7 +3842,7 @@ class AssistantService:
         ):
             raise GenerativeAiError("A note update proposal requires a change.")
         if proposal.operation == "update_note" and not proposal.source_refs:
-            raise GenerativeAiError("A note update proposal requires supporting citations.")
+            raise MissingSupportingCitationsError()
         if sources_by_ref and any(ref not in sources_by_ref for ref in proposal.source_refs):
             raise GenerativeAiError("Groq cited an unknown source in a proposal.")
 

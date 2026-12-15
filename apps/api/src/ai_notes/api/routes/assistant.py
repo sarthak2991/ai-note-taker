@@ -29,6 +29,7 @@ from ai_notes.services.assistant import (
     AssistantUnsupportedError,
     AssistantUnavailableError,
     Citation,
+    MissingSupportingCitationsError,
     NoIndexedEvidenceError,
     NoWorkspaceEvidenceError,
 )
@@ -297,6 +298,14 @@ def _raise_api_error(error: Exception) -> None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "unsupported_action", "message": str(error)},
+        ) from error
+    if isinstance(error, MissingSupportingCitationsError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "missing_supporting_citations",
+                "message": str(error),
+            },
         ) from error
     if isinstance(error, NoEnabledEligibleModelError):
         raise HTTPException(

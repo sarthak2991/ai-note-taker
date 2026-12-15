@@ -78,4 +78,17 @@ describe('notifications', () => {
       message: 'No matching indexed evidence was found. Re-index the source or select different sources.',
     });
   });
+
+  it('explains that an unsupported update did not change the note and preserves the support reference', () => {
+    expect(notificationForError(
+      new PublicApiError('internal validator details', 'missing_supporting_citations', 'req-citations', 422),
+      'Assistant request',
+    )).toEqual({
+      severity: 'error',
+      action: 'Assistant request',
+      title: 'Note not changed',
+      message: 'The note was not changed because this update could not be verified. Retry the update.',
+      requestId: 'req-citations',
+    });
+  });
 });

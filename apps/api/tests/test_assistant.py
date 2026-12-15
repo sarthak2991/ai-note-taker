@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from fastapi import HTTPException
+from fastapi import HTTPException, status
+from starlette.requests import Request
 from langchain_openai import ChatOpenAI
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -22,6 +23,7 @@ from ai_notes.api.routes.assistant import (
     _complete_request_replay,
     _raise_api_error,
 )
+from ai_notes.api.errors import public_http_exception_handler
 from ai_notes.db.models import (
     AiConversation,
     AiProviderCredential,
@@ -67,6 +69,7 @@ from ai_notes.services.assistant import (
     AssistantService,
     AssistantUnavailableError,
     Citation,
+    MissingSupportingCitationsError,
     UpdateTargetContext,
     _format_chunk_grounding_content,
 )
@@ -92,6 +95,67 @@ def test_create_and_update_chunk_grounding_uses_direct_chunk_fields() -> None:
         description="Launch decision summary",
         text="Approve the launch.",
     ) == "Chunk description: Launch decision summary\n\nOriginal text:\nApprove the launch."
+
+
+def test_update_proposal_without_supporting_citations_is_rejected() -> None:
+    proposal = GeneratedProposal(
+        operation="update_note",
+        target_id="note-1",
+        name=None,
+        content="A changed note body.",
+        tag_ids=(),
+        preview="Update the note.",
+        reason="The source supports this change.",
+    )
+
+    with pytest.raises(MissingSupportingCitationsError):
+        AssistantService._validate_proposal(proposal, {"note-1"})
+
+    cited_proposal = GeneratedProposal(
+        operation="update_note",
+        target_id="note-1",
+        name=None,
+        content="A changed note body.",
+        tag_ids=(),
+        preview="Update the note.",
+        reason="The source supports this change.",
+        source_refs=("source-1",),
+    )
+    AssistantService._validate_proposal(cited_proposal, {"note-1"})
+
+
+@pytest.mark.anyio
+async def test_missing_update_citations_map_to_safe_public_error() -> None:
+    with pytest.raises(MissingSupportingCitationsError) as caught:
+        AssistantService._validate_proposal(
+            GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content="A changed note body.",
+                tag_ids=(),
+                preview="Update the note.",
+                reason="The source supports this change.",
+            ),
+            {"note-1"},
+        )
+
+    with pytest.raises(HTTPException) as mapped:
+        _raise_api_error(caught.value)
+
+    assert mapped.value.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert mapped.value.detail["code"] == "missing_supporting_citations"
+
+    request = Request({"type": "http", "method": "POST", "headers": [], "path": "/assistant"})
+    request.state.request_id = "request-citations"
+    response = await public_http_exception_handler(request, mapped.value)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert json.loads(response.body) == {
+        "code": "missing_supporting_citations",
+        "message": "The note was not changed because this update could not be verified. Retry the update.",
+        "request_id": "request-citations",
+    }
 
 
 class FakeWorkspaceService:

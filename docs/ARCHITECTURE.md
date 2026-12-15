@@ -785,6 +785,7 @@ flowchart TD
     INVERT --> PACK[Pack complete note-section groups plus shared unmapped context]
     PACK --> C[Provider update proposal]
     C -->|cited section patches + source provenance| A
+    C -->|missing supporting citations: reject before approval| EH
     C -->|no suitable target| GN[Update or propose shared General note]
     GN --> A
     S -->|persist section source refs with note revision| PG
