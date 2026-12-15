@@ -404,7 +404,8 @@ ai-note-taker/
   deterministically into one cited proposal without a final merge call; an unindexed
   selection queues or observes background ingestion and delays the proposal.
   It executes approved operations with revision checks. An Add patch appends under its selected
-  heading when it already exists, or creates a new top-level heading; stale section-patch updates
+  heading when it already exists, resolving `Parent > Child` against Markdown heading ancestry;
+  otherwise it creates the missing heading under an existing parent or at the top level. Stale section-patch updates
   rebase only when each target section snapshot is unchanged, including an existing Add destination.
   Add appends union the section's existing provenance references with the new patch references;
   full-document or overlapping updates require a fresh proposal.

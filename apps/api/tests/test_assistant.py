@@ -2344,6 +2344,110 @@ def test_section_patches_change_only_the_named_markdown_section() -> None:
     assert updated == "# Plan\nKeep this.\n\n# Timeline\nNew date.\n"
 
 
+@pytest.mark.parametrize(
+    ("operation", "patch_content", "expected"),
+    [
+        (
+            "add",
+            "Added detail.",
+            "# Parent\n## Child\nExisting detail.\nAdded detail.\n## Sibling\nKeep sibling.\n",
+        ),
+        (
+            "replace",
+            "Replacement detail.",
+            "# Parent\n## Child\nReplacement detail.\n## Sibling\nKeep sibling.\n",
+        ),
+        (
+            "remove",
+            "",
+            "# Parent\n## Sibling\nKeep sibling.\n",
+        ),
+    ],
+)
+def test_section_patches_support_parent_child_paths(
+    operation: str, patch_content: str, expected: str
+) -> None:
+    updated = AssistantService._apply_section_patches(
+        "# Parent\n## Child\nExisting detail.\n## Sibling\nKeep sibling.\n",
+        (SectionPatch("Parent > Child", operation, patch_content),),
+    )
+
+    assert updated == expected
+
+
+def test_section_patch_child_name_is_scoped_to_its_parent() -> None:
+    updated = AssistantService._apply_section_patches(
+        "# Parent A\n## Child\nA detail.\n\n# Parent B\n## Child\nB detail.\n",
+        (SectionPatch("Parent B > Child", "replace", "Updated B detail."),),
+    )
+
+    assert updated == (
+        "# Parent A\n## Child\nA detail.\n\n"
+        "# Parent B\n## Child\nUpdated B detail.\n"
+    )
+
+
+def test_stale_parent_child_patch_rebases_when_only_sibling_changed() -> None:
+    base_content = (
+        "# Parent A\n## Child\nOriginal child.\n## Sibling\nOriginal sibling.\n\n"
+        "# Parent B\n## Child\nOther parent's child.\n"
+    )
+    current_content = (
+        "# Parent A\n## Child\nOriginal child.\n## Sibling\nEdited sibling.\n\n"
+        "# Parent B\n## Child\nOther parent's child.\n"
+    )
+    proposal = GeneratedProposal(
+        operation="update_note",
+        target_id="note-1",
+        name=None,
+        content=None,
+        tag_ids=(),
+        preview="Update Parent A child.",
+        reason="Requested by the user.",
+        patches=(SectionPatch("Parent A > Child", "replace", "Updated child."),),
+    )
+
+    rebased = AssistantService._merge_stale_section_patch_proposal(
+        proposal=proposal,
+        stored_proposal={"before": {"content": base_content}},
+        current_content=current_content,
+    )
+
+    assert rebased.content == (
+        "# Parent A\n## Child\nUpdated child.\n## Sibling\nEdited sibling.\n\n"
+        "# Parent B\n## Child\nOther parent's child.\n"
+    )
+    assert rebased.patches == ()
+
+
+def test_stale_parent_child_patch_conflicts_when_target_snapshot_changed() -> None:
+    base_content = (
+        "# Parent A\n## Child\nOriginal child.\n\n"
+        "# Parent B\n## Child\nOther parent's child.\n"
+    )
+    current_content = (
+        "# Parent A\n## Child\nEdited child.\n\n"
+        "# Parent B\n## Child\nOther parent's child.\n"
+    )
+    proposal = GeneratedProposal(
+        operation="update_note",
+        target_id="note-1",
+        name=None,
+        content=None,
+        tag_ids=(),
+        preview="Update Parent A child.",
+        reason="Requested by the user.",
+        patches=(SectionPatch("Parent A > Child", "replace", "Updated child."),),
+    )
+
+    with pytest.raises(AssistantConflictError, match="target section changed"):
+        AssistantService._merge_stale_section_patch_proposal(
+            proposal=proposal,
+            stored_proposal={"before": {"content": base_content}},
+            current_content=current_content,
+        )
+
+
 @pytest.mark.anyio
 async def test_personal_groq_key_is_encrypted_and_retrieved_for_its_owner(
     db_session: AsyncSession,

@@ -4179,27 +4179,87 @@ class AssistantService:
         """Apply validated Markdown heading patches without allowing arbitrary document edits."""
         result = content
         for patch in patches:
-            heading = re.escape(patch.section.strip().lstrip("#").strip())
-            pattern = re.compile(rf"(?ms)^(?P<header>#+\s+{heading}\s*)$.*?(?=^#\s|\Z)")
-            match = pattern.search(result)
+            section_path = tuple(
+                part.strip().lstrip("#").strip()
+                for part in patch.section.split(">")
+                if part.strip().lstrip("#").strip()
+            )
+            match = AssistantService._markdown_section_span(result, section_path)
             if patch.operation == "add":
                 if match is not None:
                     # A section Add appends to the selected heading; it never replaces
                     # the section body. The stored before snapshot guards stale rebases.
-                    appended = f"{match.group(0).rstrip()}\n{patch.content.strip()}\n"
-                    result = result[: match.start()] + appended + result[match.end() :]
+                    start, end, _level = match
+                    existing = result[start:end].rstrip()
+                    result = f"{result[:start]}{existing}\n{patch.content.strip()}\n{result[end:]}"
                     continue
                 suffix = "\n\n" if result.strip() else ""
-                title = patch.section.lstrip("#").strip()
-                result = f"{result.rstrip()}{suffix}# {title}\n{patch.content.strip()}\n"
+                parent = (
+                    AssistantService._markdown_section_span(result, section_path[:-1])
+                    if len(section_path) > 1
+                    else None
+                )
+                level = parent[2] + 1 if parent is not None else 1
+                if parent is not None:
+                    insertion = parent[1]
+                    prefix = result[:insertion].rstrip()
+                    suffix = "\n\n" if prefix else ""
+                    new_section = (
+                        f"{'#' * level} {section_path[-1]}\n{patch.content.strip()}\n"
+                    )
+                    result = result[:insertion].rstrip() + suffix + new_section + result[insertion:]
+                else:
+                    headings = section_path or (patch.section.strip().lstrip("#").strip(),)
+                    new_sections = "\n".join(
+                        f"{'#' * (index + 1)} {heading}"
+                        + (f"\n{patch.content.strip()}" if index == len(headings) - 1 else "")
+                        for index, heading in enumerate(headings)
+                    )
+                    result = f"{result.rstrip()}{suffix}{new_sections}\n"
             elif match is None:
                 raise AssistantConflictError("A proposed target section no longer exists.")
             elif patch.operation == "remove":
-                result = result[: match.start()] + result[match.end() :]
+                start, end, _level = match
+                result = result[:start] + result[end:]
             else:
-                replacement = f"{match.group('header')}\n{patch.content.strip()}\n"
-                result = result[: match.start()] + replacement + result[match.end() :]
+                start, end, level = match
+                heading = section_path[-1]
+                replacement = f"{'#' * level} {heading}\n{patch.content.strip()}\n"
+                result = result[:start] + replacement + result[end:]
         return result.strip() + "\n"
+
+    @staticmethod
+    def _markdown_section_span(
+        content: str, section_path: tuple[str, ...]
+    ) -> tuple[int, int, int] | None:
+        """Find the exact Markdown heading path and its subtree span."""
+        if not section_path:
+            return None
+
+        headings: list[tuple[int, int, int, str, tuple[str, ...]]] = []
+        ancestors: list[tuple[int, str]] = []
+        for match in re.finditer(r"(?m)^(?P<marks>#{1,6})\s+(?P<title>.+?)\s*#*\s*$", content):
+            level = len(match.group("marks"))
+            title = match.group("title").strip()
+            while ancestors and ancestors[-1][0] >= level:
+                ancestors.pop()
+            path = tuple(name for _depth, name in ancestors) + (title,)
+            headings.append((match.start(), match.end(), level, title, path))
+            ancestors.append((level, title))
+
+        target = tuple(part.casefold() for part in section_path)
+        for index, (start, _header_end, level, _title, path) in enumerate(headings):
+            candidate = tuple(part.casefold() for part in path)
+            matches = candidate == target if len(target) > 1 else candidate[-1:] == target
+            if not matches:
+                continue
+            end = len(content)
+            for next_heading in headings[index + 1 :]:
+                if next_heading[2] <= level:
+                    end = next_heading[0]
+                    break
+            return start, end, level
+        return None
 
     @staticmethod
     def _section_sources_after_patches(
@@ -4263,10 +4323,13 @@ class AssistantService:
 
     @staticmethod
     def _section_snapshot(content: str, section: str) -> str | None:
-        heading = re.escape(section.strip().lstrip("#").strip())
-        pattern = re.compile(rf"(?ms)^#+\s+{heading}\s*$.*?(?=^#\s|\Z)")
-        match = pattern.search(content)
-        return match.group(0) if match else None
+        section_path = tuple(
+            part.strip().lstrip("#").strip()
+            for part in section.split(">")
+            if part.strip().lstrip("#").strip()
+        )
+        match = AssistantService._markdown_section_span(content, section_path)
+        return content[match[0] : match[1]] if match else None
 
     @staticmethod
     def _log(message: str, workspace: Workspace, user: User, item_id: str) -> None:
