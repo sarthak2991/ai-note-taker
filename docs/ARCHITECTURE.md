@@ -337,9 +337,15 @@ ai-note-taker/
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
-  `/update` accepts indexed non-image documents as supporting sources and retrieves prompt-matched
-  chunks at a hybrid score of at least `0.75` before limiting results. If document retrieval returns
-  no chunks, it uses all current indexed core/supporting chunks from the selected documents.
+  `/update` accepts indexed non-image documents as supporting sources and routes selected document
+  retrieval through the shared broad-document/topic-hybrid classifier. Broad-document retrieval
+  selects current-revision attachment cards and passes all selected chunks to each authorized
+  target: mapped chunks are grouped with matching sections and unmapped chunks remain shared update
+  context. Explicitly selected targets can receive an Add proposal even when no document chunk maps
+  to an existing section; without explicit targets, at least one mapping is required. Topic-hybrid
+  keeps prompt-matched retrieval at a hybrid score of at least `0.75` before limiting results to
+  eight chunks, with the existing all-current-core/supporting fallback. With no selected documents,
+  update target retrieval is unchanged.
   Document chunks retrieve workspace note candidates; explicitly selected note IDs restrict that
   candidate set. With no selected documents, the prompt retrieves workspace note sections at `0.75`
   or above, and explicit note IDs restrict the final targets. Each resolved target gets a separately
@@ -1003,12 +1009,17 @@ stateDiagram-v2
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: direct file text is selected; no resolution
     UpdateSource[Explicit Update request] --> ScopeFilter: submit prompt and selected note/document chips without target preflight
-    ScopeFilter --> UpdateEvidence: retrieve selected document chunks at hybrid score ≥ 0.75; if none, load all indexed core/supporting chunks
+    ScopeFilter --> UpdateRouter{Selected-document retrieval route}
+    UpdateRouter -->|broad_document| UpdateBroad: retrieve current-revision selected attachment cards
+    UpdateRouter -->|topic_hybrid| UpdateEvidence: retrieve prompt-matched chunks at hybrid score ≥ 0.75; limit to eight
+    UpdateBroad --> UpdateWorkspaceSearch: retrieve authorized note candidates per selected card chunk
+    UpdateBroad -->|no card chunks| UpdateNoMatch
+    UpdateEvidence -->|no chunks| UpdateFallback: load all current core/supporting chunks
+    UpdateFallback --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk
     ScopeFilter --> UpdateWorkspaceSearch: no documents; retrieve workspace note chunks at hybrid score ≥ 0.75
-    UpdateEvidence --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk
-    UpdateWorkspaceSearch --> UpdateMapper: selected note IDs restrict targets; map document evidence at 50/50 score ≥ 0.70
+    UpdateWorkspaceSearch --> UpdateMapper: explicit note IDs restrict targets; map document evidence at 50/50 score ≥ 0.70
     UpdateWorkspaceSearch --> UpdateGroups: no documents; selected note IDs restrict matching workspace targets
-    UpdateMapper --> UpdateGroups: invert by note section; keep document refs in registry
+    UpdateMapper --> UpdateGroups: invert mapped chunks by section; retain all broad chunks as shared context; explicit targets may Add without a map
     UpdateGroups --> GroqJudge: one bounded proposal per resolved note target
     UpdateWorkspaceSearch --> UpdateNoMatch: no note matches; return a safe clear error, no General fallback
     ScopeFilter --> UpdateSourceError: image selected; reject unsupported update source

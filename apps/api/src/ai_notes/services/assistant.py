@@ -55,7 +55,11 @@ from ai_notes.services.retrieval import (
     UpdateChunkMapping,
     map_update_chunks,
 )
-from ai_notes.services.retrieval_strategy import RetrievalStrategy, RetrievalStrategyRouter
+from ai_notes.services.retrieval_strategy import (
+    RetrievalDecision,
+    RetrievalStrategy,
+    RetrievalStrategyRouter,
+)
 from ai_notes.services.user_ai_preferences import (
     enabled_model_map,
     is_model_enabled,
@@ -979,6 +983,78 @@ class AssistantService:
             "topics": list(decision.topics),
         }
 
+    async def _update_retrieval_decision(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        prompt: str,
+    ) -> RetrievalDecision:
+        """Route selected update-document retrieval with the requester's credentials."""
+        if self.credential_service is None:
+            raise AssistantUnavailableError(
+                "Add a personal AI provider key before using document retrieval for updates."
+            )
+        api_keys: dict[str, str] = {}
+        groq_key = await self.credential_service.groq_key(session, user=user)
+        if groq_key:
+            api_keys["groq"] = groq_key
+        provider_key = getattr(self.credential_service, "provider_key", None)
+        if provider_key:
+            for provider_name in (
+                GEMINI_PROVIDER,
+                NVIDIA_NIM_PROVIDER,
+                OPENROUTER_PROVIDER,
+            ):
+                value = await provider_key(session, user=user, provider=provider_name)
+                if value:
+                    api_keys[provider_name] = value
+        if self.provider.provider_name == "groq" and not api_keys.get("groq"):
+            raise AssistantUnavailableError(
+                "Add your personal Groq API key before using the assistant."
+            )
+        if self.provider.provider_name == "best_fit" and not api_keys:
+            raise AssistantUnavailableError("Add at least one personal AI provider key.")
+        preferences = parse_user_ai_preferences(user.ai_preferences)
+        enabled_models = enabled_model_map(preferences)
+        operation_id = str(uuid4())
+        provider_kwargs: dict[str, object] = {
+            "prompt": prompt,
+            "route": AssistantRoute.CREATE_RETRIEVAL_FILTER,
+            "sources": [],
+            "instructions": [],
+            "safety_identifier": hashlib.sha256(user.id.encode()).hexdigest(),
+            "api_key": api_keys.get("groq"),
+            "api_keys": api_keys,
+            "allow_general_knowledge": False,
+            "max_completion_tokens": 1600,
+        }
+        if getattr(self.provider, "providers", None):
+            provider_kwargs["enabled_models"] = enabled_models
+            provider_kwargs["quota_session"] = session
+        if self.provider.provider_name == "best_fit":
+            provider_kwargs["log_context"] = {
+                "household_id": workspace.id,
+                "actor_email": user.email.strip().casefold(),
+                "operation_id": operation_id,
+            }
+        result = await self.provider.generate(**provider_kwargs)  # type: ignore[arg-type]
+        try:
+            decision = RetrievalStrategyRouter.from_untrusted_output(
+                json.loads(result.answer or "")
+            )
+        except (json.JSONDecodeError, ValueError) as error:
+            raise GenerativeAiError("Update retrieval router returned invalid filters.") from error
+        logger.info(
+            "Update retrieval decision routed household_id=%s actor_email=%s operation_id=%s strategy=%s",
+            workspace.id,
+            user.email.strip().casefold(),
+            operation_id,
+            decision.strategy,
+        )
+        return decision
+
     async def _generate_create_proposal(
         self,
         *,
@@ -1739,7 +1815,7 @@ class AssistantService:
                 workspace=workspace,
                 prompt=prompt,
                 attachment_ids=attachments,
-                selected_target_ids=set(targets) if targets else None,
+                selected_target_ids=targets or None,
             )
             if not targets:
                 raise AssistantError(
@@ -1795,7 +1871,7 @@ class AssistantService:
         workspace: Workspace,
         prompt: str,
         attachment_ids: list[str],
-        selected_target_ids: set[str] | None,
+        selected_target_ids: list[str] | None,
     ) -> tuple[list[str], dict[str, list[str]]]:
         if self.retrieval_service is None:
             raise AssistantUnavailableError(
@@ -1822,24 +1898,33 @@ class AssistantService:
                 f"{unindexed.name} is still indexing. Wait for indexing to finish "
                 "before using it in an update."
             )
+        retrieval_decision = await self._update_retrieval_decision(
+            session, user=user, workspace=workspace, prompt=prompt
+        )
         revisions = {
             attachment.id: attachment.revision_id
             for attachment in selected_attachments
             if attachment.revision_id
         }
-        document_chunks = await self.retrieval_service.retrieve(
-            session,
-            workspace_id=workspace.id,
-            prompt=prompt,
-            revisions_by_note_id={},
-            revisions_by_attachment_id=revisions,
-            limit=8,
-            min_score=0.75,
-        )
-        if not document_chunks:
-            document_chunks = [
-                chunk
-                for chunk in await self.retrieval_service.retrieve(
+        document_chunks: list[RetrievedChunk] = []
+        if retrieval_decision.strategy == RetrievalStrategy.BROAD_DOCUMENT:
+            if self.card_context_builder is None:
+                raise AssistantUnavailableError(
+                    "Broad-document update retrieval is unavailable on this server."
+                )
+            card_context = await self.card_context_builder.build_broad_document_context(
+                session,
+                workspace_id=workspace.id,
+                attachment_revisions=revisions,
+                instruction=prompt,
+                query_vector=self.retrieval_service.encode_query(prompt),
+                topics=list(retrieval_decision.topics if retrieval_decision else ()),
+            )
+            selected_card_ids = {
+                chunk.id for chunk, *_ in (card_context.chunks if card_context else ())
+            }
+            if selected_card_ids:
+                current_chunks = await self.retrieval_service.retrieve(
                     session,
                     workspace_id=workspace.id,
                     prompt=prompt,
@@ -1847,14 +1932,47 @@ class AssistantService:
                     revisions_by_attachment_id=revisions,
                     limit=None,
                 )
-                if chunk.card_importance in {"core", "supporting"}
-            ]
-            self._log(
-                "Update document fallback selected", workspace, user, str(len(document_chunks))
+                document_chunks = [
+                    chunk for chunk in current_chunks if chunk.chunk_id in selected_card_ids
+                ]
+                RetrievalStrategyRouter.log_candidate_count(
+                    workspace_id=workspace.id,
+                    actor_email=user.email,
+                    strategy=RetrievalStrategy.BROAD_DOCUMENT,
+                    candidate_count=len(document_chunks),
+                )
+            if not document_chunks:
+                return [], {}
+        else:
+            document_chunks = await self.retrieval_service.retrieve(
+                session,
+                workspace_id=workspace.id,
+                prompt=prompt,
+                revisions_by_note_id={},
+                revisions_by_attachment_id=revisions,
+                limit=8,
+                min_score=0.75,
             )
+            if not document_chunks:
+                document_chunks = [
+                    chunk
+                    for chunk in await self.retrieval_service.retrieve(
+                        session,
+                        workspace_id=workspace.id,
+                        prompt=prompt,
+                        revisions_by_note_id={},
+                        revisions_by_attachment_id=revisions,
+                        limit=None,
+                    )
+                    if chunk.card_importance in {"core", "supporting"}
+                ]
+                self._log(
+                    "Update document fallback selected", workspace, user, str(len(document_chunks))
+                )
         if not document_chunks:
             return [], {}
 
+        selected_target_id_set = set(selected_target_ids or ())
         note_chunks_by_id: dict[str, RetrievedChunk] = {}
         for document_chunk in document_chunks:
             candidates = await self.retrieval_service.retrieve_workspace(
@@ -1867,7 +1985,7 @@ class AssistantService:
             )
             for candidate in candidates:
                 if candidate.note_id and (
-                    selected_target_ids is None or candidate.note_id in selected_target_ids
+                    not selected_target_id_set or candidate.note_id in selected_target_id_set
                 ):
                     note_chunks_by_id.setdefault(candidate.chunk_id, candidate)
         mappings = map_update_chunks(document_chunks, list(note_chunks_by_id.values()))
@@ -1878,6 +1996,13 @@ class AssistantService:
                 if mapping.document_chunk.chunk_id not in note_chunk_ids:
                     note_chunk_ids.append(mapping.document_chunk.chunk_id)
         mapped_ids = list(document_ids_by_note)
+        if (
+            retrieval_decision.strategy == RetrievalStrategy.BROAD_DOCUMENT
+            and selected_target_ids
+        ):
+            # Explicit target selection is authoritative even when no document
+            # chunk maps to an existing section; _sources can then propose an Add.
+            mapped_ids = list(dict.fromkeys(selected_target_ids))
         authorized_ids: list[str] = []
         for note_id in mapped_ids:
             try:
@@ -1889,9 +2014,17 @@ class AssistantService:
             authorized_ids.append(note_id)
             if len(authorized_ids) == 10:
                 break
-        document_ids_by_note = {
-            note_id: document_ids_by_note[note_id] for note_id in authorized_ids
-        }
+        if retrieval_decision.strategy == RetrievalStrategy.BROAD_DOCUMENT:
+            all_selected_document_ids = list(
+                dict.fromkeys(chunk.chunk_id for chunk in document_chunks)
+            )
+            document_ids_by_note = {
+                note_id: all_selected_document_ids for note_id in authorized_ids
+            }
+        else:
+            document_ids_by_note = {
+                note_id: document_ids_by_note[note_id] for note_id in authorized_ids
+            }
         self._log("Update document targets mapped", workspace, user, str(len(authorized_ids)))
         return authorized_ids, document_ids_by_note
 

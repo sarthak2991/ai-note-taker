@@ -287,6 +287,42 @@ class FakeProvider:
         return self.result
 
 
+class UpdateRetrievalRouterProvider(FakeProvider):
+    def __init__(
+        self,
+        result: GeneratedResult,
+        *,
+        retrieval_path: str = "topic_hybrid",
+        topics: tuple[str, ...] = ("launch",),
+    ) -> None:
+        super().__init__(result)
+        self.retrieval_path = retrieval_path
+        self.topics = topics
+
+    async def generate(self, **values: object) -> GeneratedResult:
+        if values.get("route") == AssistantRoute.CREATE_RETRIEVAL_FILTER:
+            self.calls.append(values)
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "document_title": None,
+                        "section_topic": None,
+                        "has_equation": False,
+                        "has_table": False,
+                        "retrieval_path": self.retrieval_path,
+                        "topics": list(self.topics),
+                    }
+                ),
+            )
+        return await super().generate(**values)
+
+
+class FakeUpdateRouterCredentials:
+    async def groq_key(self, *_: object, **__: object) -> str:
+        return "test-key"
+
+
 class MissingPersonalGroqCredential:
     async def groq_key(self, *_: object, **__: object) -> None:
         return None
@@ -390,7 +426,10 @@ async def test_update_flow_maps_selected_documents_only_to_selected_notes(
     workspace_service = FakeWorkspaceService()
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
-        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        provider=UpdateRetrievalRouterProvider(
+            GeneratedResult(kind="answer", answer="unused")
+        ),
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
         retrieval_service=retrieval,  # type: ignore[arg-type]
     )
     submitted: list[dict[str, object]] = []
@@ -413,9 +452,16 @@ async def test_update_flow_maps_selected_documents_only_to_selected_notes(
     assert len(submitted) == 1
     assert set(submitted[0]["note_ids"]) == {"note-1", "note-2"}
     assert retrieval.retrieve_calls[0]["min_score"] == 0.75
+    assert retrieval.retrieve_calls[0]["limit"] == 8
     assert retrieval.retrieve_calls[0]["revisions_by_attachment_id"] == {
         "attachment-1": "attachment-revision-1"
     }
+    router_call = next(
+        call
+        for call in service.provider.calls
+        if call["route"] == AssistantRoute.CREATE_RETRIEVAL_FILTER
+    )
+    assert router_call["prompt"] == "Update launch notes"
     assert all(call["note_only"] for call in retrieval.workspace_calls)
     assert submitted[0]["selected_document_chunk_ids_by_note"] == {
         "note-1": ["doc-1"],
@@ -439,7 +485,10 @@ async def test_update_flow_falls_back_to_all_core_and_supporting_document_chunks
     )
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
-        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        provider=UpdateRetrievalRouterProvider(
+            GeneratedResult(kind="answer", answer="unused")
+        ),
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
         retrieval_service=retrieval,  # type: ignore[arg-type]
     )
     submitted: list[dict[str, object]] = []
@@ -472,6 +521,196 @@ async def test_update_flow_falls_back_to_all_core_and_supporting_document_chunks
 
 
 @pytest.mark.anyio
+async def test_update_flow_routes_selected_documents_through_broad_document_context(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    document_ids = [f"doc-broad-{index}" for index in range(1, 10)]
+    documents = [
+        _update_flow_chunk(chunk_id, note_id=None, attachment_id="attachment-1")
+        for chunk_id in document_ids
+    ]
+
+    class BroadRetrieval(FakeUpdateRetrieval):
+        def encode_query(self, _: str) -> tuple[float, float]:
+            return (1.0, 0.0)
+
+        async def retrieve(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            self.retrieve_calls.append(kwargs)
+            return self.selected_chunks
+
+    retrieval = BroadRetrieval(
+        selected_chunks=documents,
+        note_chunks=[_update_flow_chunk("target-1", note_id="note-1")],
+    )
+
+    class BroadCardContext:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def build_broad_document_context(self, *_: object, **kwargs: object) -> object:
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                chunks=[(SimpleNamespace(id=chunk_id), None) for chunk_id in document_ids]
+            )
+
+    card_context = BroadCardContext()
+    provider = UpdateRetrievalRouterProvider(
+        GeneratedResult(kind="answer", answer="unused"),
+        retrieval_path="broad_document",
+        topics=("launch", "delivery"),
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+        card_context_builder=card_context,  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update the full launch plan",
+        note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
+    )
+
+    assert len(card_context.calls) == 1
+    assert card_context.calls[0]["attachment_revisions"] == {
+        "attachment-1": "attachment-revision-1"
+    }
+    assert card_context.calls[0]["instruction"] == "Update the full launch plan"
+    assert card_context.calls[0]["topics"] == ["launch", "delivery"]
+    assert retrieval.retrieve_calls[0]["limit"] is None
+    assert retrieval.retrieve_calls[0]["revisions_by_attachment_id"] == {
+        "attachment-1": "attachment-revision-1"
+    }
+    assert submitted[0]["note_ids"] == ["note-1"]
+    assert submitted[0]["selected_document_chunk_ids_by_note"] == {
+        "note-1": document_ids
+    }
+
+
+@pytest.mark.anyio
+async def test_update_flow_broad_document_keeps_explicit_target_for_unmapped_sources(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    document = _update_flow_chunk(
+        "unmapped-broad",
+        note_id=None,
+        attachment_id="attachment-1",
+        text="unrelated attachment evidence",
+        embedding=(0.0, 1.0),
+    )
+
+    class BroadRetrieval(FakeUpdateRetrieval):
+        def encode_query(self, _: str) -> tuple[float, float]:
+            return (1.0, 0.0)
+
+        async def retrieve(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            self.retrieve_calls.append(kwargs)
+            return self.selected_chunks
+
+    retrieval = BroadRetrieval(
+        selected_chunks=[document],
+        note_chunks=[
+            _update_flow_chunk(
+                "target-1",
+                note_id="note-1",
+                text="different material",
+                embedding=(1.0, 0.0),
+            )
+        ],
+    )
+
+    class BroadCardContext:
+        async def build_broad_document_context(self, *_: object, **__: object) -> object:
+            return SimpleNamespace(chunks=[(SimpleNamespace(id="unmapped-broad"), None)])
+
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=UpdateRetrievalRouterProvider(
+            GeneratedResult(kind="answer", answer="unused"),
+            retrieval_path="broad_document",
+        ),
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+        card_context_builder=BroadCardContext(),  # type: ignore[arg-type]
+    )
+    submitted: list[dict[str, object]] = []
+
+    async def capture_updates(*_: object, **kwargs: object) -> list[object]:
+        submitted.append(kwargs)
+        return []
+
+    service.submit_note_updates = capture_updates  # type: ignore[method-assign]
+
+    await service.submit_update_flow(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Add this as a new launch section",
+        note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
+    )
+
+    assert submitted[0]["note_ids"] == ["note-1"]
+    assert submitted[0]["selected_document_chunk_ids_by_note"] == {
+        "note-1": ["unmapped-broad"]
+    }
+
+
+@pytest.mark.anyio
+async def test_update_flow_broad_document_without_card_matches_returns_no_match(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class BroadRetrieval(FakeUpdateRetrieval):
+        def encode_query(self, _: str) -> tuple[float, float]:
+            return (1.0, 0.0)
+
+    class EmptyBroadCardContext:
+        async def build_broad_document_context(self, *_: object, **__: object) -> object:
+            return None
+
+    retrieval = BroadRetrieval()
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=UpdateRetrievalRouterProvider(
+            GeneratedResult(kind="answer", answer="unused"),
+            retrieval_path="broad_document",
+        ),
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+        card_context_builder=EmptyBroadCardContext(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AssistantError, match="No selected notes matched the update sources"):
+        await service.submit_update_flow(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Update the launch plan",
+            note_ids=["note-1"],
+            attachment_ids=["attachment-1"],
+        )
+
+    assert retrieval.retrieve_calls == []
+    assert retrieval.workspace_calls == []
+
+
+@pytest.mark.anyio
 async def test_update_flow_with_documents_and_no_selected_notes_resolves_workspace_targets(
     db_session: AsyncSession,
 ) -> None:
@@ -487,7 +726,10 @@ async def test_update_flow_with_documents_and_no_selected_notes_resolves_workspa
     )
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
-        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        provider=UpdateRetrievalRouterProvider(
+            GeneratedResult(kind="answer", answer="unused")
+        ),
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
         retrieval_service=retrieval,  # type: ignore[arg-type]
     )
     submitted: list[dict[str, object]] = []
@@ -533,7 +775,10 @@ async def test_update_flow_accepts_nine_selected_documents_with_one_note_target(
     )
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
-        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        provider=UpdateRetrievalRouterProvider(
+            GeneratedResult(kind="answer", answer="unused")
+        ),
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
         retrieval_service=retrieval,  # type: ignore[arg-type]
     )
     submitted: list[dict[str, object]] = []
@@ -605,7 +850,10 @@ async def test_update_flow_limits_each_note_to_its_mapped_document_chunks(
     } == {"note-1": "doc-alpha", "note-2": "doc-budget"}
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
-        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        provider=UpdateRetrievalRouterProvider(
+            GeneratedResult(kind="answer", answer="unused")
+        ),
+        credential_service=FakeUpdateRouterCredentials(),  # type: ignore[arg-type]
         retrieval_service=retrieval,  # type: ignore[arg-type]
     )
     submitted: list[dict[str, object]] = []
@@ -658,9 +906,10 @@ async def test_update_flow_without_selected_documents_uses_workspace_note_retrie
             ),
         ],
     )
+    provider = FakeProvider(GeneratedResult(kind="answer", answer="unused"))
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
-        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        provider=provider,
         retrieval_service=retrieval,  # type: ignore[arg-type]
     )
     submitted: list[dict[str, object]] = []
@@ -691,6 +940,7 @@ async def test_update_flow_without_selected_documents_uses_workspace_note_retrie
     ]
     assert submitted[0]["note_ids"] == ["note-1", "note-2"]
     assert submitted[0]["selected_chunk_ids"] == ["target-1", "target-2"]
+    assert all(call["route"] != AssistantRoute.CREATE_RETRIEVAL_FILTER for call in provider.calls)
 
 
 @pytest.mark.anyio
