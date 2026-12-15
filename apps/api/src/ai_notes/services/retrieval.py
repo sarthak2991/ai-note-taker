@@ -64,7 +64,7 @@ def map_update_chunks(
     document_chunks: list[RetrievedChunk],
     note_chunks: list[RetrievedChunk],
     *,
-    minimum_score: float = 0.7,
+    minimum_score: float = 0.8,
 ) -> list[UpdateChunkMapping]:
     """Map selected document evidence to target-note chunks with a 50/50 score.
 
