@@ -770,6 +770,9 @@ flowchart TD
     S -->|app-created note body: remove generated source-ID citation lines| CLEAN[Sanitized Google Docs body]
     CLEAN -->|write without source IDs; retain provenance in note version| D
     D -->|current revisions| S
+    S -->|note update: fetch current Drive item| NUG[Fresh note update guard]
+    NUG -->|trashed: reject as not found before any write| EH
+    NUG -->|active: check revision, then apply metadata or content update| D
     S --> R[Read one direct RULES.md]
     R --> UC[Extract target notes and actionable content]
     UC --> MAP[Internal semantic/lexical mapping; 8 note chunks; 0.70 threshold]

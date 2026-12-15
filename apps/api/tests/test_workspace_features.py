@@ -47,9 +47,24 @@ class FakeOnboarding:
     def __init__(self, drive: "FakeDrive") -> None:
         self.drive_gateway = drive
         self.settings = SimpleNamespace(drive_notification_callback_url=None)
+        self.provision_calls = 0
 
     async def get_drive_access_token(self, *_: object, **__: object) -> str:
         return "drive-token"
+
+    async def provision_drive_root(
+        self, session: AsyncSession, *, user: User, workspace: Workspace
+    ) -> SimpleNamespace:
+        self.provision_calls += 1
+        root_id = "root"
+        if self.drive_gateway.items.get(root_id) and self.drive_gateway.items[root_id].trashed:
+            root_id = "provisioned-root"
+            self.drive_gateway.items[root_id] = self.drive_gateway._item(
+                root_id, "AI Notes", FOLDER_MIME_TYPE, ()
+            )
+        session.add(DriveRoot(workspace_id=workspace.id, drive_file_id=root_id, name="AI Notes"))
+        await session.commit()
+        return SimpleNamespace(drive_file_id=root_id, name="AI Notes", status="created")
 
 
 class FakeDrive:
@@ -154,7 +169,10 @@ class FakeDrive:
         self.get_item_calls += 1
         if file_id in self.denied_file_ids:
             raise GoogleDriveError("not shared")
-        return self.items[file_id]
+        try:
+            return self.items[file_id]
+        except KeyError as error:
+            raise GoogleDriveError("Google Drive operation failed (404).") from error
 
     async def find_operation_item(self, _: str, operation_id: str) -> DriveItem | None:
         return next(
@@ -314,6 +332,65 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == uploaded.id)
     )
+
+
+@pytest.mark.anyio
+async def test_update_note_rejects_freshly_trashed_drive_item_without_writes(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    created = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Plan.md",
+        content="# Original",
+    )
+    original_item = drive.items[created.drive_file_id]
+    drive.items[created.drive_file_id] = drive._item(
+        original_item.id,
+        original_item.name,
+        original_item.mime_type,
+        original_item.parent_ids,
+        trashed=True,
+        app_properties=original_item.app_properties,
+    )
+    write_count = drive.counter
+    original_content = drive.content[created.drive_file_id]
+    version_count = len(
+        list(
+            await db_session.scalars(
+                select(NoteVersion.id).where(NoteVersion.note_id == created.id)
+            )
+        )
+    )
+
+    with pytest.raises(WorkspaceItemNotFoundError, match="Note not found"):
+        await service.update_note(
+            db_session,
+            user=user,
+            workspace=workspace,
+            note_id=created.id,
+            name="Renamed.md",
+            content="# Changed",
+        )
+
+    assert drive.counter == write_count
+    assert drive.items[created.drive_file_id].name == "Plan"
+    assert drive.content[created.drive_file_id] == original_content
+    assert len(drive.revisions[created.drive_file_id]) == 1
+    assert len(
+        list(
+            await db_session.scalars(
+                select(NoteVersion.id).where(NoteVersion.note_id == created.id)
+            )
+        )
+    ) == version_count
 
 
 @pytest.mark.anyio
@@ -505,6 +582,115 @@ async def test_default_content_is_personal_and_hidden_from_other_members(
         await service.get_note(
             db_session, user=other, workspace=workspace, note_id=note.id
         )
+
+
+@pytest.mark.anyio
+async def test_note_creation_uses_drive_root_when_cached_scope_folder_is_trashed(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    drive.items["old-scope-folder"] = drive._item(
+        "old-scope-folder", "My Notes", FOLDER_MIME_TYPE, ("root",), trashed=True
+    )
+    cached_scope = KnowledgeScopeFolder(
+        workspace_id=workspace.id,
+        scope_key=f"personal:{user.id}",
+        scope_type="personal",
+        drive_folder_id="old-scope-folder",
+        owner_user_id=user.id,
+    )
+    db_session.add(cached_scope)
+    await db_session.commit()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Root fallback.md", content="Body"
+    )
+
+    stored_note = await db_session.get(Note, note.id)
+    assert stored_note is not None
+    assert note.parent_ids == ("root",)
+    assert stored_note.scope_folder_id == "root"
+    assert stored_note.knowledge_scope == "personal"
+    assert cached_scope.drive_folder_id == "old-scope-folder"
+    assert await db_session.get(KnowledgeScopeFolder, cached_scope.id) is not None
+
+
+@pytest.mark.anyio
+async def test_note_creation_provisions_missing_drive_root(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert root is not None
+    await db_session.delete(root)
+    await db_session.commit()
+    drive = FakeDrive()
+    onboarding = FakeOnboarding(drive)
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Provisioned.md", content="Body"
+    )
+
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert onboarding.provision_calls == 1
+    assert root is not None and root.drive_file_id == "root"
+    assert note.parent_ids
+
+
+@pytest.mark.anyio
+async def test_note_creation_replaces_drive_root_row_for_deleted_drive_folder(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert root is not None
+    root.drive_file_id = "deleted-root"
+    await db_session.commit()
+    drive = FakeDrive()
+    onboarding = FakeOnboarding(drive)
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Recovered root.md", content="Body"
+    )
+
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert onboarding.provision_calls == 1
+    assert root is not None and root.drive_file_id == "root"
+    assert note.parent_ids
+
+
+@pytest.mark.anyio
+async def test_note_creation_replaces_trashed_drive_root_folder(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    drive.items["root"] = drive._item(
+        "root", "AI Notes", FOLDER_MIME_TYPE, (), trashed=True
+    )
+    onboarding = FakeOnboarding(drive)
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="New root.md", content="Body"
+    )
+
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert onboarding.provision_calls == 1
+    assert root is not None and root.drive_file_id == "provisioned-root"
+    assert note.parent_ids
 
 
 @pytest.mark.anyio

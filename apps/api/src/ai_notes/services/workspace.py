@@ -1018,6 +1018,8 @@ class WorkspaceService:
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, note.drive_file_id)
+        if item.trashed:
+            raise WorkspaceItemNotFoundError("Note not found.")
         if expected_revision_id is not None and item.revision_id != expected_revision_id:
             raise WorkspaceConflictError(
                 "The note changed; refresh it before updating."
@@ -1587,9 +1589,36 @@ class WorkspaceService:
         self, session: AsyncSession, user: User, workspace: Workspace
     ) -> tuple[str, DriveRoot]:
         root = await session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+        token: str | None = None
+        stale_root = False
+        if root is None:
+            await self.onboarding.provision_drive_root(session, user=user, workspace=workspace)
+        else:
+            token = await self.onboarding.get_drive_access_token(session, user=user)
+            try:
+                root_item = await self.drive.get_item(token, root.drive_file_id)
+                stale_root = root_item.trashed or not root_item.is_folder
+            except GoogleDriveError as error:
+                if "(404)" not in str(error):
+                    raise
+                stale_root = True
+            if stale_root:
+                # The onboarding helper treats a stored row as authoritative. Delete it in
+                # this transaction so that helper can discover or create an active root.
+                await session.delete(root)
+                await session.flush()
+                await self.onboarding.provision_drive_root(
+                    session, user=user, workspace=workspace
+                )
+
+        root = await session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
         if root is None:
             raise WorkspaceContentError("Google Drive root is not provisioned.")
-        token = await self.onboarding.get_drive_access_token(session, user=user)
+        if token is None or stale_root:
+            token = await self.onboarding.get_drive_access_token(session, user=user)
+            root_item = await self.drive.get_item(token, root.drive_file_id)
+            if root_item.trashed or not root_item.is_folder:
+                raise WorkspaceContentError("Google Drive root is not available.")
         return token, root
 
     async def _scope_destination(
@@ -1624,6 +1653,18 @@ class WorkspaceService:
             )
         )
         if existing is not None:
+            try:
+                folder = await self.drive.get_item(token, existing.drive_folder_id)
+                stale_folder = folder.trashed
+            except GoogleDriveError as error:
+                if "(404)" not in str(error):
+                    raise
+                stale_folder = True
+            if stale_folder:
+                self._log(
+                    "Stale scope folder bypassed", workspace, user, existing.drive_folder_id
+                )
+                return root.drive_file_id, scope
             return existing.drive_folder_id, scope
         matching_folders = [
             item
