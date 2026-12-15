@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -209,6 +210,7 @@ class FakeWorkspaceService:
 class FakeProvider:
     provider_name = "fake"
     model = "fake-model"
+    max_completion_tokens = 16_384
 
     def __init__(self, result: GeneratedResult) -> None:
         self.result = result
@@ -520,9 +522,9 @@ async def test_update_extraction_batches_sources_with_budgeted_structured_result
     assert len(packed_calls) == 1
     assert packed_calls[0][0] == expected_sources
     assert len(provider.calls) == 2
-    assert [call["max_completion_tokens"] for call in provider.calls] == [800, 400]
-    assert "within 3200 characters" in str(provider.calls[0]["instructions"])
-    assert "within 1600 characters" in str(provider.calls[1]["instructions"])
+    assert [call["max_completion_tokens"] for call in provider.calls] == [4, 2]
+    assert "within 16 characters" in str(provider.calls[0]["instructions"])
+    assert "within 8 characters" in str(provider.calls[1]["instructions"])
     for call in provider.calls:
         prompt_material = " ".join(
             [str(call.get("prompt", "")), *(str(value) for value in call.get("instructions", []))]
@@ -533,6 +535,282 @@ async def test_update_extraction_batches_sources_with_budgeted_structured_result
         (source.ref, f"Extracted {source.ref}", ("Research Notes",))
         for source in expected_sources
     )
+
+
+@pytest.mark.anyio
+async def test_update_extraction_output_budget_uses_batch_characters_and_provider_caps(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class CappedExtractionProvider(FakeProvider):
+        def __init__(self, max_completion_tokens: int) -> None:
+            super().__init__(GeneratedResult(kind="answer", answer="unused"))
+            self.max_completion_tokens = max_completion_tokens
+
+        async def generate(self, **values: object) -> GeneratedResult:
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            self.sources = sources
+            self.calls.append(values)
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        "items": [
+                            {
+                                "item_ref": source.ref,
+                                "content": "Extracted content",
+                                "destination_note_names": [],
+                            }
+                            for source in sources
+                        ],
+                    }
+                ),
+            )
+
+    expected_sources = [
+        GroundingSource(
+            ref=f"budget-{index}",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name=f"Item {index}",
+            revision_id="session-budget",
+            source_type="host_selected_content",
+            content="x" * character_count,
+        )
+        for index, character_count in enumerate((0, 9, 10_000, 300_000), start=1)
+    ]
+
+    def pack_each_source(
+        _provider: object,
+        sources: list[GroundingSource],
+        **_kwargs: object,
+    ) -> list[list[GroundingSource]]:
+        return [[source] for source in sources]
+
+    monkeypatch.setattr(AssistantService, "_source_batches", staticmethod(pack_each_source))
+    provider = CappedExtractionProvider(max_completion_tokens=65_536)
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Apply the instruction to each source.",
+        additional_sources=expected_sources,
+    )
+
+    assert [call["max_completion_tokens"] for call in provider.calls] == [1, 2, 1_000, 30_000]
+    assert [
+        next(
+            instruction
+            for instruction in call["instructions"]
+            if "approximate total output" in instruction
+        )
+        for call in provider.calls
+    ] == [
+        "Keep this batch's approximate total output within 4 characters (about 1 output tokens at 4 characters per token).",
+        "Keep this batch's approximate total output within 8 characters (about 2 output tokens at 4 characters per token).",
+        "Keep this batch's approximate total output within 4000 characters (about 1000 output tokens at 4 characters per token).",
+        "Keep this batch's approximate total output within 120000 characters (about 30000 output tokens at 4 characters per token).",
+    ]
+
+    capped_provider = CappedExtractionProvider(max_completion_tokens=900)
+    capped_service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=capped_provider,
+    )
+    await capped_service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Apply the instruction to each source.",
+        additional_sources=[expected_sources[2]],
+    )
+    assert capped_provider.calls[0]["max_completion_tokens"] == 900
+
+
+@pytest.mark.anyio
+async def test_update_extraction_chunks_large_single_source_and_merges_fragments(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class FragmentExtractionProvider(FakeProvider):
+        max_completion_tokens = 128
+
+        async def generate(self, **values: object) -> GeneratedResult:
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            self.calls.append(values)
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        "items": [
+                            {
+                                "item_ref": source.ref,
+                                "content": f"cleaned:{source.ref}",
+                                "destination_note_names": ["Research Notes", "Shared"],
+                            }
+                            for source in sources
+                        ],
+                    }
+                ),
+            )
+
+    provider = FragmentExtractionProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    source = GroundingSource(
+        ref="large-selected-item",
+        note_id=None,
+        attachment_id=None,
+        drive_file_id="mcp-host-selected-content",
+        name="Large selected item",
+        revision_id="large-session",
+        source_type="host_selected_content",
+        content="x" * 25_000,
+    )
+
+    extracted = await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Extract actionable content from this item.",
+        additional_sources=[source],
+    )
+
+    assert len(provider.calls) > 1
+    call_refs = [
+        item.ref
+        for call in provider.calls
+        for item in call["sources"]  # type: ignore[union-attr]
+    ]
+    assert len(call_refs) == len(set(call_refs))
+    assert all(ref.startswith("large-selected-item::fragment-") for ref in call_refs)
+    assert [call["max_completion_tokens"] for call in provider.calls] == [
+        min(
+            128,
+            max(
+                1,
+                math.ceil(
+                    math.ceil(sum(len(source.content or "") for source in call["sources"]) / 4)
+                    * 0.4
+                ),
+            ),
+        )
+        for call in provider.calls
+    ]
+    assert extracted.item_contents[0][0] == "large-selected-item"
+    assert extracted.item_contents[0][1] == "\n\n".join(f"cleaned:{ref}" for ref in call_refs)
+    assert extracted.item_contents[0][2] == ("Research Notes", "Shared")
+
+
+@pytest.mark.anyio
+async def test_update_extraction_chunks_batch_under_provider_cap_and_preserves_source_order(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class FragmentExtractionProvider(FakeProvider):
+        max_completion_tokens = 64
+
+        async def generate(self, **values: object) -> GeneratedResult:
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            self.calls.append(values)
+            return GeneratedResult(
+                kind="answer",
+                answer=json.dumps(
+                    {
+                        "kind": "answer",
+                        "answer": None,
+                        "citations": [],
+                        "proposal": None,
+                        "items": [
+                            {
+                                "item_ref": source.ref,
+                                "content": f"part:{source.ref}",
+                                "destination_note_names": ["Alpha", "Shared"],
+                            }
+                            for source in reversed(sources)
+                        ],
+                    }
+                ),
+            )
+
+    provider = FragmentExtractionProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+    sources = [
+        GroundingSource(
+            ref=f"selected-{label}",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name=f"Selected {label}",
+            revision_id="batch-session",
+            source_type="host_selected_content",
+            content=label * 12_000,
+        )
+        for label in ("a", "b")
+    ]
+
+    extracted = await service.extract_update_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Extract each selected item.",
+        additional_sources=sources,
+    )
+
+    assert len(provider.calls) > 1
+    assert [call["max_completion_tokens"] for call in provider.calls] == [
+        min(
+            64,
+            max(
+                1,
+                math.ceil(
+                    math.ceil(sum(len(source.content or "") for source in call["sources"]) / 4)
+                    * 0.4
+                ),
+            ),
+        )
+        for call in provider.calls
+    ]
+    assert [item[0] for item in extracted.item_contents] == ["selected-a", "selected-b"]
+    for item, source in zip(extracted.item_contents, sources, strict=True):
+        fragment_refs = sorted(
+            (
+                fragment.ref
+                for call in provider.calls
+                for fragment in call["sources"]  # type: ignore[union-attr]
+                if fragment.ref.startswith(f"{source.ref}::fragment-")
+            ),
+            key=lambda ref: int(ref.rsplit("-", 1)[1]),
+        )
+        assert fragment_refs
+        assert item[1] == "\n\n".join(f"part:{ref}" for ref in fragment_refs)
+        assert item[2] == ("Alpha", "Shared")
 
 
 @pytest.mark.anyio
@@ -595,7 +873,7 @@ async def test_update_extraction_retries_mismatched_multi_source_batch_individua
 
     assert [len(call["sources"]) for call in provider.calls] == [2, 1, 1]
     assert all(call["prompt"] == "Apply this instruction." for call in provider.calls)
-    assert [call["max_completion_tokens"] for call in provider.calls] == [800, 800, 800]
+    assert [call["max_completion_tokens"] for call in provider.calls] == [2, 2, 2]
     assert [source.ref for source in provider.calls[1]["sources"]] == ["item-a"]
     assert [source.ref for source in provider.calls[2]["sources"]] == ["item-b"]
     assert extracted.item_contents == (

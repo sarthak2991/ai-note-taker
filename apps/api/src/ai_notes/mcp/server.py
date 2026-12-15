@@ -154,11 +154,11 @@ class AddToNotesContentItem(BaseModel):
     """Structured conversation/document content accepted by add_to_notes."""
 
     source_label: str = Field(max_length=255)
-    content: str = Field(max_length=20_000)
+    content: str
     role: str = Field(max_length=100)
     origin: str = Field(min_length=1, max_length=255)
-    question: str | None = Field(default=None, max_length=20_000)
-    answer: str | None = Field(default=None, max_length=20_000)
+    question: str | None = None
+    answer: str | None = None
 
     @model_validator(mode="after")
     def validate_question_answer_pair(self) -> "AddToNotesContentItem":

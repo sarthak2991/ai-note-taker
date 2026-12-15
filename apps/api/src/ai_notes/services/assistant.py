@@ -1,8 +1,9 @@
 import hashlib
 import json
 import logging
+import math
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -1291,6 +1292,79 @@ class AssistantService:
             parts.append(body)
         return "\n\n".join(parts)
 
+    def _update_extraction_provider_cap(self) -> int:
+        """Return the largest completion request supported by an eligible provider."""
+        if isinstance(self.provider, BestFitGenerativeAiProvider):
+            configured_caps = [
+                int(getattr(provider, "max_completion_tokens"))
+                for provider in self.provider.providers
+                if getattr(provider, "max_completion_tokens", None) is not None
+            ]
+            if not configured_caps:
+                return 16_384
+            return max(1, max(configured_caps))
+        configured_cap = getattr(self.provider, "max_completion_tokens", None)
+        if configured_cap is None:
+            # Lightweight/local adapters may not expose a model limit. Preserve their
+            # historical contract while configured hosted providers use their declared cap.
+            return 16_384
+        return max(1, int(configured_cap))
+
+    @staticmethod
+    def _update_extraction_desired_tokens(sources: list[GroundingSource]) -> int:
+        """Estimate uncapped extraction output at 40% of source token count."""
+        source_characters = sum(len(source.content) for source in sources)
+        approximate_input_tokens = math.ceil(source_characters / 4)
+        return max(1, math.ceil(approximate_input_tokens * 0.4))
+
+    def _update_extraction_completion_tokens(
+        self, sources: list[GroundingSource]
+    ) -> int:
+        """Size extraction output from its source text within provider limits."""
+        return min(
+            self._update_extraction_provider_cap(),
+            self._update_extraction_desired_tokens(sources),
+        )
+
+    def _fragment_update_extraction_sources(
+        self, sources: list[GroundingSource]
+    ) -> list[GroundingSource]:
+        """Split any single source whose desired output exceeds provider capacity."""
+        cap = self._update_extraction_provider_cap()
+        max_characters = max(4, math.floor(cap * 10))
+        fragments: list[GroundingSource] = []
+        original_refs = [source.ref for source in sources]
+        if len(original_refs) != len(set(original_refs)):
+            raise GenerativeAiError("Update item extraction received duplicate item references.")
+        for source in sources:
+            if self._update_extraction_desired_tokens([source]) <= cap:
+                fragments.append(source)
+                continue
+            content = source.content
+            part_index = 1
+            while content:
+                end = min(len(content), max_characters)
+                if end < len(content):
+                    boundary = max(
+                        content.rfind("\n", 0, end),
+                        content.rfind(" ", 0, end),
+                    )
+                    if boundary > 0:
+                        end = boundary + 1
+                fragments.append(
+                    replace(
+                        source,
+                        ref=f"{source.ref}::fragment-{part_index}",
+                        content=content[:end],
+                    )
+                )
+                content = content[end:]
+                part_index += 1
+        fragment_refs = [source.ref for source in fragments]
+        if len(fragment_refs) != len(set(fragment_refs)):
+            raise GenerativeAiError("Update item extraction generated duplicate fragment references.")
+        return fragments
+
     def _source_batches(
         self,
         provider: GenerativeAiProvider,
@@ -1302,6 +1376,8 @@ class AssistantService:
         max_source_count: int | None = None,
         completion_tokens_per_source: int = 160,
         completion_tokens_overhead: int = 0,
+        completion_tokens_for_sources: Callable[[list[GroundingSource]], int] | None = None,
+        completion_tokens_required_for_sources: Callable[[list[GroundingSource]], int] | None = None,
         route: AssistantRoute = AssistantRoute.CREATE_NOTE,
         include_default_create_guidance: bool = False,
     ) -> list[list[GroundingSource]]:
@@ -1320,6 +1396,11 @@ class AssistantService:
             if batch and (
                 (max_source_count is not None and len(candidate) > max_source_count)
                 or exceeds_legacy_character_budget
+                or (
+                    completion_tokens_required_for_sources is not None
+                    and completion_tokens_required_for_sources(candidate)
+                    > self._update_extraction_provider_cap()
+                )
                 or self._create_request_tokens(
                     candidate,
                     prompt=prompt,
@@ -1332,6 +1413,11 @@ class AssistantService:
                     source_count=len(candidate),
                     completion_tokens_per_source=completion_tokens_per_source,
                     completion_tokens_overhead=completion_tokens_overhead,
+                    completion_tokens_override=(
+                        completion_tokens_for_sources(candidate)
+                        if completion_tokens_for_sources is not None
+                        else None
+                    ),
                 )
             ):
                 batches.append(batch)
@@ -1349,6 +1435,11 @@ class AssistantService:
                 source_count=len(batch),
                 completion_tokens_per_source=completion_tokens_per_source,
                 completion_tokens_overhead=completion_tokens_overhead,
+                completion_tokens_override=(
+                    completion_tokens_for_sources(batch)
+                    if completion_tokens_for_sources is not None
+                    else None
+                ),
             ):
                 # A single source is kept intact for citation integrity; the provider
                 # receives a clear bounded error instead of silently truncating it.
@@ -1378,6 +1469,7 @@ class AssistantService:
         source_count: int = 1,
         completion_tokens_per_source: int = 160,
         completion_tokens_overhead: int = 0,
+        completion_tokens_override: int | None = None,
     ) -> int:
         """Respect the configured cap plus an adapter's live request capacity.
 
@@ -1386,7 +1478,7 @@ class AssistantService:
         this optional preserves the generic provider contract for local/test
         adapters while letting hosted adapters constrain evidence batches.
         """
-        completion_tokens = min(
+        completion_tokens = completion_tokens_override or min(
             16_384,
             max(1, source_count) * completion_tokens_per_source
             + completion_tokens_overhead,
@@ -1610,6 +1702,7 @@ class AssistantService:
         sources = list(additional_sources or [])
         if not sources:
             raise ValueError("add_to_notes_selected_content_required")
+        fragment_sources = self._fragment_update_extraction_sources(sources)
         keys: dict[str, str] = {}
         if self.credential_service is not None:
             for provider_name in (
@@ -1625,12 +1718,16 @@ class AssistantService:
                     keys[provider_name] = value
         api_key = keys.get("groq")
         base_instructions: list[str] = []
+        completion_tokens_for_sources = self._update_extraction_completion_tokens
         batches = self._source_batches(
             self.provider,
-            sources,
+            fragment_sources,
             prompt=prompt,
             instructions=base_instructions,
             conversation_context=[],
+            completion_tokens_for_sources=completion_tokens_for_sources,
+            completion_tokens_required_for_sources=self._update_extraction_desired_tokens,
+            route=AssistantRoute.EXTRACT_UPDATE_TARGETS,
         )
         from ai_notes.services.assistant_outputs import UpdateTargetExtractionOutput
 
@@ -1673,10 +1770,7 @@ class AssistantService:
             return extracted
 
         for batch in batches:
-            completion_tokens = min(
-                16_384,
-                max(1, len(batch)) * self.extracted_update_reserved_completion_tokens,
-            )
+            completion_tokens = completion_tokens_for_sources(batch)
             # English prose averages about four characters per token; this is a
             # guidance limit, while the provider enforces the completion-token cap.
             character_budget = completion_tokens * 4
@@ -1696,11 +1790,18 @@ class AssistantService:
                     raise
                 self._log("Retry update extraction individually", workspace, user, str(len(batch)))
                 for source in batch:
+                    item_completion_tokens = completion_tokens_for_sources([source])
+                    item_character_budget = item_completion_tokens * 4
+                    item_instructions = [
+                        *base_instructions,
+                        f"Keep this batch's approximate total output within {item_character_budget} characters "
+                        f"(about {item_completion_tokens} output tokens at 4 characters per token).",
+                    ]
                     extracted_batches.append(
                         await extract_batch(
                             [source],
-                            instructions=instructions,
-                            completion_tokens=completion_tokens,
+                            instructions=item_instructions,
+                            completion_tokens=item_completion_tokens,
                         )
                     )
                 continue
@@ -1711,20 +1812,41 @@ class AssistantService:
             for value in extracted_batches
             for item in value.items
         }
-        expected_refs = [source.ref for source in sources]
-        if len(items_by_ref) != len(expected_refs) or set(items_by_ref) != set(expected_refs):
+        expected_fragment_refs = [source.ref for source in fragment_sources]
+        if len(items_by_ref) != len(expected_fragment_refs) or set(items_by_ref) != set(expected_fragment_refs):
             raise GenerativeAiError("Update item extraction returned mismatched item references.")
         item_contents_list: list[tuple[str, str, tuple[str, ...]]] = []
-        for ref in expected_refs:
-            item = items_by_ref[ref]
+        fragments_by_original: dict[str, list[GroundingSource]] = {
+            source.ref: [] for source in sources
+        }
+        for fragment in fragment_sources:
+            original = next(
+                (
+                    source.ref
+                    for source in sources
+                    if fragment.ref == source.ref
+                    or fragment.ref.startswith(f"{source.ref}::fragment-")
+                ),
+                None,
+            )
+            if original is None:
+                raise GenerativeAiError("Update item extraction returned mismatched item references.")
+            fragments_by_original[original].append(fragment)
+        for source in sources:
+            ref = source.ref
             names_by_normalized: dict[str, str] = {}
-            for raw_name in item.destination_note_names:
-                name = raw_name.strip()
-                if not name:
-                    raise GenerativeAiError("Update extraction returned an empty destination name.")
-                names_by_normalized.setdefault(" ".join(name.casefold().split()), name)
+            cleaned_parts: list[str] = []
+            for fragment in fragments_by_original.get(ref, []):
+                item = items_by_ref[fragment.ref]
+                if item.content.strip():
+                    cleaned_parts.append(item.content.strip())
+                for raw_name in item.destination_note_names:
+                    name = raw_name.strip()
+                    if not name:
+                        raise GenerativeAiError("Update extraction returned an empty destination name.")
+                    names_by_normalized.setdefault(" ".join(name.casefold().split()), name)
             item_contents_list.append(
-                (ref, item.content.strip(), tuple(names_by_normalized.values()))
+                (ref, "\n\n".join(cleaned_parts), tuple(names_by_normalized.values()))
             )
         item_contents = tuple(item_contents_list)
         self._log("Update item content extracted", workspace, user, str(len(item_contents)))

@@ -1,15 +1,41 @@
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
-from ai_notes.db.models import ChunkCard
+from ai_notes.db.models import Base, ChunkCard, Note, NoteVersion, User, Workspace
+from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.retrieval import (
+    ChunkEmbeddingService,
     RetrievalService,
     RetrievedChunk,
     _rerank_qa_candidates,
     map_update_chunks,
 )
+
+
+@pytest.fixture
+async def db_session() -> AsyncIterator[AsyncSession]:
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+        yield session
+    await engine.dispose()
+
+
+class _EmbeddingEncoder:
+    def encode(self, _text: str) -> tuple[float, float]:
+        return (1.0, 0.0)
+
+    def encode_many(
+        self, texts: list[str], *, batch_size: int = 8
+    ) -> tuple[tuple[float, float], ...]:
+        del batch_size
+        return tuple(self.encode(text) for text in texts)
 
 
 def _chunk(chunk_id: str, text: str) -> RetrievedChunk:
@@ -164,6 +190,70 @@ def test_update_mapper_keeps_every_target_section_above_the_threshold() -> None:
     mappings = map_update_chunks([document], [first_match, second_match], minimum_score=0.4)
 
     assert [mapping.note_chunk.section_path for mapping in mappings] == [("Second",), ("First",)]
+
+
+@pytest.mark.anyio
+async def test_update_mapping_excludes_embeddings_from_trashed_notes(
+    db_session: AsyncSession,
+) -> None:
+    user = User(google_subject="retrieval-user", email="retrieval@example.com")
+    workspace = Workspace(name="Retrieval")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    note = Note(
+        workspace_id=workspace.id,
+        drive_file_id="drive-retrieval",
+        created_by_user_id=user.id,
+    )
+    db_session.add(note)
+    await db_session.flush()
+    version = NoteVersion(note_id=note.id, drive_revision_id="revision-current")
+    db_session.add(version)
+    await db_session.flush()
+
+    encoder = _EmbeddingEncoder()
+    ingestion = IngestionService(
+        embeddings=ChunkEmbeddingService(
+            encoder=encoder, model_name="test-model", model_revision="test-v1"
+        )
+    )
+    job = await ingestion.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=version.id,
+        attachment_id=None,
+        source_revision_id=version.drive_revision_id,
+        mime_type="text/markdown",
+    )
+    await ingestion.index_native_job(
+        db_session, job=job, raw=b"# Deployment\n\nRotate the production API token."
+    )
+    await db_session.flush()
+
+    retrieval = RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    )
+    document = replace(
+        _chunk("document", "Rotate the production API token."), embedding=(1.0, 0.0)
+    )
+    current_note_chunks = await retrieval.retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Rotate the production API token.",
+        revisions_by_note_id={note.id: version.drive_revision_id},
+    )
+    assert map_update_chunks([document], current_note_chunks)
+
+    note.drive_trashed = True
+    trashed_note_chunks = await retrieval.retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Rotate the production API token.",
+        revisions_by_note_id={note.id: version.drive_revision_id},
+    )
+
+    assert trashed_note_chunks == []
+    assert map_update_chunks([document], trashed_note_chunks) == []
 
 
 def test_card_description_embedding_reencodes_when_models_do_not_match() -> None:

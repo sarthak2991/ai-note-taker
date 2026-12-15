@@ -143,9 +143,17 @@ ai-note-taker/
   passed to chunking, embeddings, mapping, or proposal providers. Explicitly named notes resolve
   against the user's permission-filtered, non-trashed note list before proposal creation. Its
   extraction calls receive selected items and the shared instruction only, packed with the
-  assistant's serialized-request token budget. Each batch uses the per-item completion-token
-  calculation and tells the model an approximate character allowance at four characters per
-  output token. Structured results include separate actionable content and destination note names
+  assistant's serialized-request token budget while reserving each batch's computed output cap.
+  The desired output is derived from source characters as
+  `max(1, ceil(ceil(characters / 4) * 0.4))` tokens, then capped by the active provider's completion
+  limit. Sources whose individual desired output exceeds that limit are split into deterministic
+  fragments before batching; batches are kept within the same aggregate output limit. Fragment
+  responses are validated against their exact refs, then cleaned text and destinations are merged
+  in original item order. The model receives the corresponding approximate character allowance at
+  four characters per output token. MCP content, question, and answer fields have no individual
+  20,000-character limit; selected content remains bounded by 20 items and 100,000 aggregate
+  content characters, enforced both at input validation and encrypted-session validation.
+  Structured results include separate actionable content and destination note names
   keyed to each item; they contain no note candidates or metadata. Destinations come only from the
   instruction, never from selected text. Explicit target IDs apply every selected item to each
   target and reject any extracted name assignment. Without IDs, named items retain normalized
@@ -347,12 +355,12 @@ ai-note-taker/
   items, and an optional instruction; a typed extraction call processes selected items in
   token-aware batches with the shared instruction, returning one separately keyed actionable result
   and a list of instruction-driven destination names per item, without note candidates or metadata. The
-  extraction stage uses token-aware source packing and a dedicated 400-token-per-item action
-  completion budget; its provider instructions give an approximate 1,600-character-per-item
-  output limit at four characters per token. The 1,600-character value is generation guidance,
-  while the response schema remains the hard validation boundary.
-  Each batch's references are checked against its own selected items, then results are merged back
-  into source order. Explicit target IDs receive all cleaned items and reject any extracted
+  extraction stage requests 40% of estimated source tokens, bounded by the provider completion
+  cap. Oversized items are split into stable fragments and batches remain within aggregate output
+  and serialized-input capacity. Provider instructions give the corresponding approximate output
+  character allowance at four characters per token. Each batch's references are checked against
+  its fragments, then cleaned text and destinations are merged back into source order. Explicit
+  target IDs receive all cleaned items and reject any extracted
   destination assignment. Otherwise, named items retain exact-name and create behavior; one item can
   belong to multiple named groups. Unnamed cleaned items are chunked and mapped across authorized,
   non-trashed workspace note chunks. Accepted mappings use the existing 50/50 semantic+BM25 score
@@ -537,6 +545,7 @@ ai-note-taker/
   unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
   flow and its visible prompt; candidate retrieval and other long actions show contextual progress.
   Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection.
+  The Documents review panel converts indexed Markdown attachments by reading authorized content for the current revision and creating a separate note; duplicate requests are blocked, progress and errors are shown, and the source attachment remains intact.
   Read-only assistant answers and proposal previews and comparisons
   display Markdown as readable text; proposal editors retain the original Markdown.
   Trash actions are not exposed in the workspace UI. Drive revision history/revert and
@@ -733,6 +742,10 @@ flowchart TD
     NS -->|Close or backdrop| M
     NL -->|Re-index note| API
     M -->|Show documents: reduced-motion-aware page modal| DL[Documents panel]
+    DL -->|Convert indexed Markdown: authorized current-revision viewer GET| API
+    API -->|current indexed Markdown content| DL
+    DL -->|create separate note from current content| API
+    API -->|create note and enqueue its own indexing; source attachment retained| DL
     NL -->|open note: reader transition| NR[Full note reader]
     RT -->|open Drive citation: viewer transition| CV[Read-only citation viewer]
     M -->|+ → Attach indexed document; indexed rows toggle Select / Selected| DS[Indexed document selection panel]
@@ -931,12 +944,30 @@ stateDiagram-v2
     Library --> NotesPanel: Show notes; rows are passive with Re-index
     NotesPanel --> Reindex: explicit Re-index action
     Reindex --> NotesPanel: queued; refresh note status
+    Library --> DriveRootCheck: create note or upload file
+    DriveRootCheck --> ScopeResolution: validate active AI Notes root
+    DriveRootCheck --> ProvisionRoot: missing, deleted, or trashed root; provision through onboarding
+    ProvisionRoot --> ScopeResolution: reload and validate provisioned root
+    ScopeResolution --> ScopeFolderCheck: resolve personal or global scope
+    ScopeFolderCheck --> ScopeFolderWrite: cached folder is active; write into folder
+    ScopeFolderCheck --> RootFallback: cached folder is trashed; retain mapping and write at root
+    ScopeFolderCheck --> ScopeFolderCreate: no cached folder; find or create managed folder
+    ScopeFolderCreate --> ScopeFolderWrite
+    ScopeFolderWrite --> NotesPanel
+    RootFallback --> NotesPanel
     Library --> NoteSelection: Choose note from the assistant add menu
     NoteSelection --> NoteSelection: toggle multiple notes; selection remains open
     NoteSelection --> AskAI: all selected note IDs ground assistant requests; most recently selected note is Add answer target
     Library --> DocumentSelection: Attach indexed document from the assistant add menu
     DocumentSelection --> DocumentSelection: toggle indexed documents; selection remains open
     DocumentSelection --> AskAI: selected attachment IDs ground assistant requests
+    Library --> DocumentsReview: Show documents; review attachment status
+    DocumentsReview --> AttachmentViewer: Convert indexed Markdown; authorized current-revision read
+    AttachmentViewer --> DocumentsReview: current indexed content available; create separate note
+    AttachmentViewer --> ConversionError: content unavailable or viewer/create request fails
+    ConversionError --> DocumentsReview: show inline error; allow retry
+    DocumentsReview --> WorkspaceRefresh: note created; refresh notes and attachments; source retained
+    WorkspaceRefresh --> DocumentsReview
     PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}
     ExistingPersonalFolder -->|yes| PersonalFolder[Reuse and register folder]
     ExistingPersonalFolder -->|no| PersonalFolderCreate[Create and register folder]
@@ -1006,7 +1037,7 @@ stateDiagram-v2
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
     Answer --> McpAddCall: host calls add_to_notes with supplied content; fresh internal idempotency key per invocation
     McpAddCall --> McpFilter: add_to_notes filters supplied content; no write
-    McpFilter --> McpExtract: token-packed batches return cleaned content and instruction-driven names per item
+    McpFilter --> McpExtract: fragment oversized sources; pack batches against input budget and provider output cap (0.4 × estimated source tokens)
     McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance
     McpResolve --> McpExplicit: explicit IDs remain authoritative; map cleaned chunks to selected targets
     McpResolve --> McpNamed: named items use exact-name matching and existing create behavior

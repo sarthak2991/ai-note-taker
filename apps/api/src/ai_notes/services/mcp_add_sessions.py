@@ -18,7 +18,6 @@ from ai_notes.db.models import ApprovalRequest, McpAddSession, User, Workspace
 logger = logging.getLogger(__name__)
 
 MAX_ITEMS = 20
-MAX_ITEM_CHARACTERS = 20_000
 MAX_TOTAL_CHARACTERS = 100_000
 
 
@@ -350,8 +349,6 @@ class McpAddSessionService:
                 raise McpSessionError("ask_knowledge_origin_rejected")
             if value.answer_id is not None:
                 raise McpSessionError("assistant_answer_origin_rejected")
-            if len(value.content) > MAX_ITEM_CHARACTERS:
-                raise McpSessionError("selected_content_item_too_large")
             total += len(value.content)
             item = {
                 "source_label": value.source_label,

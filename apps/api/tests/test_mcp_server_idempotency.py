@@ -10,6 +10,17 @@ from ai_notes.mcp import server as mcp_server
 from ai_notes.mcp.server import AddToNotesContentItem
 
 
+def test_add_to_notes_content_item_accepts_more_than_twenty_thousand_characters() -> None:
+    item = AddToNotesContentItem(
+        source_label="long conversation",
+        content="x" * 20_001,
+        role="user",
+        origin="host_conversation",
+    )
+
+    assert len(item.content) == 20_001
+
+
 @pytest.mark.anyio
 async def test_add_to_notes_uses_fresh_idempotency_key_for_same_request_id(
     monkeypatch: pytest.MonkeyPatch,

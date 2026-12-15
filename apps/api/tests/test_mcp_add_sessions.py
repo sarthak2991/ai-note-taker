@@ -155,6 +155,57 @@ async def test_session_rejects_knowledge_origin_limits_and_cross_workspace_reads
 
 
 @pytest.mark.anyio
+async def test_session_accepts_large_item_within_aggregate_limit_and_keeps_aggregate_limit(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _owner(db_session)
+    service = _service()
+    large_item = SelectedContent(
+        "Long conversation", "x" * 25_001, "user", "host_conversation"
+    )
+
+    created = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=[large_item],
+        idempotency_key="large-single-item",
+    )
+    assert await service.read_content(
+        db_session, workspace=workspace, user=user, session_id=created.session.id
+    ) == (large_item,)
+
+    twenty_items = [SelectedContent("Short", "x", "user", "host_conversation") for _ in range(20)]
+    accepted_twenty = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=twenty_items,
+        idempotency_key="twenty-items",
+    )
+    assert len(
+        await service.read_content(
+            db_session,
+            workspace=workspace,
+            user=user,
+            session_id=accepted_twenty.session.id,
+        )
+    ) == 20
+
+    with pytest.raises(McpSessionError, match="selected_content_total_too_large"):
+        await service.create(
+            db_session,
+            workspace=workspace,
+            user=user,
+            selected_content=[
+                SelectedContent("First", "x" * 50_001, "user", "host_conversation"),
+                SelectedContent("Second", "y" * 50_001, "user", "host_conversation"),
+            ],
+            idempotency_key="over-aggregate-limit",
+        )
+
+
+@pytest.mark.anyio
 async def test_review_state_is_owner_scoped_and_content_can_be_replaced(
     db_session: AsyncSession,
 ) -> None:

@@ -35,11 +35,11 @@ logger = logging.getLogger(__name__)
 
 class ReviewContentItem(BaseModel):
     source_label: str = Field(max_length=255)
-    content: str = Field(max_length=20_000)
+    content: str
     role: str = Field(max_length=100)
     origin: str = Field(max_length=255)
-    question: str | None = Field(default=None, max_length=20_000)
-    answer: str | None = Field(default=None, max_length=20_000)
+    question: str | None = None
+    answer: str | None = None
 
 
 class ReviewProposalRequest(BaseModel):
