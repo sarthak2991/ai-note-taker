@@ -154,7 +154,7 @@ def test_update_mapper_uses_equal_semantic_and_lexical_similarity() -> None:
     assert all(mapping.score == pytest.approx(0.5) for mapping in mappings)
 
 
-def test_update_mapper_honors_explicit_lower_threshold() -> None:
+def test_update_mapper_requires_combined_score_of_seven_tenths() -> None:
     document = replace(_chunk("document", "launch"), embedding=(1.0, 0.0))
     target = replace(
         _chunk("target", "launch"),
@@ -168,7 +168,7 @@ def test_update_mapper_honors_explicit_lower_threshold() -> None:
     assert mappings[0].score == pytest.approx(0.75, abs=0.001)
 
 
-def test_update_mapper_accepts_combined_score_at_exactly_eight_tenths() -> None:
+def test_update_mapper_accepts_combined_score_at_exactly_seven_tenths() -> None:
     document = replace(
         _chunk("document", "launch decision"),
         embedding=(1.0, 0.0),
@@ -178,18 +178,18 @@ def test_update_mapper_accepts_combined_score_at_exactly_eight_tenths() -> None:
         note_id="note-1",
         attachment_id=None,
         source_type="note",
-        embedding=(0.6, (1 - 0.6**2) ** 0.5),
+        embedding=(0.4, (1 - 0.4**2) ** 0.5),
     )
 
     mappings = map_update_chunks([document], [target])
 
     assert len(mappings) == 1
-    assert mappings[0].semantic_score == pytest.approx(0.6)
+    assert mappings[0].semantic_score == pytest.approx(0.4)
     assert mappings[0].lexical_score == pytest.approx(1.0)
-    assert mappings[0].score == pytest.approx(0.8)
+    assert mappings[0].score == pytest.approx(0.7)
 
 
-def test_update_mapper_rejects_combined_score_below_eight_tenths() -> None:
+def test_update_mapper_rejects_combined_score_below_seven_tenths() -> None:
     document = replace(
         _chunk("document", "launch decision"),
         embedding=(1.0, 0.0),
@@ -199,7 +199,7 @@ def test_update_mapper_rejects_combined_score_below_eight_tenths() -> None:
         note_id="note-1",
         attachment_id=None,
         source_type="note",
-        embedding=(0.59, (1 - 0.59**2) ** 0.5),
+        embedding=(0.39, (1 - 0.39**2) ** 0.5),
     )
 
     assert map_update_chunks([document], [target]) == []

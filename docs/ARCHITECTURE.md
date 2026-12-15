@@ -162,7 +162,7 @@ ai-note-taker/
   exact-name matching; ambiguous names fail, and missing named destinations create exact-title,
   approval-only proposals. Unnamed items are chunked from cleaned output and retrieved against
   permission-checked, non-trashed workspace note chunks. The existing 50/50 semantic and BM25 mapper
-  assigns qualifying pairs at 0.80 or above. Mapped chunks are grouped by note. Only unmapped chunks
+  assigns qualifying pairs at 0.70 or above. Mapped chunks are grouped by note. Only unmapped chunks
   go to a structured LLM routing call constrained to General or notes found through mapping; refs
   and destination IDs are validated server-side. Batch
   references are validated before assignments are merged in source order. It exposes no
@@ -322,7 +322,7 @@ ai-note-taker/
   action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
   the direct query or Add-to-Note context, then resolves one or more target notes. Semantic and
   lexical scores are combined equally, sorted directly, and note retrieval is capped at eight
-  chunks. Source chunks map to target chunks at a combined score of at least `0.80`, while
+  chunks. Source chunks map to target chunks at a combined score of at least `0.70`, while
   section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
   updates are rejected;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
@@ -369,7 +369,7 @@ ai-note-taker/
   destination assignment. Otherwise, named items retain exact-name and create behavior; one item can
   belong to multiple named groups. Unnamed cleaned items are chunked and mapped across authorized,
   non-trashed workspace note chunks. Accepted mappings use the existing 50/50 semantic+BM25 score
-  threshold of 0.80 and are grouped by note. A structured LLM routes only unmatched chunks to
+  threshold of 0.70 and are grouped by note. A structured LLM routes only unmatched chunks to
   General or a note found through mapping, with refs and allowed destinations validated server-side.
   Original selected content remains encrypted for side-by-side viewer display and provenance and
   does not enter chunking or update provider context. Each proposal receives only its destination's
@@ -377,7 +377,7 @@ ai-note-taker/
   names require a unique normalized exact match among permission-filtered, non-trashed notes;
   ambiguous matches fail, and missing names use the exact-name approval-required create path. For
   each explicitly named existing note, the mapper compares that group's cleaned chunks with the note's current chunks
-  using a 50/50 semantic and lexical score, maps matches at 0.80 or above, and keeps unmapped chunks
+  using a 50/50 semantic and lexical score, maps matches at 0.70 or above, and keeps unmapped chunks
   as context only within that destination's proposal. Assistant conversation content is persisted
   only in marked per-note Drive companion files; PostgreSQL retains opaque conversation IDs and
   provenance links. A successful approved create or update adds a deduplicated note-to-conversation
@@ -784,7 +784,7 @@ flowchart TD
     NUG -->|active: check revision, then apply metadata or content update| D
     S --> R[Read one direct RULES.md]
     R --> UC[Extract target notes and actionable content]
-    UC --> MAP[Internal semantic/lexical mapping; 8 note chunks; 0.80 threshold]
+    UC --> MAP[Internal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
     MAP --> INVERT[Invert to note-section groups; omit scores from provider context]
     INVERT --> PACK[Pack complete note-section groups plus shared unmapped context]
     PACK --> C[Provider update proposal]
@@ -886,7 +886,7 @@ flowchart TD
     PX -->|success: selected provider, model, fallback count| LCX
     Q -->|/update note| UC
     UC -->|selected note revisions + selected indexed attachment revisions| UT[Verified update targets and source evidence]
-    UT --> UM[Internal 50/50 semantic + lexical mapping; score ≥ 0.80]
+    UT --> UM[Internal 50/50 semantic + lexical mapping; score ≥ 0.70]
     UM --> INVERT2[Invert by note section; source heading/path + content + mapped document chunks]
     INVERT2 -->|grouped evidence; heading outline for unmatched add patches| PP
     Q -->|Notes: direct note chunks plus attachment knowledge retrieval| PP
@@ -911,7 +911,7 @@ flowchart TD
     MX -->|explicit target IDs| MT[Map cleaned chunks to selected targets]
     MX -->|named destinations| MN[Resolve exact names]
     MX -->|unnamed; no target IDs| MR[Retrieve authorized, non-trashed workspace note chunks]
-    MR --> MM[Map cleaned chunks; semantic + BM25 ≥ 0.80]
+    MR --> MM[Map cleaned chunks; semantic + BM25 ≥ 0.70]
     MM -->|mapped chunks| MG[Group evidence by mapped note]
     MM -->|unmapped chunks| MU[Constrained route: General or mapped notes]
     MU --> MG
@@ -1001,7 +1001,7 @@ stateDiagram-v2
     CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
     ScopeFilter --> UpdateEvidence: query selected document chunks; if none, load all indexed core/supporting chunks
     ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
-    UpdateEvidence --> UpdateMapper: retrieve target sections per document chunk; map with 50/50 semantic + lexical score ≥ 0.80
+    UpdateEvidence --> UpdateMapper: retrieve target sections per document chunk; map with 50/50 semantic + lexical score ≥ 0.70
     UpdateMapper --> UpdateGroups: invert by note section; keep document refs in registry
     UpdateGroups --> GroqJudge: target heading/path and content plus mapped document evidence
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
@@ -1057,7 +1057,7 @@ stateDiagram-v2
     McpResolve --> McpExplicit: explicit IDs remain authoritative; map cleaned chunks to selected targets
     McpResolve --> McpNamed: named items use exact-name matching and existing create behavior
     McpResolve --> McpWorkspaceSearch: unnamed items without explicit IDs; chunk cleaned text and retrieve authorized, non-trashed workspace notes
-    McpWorkspaceSearch --> McpMap: map cleaned chunks with 50/50 semantic + BM25 score ≥ 0.80
+    McpWorkspaceSearch --> McpMap: map cleaned chunks with 50/50 semantic + BM25 score ≥ 0.70
     McpMap --> McpMappedGroups: group accepted mappings by discovered note
     McpMap --> McpUnmapped: chunks with no accepted mapping
     McpUnmapped --> McpRoute: structured LLM choices limited to General or mapping-discovered notes; validate refs and destinations
