@@ -3256,6 +3256,21 @@ class AssistantService:
                 revisions_by_attachment_id=attachment_revisions,
                 limit=retrieval_limit,
             )
+            if not attachment_chunks:
+                current_attachment_chunks = await self.retrieval_service.retrieve(
+                    session,
+                    workspace_id=workspace.id,
+                    prompt=prompt,
+                    revisions_by_note_id={},
+                    revisions_by_attachment_id=attachment_revisions,
+                    limit=None,
+                )
+                attachment_chunks = [
+                    chunk
+                    for chunk in current_attachment_chunks
+                    if chunk.card_importance in {"core", "supporting"}
+                ]
+                self._log("Update document fallback selected", workspace, user, str(len(attachment_chunks)))
             retrieved = [*note_chunks, *attachment_chunks]
             if selected_chunk_ids:
                 retrieved = [
@@ -3296,6 +3311,31 @@ class AssistantService:
                             )
                         )
             document_chunks = [*relevant_attachment_chunks, *additional_document_chunks]
+            # Document evidence can identify a target section that the short user
+            # instruction did not retrieve. Search selected targets with each source
+            # chunk, as the Add-to-Notes mapper does before scoring pairs.
+            target_revisions = {
+                note_id: revision
+                for note_id, revision in note_revisions.items()
+                if note_id in (target_note_ids or set())
+            }
+            seen_note_chunks = {chunk.chunk_id for chunk in retrieved if chunk.note_id}
+            if target_revisions:
+                for document_chunk in document_chunks:
+                    matched_notes = await self.retrieval_service.retrieve(
+                        session,
+                        workspace_id=workspace.id,
+                        prompt=document_chunk.text,
+                        revisions_by_note_id=target_revisions,
+                        limit=8,
+                    )
+                    for note_chunk in matched_notes:
+                        if note_chunk.chunk_id in seen_note_chunks:
+                            continue
+                        seen_note_chunks.add(note_chunk.chunk_id)
+                        retrieved.append(note_chunk)
+                        if note_chunk.note_id:
+                            relevant_chunks.setdefault(note_chunk.note_id, []).append(note_chunk)
             mappings = map_update_chunks(
                 document_chunks,
                 [

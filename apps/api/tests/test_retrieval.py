@@ -168,6 +168,43 @@ def test_update_mapper_requires_combined_score_of_seven_tenths() -> None:
     assert mappings[0].score == pytest.approx(0.75, abs=0.001)
 
 
+def test_update_mapper_accepts_combined_score_at_exactly_seven_tenths() -> None:
+    document = replace(
+        _chunk("document", "launch decision"),
+        embedding=(1.0, 0.0),
+    )
+    target = replace(
+        _chunk("target", "launch decision"),
+        note_id="note-1",
+        attachment_id=None,
+        source_type="note",
+        embedding=(0.4, (1 - 0.4**2) ** 0.5),
+    )
+
+    mappings = map_update_chunks([document], [target])
+
+    assert len(mappings) == 1
+    assert mappings[0].semantic_score == pytest.approx(0.4)
+    assert mappings[0].lexical_score == pytest.approx(1.0)
+    assert mappings[0].score == pytest.approx(0.7)
+
+
+def test_update_mapper_rejects_combined_score_below_seven_tenths() -> None:
+    document = replace(
+        _chunk("document", "launch decision"),
+        embedding=(1.0, 0.0),
+    )
+    target = replace(
+        _chunk("target", "launch decision"),
+        note_id="note-1",
+        attachment_id=None,
+        source_type="note",
+        embedding=(0.39, (1 - 0.39**2) ** 0.5),
+    )
+
+    assert map_update_chunks([document], [target]) == []
+
+
 def test_update_mapper_keeps_every_target_section_above_the_threshold() -> None:
     document = replace(_chunk("document", "source evidence"), embedding=(1.0, 0.0))
     first_match = replace(

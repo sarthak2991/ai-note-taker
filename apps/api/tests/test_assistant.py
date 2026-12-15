@@ -2418,6 +2418,218 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
 
 
 @pytest.mark.anyio
+async def test_update_retrieves_selected_attachments_with_the_update_query(
+    db_session: AsyncSession,
+) -> None:
+    class RecordingRetrieval(FakeWorkspaceRetrievalService):
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def retrieve(
+            self,
+            *args: object,
+            revisions_by_note_id: dict[str, str],
+            revisions_by_attachment_id: dict[str, str] | None = None,
+            prompt: str,
+            **kwargs: object,
+        ) -> list[RetrievedChunk]:
+            self.calls.append(
+                {
+                    "revisions_by_note_id": revisions_by_note_id,
+                    "revisions_by_attachment_id": revisions_by_attachment_id,
+                    "prompt": prompt,
+                    **kwargs,
+                }
+            )
+            if revisions_by_note_id and prompt.startswith("Use the selected launch report"):
+                return []
+            return await super().retrieve(
+                *args,
+                revisions_by_note_id=revisions_by_note_id,
+                revisions_by_attachment_id=revisions_by_attachment_id,
+                prompt=prompt,
+                **kwargs,
+            )
+
+    user, workspace = await context(db_session)
+    retrieval = RecordingRetrieval()
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content=None,
+                tag_ids=(),
+                preview="Update from the selected source.",
+                reason="The selected source supports the update.",
+                source_refs=("chunk-attachment-chunk-attachment-1",),
+                patches=(SectionPatch("Plan", "replace", "Ship on Friday."),),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Use the selected launch report to update the plan.",
+        note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
+        selected_chunk_ids=["unrelated-candidate"],
+        explicit_route="/update",
+    )
+
+    attachment_call = next(
+        call for call in retrieval.calls if call["revisions_by_attachment_id"]
+    )
+    assert attachment_call["prompt"] == "Use the selected launch report to update the plan."
+    assert attachment_call["revisions_by_attachment_id"] == {
+        "attachment-1": "attachment-revision-1"
+    }
+    assert any(
+        call["revisions_by_note_id"] == {"note-1": "revision-1"}
+        and call["prompt"] == "Source document evidence for the requested update."
+        for call in retrieval.calls
+    )
+    assert [source.ref for source in provider.sources] == ["source-1"]
+    assert "DOCUMENT SOURCE chunk-attachment-chunk-attachment-1" in provider.sources[0].content
+
+
+@pytest.mark.anyio
+async def test_update_falls_back_to_selected_attachment_core_and_supporting_chunks_only(
+    db_session: AsyncSession,
+) -> None:
+    query = "Use the selected report to update the plan."
+
+    def fallback_chunk(chunk_id: str, text: str, importance: str) -> RetrievedChunk:
+        return RetrievedChunk(
+            chunk_id=chunk_id,
+            note_id=None,
+            attachment_id="attachment-1",
+            source_type="attachment",
+            drive_file_id="drive-attachment-1",
+            name="Selected report.pdf",
+            revision_id="attachment-revision-1",
+            text=text,
+            section_path=("Source",),
+            line_start=1,
+            line_end=2,
+            card_importance=importance,
+        )
+
+    class QueryThenFallbackRetrieval:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+            self.workspace_retrieval_called = False
+
+        async def retrieve(
+            self,
+            *_: object,
+            revisions_by_note_id: dict[str, str],
+            revisions_by_attachment_id: dict[str, str] | None = None,
+            prompt: str,
+            **kwargs: object,
+        ) -> list[RetrievedChunk]:
+            self.calls.append(
+                {
+                    "revisions_by_note_id": revisions_by_note_id,
+                    "revisions_by_attachment_id": revisions_by_attachment_id,
+                    "prompt": prompt,
+                    **kwargs,
+                }
+            )
+            if revisions_by_attachment_id and prompt == query and kwargs.get("limit") is not None:
+                return []
+            if revisions_by_attachment_id and prompt == query and kwargs.get("limit") is None:
+                return [
+                    fallback_chunk("selected-core", "Core fallback evidence.", "core"),
+                    fallback_chunk(
+                        "selected-supporting", "Supporting fallback evidence.", "supporting"
+                    ),
+                    fallback_chunk("selected-boilerplate", "Boilerplate fallback.", "boilerplate"),
+                ]
+            if revisions_by_note_id:
+                return [
+                    RetrievedChunk(
+                        chunk_id="note-target",
+                        note_id="note-1",
+                        attachment_id=None,
+                        source_type="note",
+                        drive_file_id="drive-note-1",
+                        name="Plan.md",
+                        revision_id="revision-1",
+                        text="Current plan section.",
+                        section_path=("Plan",),
+                        line_start=1,
+                        line_end=2,
+                        embedding=(0.0, 1.0),
+                    )
+                ]
+            return []
+
+        async def retrieve_workspace(self, *_: object, **__: object) -> list[RetrievedChunk]:
+            self.workspace_retrieval_called = True
+            raise AssertionError("Update fallback must remain attachment-scoped.")
+
+    user, workspace = await context(db_session)
+    retrieval = QueryThenFallbackRetrieval()
+    provider = FakeProvider(
+        GeneratedResult(
+            kind="proposal",
+            proposal=GeneratedProposal(
+                operation="update_note",
+                target_id="note-1",
+                name=None,
+                content=None,
+                tag_ids=(),
+                preview="Update from selected attachment evidence.",
+                reason="The selected attachment supports the update.",
+                source_refs=("global-update-context",),
+                patches=(SectionPatch("Plan", "replace", "Update with verified evidence."),),
+            ),
+        )
+    )
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt=query,
+        note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
+        explicit_route="/update",
+    )
+
+    fallback_call = next(
+        call
+        for call in retrieval.calls
+        if call["prompt"] == query and call.get("limit") is None
+    )
+    assert fallback_call["prompt"] == query
+    assert fallback_call["revisions_by_attachment_id"] == {
+        "attachment-1": "attachment-revision-1"
+    }
+    assert retrieval.workspace_retrieval_called is False
+    provider_content = "\n".join(source.content for source in provider.sources)
+    assert "Core fallback evidence." in provider_content
+    assert "Supporting fallback evidence." in provider_content
+    assert "Boilerplate fallback." not in provider_content
+    assert "Workspace-wide attachment leak." not in provider_content
+
+
+@pytest.mark.anyio
 async def test_update_inverts_multiple_document_chunks_into_one_note_section_source(
     db_session: AsyncSession,
 ) -> None:

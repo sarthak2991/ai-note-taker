@@ -42,6 +42,7 @@ class RetrievedChunk:
     line_start: int | None
     line_end: int | None
     embedding: tuple[float, ...] = ()
+    card_importance: str = ""
     card_description: str = ""
     card_topics: tuple[str, ...] = ()
     card_section_topic: str = ""
@@ -326,7 +327,7 @@ class RetrievalService:
         prompt: str,
         revisions_by_note_id: dict[str, str],
         revisions_by_attachment_id: dict[str, str] | None = None,
-        limit: int = 8,
+        limit: int | None = 8,
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
@@ -547,7 +548,7 @@ class RetrievalService:
         rows: list[tuple[object, ...]],
         *,
         prompt: str,
-        limit: int,
+        limit: int | None,
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
@@ -641,6 +642,7 @@ class RetrievalService:
                 replace(
                     chunk,
                     card_description=card.description if card else "",
+                    card_importance=card.importance if card else "",
                     card_topics=tuple(card.topics or ()) if card else (),
                     card_section_topic=card.section_topic if card else "",
                     card_description_embedding=(

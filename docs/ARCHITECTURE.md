@@ -339,7 +339,10 @@ ai-note-taker/
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
   `/update` accepts indexed non-image documents as supporting sources, retrieves their
-  current chunks alongside selected note sections, inverts qualifying document-to-note matches
+  prompt-matched chunks alongside selected note sections. If document retrieval returns no
+  chunks, it uses all current indexed core/supporting chunks from the selected documents.
+  Document chunks also retrieve sections from the selected target notes, including sections
+  missed by prompt-only candidate retrieval. It then inverts qualifying document-to-note matches
   into note-section groups, and packs those indivisible groups into bounded provider calls.
   Each provider-visible group contains the source note section heading/path and content followed
   by mapped document chunks; mapping scores remain internal retrieval metadata. Unmapped source
@@ -994,11 +997,11 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: direct file text is selected; no resolution
-    UpdateSource[Explicit Update request] --> CandidateSearch: show Finding update targets while visible prompt retrieves note sections and indexed document chunks
+    UpdateSource[Explicit Update request] --> CandidateSearch: show Finding update targets while visible prompt retrieves note sections
     CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
-    ScopeFilter --> UpdateEvidence: current note sections plus source-document chunks
+    ScopeFilter --> UpdateEvidence: query selected document chunks; if none, load all indexed core/supporting chunks
     ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
-    UpdateEvidence --> UpdateMapper: internal 50/50 semantic + lexical mapping; score ≥ 0.70
+    UpdateEvidence --> UpdateMapper: retrieve target sections per document chunk; map with 50/50 semantic + lexical score ≥ 0.70
     UpdateMapper --> UpdateGroups: invert by note section; keep document refs in registry
     UpdateGroups --> GroqJudge: target heading/path and content plus mapped document evidence
     VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
