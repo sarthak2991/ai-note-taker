@@ -759,7 +759,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
       <View style={styles.toolbar}>
-        <SmallButton label="Create note" onPress={openCreateNote} />
+        <SmallButton label="Create manual note" onPress={openCreateNote} />
         <SmallButton label={busy && busyMessage === 'Syncing Google Drive…' ? 'Syncing Drive…' : 'Sync Drive'} onPress={sync} secondary disabled={busy} />
         <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary disabled={busy} />
         <SmallButton label={workspaceLibraryLabels.showNotes} onPress={() => openNotes()} secondary />
@@ -774,8 +774,14 @@ export function WorkspacePanel({ sessionToken }: Props) {
           transparent
           visible
         >
-          <Pressable onPress={closeCreateNote} style={styles.documentsBackdrop}>
-            <View accessibilityRole="dialog" onStartShouldSetResponder={() => true} style={styles.createNotePanel}>
+          <View style={styles.documentsBackdrop}>
+            <Pressable
+              accessibilityLabel="Close create note modal"
+              accessibilityRole="button"
+              onPress={closeCreateNote}
+              style={StyleSheet.absoluteFill}
+            />
+            <View accessibilityRole="dialog" style={styles.createNotePanel}>
               <View style={styles.headingRow}>
                 <Text style={styles.subheading}>Create note</Text>
                 <Pressable accessibilityRole="button" onPress={closeCreateNote} style={styles.textButton}>
@@ -818,7 +824,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 </View>
               </ScrollView>
             </View>
-          </Pressable>
+          </View>
         </Modal>
       ) : null}
 

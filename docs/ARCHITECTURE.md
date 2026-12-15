@@ -744,10 +744,11 @@ flowchart TD
     NS -->|Close or backdrop| M
     NL -->|Re-index note| API
     M -->|Create note| NM[Editable title and body draft modal]
+    NM -->|edit title/body or review draft; modal stays open| NM
     NM -->|Upload supported file: authenticated raw bytes| API
     API -->|validate and preserve Markdown/text| EX[Transient extraction]
     EX -->|draft content; no Drive, DB, or index write| NM
-    NM -->|edit/review, Cancel, or explicit Create note| M
+    NM -->|backdrop, Close, or Cancel; discard draft| M
     NM -->|explicit Create note only| API
     API -->|create Drive note and enqueue indexing| M
     M -->|Show documents: reduced-motion-aware page modal| DL[Documents panel]

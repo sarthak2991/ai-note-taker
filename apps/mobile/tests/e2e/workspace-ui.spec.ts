@@ -200,7 +200,7 @@ test.describe('workspace UI contract', () => {
       await json(route, [...notes, ...(createPayload ? [createdNote] : [])]);
     });
 
-    await page.getByRole('button', { name: 'Create note' }).click();
+    await page.getByRole('button', { name: 'Create manual note' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
     await dialog.getByRole('textbox', { name: 'Note title' }).fill('Meeting notes');
@@ -211,7 +211,7 @@ test.describe('workspace UI contract', () => {
     await expect(dialog).toHaveCount(0);
     expect(createPayload).toBeNull();
 
-    await page.getByRole('button', { name: 'Create note' }).click();
+    await page.getByRole('button', { name: 'Create manual note' }).click();
     const reopenedDialog = page.getByRole('dialog');
     await reopenedDialog.getByRole('textbox', { name: 'Note title' }).fill('Meeting notes');
     await reopenedDialog.getByRole('textbox', { name: 'Note content' }).fill('Decisions from the meeting.');
@@ -220,6 +220,25 @@ test.describe('workspace UI contract', () => {
     await expect.poll(() => createPayload).toEqual({ name: 'Meeting notes', content: 'Decisions from the meeting.' });
     await expect(reopenedDialog).toHaveCount(0);
     await expect(page.getByText('Note created', { exact: true })).toBeVisible();
+  });
+
+  test('keeps the manual-note dialog open while editing title and content', async ({ page }) => {
+    await page.getByRole('button', { name: 'Create manual note' }).click();
+    const dialog = page.getByRole('dialog');
+    const title = dialog.getByRole('textbox', { name: 'Note title' });
+    const content = dialog.getByRole('textbox', { name: 'Note content' });
+
+    await title.click();
+    await expect(dialog).toBeVisible();
+    await title.fill('Meeting notes');
+    await expect(dialog).toBeVisible();
+    await expect(title).toHaveValue('Meeting notes');
+
+    await content.click();
+    await expect(dialog).toBeVisible();
+    await content.fill('Decisions from the meeting.');
+    await expect(dialog).toBeVisible();
+    await expect(content).toHaveValue('Decisions from the meeting.');
   });
 
   test('extracts an uploaded file into an editable draft without saving it to Drive', async ({ page }) => {
@@ -251,7 +270,7 @@ test.describe('workspace UI contract', () => {
       await json(route, [...notes, ...(createPayload ? [createdNote] : [])]);
     });
 
-    await page.getByRole('button', { name: 'Create note' }).click();
+    await page.getByRole('button', { name: 'Create manual note' }).click();
     const dialog = page.getByRole('dialog');
     const chooser = page.waitForEvent('filechooser');
     await dialog.getByRole('button', { name: 'Upload supported file' }).click();
@@ -289,7 +308,7 @@ test.describe('workspace UI contract', () => {
       await json(route, notes);
     });
 
-    await page.getByRole('button', { name: 'Create note' }).click();
+    await page.getByRole('button', { name: 'Create manual note' }).click();
     const dialog = page.getByRole('dialog');
     const chooser = page.waitForEvent('filechooser');
     await dialog.getByRole('button', { name: 'Upload supported file' }).click();
