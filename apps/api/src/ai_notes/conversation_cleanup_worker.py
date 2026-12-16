@@ -67,14 +67,12 @@ class ConversationCleanupWorker:
                         ),
                     ) if self._scan_cursor else True
                 )
-                candidates = list(
-                    await session.scalars(
-                        select(AiConversation)
-                        .options(load_only(
-                            AiConversation.id, AiConversation.workspace_id,
-                            AiConversation.created_by_user_id, AiConversation.updated_at,
-                            AiConversation.deleted_at,
-                        ))
+                candidates = (await session.execute(
+                    select(
+                        AiConversation.id,
+                        AiConversation.workspace_id,
+                        AiConversation.updated_at,
+                    )
                         .where(
                             AiConversation.updated_at <= cutoff,
                             AiConversation.deleted_at.is_(None),
@@ -111,8 +109,7 @@ class ConversationCleanupWorker:
                         )
                         .order_by(AiConversation.updated_at, AiConversation.id)
                         .limit(self.batch_size)
-                    )
-                )
+                )).all()
                 if not candidates and self._scan_cursor:
                     self._scan_cursor = None
                     return 0

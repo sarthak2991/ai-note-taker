@@ -249,3 +249,42 @@ async def test_missing_drive_file_logs_reason(
 
     assert await _worker(db_session, gateway).run_once() == 0
     assert "reason=file_missing" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_processes_next_candidate_after_previous_candidate_rolls_back(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    user, workspace, first = await _candidate(db_session, approval_status="rejected")
+    second = AiConversation(
+        workspace_id=workspace.id,
+        created_by_user_id=user.id,
+        updated_at=datetime.now(UTC) - timedelta(days=2),
+    )
+    db_session.add(second)
+    await db_session.flush()
+    run = AiRun(
+        workspace_id=workspace.id,
+        conversation_id=second.id,
+        requested_by_user_id=user.id,
+        operation="create_note",
+        status="completed",
+    )
+    db_session.add(run)
+    await db_session.flush()
+    db_session.add(ApprovalRequest(
+        workspace_id=workspace.id,
+        ai_run_id=run.id,
+        requested_by_user_id=user.id,
+        status="rejected",
+        operation="create_note",
+        target_type="workspace",
+        target_id=workspace.id,
+        proposal={},
+    ))
+    await db_session.commit()
+    gateway = _Gateway([_drive_item(second.id)])
+
+    assert await _worker(db_session, gateway).run_once() == 1
+    assert gateway.trashed == [("transcript-file", True)]
+    assert f"conversation_id={first.id} reason=file_missing" in caplog.text
