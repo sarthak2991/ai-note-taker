@@ -7,7 +7,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import exists, select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import load_only
 
@@ -49,7 +49,7 @@ class ConversationCleanupWorker:
         self.grace_hours = grace_hours
         self.batch_size = batch_size
         self._stopping = False
-        self._scan_offset = 0
+        self._scan_cursor: tuple[datetime, str] | None = None
 
     async def run_once(self) -> int:
         """Process one bounded candidate batch and return successful trash count."""
@@ -58,6 +58,15 @@ class ConversationCleanupWorker:
         cleaned = 0
         try:
             async with self.sessions() as session:
+                cursor_filter = (
+                    or_(
+                        AiConversation.updated_at > self._scan_cursor[0],
+                        and_(
+                            AiConversation.updated_at == self._scan_cursor[0],
+                            AiConversation.id > self._scan_cursor[1],
+                        ),
+                    ) if self._scan_cursor else True
+                )
                 candidates = list(
                     await session.scalars(
                         select(AiConversation)
@@ -69,6 +78,7 @@ class ConversationCleanupWorker:
                         .where(
                             AiConversation.updated_at <= cutoff,
                             AiConversation.deleted_at.is_(None),
+                            cursor_filter,
                             exists(
                                 select(ApprovalRequest.id)
                                 .join(AiRun, ApprovalRequest.ai_run_id == AiRun.id)
@@ -83,6 +93,12 @@ class ConversationCleanupWorker:
                                 )
                             ),
                             ~exists(
+                                select(AiRun.id).where(
+                                    AiRun.conversation_id == AiConversation.id,
+                                    AiRun.status == "running",
+                                )
+                            ),
+                            ~exists(
                                 select(NoteConversationLink.id).where(
                                     NoteConversationLink.conversation_id == AiConversation.id
                                 )
@@ -94,36 +110,64 @@ class ConversationCleanupWorker:
                             ),
                         )
                         .order_by(AiConversation.updated_at, AiConversation.id)
-                        .offset(self._scan_offset)
                         .limit(self.batch_size)
                     )
                 )
-                if not candidates and self._scan_offset:
-                    self._scan_offset = 0
+                if not candidates and self._scan_cursor:
+                    self._scan_cursor = None
                     return 0
-                self._scan_offset += len(candidates)
+                if candidates and len(candidates) == self.batch_size:
+                    last = candidates[-1]
+                    self._scan_cursor = (last.updated_at, last.id)
+                else:
+                    self._scan_cursor = None
                 for conversation in candidates:
                     conversation_id = conversation.id
                     workspace_id = conversation.workspace_id
-                    owner_user_id = await session.scalar(
-                        select(WorkspaceMember.user_id)
-                        .where(
-                            WorkspaceMember.workspace_id == workspace_id,
-                            WorkspaceMember.role == "owner",
-                        )
-                        .order_by(WorkspaceMember.created_at, WorkspaceMember.user_id)
-                        .limit(1)
-                    )
-                    user = await session.scalar(
-                        select(User).options(load_only(User.id, User.email))
-                        .where(User.id == owner_user_id)
-                    ) if owner_user_id else None
-                    actor_email = user.email.strip().casefold() if user else "unknown"
+                    actor_email = "unknown"
                     try:
-                        if user is None or not await self._eligible(session, conversation_id):
+                        locked = await session.scalar(
+                            select(AiConversation)
+                            .options(load_only(
+                                AiConversation.id, AiConversation.workspace_id,
+                                AiConversation.updated_at, AiConversation.deleted_at,
+                            ))
+                            .where(AiConversation.id == conversation_id)
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                        if (
+                            locked is None or locked.deleted_at is not None
+                            or (
+                                locked.updated_at if locked.updated_at.tzinfo
+                                else locked.updated_at.replace(tzinfo=UTC)
+                            ) > cutoff
+                            or not await self._eligible(session, conversation_id)
+                        ):
                             self._log_candidate(
                                 "Conversation cleanup skipped", workspace_id,
                                 actor_email, operation_id, conversation_id,
+                                reason="eligibility_changed",
+                            )
+                            continue
+                        owner_user_id = await session.scalar(
+                            select(WorkspaceMember.user_id)
+                            .where(
+                                WorkspaceMember.workspace_id == workspace_id,
+                                WorkspaceMember.role == "owner",
+                            )
+                            .order_by(WorkspaceMember.created_at, WorkspaceMember.user_id)
+                            .limit(1)
+                        )
+                        user = await session.scalar(
+                            select(User).options(load_only(User.id, User.email))
+                            .where(User.id == owner_user_id)
+                        ) if owner_user_id else None
+                        actor_email = user.email.strip().casefold() if user else "unknown"
+                        if user is None:
+                            self._log_candidate(
+                                "Conversation cleanup skipped", workspace_id,
+                                actor_email, operation_id, conversation_id, reason="owner_missing",
                             )
                             continue
                         root_id = await session.scalar(
@@ -132,6 +176,10 @@ class ConversationCleanupWorker:
                             )
                         )
                         if root_id is None:
+                            self._log_candidate(
+                                "Conversation cleanup skipped", workspace_id,
+                                actor_email, operation_id, conversation_id, reason="root_missing",
+                            )
                             continue
                         token = await self.onboarding.get_drive_access_token(session, user=user)
                         matches = []
@@ -146,13 +194,26 @@ class ConversationCleanupWorker:
                             ):
                                 matches.append(item)
                         if len(matches) != 1:
+                            self._log_candidate(
+                                "Conversation cleanup skipped", workspace_id,
+                                actor_email, operation_id, conversation_id,
+                                reason="file_missing" if not matches else "file_ambiguous",
+                            )
+                            continue
+                        modified_at = matches[0].modified_at
+                        if modified_at is None or (
+                            modified_at if modified_at.tzinfo else modified_at.replace(tzinfo=UTC)
+                        ) > cutoff:
+                            self._log_candidate(
+                                "Conversation cleanup skipped", workspace_id,
+                                actor_email, operation_id, conversation_id, reason="file_recent",
+                            )
                             continue
                         await self.onboarding.drive_gateway.update_metadata(
                             token, matches[0].id, trashed=True
                         )
-                        conversation.deleted_at = datetime.now(UTC)
+                        locked.deleted_at = datetime.now(UTC)
                         await session.commit()
-                        self._scan_offset = max(0, self._scan_offset - 1)
                         cleaned += 1
                         self._log_candidate(
                             "Conversation cleanup trashed", workspace_id,
@@ -160,11 +221,13 @@ class ConversationCleanupWorker:
                         )
                     except Exception:
                         await session.rollback()
-                        self._scan_offset = max(0, self._scan_offset - 1)
                         self._log_candidate(
                             "Conversation cleanup candidate failed", workspace_id,
-                            actor_email, operation_id, conversation_id, exc_info=True,
+                            actor_email, operation_id, conversation_id,
+                            reason="operation_failed", exc_info=True,
                         )
+                    finally:
+                        await session.rollback()
             logger.info(
                 "Conversation cleanup batch completed scope=system operation_id=%s "
                 "candidate_count=%s trashed_count=%s",
@@ -179,6 +242,13 @@ class ConversationCleanupWorker:
 
     @staticmethod
     async def _eligible(session: AsyncSession, conversation_id: str) -> bool:
+        if await session.scalar(
+            select(AiRun.id).where(
+                AiRun.conversation_id == conversation_id,
+                AiRun.status == "running",
+            ).limit(1)
+        ):
+            return False
         if await session.scalar(
             select(NoteConversationLink.id)
             .where(NoteConversationLink.conversation_id == conversation_id)
@@ -211,11 +281,12 @@ class ConversationCleanupWorker:
         operation_id: str,
         conversation_id: str,
         *,
+        reason: str = "none",
         exc_info: bool = False,
     ) -> None:
         logger.warning(
-            "%s household_id=%s actor_email=%s operation_id=%s conversation_id=%s",
-            message, workspace_id, actor_email, operation_id, conversation_id,
+            "%s household_id=%s actor_email=%s operation_id=%s conversation_id=%s reason=%s",
+            message, workspace_id, actor_email, operation_id, conversation_id, reason,
             exc_info=exc_info,
         )
 

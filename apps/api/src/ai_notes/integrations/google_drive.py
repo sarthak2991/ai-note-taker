@@ -336,21 +336,32 @@ class GoogleDriveGateway:
         query = f"'{parent_id}' in parents"
         if not include_trashed:
             query += " and trashed = false"
-        response = await self._request(
-            "GET",
-            DRIVE_FILES_ENDPOINT,
-            access_token,
-            params={
+        items: list[DriveItem] = []
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        while True:
+            params = {
                 "q": query,
                 "spaces": "drive",
-                "fields": f"files({ITEM_FIELDS})",
+                "fields": f"nextPageToken,files({ITEM_FIELDS})",
                 "orderBy": "folder,name_natural",
                 "pageSize": 1000,
-            },
-        )
-        payload = _json_object(response, operation="file list")
-        files = _object_list(payload, key="files", operation="file list")
-        return [_item_from_json(item) for item in files]
+            }
+            if page_token is not None:
+                params["pageToken"] = page_token
+            response = await self._request(
+                "GET", DRIVE_FILES_ENDPOINT, access_token, params=params
+            )
+            payload = _json_object(response, operation="file list")
+            files = _object_list(payload, key="files", operation="file list")
+            items.extend(_item_from_json(item) for item in files)
+            next_token = payload.get("nextPageToken")
+            if next_token is None:
+                return items
+            if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+                raise GoogleDriveError("Google Drive returned an invalid file page token.")
+            seen_tokens.add(next_token)
+            page_token = next_token
 
     async def get_item(self, access_token: str, file_id: str) -> DriveItem:
         response = await self._request(

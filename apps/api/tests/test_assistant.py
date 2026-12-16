@@ -4353,6 +4353,31 @@ async def test_general_mode_accepts_and_persists_unverified_web_citations(
 
 
 @pytest.mark.anyio
+async def test_reusing_conversation_refreshes_cleanup_activity(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    old = datetime(2026, 1, 1, tzinfo=UTC)
+    conversation = AiConversation(
+        workspace_id=workspace.id, created_by_user_id=user.id, updated_at=old
+    )
+    db_session.add(conversation)
+    await db_session.commit()
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="Unused.")),
+    )
+
+    reused = await service._conversation(
+        db_session, user=user, workspace=workspace,
+        conversation_id=conversation.id, prompt="Continue",
+    )
+    await db_session.commit()
+
+    assert reused.updated_at > old
+
+
+@pytest.mark.anyio
 async def test_conversation_context_is_limited_by_route_and_prior_operation(
     db_session: AsyncSession,
 ) -> None:

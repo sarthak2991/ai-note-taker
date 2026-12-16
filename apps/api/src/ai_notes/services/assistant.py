@@ -3375,10 +3375,11 @@ class AssistantService:
                     AiConversation.id == conversation_id,
                     AiConversation.workspace_id == workspace.id,
                     AiConversation.deleted_at.is_(None),
-                )
+                ).with_for_update()
             )
             if conversation is None:
                 raise AssistantNotFoundError("Conversation not found.")
+            conversation.updated_at = datetime.now(UTC)
             return conversation
         conversation = AiConversation(
             workspace_id=workspace.id,

@@ -472,7 +472,10 @@ ai-note-taker/
   The periodic `conversation_cleanup_worker.py` examines aged transient conversation
   files in workspace Drive roots. It trashes only marker-identified files whose
   conversations have no note or workspace-item links and whose proposals are
-  all rejected; ambiguous or recoverable approvals remain untouched.
+  all rejected, no run remains active, and the matching Drive file's modification
+  time is past the grace period. Its Drive listing reads every page; missing,
+  ambiguous, or recent files log a skip reason. Cleanup and assistant reuse
+  lock the conversation row so a new run cannot race the trash decision.
   `deploy/postgres-conversation-cleanup-role.sql` grants this worker only the
   columns needed for eligibility, owner OAuth token refresh, and soft deletion.
   The local launch entry reads `.env.conversation-cleanup.debug`; set its
@@ -1073,7 +1076,7 @@ stateDiagram-v2
     Approval --> NoConversationLink: rejected, conflict, or recovery
     NoConversationLink --> ConversationCleanup: settled rejected transcript past grace period
     ConversationCleanup --> ConversationCleanupCheck{No links or unsettled approvals?}
-    ConversationCleanupCheck -->|yes| ConversationTrash[Trash marked transient Drive file]
+    ConversationCleanupCheck -->|yes; row locked and Drive file old| ConversationTrash[Trash marked transient Drive file]
     ConversationCleanupCheck -->|no| ConversationRetain[Keep transcript for review or recovery]
     NoteConversationLink --> NoteViewer: linked conversation available in note reader
     NoteViewer --> NoteLoad{Load note and linked conversations}

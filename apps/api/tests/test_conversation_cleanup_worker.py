@@ -83,6 +83,7 @@ def _drive_item(conversation_id: str, *, marker: str = TRANSIENT_FILE_MARKER):
         id="transcript-file",
         app_properties={"ai_notes_type": marker, "conversation_id": conversation_id},
         trashed=False,
+        modified_at=datetime.now(UTC) - timedelta(days=3),
     )
 
 
@@ -182,6 +183,22 @@ async def test_preserves_ordinary_conversation_without_approval(db_session: Asyn
 
 
 @pytest.mark.anyio
+async def test_preserves_conversation_while_another_run_is_active(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace, conversation = await _candidate(db_session, approval_status="rejected")
+    db_session.add(AiRun(
+        workspace_id=workspace.id, conversation_id=conversation.id,
+        requested_by_user_id=user.id, operation="update_note", status="running",
+    ))
+    await db_session.commit()
+    gateway = _Gateway([_drive_item(conversation.id)])
+
+    assert await _worker(db_session, gateway).run_once() == 0
+    assert gateway.trashed == []
+
+
+@pytest.mark.anyio
 async def test_trashes_only_matching_untrashed_marked_file(db_session: AsyncSession) -> None:
     _, _, conversation = await _candidate(db_session, approval_status="rejected")
     gateway = _Gateway([
@@ -205,3 +222,30 @@ async def test_drive_failure_is_swallowed_and_next_run_retries(db_session: Async
     gateway.items = [_drive_item(conversation.id)]
     assert await worker.run_once() == 1
     assert gateway.trashed == [("transcript-file", True)]
+
+
+@pytest.mark.anyio
+async def test_preserves_recent_drive_file_and_logs_reason(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, _, conversation = await _candidate(db_session, approval_status="rejected")
+    item = SimpleNamespace(**{
+        **_drive_item(conversation.id).__dict__,
+        "modified_at": datetime.now(UTC),
+    })
+    gateway = _Gateway([item])
+
+    assert await _worker(db_session, gateway).run_once() == 0
+    assert gateway.trashed == []
+    assert "reason=file_recent" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_missing_drive_file_logs_reason(
+    db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _candidate(db_session, approval_status="rejected")
+    gateway = _Gateway([])
+
+    assert await _worker(db_session, gateway).run_once() == 0
+    assert "reason=file_missing" in caplog.text
