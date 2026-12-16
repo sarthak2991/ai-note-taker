@@ -331,8 +331,8 @@ ai-note-taker/
   available;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
-  destinations stored with their approval. Approval listing remains workspace-scoped and omits
-  executed records while retaining other statuses. The
+  destinations stored with their approval. Approval listing remains workspace-scoped and returns
+  only pending requests. The
   mobile client defaults to Q&A for read-only requests; Create and Update are explicit command
   flows selected from the composer.
   It loads selected Drive notes, reads the direct `RULES.md` for their folder (or the `AI Notes`
@@ -1183,7 +1183,7 @@ stateDiagram-v2
     RuleCombine --> Approval: single-batch CREATE or UPDATE proposal
     Approval --> Decision: create or update proposal group with editable preview
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
-    Approval --> Decision: GET lists workspace approvals except executed records
+    Approval --> Decision: GET lists pending workspace approvals
     Decision --> AddSectionChoice: edit an Add proposal
     Decision --> RejectGroup: clear group; confirm reject all pending proposals without Drive write
     AddSectionChoice --> AppendSection: choose an existing top-level heading

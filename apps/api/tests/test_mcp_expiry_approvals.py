@@ -94,15 +94,15 @@ async def test_listing_expired_mcp_draft_rejects_pending_approval_and_clears_ses
 
     listed = await service.list_approvals(db_session, workspace=workspace, user=user)
 
-    assert [value.id for value in listed] == [approval.id]
-    assert listed[0].status == "rejected"
+    assert listed == []
+    assert approval.status == "rejected"
     assert mcp_session.status == "expired"
     assert mcp_session.encrypted_selected_content is None
     assert mcp_session.confirmation_token_hash is None
 
 
 @pytest.mark.anyio
-async def test_listing_approvals_excludes_only_executed_records(
+async def test_listing_approvals_includes_only_pending_records(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await _context(db_session)
@@ -122,15 +122,9 @@ async def test_listing_approvals_excludes_only_executed_records(
 
     listed = await service.list_approvals(db_session, workspace=workspace, user=user)
 
-    assert {value.status for value in listed} == {
-        "pending",
-        "rejected",
-        "failed",
-        "recovery_required",
-        "executing",
-    }
+    assert {value.status for value in listed} == {"pending"}
     assert {value.id for value in listed} == {
-        approval.id for approval in approvals if approval.status != "executed"
+        approval.id for approval in approvals if approval.status == "pending"
     }
 
 

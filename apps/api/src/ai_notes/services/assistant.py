@@ -2446,7 +2446,7 @@ class AssistantService:
                 select(ApprovalRequest)
                 .where(
                     ApprovalRequest.workspace_id == workspace.id,
-                    ApprovalRequest.status != "executed",
+                    ApprovalRequest.status == "pending",
                 )
                 .order_by(ApprovalRequest.created_at.desc())
             )
