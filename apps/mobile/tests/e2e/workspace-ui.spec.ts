@@ -137,6 +137,73 @@ test.describe('workspace UI contract', () => {
     await expect.poll(() => requestPayload).toMatchObject({ note_ids: ['note-1', 'note-2'] });
   });
 
+  test('caps combined note and document selection at ten while allowing removal', async ({ page }) => {
+    const manyNotes = Array.from({ length: 10 }, (_, index) => ({
+      ...notes[0],
+      id: `note-${index + 1}`,
+      drive_file_id: `drive-note-${index + 1}`,
+      name: `Project note ${index + 1}`,
+    }));
+    const manyAttachments = Array.from({ length: 2 }, (_, index) => ({
+      ...attachments[0],
+      id: `attachment-${index + 1}`,
+      drive_file_id: `drive-attachment-${index + 1}`,
+      name: `Research brief ${index + 1}.pdf`,
+    }));
+    let imageUploaded = false;
+    await page.route('**/api/v1/notes', async (route) => json(route, manyNotes));
+    await page.route('**/api/v1/notes/attachments', async (route) => json(route, imageUploaded ? [
+      ...manyAttachments,
+      {
+        ...manyAttachments[0],
+        id: 'attachment-uploaded-image',
+        drive_file_id: 'drive-uploaded-image',
+        name: 'uploaded.png',
+        mime_type: 'image/png',
+      },
+    ] : manyAttachments));
+    await page.route('**/api/v1/notes/files/upload**', async (route) => {
+      imageUploaded = true;
+      await json(route, {
+        drive_file_id: 'drive-uploaded-image',
+        name: 'uploaded.png',
+        mime_type: 'image/png',
+        parent_ids: [],
+        trashed: false,
+        modified_at: '2026-01-03T00:00:00Z',
+      });
+    });
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Choose note' }).click();
+    const notePanel = page.getByText(/Select notes to ground assistant requests\./).locator('..');
+    for (let index = 1; index <= 9; index += 1) {
+      await notePanel.getByRole('button', { name: `Select Project note ${index}` }).click();
+    }
+    await expect(notePanel.getByText('9 of 10 selected')).toBeVisible();
+    await notePanel.getByRole('button', { name: 'Close' }).click();
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Attach indexed document' }).click();
+    const documentPanel = page.getByText('Choose indexed documents to attach to your next assistant request.', { exact: false }).locator('..');
+    await documentPanel.getByRole('button', { name: 'Select Research brief 1.pdf' }).click();
+    await expect(documentPanel.getByText('10 of 10 selected')).toBeVisible();
+    await expect(documentPanel.getByRole('button', { name: 'Select Research brief 2.pdf' })).toBeDisabled();
+
+    await documentPanel.getByRole('button', { name: 'Remove Research brief 1.pdf' }).click();
+    await expect(documentPanel.getByText('9 of 10 selected')).toBeVisible();
+    await expect(documentPanel.getByRole('button', { name: 'Select Research brief 2.pdf' })).toBeEnabled();
+    await documentPanel.getByRole('button', { name: 'Select Research brief 2.pdf' }).click();
+    await documentPanel.getByRole('button', { name: 'Close' }).click();
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    const chooser = page.waitForEvent('filechooser');
+    await page.getByRole('button', { name: 'Upload image' }).click();
+    await (await chooser).setFiles('assets/favicon.png');
+    await expect(page.getByText('Image uploaded', { exact: true })).toBeVisible();
+    await expect(page.getByText('Selected sources: 10 of 10')).toBeVisible();
+  });
+
   test('shows Re-index instead of Select from the Show notes panel', async ({ page }) => {
     let reindexRequested = false;
     await page.route('**/api/v1/notes/note-1/reindex', async (route) => {

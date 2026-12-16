@@ -17,12 +17,13 @@ import {
   listNotes,
   reindexAttachment,
   reindexNote,
-  submitSelectedNoteUpdates,
-  submitAssistantRequest,
+  submitSelectedNoteUpdatesStream,
+  submitAssistantRequestStream,
   synchronizeNotes,
   uploadFile,
   type Approval,
   type Attachment,
+  type AssistantProgressEvent,
   type AssistantResult,
   type AssistantCitation,
   type Note,
@@ -34,7 +35,13 @@ import { useReducedMotion } from '../navigation/use-reduced-motion';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
-import { assistantFlowLabels, workspaceLibraryLabels } from './workspace-library';
+import { assistantProgressHistory } from './assistant-progress';
+import {
+  assistantFlowLabels,
+  assistantSourceSelectionCount,
+  MAX_ASSISTANT_SELECTED_SOURCES,
+  workspaceLibraryLabels,
+} from './workspace-library';
 import { buildProposalPreview, markdownSectionHeadings, type SectionPatchOperation } from './proposal-preview';
 import { markdownText } from './markdown-text';
 import { MarkdownText } from './MarkdownText';
@@ -108,6 +115,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [assistantRequestStatus, setAssistantRequestStatus] = useState<AssistantRequestStatus>({ kind: 'idle' });
+  const [assistantProgress, setAssistantProgress] = useState<AssistantProgressEvent[]>([]);
   const [pendingNoteAction, setPendingNoteAction] = useState<PendingNoteAction | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [selectedApprovalIds, setSelectedApprovalIds] = useState<Record<string, string[]>>({});
@@ -294,6 +302,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
   const toggleNoteForAssistant = (note: Note) => {
     const isSelected = selectedNoteIds.includes(note.id);
+    if (
+      !isSelected
+      && assistantSourceSelectionCount(selectedNoteIds, selectedAttachmentIds)
+        >= MAX_ASSISTANT_SELECTED_SOURCES
+    ) {
+      return;
+    }
     const nextIds = isSelected
       ? selectedNoteIds.filter((id) => id !== note.id)
       : [...selectedNoteIds, note.id];
@@ -305,6 +320,26 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setSelected(notes.find((value) => value.id === fallbackId) ?? null);
     }
   };
+
+  const toggleAttachmentForAssistant = (attachmentId: string) => {
+    const isSelected = selectedAttachmentIds.includes(attachmentId);
+    if (
+      !isSelected
+      && assistantSourceSelectionCount(selectedNoteIds, selectedAttachmentIds)
+        >= MAX_ASSISTANT_SELECTED_SOURCES
+    ) {
+      return;
+    }
+    setSelectedAttachmentIds((ids) => ids.includes(attachmentId)
+      ? ids.filter((id) => id !== attachmentId)
+      : [...ids, attachmentId]);
+  };
+
+  const assistantSourceCount = assistantSourceSelectionCount(
+    selectedNoteIds,
+    selectedAttachmentIds,
+  );
+  const assistantSourceLimitReached = assistantSourceCount >= MAX_ASSISTANT_SELECTED_SOURCES;
 
   const openNoteViewer = async (note: Note) => {
     const requestId = noteViewerRequest.current + 1;
@@ -393,10 +428,19 @@ export function WorkspacePanel({ sessionToken }: Props) {
       const latestAttachments = await listAttachments(sessionToken);
       setAttachments(latestAttachments);
       const uploadedAttachment = latestAttachments.find((attachment) => attachment.drive_file_id === uploaded.drive_file_id);
+      let attachedToAssistant = false;
       if (uploadedAttachment) {
-        setSelectedAttachmentIds((ids) => ids.includes(uploadedAttachment.id) ? ids : [...ids, uploadedAttachment.id]);
+        const sourceCount = assistantSourceSelectionCount(selectedNoteIds, selectedAttachmentIds);
+        if (selectedAttachmentIds.includes(uploadedAttachment.id) || sourceCount < MAX_ASSISTANT_SELECTED_SOURCES) {
+          setSelectedAttachmentIds((ids) => ids.includes(uploadedAttachment.id) ? ids : [...ids, uploadedAttachment.id]);
+          attachedToAssistant = true;
+        }
       }
-      notifySuccess('Add image', 'Image added', `${asset.name} added to the assistant.`);
+      if (attachedToAssistant) {
+        notifySuccess('Add image', 'Image added', `${asset.name} added to the assistant.`);
+      } else {
+        notify({ severity: 'warning', action: 'Add image', title: 'Image uploaded', message: `The assistant already has ${MAX_ASSISTANT_SELECTED_SOURCES} selected sources. Remove one before attaching ${asset.name}.` });
+      }
       setBusy(false);
       setBusyMessage('');
     } catch (error) {
@@ -422,6 +466,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     // This changes synchronously, before React can render the disabled control.
     assistantRequestInFlight.current = true;
     setAssistantRequestStatus({ kind: 'sending' });
+    setAssistantProgress([]);
     notify({
       severity: 'success',
       action: 'Assistant request',
@@ -443,8 +488,17 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
       };
       const results = batchUpdate
-        ? (await submitSelectedNoteUpdates(sessionToken, payload)).results
-        : [await submitAssistantRequest(sessionToken, payload, createIdempotencyKey())];
+        ? (await submitSelectedNoteUpdatesStream(
+          sessionToken,
+          payload,
+          (event) => setAssistantProgress((current) => [...current, event]),
+        )).results
+        : [await submitAssistantRequestStream(
+          sessionToken,
+          payload,
+          createIdempotencyKey(),
+          (event) => setAssistantProgress((current) => [...current, event]),
+        )];
       const result = results[0];
       if (!result) throw new Error('No update proposals were returned.');
       setAssistantResult(result);
@@ -469,6 +523,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setBusyMessage('');
       return false;
     } finally {
+      setAssistantProgress([]);
       assistantRequestInFlight.current = false;
     }
   };
@@ -825,6 +880,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
               ? 'Grounding read-only requests in selected attachments.'
               : 'Select notes or attachments for grounded answers and summaries.'}
         </Text>
+        <Text accessibilityLiveRegion="polite" style={styles.helper}>
+          Selected sources: {assistantSourceCount} of {MAX_ASSISTANT_SELECTED_SOURCES}
+        </Text>
         <View style={styles.assistantComposer}>
           <View style={styles.assistantInputShell}>
             {selectedNoteIds.length ? (
@@ -923,6 +981,22 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 secondary
               />
             ))}
+          </View>
+        ) : null}
+        {assistantRequestStatus.kind === 'sending' && assistantProgress.length ? (
+          <View style={styles.assistantProgress}>
+            {assistantProgressHistory(assistantProgress).map((message, index, messages) => {
+              const current = index === messages.length - 1;
+              return (
+                <Text
+                  key={`${index}-${message}`}
+                  {...(current ? { accessibilityLiveRegion: 'polite' as const } : {})}
+                  style={[styles.assistantStatus, !current && styles.assistantProgressComplete]}
+                >
+                  {current ? '•' : '✓'} {message}
+                </Text>
+              );
+            })}
           </View>
         ) : null}
         {assistantResult?.answer ? (
@@ -1101,7 +1175,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
                     <Text style={styles.textButtonLabel}>Close</Text>
                   </Pressable>
                 </View>
-                <Text style={styles.helper}>Select one or more notes to ground assistant requests. The most recently selected note is the target for Add answer.</Text>
+                <Text accessibilityLiveRegion="polite" style={styles.helper}>
+                  Select notes to ground assistant requests. The most recently selected note is the target for Add answer. {assistantSourceCount} of {MAX_ASSISTANT_SELECTED_SOURCES} selected.
+                </Text>
                 <ScrollView contentContainerStyle={styles.documentsList}>
                   {notes.length ? notes.map((note) => (
                     <View key={note.id} style={styles.documentRow}>
@@ -1118,8 +1194,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
                           <Pressable
                             accessibilityLabel={`${selectedNoteIds.includes(note.id) ? 'Remove' : 'Select'} ${note.name}`}
                             accessibilityRole="button"
+                            disabled={!selectedNoteIds.includes(note.id) && assistantSourceLimitReached}
                             onPress={() => toggleNoteForAssistant(note)}
-                            style={styles.textButton}
+                            style={[styles.textButton, !selectedNoteIds.includes(note.id) && assistantSourceLimitReached && styles.buttonDisabled]}
                           >
                             <Text style={styles.textButtonLabel}>{selectedNoteIds.includes(note.id) ? 'Selected' : 'Select'}</Text>
                           </Pressable>
@@ -1231,7 +1308,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 </View>
                 <Text style={styles.helper}>
                   {documentsSelectionMode
-                    ? 'Choose indexed documents to attach to your next assistant request.'
+                    ? `Choose indexed documents to attach to your next assistant request. ${assistantSourceCount} of ${MAX_ASSISTANT_SELECTED_SOURCES} selected.`
                     : 'Review documents and their current indexing status.'}
                 </Text>
                 <ScrollView contentContainerStyle={styles.documentsList}>
@@ -1249,10 +1326,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
                           <Pressable
                             accessibilityLabel={`${selectedForAssistant ? 'Remove' : 'Select'} ${attachment.name}`}
                             accessibilityRole="button"
-                            onPress={() => {
-                              setSelectedAttachmentIds((ids) => ids.includes(attachment.id) ? ids.filter((id) => id !== attachment.id) : [...ids, attachment.id]);
-                            }}
-                            style={styles.textButton}
+                            disabled={!selectedForAssistant && assistantSourceLimitReached}
+                            onPress={() => toggleAttachmentForAssistant(attachment.id)}
+                            style={[styles.textButton, !selectedForAssistant && assistantSourceLimitReached && styles.buttonDisabled]}
                           >
                             <Text style={styles.textButtonLabel}>{selectedForAssistant ? 'Selected' : 'Select'}</Text>
                           </Pressable>
@@ -1538,6 +1614,8 @@ const styles = StyleSheet.create({
   addImageText: { color: colors.ink, fontSize: 22, fontWeight: '500', lineHeight: 24 },
   sendButtonText: { color: colors.white, fontSize: 22, fontWeight: '500', lineHeight: 24 },
   assistantStatus: { color: colors.inkSoft, fontSize: 12 },
+  assistantProgress: { gap: 3, marginBottom: spacing.xs },
+  assistantProgressComplete: { color: colors.muted },
   assistantError: { color: colors.coral, fontWeight: '700' },
   attachmentMenuBackdrop: {
     alignItems: 'center',

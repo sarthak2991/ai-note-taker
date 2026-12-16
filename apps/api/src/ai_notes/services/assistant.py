@@ -3,7 +3,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -503,11 +503,22 @@ class AssistantService:
         expected_create_name: str | None = None,
         defer_conversation_persistence: bool = False,
     ) -> AssistantReply:
+        progress: Callable[[str, int | None, int | None], Awaitable[None]] | None = None,
         raw_prompt = prompt.strip()
         route, prompt, effective_response_mode = self._resolve_request(
             prompt=prompt, explicit_route=explicit_route, response_mode=response_mode
         )
         if add_to_note_answer is not None:
+        if progress and route == AssistantRoute.ANSWER_FROM_NOTES:
+            await progress("Finding relevant sources", None, None)
+        elif progress and route == AssistantRoute.COMBINED_ANSWER:
+            await progress("Finding relevant sources", None, None)
+        elif progress and route == AssistantRoute.GENERAL_ANSWER:
+            await progress("Preparing answer", None, None)
+        elif progress and route == AssistantRoute.CREATE_NOTE and attachment_ids:
+            await progress("Checking selected documents", None, None)
+        elif progress and route == AssistantRoute.UPDATE_NOTE:
+            await progress("Finding matching notes", None, None)
             if route != AssistantRoute.UPDATE_NOTE:
                 raise AssistantError("An answer can only be added to a note with an update action.")
             prompt = self._build_add_to_note_prompt(add_to_note_answer)
@@ -618,6 +629,10 @@ class AssistantService:
         }:
             conversation_context = [*prior_context, *conversation_context]
         sources = await self._sources(
+        if progress and route == AssistantRoute.CREATE_NOTE:
+            await progress("Finding supporting content", None, None)
+        elif progress and route == AssistantRoute.UPDATE_NOTE and attachment_ids:
+            await progress("Matching supporting content", None, None)
             session,
             user=user,
             workspace=workspace,
@@ -734,6 +749,8 @@ class AssistantService:
             safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
             if route == AssistantRoute.COMBINED_ANSWER:
                 note_answer = await active_provider.generate(
+                if progress:
+                    await progress("Generating answer", None, None)
                     prompt=prompt,
                     route=AssistantRoute.ANSWER_FROM_NOTES,
                     sources=sources,
@@ -859,6 +876,8 @@ class AssistantService:
                         selected_path,
                     )
                 generated = await self._generate_create_proposal(
+                if progress:
+                    await progress("Drafting note", None, None)
                     provider=active_provider,
                     prompt=prompt,
                     sources=sources,
@@ -871,6 +890,8 @@ class AssistantService:
                 )
             elif route == AssistantRoute.UPDATE_NOTE:
                 generated = await self._generate_update_proposal(
+                if progress:
+                    await progress("Drafting changes", None, None)
                     provider=active_provider,
                     prompt=prompt,
                     sources=sources,
@@ -882,6 +903,8 @@ class AssistantService:
                 )
             else:
                 generated = await active_provider.generate(
+                if progress and route in READ_ROUTES:
+                    await progress("Generating answer", None, None)
                     prompt=prompt,
                     route=route,
                     sources=sources,
@@ -899,6 +922,13 @@ class AssistantService:
                     ),
                 )
             reply = await self._persist_result(
+            if progress:
+                if route in READ_ROUTES:
+                    await progress("Saving response", None, None)
+                elif route == AssistantRoute.CREATE_NOTE:
+                    await progress("Saving proposal", None, None)
+                elif route == AssistantRoute.UPDATE_NOTE:
+                    await progress("Saving proposals", None, None)
                 session,
                 user=user,
                 workspace=workspace,
@@ -921,6 +951,13 @@ class AssistantService:
                 ),
             )
         except GenerativeAiError as error:
+            if progress:
+                if route in READ_ROUTES:
+                    await progress("Answer ready", None, None)
+                elif route == AssistantRoute.CREATE_NOTE:
+                    await progress("Ready for review", None, None)
+                elif route == AssistantRoute.UPDATE_NOTE:
+                    await progress("Ready for review", None, None)
             run.status = "failed"
             run.error_code = error.error_code or "provider_error"
             run.completed_at = datetime.now(UTC)
@@ -1748,6 +1785,7 @@ class AssistantService:
         additional_sources: list[GroundingSource] | None = None,
         defer_conversation_persistence: bool = False,
     ) -> list[AssistantReply]:
+        progress: Callable[[str, int | None, int | None], Awaitable[None]] | None = None,
         """Create one independently approvable update proposal for each selected note."""
         unique_note_ids = list(dict.fromkeys(note_ids))
         if not unique_note_ids:
@@ -1766,7 +1804,14 @@ class AssistantService:
             raise AssistantError("Select at most 10 sources per assistant request.")
 
         replies: list[AssistantReply] = []
-        for note_id in unique_note_ids:
+        total = len(unique_note_ids)
+        if progress:
+            await progress(
+                "Drafting changes",
+                0 if total > 1 else None,
+                total if total > 1 else None,
+            )
+        for index, note_id in enumerate(unique_note_ids, start=1):
             replies.append(
                 await self.submit(
                     session,
@@ -1786,8 +1831,17 @@ class AssistantService:
                     additional_sources=additional_sources,
                     defer_conversation_persistence=defer_conversation_persistence,
                 )
+                    progress=None,
             )
         self._log("Selected note updates proposed", workspace, user, workspace.id)
+            if progress and total > 1:
+                await progress("Drafting changes", index, total)
+            if progress:
+                await progress(
+                    "Saving proposals",
+                    index if total > 1 else None,
+                    total if total > 1 else None,
+                )
         return replies
 
     async def submit_update_flow(
@@ -1802,10 +1856,13 @@ class AssistantService:
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
     ) -> list[AssistantReply]:
+        progress: Callable[[str, int | None, int | None], Awaitable[None]] | None = None,
         """Resolve UI Update targets and return one reviewable proposal per note."""
         targets = list(dict.fromkeys(note_ids))
         attachments = list(dict.fromkeys(attachment_ids or []))
         selected_document_ids_by_note: dict[str, list[str]] | None = None
+        if progress:
+            await progress("Finding matching notes", None, None)
         target_chunk_ids = selected_chunk_ids
         if attachments:
             # Explicitly selected targets are the allowlist for document mapping.
@@ -1818,6 +1875,8 @@ class AssistantService:
                 selected_target_ids=targets or None,
             )
             if not targets:
+            if progress:
+                await progress("Matching supporting content", None, None)
                 raise AssistantError(
                     "No selected notes matched the update sources."
                     if note_ids
@@ -1862,6 +1921,7 @@ class AssistantService:
             selected_chunk_ids=target_chunk_ids,
             selected_document_chunk_ids_by_note=selected_document_ids_by_note,
         )
+            progress=progress,
 
     async def _update_targets_from_attachments(
         self,

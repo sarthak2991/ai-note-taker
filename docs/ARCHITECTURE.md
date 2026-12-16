@@ -77,7 +77,9 @@ ai-note-taker/
   workspace-scoped operational metrics.
   `organization.py`
   exposes read-only folder listing and link/backlink operations; `assistant.py`
-  exposes grounded assistant requests and approval decisions.
+  exposes grounded assistant requests and approval decisions. The existing JSON assistant
+  request routes remain available alongside authenticated POST SSE routes for single requests
+  and multi-note updates; the SSE routes stream only service milestone labels and proposal counts.
 - `apps/api/src/ai_notes/services/best_fit_chunk_cards.py` selects the smallest eligible
   per-model chunk-card adapter and retries eligible providers after quota or runtime failures.
   It keeps authentication failures terminal, splits batches only after provider attempts fail,
@@ -323,7 +325,10 @@ ai-note-taker/
   semantic and lexical score, filters at `0.75` before the eight-chunk limit, and resolves one or
   more target notes. Source chunks map to target chunks at a combined score of at least `0.70`, while
   section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
-  updates are rejected;
+  updates are rejected. Live assistant POST streams receive a per-request progress callback and
+  queue, so concurrent Q&A, Create, and Update requests cannot mix events. Only approved stage labels
+  and completed/total Update proposal counts are sent; JSON request responses and replay guards remain
+  available;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
   destinations stored with their approval. Otherwise the
@@ -355,7 +360,7 @@ ai-note-taker/
   note-section groups, and packs those indivisible groups into bounded provider calls.
   Each provider-visible group contains the source note section heading/path and content followed
   by mapped document chunks; mapping scores remain internal retrieval metadata. Unmapped source
-  chunks are grouped as shared update context for the resolved target. MCP Add-to-Notes chunks cleaned extraction output for mapping and
+  chunks are separate update context sources for bounded provider packing. MCP Add-to-Notes chunks cleaned extraction output for mapping and
   provider evidence; original selected content remains encrypted for viewer display and provenance.
   Explicit target IDs remain authoritative. Unnamed items without explicit targets search
   permission-checked, non-trashed workspace note chunks, group mapped evidence by note, and route
@@ -540,7 +545,8 @@ ai-note-taker/
   progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
   `Show documents` open their respective lists in reduced-motion-aware page modals; the full note reader
   and citation viewer use the same policy. `Show notes` exposes note re-index controls, while the assistant `+` menu
-  offers multi-note selection separately from attaching indexed documents.
+  offers multi-note selection separately from attaching indexed documents; both share a ten-source
+  cap whose combined count is shown in the composer and selection panels.
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals. Clear group confirms rejection of every pending proposal and uses a database-only
@@ -558,7 +564,10 @@ ai-note-taker/
   Drive-backed citation taps open a
   separate read-only Markdown viewer through note or attachment IDs, with pending, unavailable,
   unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
-  flow and its visible prompt; candidate retrieval and other long actions show contextual progress.
+  flow and its visible prompt; assistant requests use authenticated POST SSE and show live backend
+  milestones in the composer, including multi-note Update proposal counts. The client ignores unknown
+  progress labels and requires a terminal result event; candidate retrieval and other long actions
+  continue to show contextual progress.
   Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection.
   Create note opens an editable title/body draft. Upload supported file sends Markdown or plain-text bytes to an authenticated transient extraction endpoint; native formats are UTF-8 validated while preserving their original Markdown line breaks, and  Extraction returns text without writing to Drive, the database, or the index. The user can review and edit the draft, cancel it, or explicitly create a note; only explicit creation persists a Drive note and queues its own indexing. A canceled draft leaves no uploaded source item.
   Read-only assistant answers and proposal previews and comparisons
@@ -701,6 +710,8 @@ flowchart TD
     EH -->|code, safe message, request ID| M
     EH -->|safe error code/message or bounded provider cause| OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
+    API -->|POST SSE request-scoped progress queue| AS[Assistant stream stages]
+    AS -->|approved labels and Update counts only| M
     M --> IT[Tabbed internal tools]
     IT --> OE
     IT --> II
@@ -753,8 +764,8 @@ flowchart TD
     M -->|Sync Drive: reconcile then reload cached lists| API
     M -->|Show notes: reduced-motion-aware page modal| NL[Notes panel and note re-index controls]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
-    M -->|+ → Choose note; rows toggle Select / Selected| NS[Multi-note selection panel]
-    NS -->|Toggle notes; panel stays open| NS
+    M -->|+ → Choose note; rows toggle Select / Selected| NS[Multi-note selection panel; shared 10-source count]
+    NS -->|Toggle notes while combined source count is below 10; panel stays open| NS
     NS -->|Close or backdrop| M
     NL -->|Re-index note| API
     M -->|Create note| NM[Editable title and body draft modal]
@@ -768,8 +779,8 @@ flowchart TD
     M -->|Show documents: reduced-motion-aware page modal| DL[Documents panel]
     NL -->|open note: reader transition| NR[Full note reader]
     RT -->|open Drive citation: viewer transition| CV[Read-only citation viewer]
-    M -->|+ → Attach indexed document; indexed rows toggle Select / Selected| DS[Indexed document selection panel]
-    DS -->|Toggle indexed documents; panel stays open| DS
+    M -->|+ → Attach indexed document; indexed rows toggle Select / Selected| DS[Indexed document selection panel; shared 10-source count]
+    DS -->|Toggle indexed documents while combined count is below 10; panel stays open| DS
     DS -->|Close or backdrop| M
     M -->|Approve selected: platform confirmation, then grouped decision| A[Approval service]
     A -->|selected create title invalid: controlled error; proposal remains pending| M
@@ -980,10 +991,10 @@ stateDiagram-v2
     ScopeFolderWrite --> NotesPanel
     RootFallback --> NotesPanel
     Library --> NoteSelection: Choose note from the assistant add menu
-    NoteSelection --> NoteSelection: toggle multiple notes; selection remains open
+    NoteSelection --> NoteSelection: toggle notes while combined note and attachment count is below 10
     NoteSelection --> AskAI: all selected note IDs ground assistant requests; most recently selected note is Add answer target
     Library --> DocumentSelection: Attach indexed document from the assistant add menu
-    DocumentSelection --> DocumentSelection: toggle indexed documents; selection remains open
+    DocumentSelection --> DocumentSelection: toggle indexed documents while combined count is below 10
     DocumentSelection --> AskAI: selected attachment IDs ground assistant requests
     Library --> NoteDraft: Create note; edit title and body
     NoteDraft --> TransientExtraction: upload Markdown or plain text
@@ -1015,7 +1026,7 @@ stateDiagram-v2
     UpdateBroad --> UpdateWorkspaceSearch: retrieve authorized note candidates per selected card chunk
     UpdateBroad -->|no card chunks| UpdateNoMatch
     UpdateEvidence -->|no chunks| UpdateFallback: load all current core/supporting chunks
-    UpdateFallback --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk
+    UpdateFallback --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk at score ≥ 0.70 without count limit
     ScopeFilter --> UpdateWorkspaceSearch: no documents; retrieve workspace note chunks at hybrid score ≥ 0.75
     UpdateWorkspaceSearch --> UpdateMapper: explicit note IDs restrict targets; map document evidence at 50/50 score ≥ 0.70
     UpdateWorkspaceSearch --> UpdateGroups: no documents; selected note IDs restrict matching workspace targets
@@ -1058,7 +1069,13 @@ stateDiagram-v2
     Chunks --> Library: show operational summary
     Chunks --> Search: hybrid retrieval for selected current non-trashed revisions
     Library --> AskAI: Q&A by default, or choose Create or Update command flow
-    AskAI --> AssistantPending: press Enter; synchronous client lock plus idempotency key
+    AskAI --> AssistantPending: press Enter; synchronous lock and authenticated POST SSE (single request has an idempotency key)
+    AssistantPending --> AssistantProgress: request-scoped safe stage events from backend milestones
+    AssistantProgress --> AssistantProgress: Q&A Finding relevant sources or Preparing answer, Generating answer, Saving response
+    AssistantProgress --> AssistantProgress: Create Checking selected documents when selected, Finding supporting content, Drafting note, Saving proposal
+    AssistantProgress --> AssistantProgress: Update Finding matching notes, Matching supporting content when mapped, Drafting changes with proposal counts, Saving proposals
+    AssistantProgress --> Answer: Answer ready and terminal result
+    AssistantProgress --> Approval: Ready for review and terminal proposals
     AssistantPending --> AssistantReplay: exact retry is a safe conflict; active duplicate is rejected
     AssistantReplay --> Answer
     AssistantPending --> Answer: selected sources

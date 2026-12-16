@@ -15,10 +15,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from ai_notes.core.security import InvalidSessionTokenError, TokenCipher
-from ai_notes.api.dependencies import AuthContext
+from ai_notes.api.dependencies import (
+    AuthContext,
+    get_assistant_service,
+    get_auth_context,
+    get_session,
+)
+from ai_notes.main import create_app
 from ai_notes.api.routes.assistant import (
     AssistantRequest,
     AssistantResponse,
+    _assistant_event_stream,
     _claim_request_replay,
     _complete_request_replay,
     _raise_api_error,
@@ -62,6 +69,7 @@ from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvid
 from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant import (
+    AssistantReply,
     _AuditedProvider,
     AssistantCapacityError,
     AssistantConflictError,
@@ -472,6 +480,165 @@ async def test_update_flow_maps_selected_documents_only_to_selected_notes(
 @pytest.mark.anyio
 async def test_update_flow_falls_back_to_all_core_and_supporting_document_chunks(
     db_session: AsyncSession,
+@pytest.mark.anyio
+async def test_multi_update_progress_reports_completed_proposal_counts(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+    events: list[tuple[str, int | None, int | None]] = []
+
+    async def capture_submit(*_: object, **__: object) -> AssistantReply:
+        return AssistantReply(
+            "conversation", "run", "update_note", "proposal", None, (), "approval", {}
+        )
+
+    async def capture_progress(
+        stage: str, completed: int | None, total: int | None
+    ) -> None:
+        events.append((stage, completed, total))
+
+    service.submit = capture_submit  # type: ignore[method-assign]
+    await service.submit_note_updates(
+        db_session,
+        user=user,
+        workspace=workspace,
+        prompt="Update these notes",
+        note_ids=["note-1", "note-2"],
+        progress=capture_progress,
+    )
+
+    assert events == [
+        ("Drafting changes", 0, 2),
+        ("Drafting changes", 1, 2),
+        ("Saving proposals", 1, 2),
+        ("Drafting changes", 2, 2),
+        ("Saving proposals", 2, 2),
+    ]
+
+
+@pytest.mark.anyio
+async def test_assistant_stream_emits_progress_and_safe_error_events() -> None:
+    from starlette.requests import Request
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": True}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/assistant/requests/stream",
+            "headers": [],
+        },
+        receive,
+    )
+
+    async def succeeds(progress: object) -> AssistantResponse:
+        await progress("Generating answer", None, None)  # type: ignore[operator]
+        return AssistantResponse(
+            conversation_id="conversation-1",
+            run_id="run-1",
+            route="answer_from_notes",
+            kind="answer",
+            answer="safe answer",
+            citations=[],
+            approval_id=None,
+            proposal=None,
+        )
+
+    response = await _assistant_event_stream(request=request, operation=succeeds)
+    body = "".join([part async for part in response.body_iterator])
+    assert 'event: progress\ndata: {"stage":"Generating answer"}' in body
+    assert 'event: result\ndata: {"conversation_id":"conversation-1"' in body
+
+    async def fails(_progress: object) -> AssistantResponse:
+        raise RuntimeError("private prompt text")
+
+    failed_response = await _assistant_event_stream(request=request, operation=fails)
+    failed_body = "".join([part async for part in failed_response.body_iterator])
+    assert '"message":"Something went wrong. Please try again shortly."' in failed_body
+    assert "private prompt text" not in failed_body
+
+
+@pytest.mark.anyio
+async def test_assistant_stream_route_returns_terminal_sse_and_keeps_replay_guard(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    user_id, workspace_id = user.id, workspace.id
+    app = create_app()
+    calls = 0
+
+    class Operations:
+        async def submit(
+            self, *_: object, progress: object, prompt: str, **__: object
+        ) -> AssistantReply:
+            nonlocal calls
+            calls += 1
+            if prompt == "trigger safe failure":
+                raise AssistantError("private provider details")
+            await progress("Generating answer", None, None)  # type: ignore[operator]
+            return AssistantReply(
+                "conversation-1",
+                "run-1",
+                "answer_from_notes",
+                "answer",
+                "safe answer",
+                (),
+                None,
+                None,
+            )
+
+    async def override_session():
+        yield db_session
+
+    async def override_auth() -> AuthContext:
+        refreshed_user = await db_session.get(User, user_id)
+        refreshed_workspace = await db_session.get(Workspace, workspace_id)
+        assert refreshed_user is not None
+        assert refreshed_workspace is not None
+        return AuthContext(user=refreshed_user, workspace=refreshed_workspace)
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_auth_context] = override_auth
+    app.dependency_overrides[get_assistant_service] = lambda: Operations()
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/api/v1/assistant/requests/stream",
+                headers={"Idempotency-Key": "stream-route-test"},
+                json={"prompt": "Summarize these notes.", "note_ids": []},
+            )
+            retry = await client.post(
+                "/api/v1/assistant/requests/stream",
+                headers={"Idempotency-Key": "stream-route-test"},
+                json={"prompt": "Summarize these notes.", "note_ids": []},
+            )
+            failed = await client.post(
+                "/api/v1/assistant/requests/stream",
+                headers={"Idempotency-Key": "stream-route-failure"},
+                json={"prompt": "trigger safe failure", "note_ids": []},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert 'event: progress\ndata: {"stage":"Generating answer"}' in response.text
+    assert 'event: result\ndata: {"conversation_id":"conversation-1"' in response.text
+    assert retry.status_code == 409
+    assert failed.status_code == 200
+    assert 'event: error\ndata: {"code":"invalid_request"' in failed.text
+    assert "private provider details" not in failed.text
+    assert calls == 2
+
+
 ) -> None:
     user, workspace = await context(db_session)
     retrieval = FakeUpdateRetrieval(
