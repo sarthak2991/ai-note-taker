@@ -1424,6 +1424,77 @@ class WorkspaceService:
         self._log("Attachment reindex completed", workspace, user, attachment.id)
         return await self._attachment_with_extraction_status(session, attachment, item)
 
+    async def ensure_attachment_ingestion(
+        self, session: AsyncSession, *, user: User, workspace: Workspace, attachment_id: str
+    ) -> AttachmentView:
+        """Ensure the live attachment revision has durable work without restarting active work."""
+        view = await self.get_attachment(
+            session, user=user, workspace=workspace, attachment_id=attachment_id
+        )
+        attachment = await session.get(Attachment, view.id)
+        if attachment is None:
+            raise WorkspaceItemNotFoundError("Attachment not found.")
+        revision = self._item_revision(
+            self._cached_drive_item(attachment, default_mime_type=view.mime_type),
+            fallback=f"unknown:{attachment.drive_file_id}",
+        )
+        extraction = await session.scalar(
+            select(ContentExtraction).where(
+                ContentExtraction.attachment_id == attachment.id,
+                ContentExtraction.source_revision_id == revision,
+                ContentExtraction.status == "indexed",
+                ContentExtraction.extracted_text.is_not(None),
+            )
+        )
+        if extraction is not None:
+            return view
+        job = await session.scalar(
+            select(ExtractionJob).where(
+                ExtractionJob.workspace_id == workspace.id,
+                ExtractionJob.attachment_id == view.id,
+                ExtractionJob.source_revision_id == revision,
+            ).order_by(ExtractionJob.created_at.desc()).limit(1)
+        )
+        if job is None or job.status not in {"pending", "extracting"}:
+            return await self.reindex_attachment(
+                session, user=user, workspace=workspace, attachment_id=attachment_id
+            )
+        return view
+
+    async def ensure_note_ingestion(
+        self, session: AsyncSession, *, user: User, workspace: Workspace, note_id: str
+    ) -> NoteView:
+        """Ensure the live note revision has durable work without restarting active work."""
+        view = await self.get_note(session, user=user, workspace=workspace, note_id=note_id)
+        note = await self._note(session, workspace.id, note_id, user_id=user.id)
+        version = await self._note_version(session, note, self._cached_drive_item(note))
+        if version is None:
+            return await self.reindex_note(
+                session, user=user, workspace=workspace, note_id=note_id
+            )
+        extraction = await session.scalar(
+            select(ContentExtraction).where(
+                ContentExtraction.note_version_id == version.id,
+                ContentExtraction.source_revision_id == version.drive_revision_id,
+                ContentExtraction.status == "indexed",
+                ContentExtraction.extracted_text.is_not(None),
+            )
+        )
+        if extraction is not None:
+            return view
+        job = await session.scalar(
+            select(ExtractionJob).where(
+                ExtractionJob.workspace_id == workspace.id,
+                ExtractionJob.note_version_id == version.id,
+                ExtractionJob.source_revision_id == version.drive_revision_id,
+            ).order_by(ExtractionJob.created_at.desc()).limit(1)
+        )
+        if job is None or job.status not in {"pending", "extracting"}:
+            return await self.reindex_note(
+                session, user=user, workspace=workspace, note_id=note_id
+            )
+        return view
+
     async def operation_metrics(
         self, session: AsyncSession, *, user: User, workspace: Workspace
     ) -> OperationMetrics:

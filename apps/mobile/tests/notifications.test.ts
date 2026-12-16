@@ -91,4 +91,17 @@ describe('notifications', () => {
       requestId: 'req-citations',
     });
   });
+
+  it('shows the safe source indexing message with queued names and retry guidance', () => {
+    expect(notificationForError(
+      new PublicApiError('Plan.md is being refreshed. Wait for indexing to finish, then retry this request.', 'source_indexing', 'req-indexing', 409),
+      'Assistant request',
+    )).toEqual({
+      severity: 'error',
+      action: 'Assistant request',
+      title: 'Selected source is being refreshed',
+      message: 'Plan.md is being refreshed. Wait for indexing to finish, then retry this request.',
+      requestId: 'req-indexing',
+    });
+  });
 });

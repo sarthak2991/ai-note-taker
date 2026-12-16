@@ -45,6 +45,10 @@ class AddToNotesService:
         targets = list(dict.fromkeys(target_note_ids or []))
         if len(targets) > 10:
             raise ValueError("add_to_notes_target_limit")
+        if targets:
+            await self._assistant._ensure_update_inputs_current(
+                session, user=user, workspace=workspace, note_ids=targets
+            )
         selected = await self._sessions.read_content(
             session, workspace=workspace, user=user, session_id=session_id
         )
@@ -147,6 +151,38 @@ class AddToNotesService:
             if not callable(note_list):
                 raise ValueError("add_to_notes_target_not_found")
             notes = await note_list(session, user=user, workspace=workspace)
+            existing_target_ids: list[str] = []
+            for key in named_groups:
+                matches = [note for note in notes if _normalize_note_match_text(note.name) == key]
+                if len(matches) > 1:
+                    raise ValueError("add_to_notes_target_ambiguous")
+                existing_target_ids.extend(note.id for note in matches)
+            mapped_by_note: dict[str, tuple[NoteView, list[RetrievedChunk]]] = {}
+            unmapped_chunks: list[RetrievedChunk] = []
+            if unnamed_items:
+                mapped_by_note, unmapped_chunks = await self._map_unnamed_items(
+                    session,
+                    workspace=workspace,
+                    user=user,
+                    items=unnamed_items,
+                    sources_by_ref=source_by_ref,
+                )
+            all_existing_target_ids = list(dict.fromkeys([
+                *targets,
+                *existing_target_ids,
+                *mapped_by_note.keys(),
+            ]))
+            if unmapped_chunks:
+                all_existing_target_ids.extend(
+                    note.id for note in notes
+                    if _normalize_note_match_text(note.name) == "general"
+                    and note.id not in all_existing_target_ids
+                )
+            if all_existing_target_ids:
+                await self._assistant._ensure_update_inputs_current(
+                    session, user=user, workspace=workspace,
+                    note_ids=all_existing_target_ids,
+                )
             for key, typed_items in named_groups.items():
                 destination_name = group_names[key]
                 group_sources = [
@@ -203,13 +239,6 @@ class AddToNotesService:
                         )
                     )
             if unnamed_items:
-                mapped_by_note, unmapped_chunks = await self._map_unnamed_items(
-                    session,
-                    workspace=workspace,
-                    user=user,
-                    items=unnamed_items,
-                    sources_by_ref=source_by_ref,
-                )
                 mapped_notes = {
                     note_id: value[0]
                     for note_id, value in mapped_by_note.items()

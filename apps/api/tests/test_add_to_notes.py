@@ -7,7 +7,7 @@ from ai_notes.core.security import TokenCipher
 from ai_notes.db.models import User, Workspace
 from ai_notes.integrations.generative_ai import GenerativeAiError
 from ai_notes.services.add_to_notes import AddToNotesService
-from ai_notes.services.assistant import AssistantReply, UpdateTargetContext
+from ai_notes.services.assistant import AssistantIndexingError, AssistantReply, UpdateTargetContext
 from ai_notes.services.mcp_add_sessions import (
     McpAddSessionService,
     McpSessionError,
@@ -33,6 +33,14 @@ class FakeAssistant:
         self.submit_calls: list[dict[str, object]] = []
         self.named_create_calls: list[dict[str, object]] = []
         self.general_update_calls: list[dict[str, object]] = []
+        self.preflight_calls: list[list[str]] = []
+        self.stale_note_ids: set[str] = set()
+
+    async def _ensure_update_inputs_current(self, *_: object, note_ids: list[str], **__: object) -> None:
+        self.preflight_calls.append(note_ids)
+        stale = [note_id for note_id in note_ids if note_id in self.stale_note_ids]
+        if stale:
+            raise AssistantIndexingError(f"{', '.join(stale)}.md is being refreshed. Wait and retry this request.")
 
     async def extract_update_context(self, *_: object, **kwargs: object) -> UpdateTargetContext:
         sources = kwargs["additional_sources"]
@@ -292,6 +300,62 @@ async def test_item_destinations_resolve_existing_create_missing_and_keep_unname
         "host-session-session-1-3"
     ]
     assert general_call["additional_sources"][0].content == "Extracted update for Unassigned item"
+
+
+@pytest.mark.anyio
+async def test_add_to_notes_preflights_all_named_existing_targets_before_any_proposal() -> None:
+    assistant = ExtractingFakeAssistant(
+        [SimpleNamespace(id="first", name="First"), SimpleNamespace(id="stale", name="Stale")],
+        item_destinations={
+            "host-session-session-1-1": ("First",),
+            "host-session-session-1-2": ("Stale",),
+        },
+    )
+    assistant.stale_note_ids.add("stale")
+    service = AddToNotesService(
+        sessions=FakeSessions((
+            SelectedContent("First item", "First evidence", "user", "host"),
+            SelectedContent("Second item", "Second evidence", "user", "host"),
+        )),  # type: ignore[arg-type]
+        assistant=assistant,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AssistantIndexingError, match="stale.md is being refreshed"):
+        await service.propose(
+            None,  # type: ignore[arg-type]
+            workspace=Workspace(id="workspace", name="Workspace"),
+            user=User(id="user", google_subject="subject", email="owner@example.test"),
+            session_id="session-1",
+            instruction="Route items to their notes.",
+        )
+
+    assert assistant.preflight_calls == [["first", "stale"]]
+    assert assistant.proposal_calls == 0
+    assert assistant.submit_calls == []
+
+
+@pytest.mark.anyio
+async def test_add_to_notes_explicit_stale_target_stops_before_extraction_or_proposal() -> None:
+    assistant = ExtractingFakeAssistant([SimpleNamespace(id="stale", name="Stale")])
+    assistant.stale_note_ids.add("stale")
+    service = AddToNotesService(
+        sessions=FakeSessions(),  # type: ignore[arg-type]
+        assistant=assistant,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AssistantIndexingError, match="stale.md is being refreshed"):
+        await service.propose(
+            None,  # type: ignore[arg-type]
+            workspace=Workspace(id="workspace", name="Workspace"),
+            user=User(id="user", google_subject="subject", email="owner@example.test"),
+            session_id="session-1",
+            instruction="Update the target.",
+            target_note_ids=["stale"],
+        )
+
+    assert assistant.preflight_calls == [["stale"]]
+    assert assistant.extraction_calls == []
+    assert assistant.proposal_calls == 0
 
 
 @pytest.mark.anyio

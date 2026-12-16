@@ -70,6 +70,7 @@ from ai_notes.services.ai_credentials import AiCredentialService
 from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant import (
     AssistantReply,
+    AssistantIndexingError,
     _AuditedProvider,
     AssistantCapacityError,
     AssistantConflictError,
@@ -227,6 +228,29 @@ class FakeWorkspaceService:
     async def get_attachment_bytes(self, *_: object, attachment_id: str, **__: object) -> tuple[AttachmentView, bytes]:
         return await self.get_attachment(attachment_id=attachment_id), b"\x89PNG\r\n\x1a\n"
 
+    async def ensure_attachment_ingestion(
+        self, *_: object, attachment_id: str, **__: object
+    ) -> AttachmentView:
+        return await self.get_attachment(attachment_id=attachment_id)
+
+    async def ensure_note_ingestion(
+        self, *_: object, note_id: str, **__: object
+    ) -> NoteView:
+        return await self.get_note(note_id=note_id)
+
+    async def record_conversation_message(
+        self, *_: object, conversation_id: str, role: str, content: str, **__: object
+    ) -> None:
+        self.conversation_messages.setdefault(conversation_id, []).append(f"{role}: {content}")
+
+    async def read_conversation_context(
+        self, *_: object, conversation_id: str, message_limit: int, **__: object
+    ) -> list[str]:
+        return self.conversation_messages.get(conversation_id, [])[-message_limit:]
+
+    async def link_conversation_to_note(self, *_: object, **__: object) -> None:
+        return None
+
     async def resolve_rules(self, *_: object, **__: object) -> list[object]:
         return self.rules
 
@@ -260,24 +284,103 @@ class FakeWorkspaceService:
     async def create_topic(self, *_: object, name: str, **__: object) -> None:
         self.executed.append(("create_topic", name))
 
+
+@pytest.mark.anyio
+async def test_update_preflight_queues_all_stale_inputs_before_raising_aggregate_error() -> None:
+    class Workspace:
+        def __init__(self) -> None:
+            self.queued: list[tuple[str, str]] = []
+
+        async def get_attachment(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
+            return AttachmentView(
+                id=attachment_id, drive_file_id=f"drive-{attachment_id}",
+                name=f"{attachment_id}.md", mime_type="text/markdown", trashed=False,
+                modified_at=datetime.now(UTC), revision_id="rev-1", extraction_status="pending",
+            )
+
+        async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
+            return NoteView(
+                id=note_id, drive_file_id=f"drive-{note_id}", name=f"{note_id}.md",
+                mime_type="text/markdown", parent_ids=("root",), trashed=False,
+                modified_at=datetime.now(UTC), revision_id="rev-1", content="body",
+                extraction_status="pending",
+            )
+
+        async def ensure_attachment_ingestion(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
+            self.queued.append(("attachment", attachment_id))
+            return await self.get_attachment(attachment_id=attachment_id)
+
+        async def ensure_note_ingestion(self, *_: object, note_id: str, **__: object) -> NoteView:
+            self.queued.append(("note", note_id))
+            return await self.get_note(note_id=note_id)
+
+    class Session:
+        commits = 0
+
+        async def commit(self) -> None:
+            self.commits += 1
+
+    workspace_service = Workspace()
+    service = AssistantService(workspace_service=workspace_service, provider=object())
+    session = Session()
+
+    with pytest.raises(Exception, match=r"attachment-1\.md, attachment-2\.md, note-1\.md and 1 more") as caught:
+        await service._ensure_update_inputs_current(
+            session, user=SimpleNamespace(email="person@example.com"),
+            workspace=SimpleNamespace(id="workspace-1"),
+            note_ids=["note-1", "note-2"],
+            attachment_ids=["attachment-1", "attachment-2"],
+        )
+
+    assert type(caught.value).__name__ == "AssistantIndexingError"
+    assert workspace_service.queued == [
+        ("attachment", "attachment-1"), ("attachment", "attachment-2"),
+        ("note", "note-1"), ("note", "note-2"),
+    ]
+    assert session.commits == 1
+
+
+@pytest.mark.anyio
+async def test_update_preflight_allows_fresh_inputs_and_deduplicates_selections() -> None:
+    class Workspace:
+        calls: list[str] = []
+
+        async def get_attachment(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
+            self.calls.append(attachment_id)
+            return AttachmentView(
+                id=attachment_id, drive_file_id=f"drive-{attachment_id}",
+                name=f"{attachment_id}.md", mime_type="text/markdown", trashed=False,
+                modified_at=datetime.now(UTC), revision_id="rev-1", extraction_status="indexed",
+            )
+
+        async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
+            self.calls.append(note_id)
+            return NoteView(
+                id=note_id, drive_file_id=f"drive-{note_id}", name=f"{note_id}.md",
+                mime_type="text/markdown", parent_ids=("root",), trashed=False,
+                modified_at=datetime.now(UTC), revision_id="rev-1", content="body",
+                extraction_status="indexed",
+            )
+
+        async def ensure_attachment_ingestion(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
+            return await self.get_attachment(attachment_id=attachment_id)
+
+        async def ensure_note_ingestion(self, *_: object, note_id: str, **__: object) -> NoteView:
+            return await self.get_note(note_id=note_id)
+
+    workspace_service = Workspace()
+    service = AssistantService(workspace_service=workspace_service, provider=object())
+    await service._ensure_update_inputs_current(
+        SimpleNamespace(), user=SimpleNamespace(email="person@example.com"),
+        workspace=SimpleNamespace(id="workspace-1"),
+        note_ids=["note-1", "note-1"], attachment_ids=["attachment-1", "attachment-1"],
+    )
+    assert workspace_service.calls == ["attachment-1", "note-1"]
+
     async def set_note_tags(
         self, *_: object, note_id: str, tag_ids: list[str], **__: object
     ) -> None:
         self.executed.append(("assign_tags", (note_id, tag_ids)))
-
-    async def record_conversation_message(
-        self, *_: object, conversation_id: str, role: str, content: str, **__: object
-    ) -> None:
-        self.conversation_messages.setdefault(conversation_id, []).append(f"{role}: {content}")
-
-    async def read_conversation_context(
-        self, *_: object, conversation_id: str, message_limit: int, **__: object
-    ) -> list[str]:
-        return self.conversation_messages.get(conversation_id, [])[-message_limit:]
-
-    async def link_conversation_to_note(self, *_: object, **__: object) -> None:
-        return
-
 
 class FakeProvider:
     provider_name = "fake"
@@ -4112,7 +4215,9 @@ async def test_update_drafting_uses_indexed_content_without_a_drive_read(
     )
 
     assert workspace_service.update_grounding_calls == ["note-1", "note-1"]
-    assert workspace_service.get_note_calls == []
+    # The explicit update preflight refreshes the selected live revision before
+    # drafting; grounding itself continues to use indexed content without a Drive read.
+    assert workspace_service.get_note_calls == ["note-1"]
     assert provider.calls[0]["max_completion_tokens"] == 160
 
 
@@ -6308,6 +6413,53 @@ async def test_create_note_accepts_indexed_markdown_attachment(
 
     assert result.kind == "proposal"
     assert provider.calls
+
+
+@pytest.mark.anyio
+async def test_create_preflight_queues_live_stale_revision_before_provider_call(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+
+    class LiveRevisionWorkspace(FakeWorkspaceService):
+        queued: list[str] = []
+
+        async def get_attachment(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
+            # Cached workspace view still says indexed; the live revision check below
+            # finds that its extraction is missing.
+            return AttachmentView(
+                id=attachment_id, drive_file_id=f"drive-{attachment_id}",
+                name="Quarterly plan.md", mime_type="text/markdown", trashed=False,
+                modified_at=datetime.now(UTC), revision_id="live-revision-2",
+                extraction_status="indexed",
+            )
+
+        async def ensure_attachment_ingestion(self, *_: object, attachment_id: str, **__: object) -> AttachmentView:
+            self.queued.append(attachment_id)
+            return AttachmentView(
+                id=attachment_id, drive_file_id=f"drive-{attachment_id}",
+                name="Quarterly plan.md", mime_type="text/markdown", trashed=False,
+                modified_at=datetime.now(UTC), revision_id="live-revision-2",
+                extraction_status="pending",
+            )
+
+    workspace_service = LiveRevisionWorkspace()
+    provider = FakeProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(workspace_service=workspace_service, provider=provider)  # type: ignore[arg-type]
+
+    with pytest.raises(AssistantIndexingError, match=r"Quarterly plan\.md.*Try again"):
+        await service.submit(
+            db_session,
+            user=user,
+            workspace=workspace,
+            prompt="Create a note from the selected source.",
+            note_ids=[],
+            attachment_ids=["attachment-1"],
+            explicit_route="create_note",
+        )
+
+    assert workspace_service.queued == ["attachment-1"]
+    assert provider.calls == []
 
 
 @pytest.mark.anyio

@@ -23,7 +23,11 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 
 from ai_notes.api.dependencies import get_assistant_service
-from ai_notes.services.assistant import AssistantConflictError, AssistantUnavailableError
+from ai_notes.services.assistant import (
+    AssistantConflictError,
+    AssistantIndexingError,
+    AssistantUnavailableError,
+)
 from ai_notes.core.config import Settings
 from ai_notes.core.security import TokenCipher
 from ai_notes.db.models import ApprovalRequest
@@ -474,6 +478,14 @@ if(output)applyOutput(output); else {status.textContent='Connecting to MCP hostâ
                     "execution_available": False,
                 },
                 "proposals": proposals,
+                "request_id": ctx.request_id if ctx else None,
+            }
+        except AssistantIndexingError as error:
+            return {
+                "status": "source_indexing",
+                "origin": "ai_notes.add_to_notes",
+                "error": str(error),
+                "approval_required": False,
                 "request_id": ctx.request_id if ctx else None,
             }
         except (McpSessionError, TypeError, ValueError) as error:

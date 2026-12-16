@@ -105,7 +105,9 @@ export function notificationForError(error: unknown, action: string): NotifyInpu
     const actionCopy = code === 'internal_error' && error.status !== 500
       ? undefined
       : actionMessages[action]?.[code];
-    const copy = actionCopy?.title && actionCopy.message
+    const copy = code === 'source_indexing'
+      ? { title: 'Selected source is being refreshed', message: error.message }
+      : actionCopy?.title && actionCopy.message
       ? { title: actionCopy.title, message: actionCopy.message }
       : genericPublicMessage(code, action, error.status);
     return { severity: 'error', action, requestId: error.requestId, ...copy };

@@ -566,16 +566,19 @@ class AssistantService:
                 )
                 if attachment.mime_type.startswith("image/"):
                     raise AssistantError("Images cannot be used as update sources.")
-                if attachment.extraction_status != "indexed":
-                    raise AssistantIndexingError(
-                        f"{attachment.name} is still indexing. "
-                        "Wait for indexing to finish before using it in an update."
-                    )
         if route == AssistantRoute.CREATE_NOTE and unique_source_note_ids:
             raise AssistantError(
                 "Notes cannot be used as create sources. Select indexed attachments instead."
             )
+        source_count = (
+            len(dict.fromkeys(source_note_ids or [])) + len(unique_attachment_ids)
+            if route == AssistantRoute.UPDATE_NOTE
+            else len(unique_source_note_ids) + len(unique_attachment_ids)
+        )
+        if source_count > 10:
+            raise AssistantError("Select at most 10 sources per assistant request.")
         if route == AssistantRoute.CREATE_NOTE:
+            stale_create_sources: list[str] = []
             for attachment_id in unique_attachment_ids:
                 attachment = await self.workspace_service.get_attachment(
                     session, user=user, workspace=workspace, attachment_id=attachment_id
@@ -584,13 +587,24 @@ class AssistantService:
                     raise AssistantError(
                         "Only indexed supported attachments can be used as create sources."
                     )
-        source_count = (
-            len(dict.fromkeys(source_note_ids or [])) + len(unique_attachment_ids)
-            if route == AssistantRoute.UPDATE_NOTE
-            else len(unique_source_note_ids) + len(unique_attachment_ids)
-        )
-        if source_count > 10:
-            raise AssistantError("Select at most 10 sources per assistant request.")
+                current = await self.workspace_service.ensure_attachment_ingestion(
+                    session, user=user, workspace=workspace, attachment_id=attachment_id
+                )
+                if current.extraction_status != "indexed":
+                    stale_create_sources.append(current.name)
+            if stale_create_sources:
+                await session.commit()
+                names = ", ".join(stale_create_sources[:3])
+                more = f" and {len(stale_create_sources) - 3} more" if len(stale_create_sources) > 3 else ""
+                raise AssistantIndexingError(
+                    f"{names}{more} are queued for indexing or already indexing. Try again after some time."
+                )
+        if route == AssistantRoute.UPDATE_NOTE:
+            await self._ensure_update_inputs_current(
+                session, user=user, workspace=workspace,
+                note_ids=list(dict.fromkeys([*unique_note_ids, *unique_source_note_ids])),
+                attachment_ids=unique_attachment_ids,
+            )
         if route in {AssistantRoute.ANSWER_FROM_NOTES, AssistantRoute.COMBINED_ANSWER}:
             # Note context is implicit: selected sources win, otherwise search the workspace.
             grounding_scope = (
@@ -1805,6 +1819,11 @@ class AssistantService:
             raise AssistantError("Select at most 10 sources per assistant request.")
 
         replies: list[AssistantReply] = []
+        await self._ensure_update_inputs_current(
+            session, user=user, workspace=workspace,
+            note_ids=list(dict.fromkeys([*unique_note_ids, *unique_source_note_ids])),
+            attachment_ids=list(dict.fromkeys(attachment_ids or [])),
+        )
         total = len(unique_note_ids)
         if progress:
             await progress(
@@ -1861,11 +1880,18 @@ class AssistantService:
         """Resolve UI Update targets and return one reviewable proposal per note."""
         targets = list(dict.fromkeys(note_ids))
         attachments = list(dict.fromkeys(attachment_ids or []))
+        if len(set(note_ids)) > 10 or len(set(source_note_ids or [])) + len(attachments) > 10:
+            raise AssistantError("Select at most 10 sources per assistant request.")
         if progress:
             await progress("Finding matching notes", None, None)
         selected_document_ids_by_note: dict[str, list[str]] | None = None
         target_chunk_ids = selected_chunk_ids
         if attachments:
+            await self._ensure_update_inputs_current(
+                session, user=user, workspace=workspace,
+                note_ids=list(dict.fromkeys([*targets, *(source_note_ids or [])])),
+                attachment_ids=attachments,
+            )
             # Explicitly selected targets are the allowlist for document mapping.
             targets, selected_document_ids_by_note = await self._update_targets_from_attachments(
                 session,
@@ -1911,6 +1937,10 @@ class AssistantService:
             if not targets:
                 raise AssistantError("No matching notes were found for this update.")
             self._log("Update workspace targets resolved", workspace, user, str(len(targets)))
+        await self._ensure_update_inputs_current(
+            session, user=user, workspace=workspace,
+            note_ids=list(dict.fromkeys([*targets, *(source_note_ids or [])]))
+        )
         return await self.submit_note_updates(
             session,
             user=user,
@@ -1955,9 +1985,12 @@ class AssistantService:
             None,
         )
         if unindexed:
+            await self.workspace_service.ensure_attachment_ingestion(
+                session, user=user, workspace=workspace, attachment_id=unindexed.id
+            )
             raise AssistantIndexingError(
-                f"{unindexed.name} is still indexing. Wait for indexing to finish "
-                "before using it in an update."
+                f"{unindexed.name} is queued for indexing or already indexing. "
+                "Try again after some time."
             )
         retrieval_decision = await self._update_retrieval_decision(
             session, user=user, workspace=workspace, prompt=prompt
@@ -2089,6 +2122,37 @@ class AssistantService:
             }
         self._log("Update document targets mapped", workspace, user, str(len(authorized_ids)))
         return authorized_ids, document_ids_by_note
+
+    async def _ensure_update_inputs_current(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        workspace: Workspace,
+        note_ids: list[str] | None = None,
+        attachment_ids: list[str] | None = None,
+    ) -> None:
+        pending: list[str] = []
+        for attachment_id in dict.fromkeys(attachment_ids or []):
+            item = await self.workspace_service.ensure_attachment_ingestion(
+                session, user=user, workspace=workspace, attachment_id=attachment_id
+            )
+            if item.extraction_status != "indexed":
+                pending.append(item.name)
+        for note_id in dict.fromkeys(note_ids or []):
+            item = await self.workspace_service.ensure_note_ingestion(
+                session, user=user, workspace=workspace, note_id=note_id
+            )
+            if item.extraction_status != "indexed":
+                pending.append(item.name)
+        if pending:
+            await session.commit()
+            names = ", ".join(pending[:3])
+            more = f" and {len(pending) - 3} more" if len(pending) > 3 else ""
+            raise AssistantIndexingError(
+                f"{names}{more} are queued for indexing or already indexing. "
+                "Try again after some time."
+            )
 
     async def extract_update_context(
         self,

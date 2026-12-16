@@ -179,6 +179,10 @@ ai-note-taker/
   and known grounded-answer digests,
   and never executes a Drive write. Proposal generation and review defer both user and assistant
   transcript messages; accepting a proposal writes its preview to the Drive conversation before
+  any existing explicit, named, mapped, or routed note destination is checked against its live
+  Drive revision and matching indexed extraction. Stale targets queue or observe durable ingestion
+  and return a retry-later result with no approvals or review URL; all existing targets pass this
+  barrier before proposal generation begins.
   linking that conversation to the resulting note. The public tool sequence is `add_to_notes` proposal creation,
   later `review_add_to_notes` editing and confirmation-token preparation, then
   `confirm_add_to_notes` token consumption and grouped approval/write processing. A host UI may
@@ -1098,8 +1102,10 @@ stateDiagram-v2
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
     Answer --> McpAddCall: host calls add_to_notes with supplied content; fresh internal idempotency key per invocation
     McpAddCall --> McpFilter: add_to_notes filters supplied content; no write
-    McpFilter --> McpExtract: fragment oversized sources; pack batches against input budget and provider output cap (0.4 × estimated source tokens)
-    McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance
+    McpFilter --> McpExtract: fragment supplied content and extract update intent
+    McpTargetPreflight --> McpIndexPending: stale/missing target; queue or observe durable ingestion and return retry-later before proposals
+    McpTargetPreflight --> McpReview: all resolved targets current; create reviewable proposals
+    McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance; pack oversized sources to provider budgets
     McpResolve --> McpExplicit: explicit IDs remain authoritative; map cleaned chunks to selected targets
     McpResolve --> McpNamed: named items use exact-name matching and existing create behavior
     McpResolve --> McpWorkspaceSearch: unnamed items without explicit IDs; chunk cleaned text and retrieve authorized, non-trashed workspace notes
@@ -1108,10 +1114,12 @@ stateDiagram-v2
     McpMap --> McpUnmapped: chunks with no accepted mapping
     McpUnmapped --> McpRoute: structured LLM choices limited to General or mapping-discovered notes; validate refs and destinations
     McpRoute --> McpMappedGroups: add unmapped chunks to allowed destination groups
-    McpExplicit --> McpUpdateProposal
-    McpNamed --> McpUpdateProposal: existing note; cleaned evidence
+    McpExplicit --> McpTargetPreflight: selected targets
+    McpNamed --> McpTargetPreflight: existing named note; cleaned evidence
+    McpMappedGroups --> McpTargetPreflight: discovered or routed note targets
+    McpTargetPreflight --> McpUpdateProposal: all resolved target revisions have matching indexed extraction
+    McpTargetPreflight --> McpIndexPending: stale/missing target; queue/observe ingestion and return retry-later before proposals
     McpNamed --> McpCreate: missing named note; exact-title approval proposal
-    McpMappedGroups --> McpUpdateProposal: cleaned evidence by note and section
     McpRoute --> McpMappedGroups: merge each routed chunk into its allowed destination group
     McpUpdateProposal --> McpReview: return reviewable update proposals; Q&A is not inserted or re-indexed
     McpCreate --> McpReview: return exact-title create proposal; no direct Drive write
@@ -1133,7 +1141,10 @@ stateDiagram-v2
     McpConfirm --> McpRejectExpired: direct decision gate rejects expired drafts
     McpConfirm -->|accepted proposal only; after Drive write| NoteConversationLink
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
-    ActionSelection --> UpdateSource: /update sends visible prompt and optional target/source selections through batch proposals
+    ActionSelection --> UpdatePreflight: /create and /update refresh selected Drive revisions and verify matching ingestion
+    UpdatePreflight --> IndexPending: stale or missing selected revision; queue durable ingestion and return retry-later response
+    UpdatePreflight --> UpdateSource: all selected inputs are current; resolve targets and draft proposals
+    UpdatePreflight --> IndexPending: stale auto-resolved update target; queue ingestion before any proposal
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window
