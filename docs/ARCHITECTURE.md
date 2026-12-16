@@ -322,7 +322,7 @@ ai-note-taker/
   commands for note changes, supplying a safe default instruction when their prompt is
   blank; the mobile UI lets users select up to ten sources and may leave update targets empty;
   `/update` retrieves workspace-wide, permission-checked note-section candidates using a 50/50
-  semantic and lexical score, filters at `0.75` before the eight-chunk limit, and resolves one or
+  semantic and lexical score, filters at `0.75` without a count limit, and resolves one or
   more target notes. Source chunks map to target chunks at a combined score of at least `0.70`, while
   section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
   updates are rejected. Live assistant POST streams receive a per-request progress callback and
@@ -345,13 +345,14 @@ ai-note-taker/
   `/update` accepts indexed non-image documents as supporting sources and routes selected document
   retrieval through the shared broad-document/topic-hybrid classifier. Broad-document retrieval
   selects current-revision attachment cards and passes all selected chunks to each authorized
-  target: mapped chunks are grouped with matching sections and unmapped chunks remain shared update
+  target: mapped chunks are grouped with matching sections and unmapped chunks remain separate update
   context. Explicitly selected targets can receive an Add proposal even when no document chunk maps
   to an existing section; without explicit targets, at least one mapping is required. Topic-hybrid
-  keeps prompt-matched retrieval at a hybrid score of at least `0.75` before limiting results to
-  eight chunks, with the existing all-current-core/supporting fallback. With no selected documents,
+  keeps all prompt-matched chunks at a hybrid score of at least `0.75`, with the
+  existing all-current-core/supporting fallback. With no selected documents,
   update target retrieval is unchanged.
-  Document chunks retrieve workspace note candidates; explicitly selected note IDs restrict that
+  Document chunks retrieve workspace note candidates at a hybrid score of at least `0.70`
+  without a count limit; explicitly selected note IDs restrict that
   candidate set. With no selected documents, the prompt retrieves workspace note sections at `0.75`
   or above, and explicit note IDs restrict the final targets. Each resolved target gets a separately
   approvable proposal; a no-match result returns a clear error without creating a General proposal.
@@ -1022,15 +1023,15 @@ stateDiagram-v2
     UpdateSource[Explicit Update request] --> ScopeFilter: submit prompt and selected note/document chips without target preflight
     ScopeFilter --> UpdateRouter{Selected-document retrieval route}
     UpdateRouter -->|broad_document| UpdateBroad: retrieve current-revision selected attachment cards
-    UpdateRouter -->|topic_hybrid| UpdateEvidence: retrieve prompt-matched chunks at hybrid score ≥ 0.75; limit to eight
-    UpdateBroad --> UpdateWorkspaceSearch: retrieve authorized note candidates per selected card chunk
+    UpdateRouter -->|topic_hybrid| UpdateEvidence: retrieve all prompt-matched chunks at hybrid score ≥ 0.75
+    UpdateBroad --> UpdateWorkspaceSearch: retrieve authorized note candidates per selected card chunk at score ≥ 0.70 without count limit
     UpdateBroad -->|no card chunks| UpdateNoMatch
     UpdateEvidence -->|no chunks| UpdateFallback: load all current core/supporting chunks
     UpdateFallback --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk at score ≥ 0.70 without count limit
     ScopeFilter --> UpdateWorkspaceSearch: no documents; retrieve workspace note chunks at hybrid score ≥ 0.75
     UpdateWorkspaceSearch --> UpdateMapper: explicit note IDs restrict targets; map document evidence at 50/50 score ≥ 0.70
     UpdateWorkspaceSearch --> UpdateGroups: no documents; selected note IDs restrict matching workspace targets
-    UpdateMapper --> UpdateGroups: invert mapped chunks by section; retain all broad chunks as shared context; explicit targets may Add without a map
+    UpdateMapper --> UpdateGroups: invert mapped chunks by section; pack unmapped chunks as separate update sources; explicit targets may Add without a map
     UpdateGroups --> GroqJudge: one bounded proposal per resolved note target
     UpdateWorkspaceSearch --> UpdateNoMatch: no note matches; return a safe clear error, no General fallback
     ScopeFilter --> UpdateSourceError: image selected; reject unsupported update source

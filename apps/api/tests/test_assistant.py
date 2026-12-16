@@ -414,8 +414,9 @@ class FakeUpdateRetrieval:
         chunks = self.note_chunks or self.workspace_chunks
         minimum = kwargs.get("min_score")
         if isinstance(minimum, (int, float)):
-            return [chunk for chunk in chunks if chunk.score >= minimum]
-        return chunks
+            chunks = [chunk for chunk in chunks if chunk.score >= minimum]
+        limit = kwargs.get("limit")
+        return chunks[:limit] if isinstance(limit, int) else chunks
 
 
 @pytest.mark.anyio
@@ -460,7 +461,7 @@ async def test_update_flow_maps_selected_documents_only_to_selected_notes(
     assert len(submitted) == 1
     assert set(submitted[0]["note_ids"]) == {"note-1", "note-2"}
     assert retrieval.retrieve_calls[0]["min_score"] == 0.75
-    assert retrieval.retrieve_calls[0]["limit"] == 8
+    assert retrieval.retrieve_calls[0]["limit"] is None
     assert retrieval.retrieve_calls[0]["revisions_by_attachment_id"] == {
         "attachment-1": "attachment-revision-1"
     }
@@ -471,6 +472,8 @@ async def test_update_flow_maps_selected_documents_only_to_selected_notes(
     )
     assert router_call["prompt"] == "Update launch notes"
     assert all(call["note_only"] for call in retrieval.workspace_calls)
+    assert all(call["limit"] is None for call in retrieval.workspace_calls)
+    assert all(call["min_score"] == 0.70 for call in retrieval.workspace_calls)
     assert submitted[0]["selected_document_chunk_ids_by_note"] == {
         "note-1": ["doc-1"],
         "note-2": ["doc-1"],
@@ -636,6 +639,85 @@ async def test_assistant_stream_route_returns_terminal_sse_and_keeps_replay_guar
     assert failed.status_code == 200
     assert 'event: error\ndata: {"code":"invalid_request"' in failed.text
     assert "private provider details" not in failed.text
+@pytest.mark.anyio
+async def test_update_provider_receives_unmapped_document_chunks_as_separate_sources(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.content = "# Plan\nExisting schedule and ownership details."
+    note_chunk = _update_flow_chunk(
+        "target-chunk",
+        note_id="note-1",
+        text="schedule ownership details",
+        embedding=(1.0, 0.0),
+    )
+    document_chunks = [
+        _update_flow_chunk(
+            "doc-cobalt",
+            note_id=None,
+            attachment_id="attachment-1",
+            text="Cobalt observatory instrumentation",
+            embedding=(0.0, 1.0),
+        ),
+        _update_flow_chunk(
+            "doc-saffron",
+            note_id=None,
+            attachment_id="attachment-1",
+            text="Saffron greenhouse irrigation",
+            embedding=(0.0, 1.0),
+        ),
+    ]
+
+    class UnmappedDocumentRetrieval:
+        def encode_query(self, _: str) -> tuple[float, float]:
+            return (1.0, 0.0)
+
+        async def retrieve(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            return document_chunks if kwargs.get("revisions_by_attachment_id") else [note_chunk]
+
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=UnmappedDocumentRetrieval(),  # type: ignore[arg-type]
+    )
+
+    provider_sources = await service._sources(
+        db_session,
+        user=user,
+        workspace=workspace,
+        note_ids=["note-1"],
+        attachment_ids=["attachment-1"],
+        prompt="Update the plan",
+        grounding_scope="selected",
+        route=AssistantRoute.UPDATE_NOTE,
+        target_note_ids={"note-1"},
+        selected_document_chunk_ids={"doc-cobalt", "doc-saffron"},
+    )
+
+    unmapped_sources = [
+        source
+        for source in provider_sources
+        if "Cobalt observatory instrumentation" in source.content
+        or "Saffron greenhouse irrigation" in source.content
+    ]
+    assert len(unmapped_sources) == 2
+    assert any(
+        "Cobalt observatory instrumentation" in source.content for source in unmapped_sources
+    )
+    assert any("Saffron greenhouse irrigation" in source.content for source in unmapped_sources)
+    assert all(
+        not (
+            "Cobalt observatory instrumentation" in source.content
+            and "Saffron greenhouse irrigation" in source.content
+        )
+        for source in unmapped_sources
+    )
+
+
+@pytest.mark.anyio
+async def test_update_flow_falls_back_to_all_core_and_supporting_document_chunks(
+    db_session: AsyncSession,
     assert calls == 2
 
 
@@ -1048,13 +1130,20 @@ async def test_update_flow_limits_each_note_to_its_mapped_document_chunks(
 
 @pytest.mark.anyio
 async def test_update_flow_without_selected_documents_uses_workspace_note_retrieval(
+    matching_chunks = [
+        _update_flow_chunk("target-1", note_id="note-1", text="needle launch Friday"),
+        *[
+            _update_flow_chunk(f"target-{index}", note_id="note-1")
+            for index in range(3, 11)
+        ],
+        _update_flow_chunk("target-2", note_id="note-2"),
+    ]
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
     retrieval = FakeUpdateRetrieval(
         workspace_chunks=[
-            _update_flow_chunk("target-1", note_id="note-1", text="needle launch Friday"),
-            _update_flow_chunk("target-2", note_id="note-2"),
+            *matching_chunks,
             _update_flow_chunk(
                 "low-score-target",
                 note_id="note-3",
@@ -1063,8 +1152,7 @@ async def test_update_flow_without_selected_documents_uses_workspace_note_retrie
             ),
         ],
         note_chunks=[
-            _update_flow_chunk("target-1", note_id="note-1", text="needle launch Friday"),
-            _update_flow_chunk("target-2", note_id="note-2"),
+            *matching_chunks,
             _update_flow_chunk(
                 "low-score-target",
                 note_id="note-3",
@@ -1099,14 +1187,25 @@ async def test_update_flow_without_selected_documents_uses_workspace_note_retrie
         {
             "workspace_id": workspace.id,
                 "prompt": "needle launch Friday",
-            "limit": 8,
+            "limit": None,
             "min_score": 0.75,
             "viewer_user_id": user.id,
             "note_only": True,
         }
     ]
     assert submitted[0]["note_ids"] == ["note-1", "note-2"]
-    assert submitted[0]["selected_chunk_ids"] == ["target-1", "target-2"]
+    assert submitted[0]["selected_chunk_ids"] == [
+        "target-1",
+        "target-3",
+        "target-4",
+        "target-5",
+        "target-6",
+        "target-7",
+        "target-8",
+        "target-9",
+        "target-10",
+        "target-2",
+    ]
     assert all(call["route"] != AssistantRoute.CREATE_RETRIEVAL_FILTER for call in provider.calls)
 
 
@@ -3498,22 +3597,35 @@ async def test_update_falls_back_to_selected_attachment_core_and_supporting_chun
 
     user, workspace = await context(db_session)
     retrieval = QueryThenFallbackRetrieval()
-    provider = FakeProvider(
-        GeneratedResult(
-            kind="proposal",
-            proposal=GeneratedProposal(
-                operation="update_note",
-                target_id="note-1",
-                name=None,
-                content=None,
-                tag_ids=(),
-                preview="Update from selected attachment evidence.",
-                reason="The selected attachment supports the update.",
-                source_refs=("global-update-context",),
-                patches=(SectionPatch("Plan", "replace", "Update with verified evidence."),),
-            ),
-        )
-    )
+
+    class FallbackEvidenceProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            sources = values["sources"]
+            self.sources = sources  # type: ignore[assignment]
+            self.calls.append(values)
+            cited_source = next(
+                source
+                for source in self.sources
+                if "Core fallback evidence." in source.content
+            )
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="update_note",
+                    target_id="note-1",
+                    name=None,
+                    content=None,
+                    tag_ids=(),
+                    preview="Update from selected attachment evidence.",
+                    reason="The selected attachment supports the update.",
+                    source_refs=(cited_source.ref,),
+                    patches=(
+                        SectionPatch("Plan", "replace", "Update with verified evidence."),
+                    ),
+                ),
+            )
+
+    provider = FallbackEvidenceProvider(GeneratedResult(kind="answer", answer="unused"))
     service = AssistantService(
         workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
         provider=provider,
