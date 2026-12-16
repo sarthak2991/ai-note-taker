@@ -2444,7 +2444,10 @@ class AssistantService:
         return list(
             await session.scalars(
                 select(ApprovalRequest)
-                .where(ApprovalRequest.workspace_id == workspace.id)
+                .where(
+                    ApprovalRequest.workspace_id == workspace.id,
+                    ApprovalRequest.status != "executed",
+                )
                 .order_by(ApprovalRequest.created_at.desc())
             )
         )

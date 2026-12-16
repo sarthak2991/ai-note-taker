@@ -102,6 +102,39 @@ async def test_listing_expired_mcp_draft_rejects_pending_approval_and_clears_ses
 
 
 @pytest.mark.anyio
+async def test_listing_approvals_excludes_only_executed_records(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await _context(db_session)
+    mcp_session = _expired_session(user, workspace)
+    mcp_session.expires_at = datetime.now(UTC) + timedelta(minutes=5)
+    db_session.add(mcp_session)
+    await db_session.flush()
+    statuses = ("pending", "rejected", "failed", "recovery_required", "executing", "executed")
+    approvals = []
+    for status in statuses:
+        approval = _pending_create(mcp_session, user, workspace)
+        approval.status = status
+        db_session.add(approval)
+        approvals.append(approval)
+    await db_session.flush()
+    service = AssistantService(workspace_service=SimpleNamespace(), provider=SimpleNamespace())  # type: ignore[arg-type]
+
+    listed = await service.list_approvals(db_session, workspace=workspace, user=user)
+
+    assert {value.status for value in listed} == {
+        "pending",
+        "rejected",
+        "failed",
+        "recovery_required",
+        "executing",
+    }
+    assert {value.id for value in listed} == {
+        approval.id for approval in approvals if approval.status != "executed"
+    }
+
+
+@pytest.mark.anyio
 async def test_direct_group_decision_cannot_approve_expired_mcp_draft(
     db_session: AsyncSession,
 ) -> None:
