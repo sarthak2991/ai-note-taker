@@ -14,6 +14,49 @@ export type SectionProposalPreview = {
   resultingSection: string | null;
 };
 
+type MarkdownHeading = {
+  index: number;
+  end: number;
+  level: number;
+  title: string;
+  path: string[];
+};
+
+function markdownHeadings(content: string): MarkdownHeading[] {
+  const headings: MarkdownHeading[] = [];
+  const ancestors: { level: number; title: string }[] = [];
+  const headingPattern = /^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = headingPattern.exec(content)) !== null) {
+    const level = match[1].length;
+    const title = match[2].trim();
+    while (ancestors.length > 0 && ancestors[ancestors.length - 1].level >= level) ancestors.pop();
+    const path = [...ancestors.map((ancestor) => ancestor.title), title];
+    headings.push({ index: match.index, end: headingPattern.lastIndex, level, title, path });
+    ancestors.push({ level, title });
+  }
+  return headings;
+}
+
+function findSection(content: string, section: string): { heading: MarkdownHeading; end: number } | null {
+  const target = section
+    .split('>')
+    .map((part) => part.trim().replace(/^#+/, '').trim().toLocaleLowerCase())
+    .filter(Boolean);
+  if (target.length === 0) return null;
+
+  const headings = markdownHeadings(content);
+  const headingIndex = headings.findIndex((heading) => {
+    const path = heading.path.map((part) => part.toLocaleLowerCase());
+    return target.length === 1 ? path[path.length - 1] === target[0] : path.join('\u0000') === target.join('\u0000');
+  });
+  if (headingIndex < 0) return null;
+
+  const heading = headings[headingIndex];
+  const nextHeading = headings.slice(headingIndex + 1).find((candidate) => candidate.level <= heading.level);
+  return { heading, end: nextHeading?.index ?? content.length };
+}
+
 export function markdownSectionHeadings(content: string | null): string[] {
   if (content === null) return [];
   const headings = new Set<string>();
@@ -33,20 +76,12 @@ export function buildProposalPreview({
   currentContent,
 }: BuildProposalPreviewInput): SectionProposalPreview {
   const title = section.trim().replace(/^#+/, '').trim();
-  const escapedTitle = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const headingPattern = new RegExp(`^(#+[ \\t]+${escapedTitle}[ \\t]*)$`, 'gm');
-  const headingMatch = currentContent === null ? null : headingPattern.exec(currentContent);
   const currentContentAvailable = currentContent !== null;
   let currentSection: string | null = null;
+  const sectionMatch = currentContent === null ? null : findSection(currentContent, section);
 
-  if (headingMatch && currentContent !== null) {
-    const nextHeading = /^#\s/gm;
-    nextHeading.lastIndex = headingPattern.lastIndex;
-    const boundaryMatch = nextHeading.exec(currentContent);
-    currentSection = currentContent.slice(
-      headingMatch.index,
-      boundaryMatch?.index ?? currentContent.length,
-    ).trimEnd();
+  if (sectionMatch && currentContent !== null) {
+    currentSection = currentContent.slice(sectionMatch.heading.index, sectionMatch.end).trimEnd();
   }
 
   if (operation === 'add') {
@@ -69,7 +104,7 @@ export function buildProposalPreview({
     return { applicable: true, currentContentAvailable, currentSection, resultingSection: null };
   }
 
-  const header = currentSection.split(/\r?\n/, 1)[0] ?? headingMatch?.[0] ?? '';
+  const header = currentSection.split(/\r?\n/, 1)[0] ?? '';
   return {
     applicable: true,
     currentContentAvailable,

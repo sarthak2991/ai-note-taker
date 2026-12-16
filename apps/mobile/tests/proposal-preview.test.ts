@@ -35,6 +35,32 @@ describe('buildProposalPreview', () => {
     });
   });
 
+  it('matches replace and remove proposals using case-insensitive nested heading paths', () => {
+    const currentContent = '# Plan\n\n## Summary\nOld summary.\n### Details\nOld details.\n## Timeline\nOld timeline.';
+
+    expect(buildProposalPreview({
+      operation: 'replace',
+      section: 'PLAN > summary > details',
+      patchContent: 'Revised details.',
+      currentContent,
+    })).toMatchObject({
+      applicable: true,
+      currentSection: '### Details\nOld details.',
+      resultingSection: '### Details\nRevised details.',
+    });
+
+    expect(buildProposalPreview({
+      operation: 'remove',
+      section: 'PLAN > SUMMARY',
+      patchContent: '',
+      currentContent,
+    })).toMatchObject({
+      applicable: true,
+      currentSection: '## Summary\nOld summary.\n### Details\nOld details.',
+      resultingSection: null,
+    });
+  });
+
   it('removes only the matched section and reports no resulting section', () => {
     const preview = buildProposalPreview({
       operation: 'remove',
@@ -72,11 +98,10 @@ describe('buildProposalPreview', () => {
         section: 'summary',
         patchContent: 'Updated summary.',
         currentContent,
-      })).toEqual({
-        applicable: false,
+      })).toMatchObject({
+        applicable: true,
         currentContentAvailable: true,
-        currentSection: null,
-        resultingSection: null,
+        currentSection: '## Summary\nCurrent summary.',
       });
     }
   });
