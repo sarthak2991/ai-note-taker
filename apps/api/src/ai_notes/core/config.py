@@ -164,6 +164,9 @@ class Settings(BaseSettings):
     ingestion_worker_max_attempts: int = 3
     retention_worker_interval_seconds: int = Field(default=21_600, ge=60)
     mcp_add_expiry_worker_interval_seconds: int = Field(default=60, ge=5)
+    conversation_cleanup_worker_interval_seconds: int = Field(default=3_600, ge=60)
+    conversation_cleanup_grace_hours: int = Field(default=24, ge=1)
+    conversation_cleanup_batch_size: int = Field(default=100, ge=1, le=1_000)
     retention_grace_hours: int = Field(default=24, ge=1)
     retention_batch_size: int = Field(default=100, ge=1, le=1_000)
     retention_log_days: int = Field(default=7, ge=1, le=365)
