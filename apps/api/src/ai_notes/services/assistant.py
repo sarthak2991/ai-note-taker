@@ -502,13 +502,12 @@ class AssistantService:
         retrieval_strategy: RetrievalStrategy | None = None,
         expected_create_name: str | None = None,
         defer_conversation_persistence: bool = False,
-    ) -> AssistantReply:
         progress: Callable[[str, int | None, int | None], Awaitable[None]] | None = None,
+    ) -> AssistantReply:
         raw_prompt = prompt.strip()
         route, prompt, effective_response_mode = self._resolve_request(
             prompt=prompt, explicit_route=explicit_route, response_mode=response_mode
         )
-        if add_to_note_answer is not None:
         if progress and route == AssistantRoute.ANSWER_FROM_NOTES:
             await progress("Finding relevant sources", None, None)
         elif progress and route == AssistantRoute.COMBINED_ANSWER:
@@ -519,6 +518,7 @@ class AssistantService:
             await progress("Checking selected documents", None, None)
         elif progress and route == AssistantRoute.UPDATE_NOTE:
             await progress("Finding matching notes", None, None)
+        if add_to_note_answer is not None:
             if route != AssistantRoute.UPDATE_NOTE:
                 raise AssistantError("An answer can only be added to a note with an update action.")
             prompt = self._build_add_to_note_prompt(add_to_note_answer)
@@ -628,11 +628,11 @@ class AssistantService:
             AssistantRoute.UPDATE_NOTE,
         }:
             conversation_context = [*prior_context, *conversation_context]
-        sources = await self._sources(
         if progress and route == AssistantRoute.CREATE_NOTE:
             await progress("Finding supporting content", None, None)
         elif progress and route == AssistantRoute.UPDATE_NOTE and attachment_ids:
             await progress("Matching supporting content", None, None)
+        sources = await self._sources(
             session,
             user=user,
             workspace=workspace,
@@ -748,9 +748,9 @@ class AssistantService:
                 raise AssistantUnavailableError("Add at least one personal AI provider key.")
             safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
             if route == AssistantRoute.COMBINED_ANSWER:
-                note_answer = await active_provider.generate(
                 if progress:
                     await progress("Generating answer", None, None)
+                note_answer = await active_provider.generate(
                     prompt=prompt,
                     route=AssistantRoute.ANSWER_FROM_NOTES,
                     sources=sources,
@@ -875,9 +875,9 @@ class AssistantService:
                         run.id,
                         selected_path,
                     )
-                generated = await self._generate_create_proposal(
                 if progress:
                     await progress("Drafting note", None, None)
+                generated = await self._generate_create_proposal(
                     provider=active_provider,
                     prompt=prompt,
                     sources=sources,
@@ -889,9 +889,9 @@ class AssistantService:
                     include_default_create_guidance=include_default_create_guidance,
                 )
             elif route == AssistantRoute.UPDATE_NOTE:
-                generated = await self._generate_update_proposal(
                 if progress:
                     await progress("Drafting changes", None, None)
+                generated = await self._generate_update_proposal(
                     provider=active_provider,
                     prompt=prompt,
                     sources=sources,
@@ -902,9 +902,9 @@ class AssistantService:
                     conversation_context=conversation_context,
                 )
             else:
-                generated = await active_provider.generate(
                 if progress and route in READ_ROUTES:
                     await progress("Generating answer", None, None)
+                generated = await active_provider.generate(
                     prompt=prompt,
                     route=route,
                     sources=sources,
@@ -921,7 +921,6 @@ class AssistantService:
                         else None
                     ),
                 )
-            reply = await self._persist_result(
             if progress:
                 if route in READ_ROUTES:
                     await progress("Saving response", None, None)
@@ -929,6 +928,7 @@ class AssistantService:
                     await progress("Saving proposal", None, None)
                 elif route == AssistantRoute.UPDATE_NOTE:
                     await progress("Saving proposals", None, None)
+            reply = await self._persist_result(
                 session,
                 user=user,
                 workspace=workspace,
@@ -950,7 +950,6 @@ class AssistantService:
                     else "notes"
                 ),
             )
-        except GenerativeAiError as error:
             if progress:
                 if route in READ_ROUTES:
                     await progress("Answer ready", None, None)
@@ -958,6 +957,7 @@ class AssistantService:
                     await progress("Ready for review", None, None)
                 elif route == AssistantRoute.UPDATE_NOTE:
                     await progress("Ready for review", None, None)
+        except GenerativeAiError as error:
             run.status = "failed"
             run.error_code = error.error_code or "provider_error"
             run.completed_at = datetime.now(UTC)
@@ -1784,8 +1784,8 @@ class AssistantService:
         selected_document_chunk_ids_by_note: dict[str, list[str]] | None = None,
         additional_sources: list[GroundingSource] | None = None,
         defer_conversation_persistence: bool = False,
-    ) -> list[AssistantReply]:
         progress: Callable[[str, int | None, int | None], Awaitable[None]] | None = None,
+    ) -> list[AssistantReply]:
         """Create one independently approvable update proposal for each selected note."""
         unique_note_ids = list(dict.fromkeys(note_ids))
         if not unique_note_ids:
@@ -1830,10 +1830,9 @@ class AssistantService:
                     explicit_route=AssistantRoute.UPDATE_NOTE.value,
                     additional_sources=additional_sources,
                     defer_conversation_persistence=defer_conversation_persistence,
-                )
                     progress=None,
+                )
             )
-        self._log("Selected note updates proposed", workspace, user, workspace.id)
             if progress and total > 1:
                 await progress("Drafting changes", index, total)
             if progress:
@@ -1842,6 +1841,7 @@ class AssistantService:
                     index if total > 1 else None,
                     total if total > 1 else None,
                 )
+        self._log("Selected note updates proposed", workspace, user, workspace.id)
         return replies
 
     async def submit_update_flow(
@@ -1855,14 +1855,14 @@ class AssistantService:
         source_note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
         selected_chunk_ids: list[str] | None = None,
-    ) -> list[AssistantReply]:
         progress: Callable[[str, int | None, int | None], Awaitable[None]] | None = None,
+    ) -> list[AssistantReply]:
         """Resolve UI Update targets and return one reviewable proposal per note."""
         targets = list(dict.fromkeys(note_ids))
         attachments = list(dict.fromkeys(attachment_ids or []))
-        selected_document_ids_by_note: dict[str, list[str]] | None = None
         if progress:
             await progress("Finding matching notes", None, None)
+        selected_document_ids_by_note: dict[str, list[str]] | None = None
         target_chunk_ids = selected_chunk_ids
         if attachments:
             # Explicitly selected targets are the allowlist for document mapping.
@@ -1874,9 +1874,9 @@ class AssistantService:
                 attachment_ids=attachments,
                 selected_target_ids=targets or None,
             )
-            if not targets:
             if progress:
                 await progress("Matching supporting content", None, None)
+            if not targets:
                 raise AssistantError(
                     "No selected notes matched the update sources."
                     if note_ids
@@ -1891,7 +1891,7 @@ class AssistantService:
                 session,
                 workspace_id=workspace.id,
                 prompt=prompt,
-                limit=None,
+                limit=8,
                 min_score=0.75,
                 viewer_user_id=user.id,
                 note_only=True,
@@ -1920,8 +1920,8 @@ class AssistantService:
             attachment_ids=attachments,
             selected_chunk_ids=target_chunk_ids,
             selected_document_chunk_ids_by_note=selected_document_ids_by_note,
-        )
             progress=progress,
+        )
 
     async def _update_targets_from_attachments(
         self,
@@ -2010,7 +2010,7 @@ class AssistantService:
                 prompt=prompt,
                 revisions_by_note_id={},
                 revisions_by_attachment_id=revisions,
-                limit=None,
+                limit=8,
                 min_score=0.75,
             )
             if not document_chunks:
@@ -2039,8 +2039,7 @@ class AssistantService:
                 session,
                 workspace_id=workspace.id,
                 prompt=document_chunk.text,
-                limit=None,
-                min_score=0.70,
+                limit=8,
                 viewer_user_id=user.id,
                 note_only=True,
             )
@@ -3725,8 +3724,7 @@ class AssistantService:
                         workspace_id=workspace.id,
                         prompt=document_chunk.text,
                         revisions_by_note_id=target_revisions,
-                        limit=None,
-                        min_score=0.70,
+                        limit=8,
                     )
                     for note_chunk in matched_notes:
                         if note_chunk.chunk_id in seen_note_chunks:
@@ -3879,7 +3877,7 @@ class AssistantService:
                                 parent_ids=source.parent_ids,
                             )
                         )
-            existing_source_refs = {source.ref for source in sources}
+            unmapped_chunks: list[tuple[RetrievedChunk, AttachmentView | GroundingSource]] = []
             for chunk in document_chunks:
                 resolved = document_source(chunk)
                 if resolved is None:
@@ -3889,37 +3887,34 @@ class AssistantService:
                     continue
                 document_mappings = mappings_by_document_chunk.get(chunk.chunk_id, [])
                 if not document_mappings:
-                    ref = f"unmapped-{chunk.chunk_id}"
-                    duplicate_index = 2
-                    while ref in existing_source_refs:
-                        ref = f"unmapped-{chunk.chunk_id}-{duplicate_index}"
-                        duplicate_index += 1
-                    existing_source_refs.add(ref)
-                    sources.append(
-                        GroundingSource(
-                            ref=ref,
-                            note_id=None,
-                            attachment_id=(
-                                source.id if isinstance(source, AttachmentView) else None
-                            ),
-                            source_type=(
-                                source.source_type
-                                if isinstance(source, GroundingSource)
-                                else "update_evidence"
-                            ),
-                            drive_file_id=source.drive_file_id,
-                            name=source.name,
-                            revision_id=chunk.revision_id,
-                            content=_format_chunk_grounding_content(
-                                description=chunk.card_description,
-                                text=chunk.text,
-                            ),
-                            section_path=chunk.section_path,
-                            line_start=chunk.line_start,
-                            line_end=chunk.line_end,
-                            parent_ids=source.parent_ids,
+                    unmapped_chunks.append(
+                        (
+                            chunk,
+                            source,
                         )
                     )
+                    continue
+            if unmapped_chunks:
+                global_content = "\n\n".join(
+                    f"UNMAPPED SOURCE CHUNK {chunk.chunk_id} ({source.name}):\n"
+                    + _format_chunk_grounding_content(
+                        description=chunk.card_description,
+                        text=chunk.text,
+                    )
+                    for chunk, source in unmapped_chunks
+                )
+                sources.append(
+                    GroundingSource(
+                        ref="global-update-context",
+                        note_id=None,
+                        attachment_id=None,
+                        source_type="update_global_context",
+                        drive_file_id="update-global-context",
+                        name="Unmapped update source context",
+                        revision_id=None,
+                        content=global_content,
+                    )
+                )
             return sources
         if route == AssistantRoute.CREATE_NOTE and self.card_context_builder and attachments:
             return sources
