@@ -338,7 +338,11 @@ ai-note-taker/
   It loads selected Drive notes, reads the direct `RULES.md` for their folder (or the `AI Notes`
   root when selected sources span folders), and uses
   the best-fit configured provider with the requesting user's personal key to produce section patches, persists AI audit records, validates
-  citations/proposals, and creates separately approvable proposals per changed section.
+  citations/proposals, and creates separately approvable proposals per changed section. Update
+  evidence is packed by serialized request capacity; oversized section evidence continues across
+  sequential calls, carrying the full latest patch draft, validating each response, and unioning
+  original citations into one final patch for that section. The Update route has no aggregate
+  character-count rejection; other route limits remain in force.
   `services/user_ai_preferences.py` validates one non-secret, versioned JSON
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
@@ -811,8 +815,10 @@ flowchart TD
     R --> UC[Extract target notes and actionable content]
     UC --> MAP[Internal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
     MAP --> INVERT[Invert to note-section groups; omit scores from provider context]
-    INVERT --> PACK[Pack complete note-section groups plus shared unmapped context]
+    INVERT --> PACK[Measure serialized Update calls; pack whole mapped document chunks]
+    PACK -->|oversized section: preserve section context, carry full patch draft, validate each response, union citations| CONT[Sequential section continuation]
     PACK --> C[Provider update proposal]
+    CONT -->|one final patch per section| C
     C -->|cited section patches + source provenance| A
     C -->|missing supporting citations: reject before approval| EH
     C -->|no suitable target| GN[Update or propose shared General note]

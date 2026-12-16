@@ -3377,14 +3377,35 @@ class AssistantService:
         provider_sources = [
             source for source in sources if source.source_type != "update_evidence_registry"
         ]
+        results: list[GeneratedResult] = []
+        ordinary_sources: list[GroundingSource] = []
+        oversized_sources: list[GroundingSource] = []
+        for source in provider_sources:
+            request_tokens = self._create_request_tokens(
+                [source],
+                prompt=prompt,
+                instructions=instructions,
+                conversation_context=conversation_context,
+                route=AssistantRoute.UPDATE_NOTE,
+            )
+            input_budget = self._create_input_budget(
+                provider,
+                completion_tokens_override=self._action_completion_tokens(1),
+            )
+            destination = ordinary_sources
+            if request_tokens > input_budget:
+                if source.note_id is not None and source.section_path:
+                    destination = oversized_sources
+            destination.append(source)
+
         batches = self._source_batches(
             provider,
-            provider_sources,
+            ordinary_sources,
             prompt=prompt,
             instructions=instructions,
             conversation_context=conversation_context,
-        )
-        results: list[GeneratedResult] = []
+            route=AssistantRoute.UPDATE_NOTE,
+        ) if ordinary_sources else []
         for batch in batches:
             results.append(
                 await provider.generate(
@@ -3399,6 +3420,337 @@ class AssistantService:
                     max_completion_tokens=self._action_completion_tokens(len(batch)),
                 )
             )
+
+        for source in oversized_sources:
+            provider_cap = self._update_extraction_provider_cap()
+            draft: str | None = None
+            carried_refs: tuple[str, ...] = ()
+            final_proposal: GeneratedProposal | None = None
+            section_key: str | None = None
+            marker = "\nMAPPED DOCUMENT CHUNKS:\n"
+            section_content_marker = "section content:\n"
+            initial_section_content = (
+                source.content.split(section_content_marker, 1)[1].split(marker, 1)[0]
+                if section_content_marker in source.content
+                else ""
+            )
+            initial_section_output_tokens = math.ceil(len(initial_section_content) / 4)
+
+            def update_output_reserve(evidence_text: str, carried_draft: str | None) -> int:
+                evidence_tokens = (
+                    self._update_extraction_desired_tokens(
+                        [replace(source, content=evidence_text)]
+                    )
+                    if evidence_text
+                    else 0
+                )
+                base_tokens = max(
+                    math.ceil(len(carried_draft or "") / 4),
+                    initial_section_output_tokens if carried_draft is None else 0,
+                )
+                return max(160, base_tokens + evidence_tokens)
+
+            def request_fits(
+                request_sources: list[GroundingSource],
+                *,
+                request_prompt: str,
+                completion_tokens: int,
+            ) -> bool:
+                try:
+                    input_budget = self._create_input_budget(
+                        provider,
+                        completion_tokens_override=completion_tokens,
+                    )
+                except AssistantCapacityError:
+                    return False
+                return self._create_request_tokens(
+                    request_sources,
+                    prompt=request_prompt,
+                    instructions=instructions,
+                    conversation_context=conversation_context,
+                    route=AssistantRoute.UPDATE_NOTE,
+                ) <= input_budget
+
+            if marker in source.content:
+                section_header, document_content = source.content.split(marker, 1)
+                document_blocks = re.split(r"(?m)(?=^DOCUMENT SOURCE )", document_content)
+                document_blocks = [block for block in document_blocks if block.strip()]
+                first_combined = (
+                    f"{section_header}{marker}{document_blocks[0]}"
+                    if document_blocks
+                    else section_header
+                )
+                first_source = replace(source, content=first_combined)
+                first_fits = request_fits(
+                    [first_source],
+                    request_prompt=prompt,
+                    completion_tokens=update_output_reserve(
+                        first_combined.split(marker, 1)[1]
+                        if marker in first_combined
+                        else "",
+                        None,
+                    ),
+                )
+                evidence_segments = (
+                    [first_combined, *document_blocks[1:]]
+                    if first_fits
+                    else [section_header, *document_blocks]
+                )
+            else:
+                evidence_segments = [source.content]
+            segment_index = 0
+            offset = 0
+            while segment_index < len(evidence_segments):
+                source_content = evidence_segments[segment_index]
+                if offset >= len(source_content):
+                    segment_index += 1
+                    offset = 0
+                    continue
+                if draft is not None and math.ceil(len(draft) / 4) > provider_cap:
+                    raise AssistantCapacityError(
+                        "The revised update section exceeds provider output capacity."
+                    )
+                continuation = draft is not None
+                continuation_source = (
+                    GroundingSource(
+                        ref="update-continuation-draft",
+                        note_id=source.note_id,
+                        drive_file_id=source.drive_file_id,
+                        name=source.name,
+                        revision_id=source.revision_id,
+                        content=(
+                            "PRIOR COMPLETE SECTION PATCH DRAFT; revise this draft and return "
+                            "the full section patch:\n"
+                            f"{draft}\n\nORIGINAL CITATION REFS:\n"
+                            + "\n".join(carried_refs)
+                        ),
+                        source_type="draft",
+                        section_path=source.section_path,
+                        parent_ids=source.parent_ids,
+                    )
+                    if continuation
+                    else None
+                )
+                prompt_for_call = prompt
+                if continuation:
+                    prompt_for_call += (
+                        "\n\nContinue the same target section. Use the prior complete patch "
+                        "as the draft, apply the new evidence, and return exactly one complete "
+                        "patch for that section. Cite only original supplied source refs; never "
+                        "cite update-continuation-draft."
+                    )
+                packed_segment_count = 1
+                if offset == 0:
+                    packed_content = source_content
+                    candidate_index = segment_index + 1
+                    while candidate_index < len(evidence_segments):
+                        candidate_content = (
+                            packed_content + "\n\n" + evidence_segments[candidate_index]
+                        )
+                        candidate_fragment = replace(
+                            source,
+                            content=(
+                                "UPDATE SECTION EVIDENCE (sequential parts):\n"
+                                + candidate_content
+                            ),
+                        )
+                        candidate_sources = (
+                            [continuation_source, candidate_fragment]
+                            if continuation_source is not None
+                            else [candidate_fragment]
+                        )
+                        candidate_output = update_output_reserve(
+                            candidate_content,
+                            draft,
+                        )
+                        candidate_fits = candidate_output <= provider_cap and request_fits(
+                            candidate_sources,
+                            request_prompt=prompt_for_call,
+                            completion_tokens=candidate_output,
+                        )
+                        if not candidate_fits:
+                            break
+                        packed_content = candidate_content
+                        packed_segment_count += 1
+                        candidate_index += 1
+                    source_content = packed_content
+
+                fragment_prefix = ""
+                document_content_marker = "\ncontent:\n"
+                if (
+                    source_content.startswith("DOCUMENT SOURCE ")
+                    and document_content_marker in source_content
+                ):
+                    document_header, document_body = source_content.split(
+                        document_content_marker, 1
+                    )
+                    whole_document = replace(source, content=source_content)
+                    whole_document_output = update_output_reserve(document_body, draft)
+                    whole_document_fits = whole_document_output <= provider_cap and request_fits(
+                        [whole_document],
+                        request_prompt=prompt_for_call,
+                        completion_tokens=whole_document_output,
+                    )
+                    if not whole_document_fits:
+                        fragment_prefix = document_header + document_content_marker
+                        source_content = document_body
+
+                def rendered_evidence(start: int, end: int) -> str:
+                    return fragment_prefix + source_content[start:end]
+
+                def fits(end: int) -> bool:
+                    fragment = replace(
+                        source,
+                        content=(
+                            "UPDATE SECTION EVIDENCE (sequential part):\n"
+                            + rendered_evidence(offset, end)
+                        ),
+                    )
+                    request_sources = (
+                        [continuation_source, fragment]
+                        if continuation_source is not None
+                        else [fragment]
+                    )
+                    output_reserve = update_output_reserve(
+                        rendered_evidence(offset, end),
+                        draft,
+                    )
+                    if output_reserve > provider_cap:
+                        return False
+                    return request_fits(
+                        request_sources,
+                        request_prompt=prompt_for_call,
+                        completion_tokens=output_reserve,
+                    )
+
+                low, high = offset + 1, len(source_content)
+                best = offset
+                while low <= high:
+                    middle = (low + high) // 2
+                    if fits(middle):
+                        best = middle
+                        low = middle + 1
+                    else:
+                        high = middle - 1
+                if best == offset:
+                    raise AssistantContextLimitError(
+                        "An update section and its draft cannot fit the provider input budget."
+                    )
+                if best < len(source_content):
+                    boundary = max(
+                        source_content.rfind("\n", offset, best),
+                        source_content.rfind(" ", offset, best),
+                    )
+                    if boundary > offset:
+                        best = boundary + 1
+                if not fits(best):
+                    raise AssistantContextLimitError(
+                        "A split update section fragment exceeds the provider input budget."
+                    )
+                fragment = replace(
+                    source,
+                    content=(
+                        "UPDATE SECTION EVIDENCE (sequential part):\n"
+                        + rendered_evidence(offset, best)
+                    ),
+                )
+                request_sources = (
+                    [continuation_source, fragment]
+                    if continuation_source is not None
+                    else [fragment]
+                )
+                output_reserve = update_output_reserve(
+                    rendered_evidence(offset, best),
+                    draft,
+                )
+                if output_reserve > provider_cap:
+                    raise AssistantCapacityError(
+                        "The revised update section exceeds provider output capacity."
+                    )
+                local_source_refs = {
+                    source.ref,
+                    *re.findall(r"(?m)^DOCUMENT SOURCE ([^\s]+)", fragment.content),
+                }
+                if continuation_source is not None:
+                    local_source_refs.update(carried_refs)
+                actual_tokens = self._create_request_tokens(
+                    request_sources,
+                    prompt=prompt_for_call,
+                    instructions=instructions,
+                    conversation_context=conversation_context,
+                    route=AssistantRoute.UPDATE_NOTE,
+                )
+                actual_budget = self._create_input_budget(
+                    provider,
+                    completion_tokens_override=output_reserve,
+                )
+                if actual_tokens > actual_budget:
+                    raise AssistantContextLimitError(
+                        "An update section continuation exceeds provider input capacity."
+                    )
+                result = await provider.generate(
+                    prompt=prompt_for_call,
+                    route=AssistantRoute.UPDATE_NOTE,
+                    sources=request_sources,
+                    instructions=instructions,
+                    safety_identifier=safety_identifier,
+                    api_key=api_key,
+                    api_keys=api_keys,
+                    conversation_context=conversation_context,
+                    max_completion_tokens=output_reserve,
+                )
+                if result.kind != "proposal" or result.proposal is None:
+                    raise GenerativeAiError("Provider did not return an update section patch.")
+                proposal = result.proposal
+                if (
+                    proposal.operation != "update_note"
+                    or proposal.target_id != source.note_id
+                    or len(proposal.patches) != 1
+                ):
+                    raise GenerativeAiError("Provider returned an invalid update section patch.")
+                patch = proposal.patches[0]
+                if (
+                    not patch.section.strip()
+                    or patch.operation not in {"add", "replace", "remove"}
+                    or (patch.operation == "remove" and patch.content.strip())
+                    or (patch.operation != "remove" and not patch.content.strip())
+                    or not proposal.source_refs
+                    or not patch.source_refs
+                ):
+                    raise GenerativeAiError("Provider returned an invalid update section patch.")
+                current_section_key = patch.section.casefold()
+                if section_key is not None and current_section_key != section_key:
+                    raise AssistantConflictError(
+                        "Update continuation changed its target section."
+                    )
+                section_key = current_section_key
+                allowed_refs = local_source_refs
+                if (
+                    set(proposal.source_refs) - allowed_refs
+                    or set(patch.source_refs) - allowed_refs
+                ):
+                    raise GenerativeAiError("Provider cited an unknown update source.")
+                carried_refs = tuple(
+                    dict.fromkeys((*carried_refs, *proposal.source_refs, *patch.source_refs))
+                )
+                if not patch.content.strip() and patch.operation != "remove":
+                    raise GenerativeAiError("Provider returned an empty update section patch.")
+                final_proposal = replace(
+                    proposal,
+                    source_refs=carried_refs,
+                    patches=(replace(patch, source_refs=carried_refs),),
+                )
+                draft = patch.content
+                offset = best
+                if offset >= len(source_content):
+                    segment_index += packed_segment_count
+                    offset = 0
+            if final_proposal is None:
+                raise GenerativeAiError("Provider did not return an update section patch.")
+            # A sequential section contributes one final patch; intermediate drafts are
+            # replaced while their validated citation refs remain attached.
+            results.append(replace(result, proposal=final_proposal))
+
         proposals = [
             result.proposal
             for result in results
@@ -3831,11 +4183,6 @@ class AssistantService:
                         section_content=content,
                         mapped_documents=mapped_documents,
                     )
-                    total += len(grouped_content)
-                    if total > self.max_context_characters:
-                        raise AssistantContextLimitError(
-                            "Relevant update sections exceed the assistant context limit."
-                        )
                     sources.append(
                         GroundingSource(
                             ref=(

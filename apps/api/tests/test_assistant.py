@@ -370,6 +370,7 @@ def _update_flow_chunk(
     importance: str = "core",
     score: float = 0.9,
     embedding: tuple[float, float] = (1.0, 0.0),
+    section_path: tuple[str, ...] = ("Launch",),
 ) -> RetrievedChunk:
     return RetrievedChunk(
         chunk_id=chunk_id,
@@ -380,7 +381,7 @@ def _update_flow_chunk(
         name=f"{attachment_id or note_id}.md",
         revision_id="revision-1",
         text=text,
-        section_path=("Launch",),
+        section_path=section_path,
         line_start=1,
         line_end=2,
         score=score,
@@ -713,6 +714,220 @@ async def test_update_provider_receives_unmapped_document_chunks_as_separate_sou
         )
         for source in unmapped_sources
     )
+
+
+@pytest.mark.anyio
+async def test_update_sources_allow_multiple_sections_over_legacy_aggregate_limit(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    workspace_service.content = (
+        "# Plan\n\n## Alpha\nAlpha section details.\n\n"
+        "## Beta\nBeta section details."
+    )
+
+    class SectionRetrieval:
+        async def retrieve(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            if kwargs.get("revisions_by_note_id"):
+                return [
+                    _update_flow_chunk(
+                        "alpha", note_id="note-1", text="Alpha section details.",
+                        embedding=(1.0, 0.0), section_path=("Alpha",),
+                    ),
+                    _update_flow_chunk(
+                        "beta", note_id="note-1", text="Beta section details.",
+                        embedding=(0.0, 1.0), section_path=("Beta",),
+                    ),
+                ]
+            return []
+
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+        retrieval_service=SectionRetrieval(),  # type: ignore[arg-type]
+        max_context_characters=1,
+    )
+
+    sources = await service._sources(
+        db_session,
+        user=user,
+        workspace=workspace,
+        note_ids=["note-1"],
+        attachment_ids=[],
+        prompt="Update the plan",
+        grounding_scope="notes",
+        route=AssistantRoute.UPDATE_NOTE,
+        target_note_ids={"note-1"},
+    )
+
+    section_sources = [source for source in sources if source.section_path]
+    assert [source.section_path for source in section_sources] == [
+        ("Alpha",), ("Beta",)
+    ]
+    assert sum(len(source.content) for source in section_sources) > service.max_context_characters
+
+
+@pytest.mark.anyio
+async def test_oversized_update_section_continues_with_full_patch_and_union_citations() -> None:
+    class UpdateContinuationProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            self.calls.append(values)
+            sources = values["sources"]
+            assert isinstance(sources, list)
+            call_number = len(self.calls)
+            if call_number > 1:
+                continuation = next(
+                    (source for source in sources if source.source_type == "draft"),
+                    None,
+                )
+                assert continuation is not None
+                assert "First supported statement." in continuation.content
+                assert "ORIGINAL CITATION REFS:" in continuation.content
+            request_content = "\n".join(source.content for source in sources)
+            has_first_document = "DOCUMENT SOURCE chunk-doc-1" in request_content
+            has_second_document = "DOCUMENT SOURCE chunk-doc-2" in request_content
+            refs = ("source-1",)
+            if has_first_document:
+                refs += ("chunk-doc-1",)
+            if has_second_document:
+                refs += ("chunk-doc-2",)
+            content = "## Plan\nFirst supported statement."
+            if has_second_document:
+                content += "\nSecond supported statement."
+
+            return GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="update_note",
+                    target_id="note-1",
+                    name=None,
+                    content=None,
+                    tag_ids=(),
+                    preview="Update the plan.",
+                    reason="The mapped documents support the update.",
+                    source_refs=refs,
+                    patches=(
+                        SectionPatch(
+                            "Plan", "replace", content, source_refs=refs
+                        ),
+                    ),
+                ),
+            )
+
+    provider = UpdateContinuationProvider(GeneratedResult(kind="proposal"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        create_target_total_tokens=10_000,
+        create_reserved_completion_tokens=1_000,
+        create_safety_margin_tokens=0,
+    )
+    section_content = (
+        "SOURCE NOTE CHUNK\nsection heading/path: Plan\nsection content:\n"
+        "## Plan\nExisting section.\n\nMAPPED DOCUMENT CHUNKS:\n"
+        "DOCUMENT SOURCE chunk-doc-1\nsection heading/path: Plan\ncontent:\n"
+        "Mapped document evidence one.\n"
+        + ("DOC_ONE_EVIDENCE " * 2_000)
+        + "\nDOCUMENT SOURCE chunk-doc-2\nsection heading/path: Plan\ncontent:\n"
+        "Mapped document evidence two.\n"
+        + ("DOC_TWO_EVIDENCE " * 2_000)
+    )
+    sources = [
+        GroundingSource(
+            "source-1", "note-1", "drive-note-1", "Plan.md", "revision-1",
+            section_content, section_path=("Plan",),
+        ),
+        GroundingSource(
+            "chunk-doc-1", None, "drive-doc-1", "Evidence one", "document-revision-1",
+            "Mapped document evidence one.", source_type="update_evidence_registry",
+        ),
+        GroundingSource(
+            "chunk-doc-2", None, "drive-doc-2", "Evidence two", "document-revision-2",
+            "Mapped document evidence two.", source_type="update_evidence_registry",
+        ),
+    ]
+
+    result = await service._generate_update_proposal(
+        provider=provider,
+        prompt="Update the plan using mapped evidence.",
+        sources=sources,
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        api_keys={},
+        conversation_context=[],
+    )
+
+    assert len(provider.calls) >= 2
+    for call in provider.calls:
+        request_sources = call["sources"]
+        assert isinstance(request_sources, list)
+        assert call["max_completion_tokens"] <= provider.max_completion_tokens
+        assert service._create_request_tokens(
+            request_sources,
+            prompt=call["prompt"],
+            instructions=call["instructions"],
+            conversation_context=call["conversation_context"],
+            route=AssistantRoute.UPDATE_NOTE,
+        ) <= service._create_input_budget(
+            provider,
+            completion_tokens_override=call["max_completion_tokens"],
+        )
+    assert result.proposal is not None
+    assert len(result.proposal.patches) == 1
+    assert result.proposal.patches[0].content == (
+        "## Plan\nFirst supported statement.\nSecond supported statement."
+    )
+    assert result.proposal.source_refs == ("source-1", "chunk-doc-1", "chunk-doc-2")
+    assert result.proposal.patches[0].source_refs == (
+        "source-1", "chunk-doc-1", "chunk-doc-2"
+    )
+
+
+@pytest.mark.anyio
+async def test_small_update_section_stays_on_single_provider_call() -> None:
+    proposal = GeneratedProposal(
+        operation="update_note",
+        target_id="note-1",
+        name=None,
+        content=None,
+        tag_ids=(),
+        preview="Update the plan.",
+        reason="The source supports this change.",
+        source_refs=("chunk-doc-1",),
+        patches=(
+            SectionPatch("Plan", "replace", "## Plan\nShip on Friday.", ("chunk-doc-1",)),
+        ),
+    )
+    provider = FakeProvider(GeneratedResult(kind="proposal", proposal=proposal))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    result = await service._generate_update_proposal(
+        provider=provider,
+        prompt="Update the plan",
+        sources=[
+            GroundingSource(
+                "source-1", "note-1", "drive-note-1", "Plan.md", "revision-1",
+                "## Plan\nShip on Friday.", section_path=("Plan",),
+            ),
+            GroundingSource(
+                "chunk-doc-1", None, "drive-doc-1", "Evidence", "document-revision-1",
+                "The launch date is Friday.", source_type="update_evidence_registry",
+            ),
+        ],
+        instructions=[],
+        safety_identifier="test",
+        api_key=None,
+        api_keys={},
+        conversation_context=[],
+    )
+
+    assert len(provider.calls) == 1
+    assert result.proposal == proposal
 
 
 @pytest.mark.anyio
