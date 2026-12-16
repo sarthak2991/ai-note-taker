@@ -292,6 +292,7 @@ class _AuditedProvider:
                     safe_error_code = (
                         error_code
                         if error_code in {
+                            "provider_timeout",
                             "provider_truncated",
                             "provider_incomplete",
                             "invalid_structured_response",

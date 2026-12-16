@@ -6,7 +6,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
-from openai import LengthFinishReasonError
+import httpx
+from openai import APITimeoutError, LengthFinishReasonError
 
 from ai_notes.integrations.generative_ai import (
     _best_fit_manages_provider_failure_logs,
@@ -34,6 +35,23 @@ from ai_notes.services.assistant_prompts import build_legacy_messages
 from ai_notes.services.assistant_routes import AssistantRoute
 
 logger = logging.getLogger(__name__)
+
+
+def _is_timeout_error(error: BaseException) -> bool:
+    """Recognize provider timeouts even when LangChain wraps the transport error."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        candidate = pending.pop()
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        if isinstance(candidate, (APITimeoutError, httpx.TimeoutException, TimeoutError)):
+            return True
+        for nested in (candidate.__cause__, candidate.__context__):
+            if nested is not None:
+                pending.append(nested)
+    return False
 
 
 def _provider_error_details(error: Exception) -> tuple[int | None, str | None]:
@@ -209,6 +227,8 @@ class LangChainGenerativeAiProvider:
         except Exception as error:
             status_code, provider_code = _provider_error_details(error)
             completion = getattr(error, "completion", None)
+            timeout = _is_timeout_error(error)
+            error_code = "provider_timeout" if timeout else provider_code
             self.last_response = {
                 "model": self.model,
                 "error_status": status_code,
@@ -220,7 +240,7 @@ class LangChainGenerativeAiProvider:
                     if completion is not None
                     else {}
                 ),
-                **({"error_code": provider_code} if provider_code else {}),
+                **({"error_code": error_code} if error_code else {}),
             }
             if not _best_fit_manages_provider_failure_logs.get():
                 logger.warning(
@@ -230,8 +250,13 @@ class LangChainGenerativeAiProvider:
                     self.model,
                     type(error).__name__,
                     status_code if status_code is not None else "unknown",
-                    provider_code or "unknown",
+                    error_code or "unknown",
                 )
+            if timeout:
+                raise GenerativeAiError(
+                    f"{self.provider_name} request timed out.",
+                    error_code="provider_timeout",
+                ) from error
             diagnostic = (
                 f" (HTTP {status_code}{f', {provider_code}' if provider_code else ''})"
                 if status_code is not None

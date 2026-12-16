@@ -5885,6 +5885,54 @@ async def test_best_fit_dispatcher_falls_back_on_transport_failure() -> None:
 
 
 @pytest.mark.anyio
+async def test_best_fit_timeout_log_uses_safe_timeout_reason(caplog: pytest.LogCaptureFixture) -> None:
+    class Candidate:
+        api_key = None
+        supports_vision = False
+        model = "test-model"
+
+        def __init__(self, name: str, *, fail: bool = False) -> None:
+            self.provider_name = name
+            self.fail = fail
+            self.last_response: dict[str, str] = {}
+
+        def create_input_token_capacity(self, **_: object) -> int:
+            return 50_000
+
+        async def generate(self, **_: object) -> GeneratedResult:
+            if self.fail:
+                self.last_response = {"error_code": "provider_timeout"}
+                raise GenerativeAiError(
+                    "private timeout details", error_code="provider_timeout"
+                )
+            return GeneratedResult(kind="answer", answer="ok", metadata={"model": self.model})
+
+    caplog.set_level("INFO", logger="ai_notes.integrations.generative_ai")
+    dispatcher = BestFitGenerativeAiProvider(
+        [Candidate("groq", fail=True), Candidate("openrouter")],  # type: ignore[list-item]
+    )
+    result = await dispatcher.generate(
+        prompt="short",
+        route=AssistantRoute.GENERAL_ANSWER,
+        sources=[],
+        instructions=[],
+        safety_identifier="test",
+        api_keys={"groq": "key", "openrouter": "key"},
+        log_context={
+            "household_id": "workspace-1",
+            "actor_email": " Person@Example.com ",
+            "operation_id": "timeout-test",
+        },
+    )
+
+    assert result.answer == "ok"
+    assert "household_id=workspace-1 actor_email=person@example.com" in caplog.text
+    assert "provider=groq model=test-model disposition=fallback" in caplog.text
+    assert "reason=provider_timeout error_code=provider_timeout" in caplog.text
+    assert "private timeout details" not in caplog.text
+
+
+@pytest.mark.anyio
 async def test_best_fit_dispatcher_does_not_fallback_on_authentication_failure() -> None:
     calls: list[str] = []
 

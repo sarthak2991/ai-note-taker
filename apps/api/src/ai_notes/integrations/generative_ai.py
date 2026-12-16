@@ -734,6 +734,7 @@ class BestFitGenerativeAiProvider:
         if not isinstance(error_code, str) and isinstance(error, GenerativeAiError):
             error_code = error.error_code
         allowed_codes = {
+            "provider_timeout",
             "provider_truncated",
             "provider_incomplete",
             "invalid_structured_response",

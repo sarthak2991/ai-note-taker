@@ -463,7 +463,8 @@ ai-note-taker/
   routes, and retains provider finish metadata for audit diagnosis. It classifies OpenAI's
   `LengthFinishReasonError` before LangChain can return its raw response as `provider_truncated`,
   preserving only the `length` finish reason and integer usage totals for BestFit fallback and the
-  household-scoped run log; the general-answer route leaves
+  household-scoped run log; transport timeouts, including LangChain-wrapped timeout exceptions,
+  retain the safe `provider_timeout` reason through BestFit fallback logs; the general-answer route leaves
   provider reasoning enabled;
   it declares explicit vision capability while the existing dispatcher continues to own model selection, quota, and
   fallback. Every
@@ -901,6 +902,8 @@ flowchart TD
     PX -->|model failure: bounded dispatcher fallback| PX
     PX -->|OpenAI LengthFinishReasonError before raw response| TRUNC[Classify provider_truncated; retain length + integer usage]
     TRUNC -->|record failed attempt; household_id + normalized actor_email + run_id| PX
+    PX -->|LangChain-wrapped transport timeout| TIMEOUT[Classify provider_timeout]
+    TIMEOUT -->|record safe timeout reason with scoped context| PX
     PX -->|MCP add_to_notes pre-run extraction| MLOG[Scoped provider logs: household + actor + operation ID]
     MLOG -->|safe reason/status/finish; raw content opt-in only| PX
     PX -->|HTTP 200 structured parse or validation failure| INVALID[Classify invalid_structured_response]
