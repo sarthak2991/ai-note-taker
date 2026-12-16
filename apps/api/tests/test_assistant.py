@@ -3446,14 +3446,20 @@ async def test_note_question_persists_audit_and_validated_citation(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("approve", [True, False])
+@pytest.mark.parametrize(
+    ("approve", "filter_to_second"), [(True, False), (False, False), (True, True)]
+)
 async def test_mcp_proposal_transcript_is_written_only_after_acceptance(
-    db_session: AsyncSession, approve: bool
+    db_session: AsyncSession, approve: bool, filter_to_second: bool
 ) -> None:
     user, workspace = await context(db_session)
     workspace_service = FakeWorkspaceService()
+    mcp_add_sessions = McpAddSessionService(
+        cipher=TokenCipher(Fernet.generate_key().decode())
+    )
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
+        mcp_add_sessions=mcp_add_sessions,
         provider=FakeProvider(
             GeneratedResult(
                 kind="proposal",
@@ -3471,14 +3477,25 @@ async def test_mcp_proposal_transcript_is_written_only_after_acceptance(
         ),
         retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
-    created = await McpAddSessionService(
-        cipher=TokenCipher(Fernet.generate_key().decode())
-    ).create(
+    created = await mcp_add_sessions.create(
         db_session,
         workspace=workspace,
         user=user,
         selected_content=[
-            SelectedContent("Selected answer", "Private selected text", "assistant", "host")
+            SelectedContent(
+                "Selected answer",
+                "Private selected text",
+                "assistant",
+                "host",
+            ),
+            SelectedContent(
+                "Asked answer",
+                "The selected answer.",
+                "assistant",
+                "host",
+                question="What did I select?",
+                answer="The selected answer.",
+            ),
         ],
         idempotency_key=f"transcript-{approve}",
     )
@@ -3496,6 +3513,11 @@ async def test_mcp_proposal_transcript_is_written_only_after_acceptance(
     approval = await db_session.get(ApprovalRequest, result.approval_id)
     assert approval is not None
     approval.mcp_add_session_id = created.session.id
+    if filter_to_second:
+        approval.proposal = {
+            **approval.proposal,
+            "source_refs": [f"host-session-{created.session.id}-2"],
+        }
     await db_session.commit()
 
     assert workspace_service.conversation_messages == {}
@@ -3510,13 +3532,18 @@ async def test_mcp_proposal_transcript_is_written_only_after_acceptance(
 
     if approve:
         assert decided.status == "executed"
-        assert workspace_service.conversation_messages[result.conversation_id] == [
-            "assistant: Replace the plan with the accepted revision."
-        ]
-        assert all(
-            "Private selected text" not in entry
-            for entry in workspace_service.conversation_messages[result.conversation_id]
+        transcript = workspace_service.conversation_messages[result.conversation_id]
+        second_item = (
+            "user: Source: Asked answer\n\nQuestion:\nWhat did I select?\n\n"
+            "Answer:\nThe selected answer."
         )
+        if filter_to_second:
+            assert second_item in transcript
+            assert "user: Source: Selected answer\n\nPrivate selected text" not in transcript
+        else:
+            assert "user: Source: Selected answer\n\nPrivate selected text" in transcript
+            assert second_item in transcript
+        assert "assistant: Replace the plan with the accepted revision." in transcript
     else:
         assert decided.status == "rejected"
         assert workspace_service.conversation_messages == {}

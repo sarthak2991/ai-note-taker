@@ -155,8 +155,8 @@ ai-note-taker/
   responses are validated against their exact refs, then cleaned text and destinations are merged
   in original item order. The model receives the corresponding approximate character allowance at
   four characters per output token. MCP content, question, and answer fields have no individual
-  20,000-character limit; selected content remains bounded by 20 items and 100,000 aggregate
-  content characters, enforced both at input validation and encrypted-session validation.
+  20,000-character limit; selected content remains bounded to 20 items with no aggregate
+  character ceiling, enforced both at input validation and encrypted-session validation.
   Structured results include separate actionable content and destination note names
   keyed to each item; they contain no note candidates or metadata. Destinations come only from the
   instruction, never from selected text. Explicit target IDs apply every selected item to each
@@ -183,7 +183,12 @@ ai-note-taker/
   Drive revision and matching indexed extraction. Stale targets queue or observe durable ingestion
   and return a retry-later result with no approvals or review URL; all existing targets pass this
   barrier before proposal generation begins.
-  linking that conversation to the resulting note. The public tool sequence is `add_to_notes` proposal creation,
+  linking that conversation to the resulting note. After the first successful approval, the original
+  encrypted selected items referenced by the approved proposal are appended to the linked Drive
+  conversation as separate user messages prefixed with their source labels. Conversation items with
+  question/answer fields retain that exact pair in the transcript; missing or expired session content
+  fails the approval transaction. Rejected items and confirmation replays do not append them.
+  The public tool sequence is `add_to_notes` proposal creation,
   later `review_add_to_notes` editing and confirmation-token preparation, then
   `confirm_add_to_notes` token consumption and grouped approval/write processing. A host UI may
   render the returned proposals for review; no pre-call UI selection or confirmation is required
@@ -464,6 +469,15 @@ ai-note-taker/
   runs before reads; the existing stored Google connection is reused, with no new OAuth
   flow. Marked companion files are excluded from sync, import, re-index, retry, worker,
   chunk, embedding, and retrieval paths.
+  The periodic `conversation_cleanup_worker.py` examines aged transient conversation
+  files in workspace Drive roots. It trashes only marker-identified files whose
+  conversations have no note or workspace-item links and whose proposals are
+  all rejected; ambiguous or recoverable approvals remain untouched.
+  `deploy/postgres-conversation-cleanup-role.sql` grants this worker only the
+  columns needed for eligibility, owner OAuth token refresh, and soft deletion.
+  The local launch entry reads `.env.conversation-cleanup.debug`; set its
+  `AI_NOTES_DATABASE_URL` to the dedicated role's PostgreSQL URL and include
+  the existing Google OAuth and token encryption settings.
   `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
   assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini.
   `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
@@ -1051,9 +1065,17 @@ stateDiagram-v2
     ScopeFilter --> UpdateSourceError: image selected; reject unsupported update source
     GroqJudge --> ActionBudget: 400 completion tokens per extracted update item (~1600 characters)
     ActionBudget --> Approval: one independent update proposal per note
-    Approval -->|accepted after Drive write| NoteConversationLink[Persist note ↔ conversation link]
-    Approval -->|rejected/conflict/recovery| NoConversationLink[No provenance link]
-    NoteConversationLink --> NoteViewer[Authenticated full-viewport note reader]
+    state "Persist note ↔ conversation link" as NoteConversationLink
+    state "Append referenced original sources with labels and exact Q&A pairs" as McpTranscript
+    Approval --> NoteConversationLink: accepted after Drive write
+    Approval --> McpTranscript: accepted MCP proposal with matching host-session refs
+    McpTranscript --> NoteConversationLink
+    Approval --> NoConversationLink: rejected, conflict, or recovery
+    NoConversationLink --> ConversationCleanup: settled rejected transcript past grace period
+    ConversationCleanup --> ConversationCleanupCheck{No links or unsettled approvals?}
+    ConversationCleanupCheck -->|yes| ConversationTrash[Trash marked transient Drive file]
+    ConversationCleanupCheck -->|no| ConversationRetain[Keep transcript for review or recovery]
+    NoteConversationLink --> NoteViewer: linked conversation available in note reader
     NoteViewer --> NoteLoad{Load note and linked conversations}
     NoteLoad -->|current request| ConversationCards[Markdown note and conversation cards]
     NoteLoad -->|failure| NoteLoadError[Local error and retry action]
@@ -1139,7 +1161,7 @@ stateDiagram-v2
     McpExpiryCheck --> McpRejectExpired: deadline reached; clear selection and reject pending drafts
     McpExpiryWorker --> McpRejectExpired: periodic cleanup without a user request
     McpConfirm --> McpRejectExpired: direct decision gate rejects expired drafts
-    McpConfirm -->|accepted proposal only; after Drive write| NoteConversationLink
+    McpConfirm --> McpTranscript: accepted proposal after Drive write
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
     ActionSelection --> UpdatePreflight: /create and /update refresh selected Drive revisions and verify matching ingestion
     UpdatePreflight --> IndexPending: stale or missing selected revision; queue durable ingestion and return retry-later response

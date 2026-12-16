@@ -32,6 +32,7 @@ from ai_notes.services.chunk_cards import CardContextBuilder, CrossEncoderChunkR
 from ai_notes.services.docker_operations import DockerOperationsService
 from ai_notes.services.ingestion import IngestionService
 from ai_notes.services.llm_audit import LlmAuditService
+from ai_notes.services.mcp_add_sessions import McpAddSessionService
 from ai_notes.services.onboarding import OnboardingService
 from ai_notes.services.provider_quota import ProviderQuotaService
 from ai_notes.services.retrieval import ChunkEmbeddingService, RetrievalService
@@ -274,6 +275,12 @@ def get_assistant_service() -> AssistantService:
     return AssistantService(
         workspace_service=get_workspace_service(),
         provider=provider,
+        mcp_add_sessions=McpAddSessionService(
+            cipher=TokenCipher(
+                settings.token_encryption_key.get_secret_value()
+                if settings.token_encryption_key else None
+            )
+        ),
         vision_provider=provider,
         credential_service=get_ai_credential_service(),
         max_context_characters=settings.assistant_max_context_characters,

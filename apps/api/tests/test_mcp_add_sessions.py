@@ -155,7 +155,7 @@ async def test_session_rejects_knowledge_origin_limits_and_cross_workspace_reads
 
 
 @pytest.mark.anyio
-async def test_session_accepts_large_item_within_aggregate_limit_and_keeps_aggregate_limit(
+async def test_session_accepts_large_items_without_aggregate_content_cap(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await _owner(db_session)
@@ -192,17 +192,23 @@ async def test_session_accepts_large_item_within_aggregate_limit_and_keeps_aggre
         )
     ) == 20
 
-    with pytest.raises(McpSessionError, match="selected_content_total_too_large"):
-        await service.create(
-            db_session,
-            workspace=workspace,
-            user=user,
-            selected_content=[
-                SelectedContent("First", "x" * 50_001, "user", "host_conversation"),
-                SelectedContent("Second", "y" * 50_001, "user", "host_conversation"),
-            ],
-            idempotency_key="over-aggregate-limit",
-        )
+    large_aggregate = [
+        SelectedContent("First", "x" * 50_001, "user", "host_conversation"),
+        SelectedContent("Second", "y" * 50_001, "assistant", "host_conversation"),
+    ]
+    accepted_large_aggregate = await service.create(
+        db_session,
+        workspace=workspace,
+        user=user,
+        selected_content=large_aggregate,
+        idempotency_key="over-aggregate-limit",
+    )
+    assert await service.read_content(
+        db_session,
+        workspace=workspace,
+        user=user,
+        session_id=accepted_large_aggregate.session.id,
+    ) == tuple(large_aggregate)
 
 
 @pytest.mark.anyio

@@ -18,7 +18,6 @@ from ai_notes.db.models import ApprovalRequest, McpAddSession, User, Workspace
 logger = logging.getLogger(__name__)
 
 MAX_ITEMS = 20
-MAX_TOTAL_CHARACTERS = 100_000
 
 
 class McpSessionError(ValueError):
@@ -363,8 +362,6 @@ class McpAddSessionService:
             if value.answer is not None:
                 item["answer"] = value.answer
             normalized.append(item)
-        if total > MAX_TOTAL_CHARACTERS:
-            raise McpSessionError("selected_content_total_too_large")
         return json.dumps(normalized, ensure_ascii=False, separators=(",", ":")), len(values), total
 
     @staticmethod

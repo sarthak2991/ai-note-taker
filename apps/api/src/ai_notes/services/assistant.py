@@ -48,7 +48,10 @@ from ai_notes.services.assistant_prompts import (
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.ingestion import supports_ingestion_mime_type
 from ai_notes.services.llm_audit import LlmAuditService
-from ai_notes.services.mcp_add_sessions import reject_expired_pending_approvals
+from ai_notes.services.mcp_add_sessions import (
+    McpAddSessionService,
+    reject_expired_pending_approvals,
+)
 from ai_notes.services.retrieval import (
     RetrievalService,
     RetrievedChunk,
@@ -419,6 +422,7 @@ class AssistantService:
         create_safety_margin_tokens: int = 512,
         create_evidence_batch_characters: int | None = None,
         llm_audit: LlmAuditService | None = None,
+        mcp_add_sessions: McpAddSessionService | None = None,
     ) -> None:
         self.workspace_service = workspace_service
         self.provider = provider
@@ -437,6 +441,7 @@ class AssistantService:
         # Kept only for the local-lab compatibility path; API create uses tokens.
         self.create_evidence_batch_characters = create_evidence_batch_characters
         self.llm_audit = llm_audit
+        self.mcp_add_sessions = mcp_add_sessions
 
     def supported_model_map(self) -> dict[str, set[str]]:
         """Return the server allowlist without exposing provider credentials."""
@@ -4582,6 +4587,45 @@ class AssistantService:
             return
         if approval.mcp_add_session_id:
             proposal = approval.edited_proposal or approval.proposal
+            if self.mcp_add_sessions is None:
+                raise RuntimeError("MCP session service is required for approved MCP provenance")
+            selected = await self.mcp_add_sessions.read_content(
+                session, workspace=workspace, user=user,
+                session_id=approval.mcp_add_session_id,
+            )
+            source_refs = proposal.get("source_refs")
+            referenced_indexes: set[int] = set()
+            prefix = f"host-session-{approval.mcp_add_session_id}-"
+            if isinstance(source_refs, list):
+                for source_ref in source_refs:
+                    if isinstance(source_ref, str) and source_ref.startswith(prefix):
+                        try:
+                            referenced_indexes.add(int(source_ref[len(prefix):]))
+                        except ValueError:
+                            continue
+            chosen = [
+                item for index, item in enumerate(selected, start=1)
+                if not referenced_indexes or index in referenced_indexes
+            ]
+            read_context = getattr(self.workspace_service, "read_conversation_context", None)
+            recent = (
+                await read_context(
+                    session, user=user, workspace=workspace,
+                    conversation_id=conversation_id, message_limit=1000,
+                ) if callable(read_context) else []
+            )
+            for item in chosen:
+                source_content = (
+                    f"Question:\n{item.question}\n\nAnswer:\n{item.answer}"
+                    if item.question is not None and item.answer is not None
+                    else item.content
+                )
+                content = f"Source: {item.source_label}\n\n{source_content}"
+                if f"user: {content}" not in recent:
+                    await self.workspace_service.record_conversation_message(
+                        session, user=user, workspace=workspace,
+                        conversation_id=conversation_id, role="user", content=content,
+                    )
             preview = proposal.get("preview")
             if isinstance(preview, str) and preview.strip():
                 read_context = getattr(self.workspace_service, "read_conversation_context", None)
