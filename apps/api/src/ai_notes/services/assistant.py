@@ -1891,7 +1891,7 @@ class AssistantService:
                 session,
                 workspace_id=workspace.id,
                 prompt=prompt,
-                limit=8,
+                limit=None,
                 min_score=0.75,
                 viewer_user_id=user.id,
                 note_only=True,
@@ -2010,7 +2010,7 @@ class AssistantService:
                 prompt=prompt,
                 revisions_by_note_id={},
                 revisions_by_attachment_id=revisions,
-                limit=8,
+                limit=None,
                 min_score=0.75,
             )
             if not document_chunks:
@@ -2039,7 +2039,8 @@ class AssistantService:
                 session,
                 workspace_id=workspace.id,
                 prompt=document_chunk.text,
-                limit=8,
+                limit=None,
+                min_score=0.70,
                 viewer_user_id=user.id,
                 note_only=True,
             )
@@ -3724,7 +3725,8 @@ class AssistantService:
                         workspace_id=workspace.id,
                         prompt=document_chunk.text,
                         revisions_by_note_id=target_revisions,
-                        limit=8,
+                        limit=None,
+                        min_score=0.70,
                     )
                     for note_chunk in matched_notes:
                         if note_chunk.chunk_id in seen_note_chunks:
@@ -3877,7 +3879,7 @@ class AssistantService:
                                 parent_ids=source.parent_ids,
                             )
                         )
-            unmapped_chunks: list[tuple[RetrievedChunk, AttachmentView | GroundingSource]] = []
+            existing_source_refs = {source.ref for source in sources}
             for chunk in document_chunks:
                 resolved = document_source(chunk)
                 if resolved is None:
@@ -3887,34 +3889,37 @@ class AssistantService:
                     continue
                 document_mappings = mappings_by_document_chunk.get(chunk.chunk_id, [])
                 if not document_mappings:
-                    unmapped_chunks.append(
-                        (
-                            chunk,
-                            source,
+                    ref = f"unmapped-{chunk.chunk_id}"
+                    duplicate_index = 2
+                    while ref in existing_source_refs:
+                        ref = f"unmapped-{chunk.chunk_id}-{duplicate_index}"
+                        duplicate_index += 1
+                    existing_source_refs.add(ref)
+                    sources.append(
+                        GroundingSource(
+                            ref=ref,
+                            note_id=None,
+                            attachment_id=(
+                                source.id if isinstance(source, AttachmentView) else None
+                            ),
+                            source_type=(
+                                source.source_type
+                                if isinstance(source, GroundingSource)
+                                else "update_evidence"
+                            ),
+                            drive_file_id=source.drive_file_id,
+                            name=source.name,
+                            revision_id=chunk.revision_id,
+                            content=_format_chunk_grounding_content(
+                                description=chunk.card_description,
+                                text=chunk.text,
+                            ),
+                            section_path=chunk.section_path,
+                            line_start=chunk.line_start,
+                            line_end=chunk.line_end,
+                            parent_ids=source.parent_ids,
                         )
                     )
-                    continue
-            if unmapped_chunks:
-                global_content = "\n\n".join(
-                    f"UNMAPPED SOURCE CHUNK {chunk.chunk_id} ({source.name}):\n"
-                    + _format_chunk_grounding_content(
-                        description=chunk.card_description,
-                        text=chunk.text,
-                    )
-                    for chunk, source in unmapped_chunks
-                )
-                sources.append(
-                    GroundingSource(
-                        ref="global-update-context",
-                        note_id=None,
-                        attachment_id=None,
-                        source_type="update_global_context",
-                        drive_file_id="update-global-context",
-                        name="Unmapped update source context",
-                        revision_id=None,
-                        content=global_content,
-                    )
-                )
             return sources
         if route == AssistantRoute.CREATE_NOTE and self.card_context_builder and attachments:
             return sources
