@@ -708,12 +708,6 @@ class AssistantService:
         )
         session.add(run)
         await session.commit()
-        if not defer_conversation_persistence:
-            await self.workspace_service.record_conversation_message(
-                session, user=user, workspace=workspace, conversation_id=conversation.id,
-                role="user", content=prompt,
-            )
-
         active_provider = _AuditedProvider(
             provider=active_provider,
             audit=self.llm_audit,
@@ -954,6 +948,7 @@ class AssistantService:
                 workspace=workspace,
                 conversation=conversation,
                 run=run,
+                prompt=prompt,
                 route=route,
                 sources=sources,
                 generated=generated,
@@ -3146,6 +3141,7 @@ class AssistantService:
         workspace: Workspace,
         conversation: AiConversation,
         run: AiRun,
+        prompt: str,
         route: AssistantRoute,
         sources: list[GroundingSource],
         generated: GeneratedResult,
@@ -3215,11 +3211,6 @@ class AssistantService:
                 "answer_characters": len(generated.answer),
                 "response_mode": response_mode,
             }
-            if not defer_conversation_persistence:
-                await self.workspace_service.record_conversation_message(
-                    session, user=user, workspace=workspace, conversation_id=conversation.id,
-                    role="assistant", content=generated.answer,
-                )
             await session.commit()
             return AssistantReply(
                 conversation.id,
@@ -3237,11 +3228,6 @@ class AssistantService:
         proposal = generated.proposal
         if allow_no_change and generated.kind == "answer" and not proposal:
             run.result_metadata = {**(run.result_metadata or {}), "judge_decision": "no_change"}
-            if not defer_conversation_persistence:
-                await self.workspace_service.record_conversation_message(
-                    session, user=user, workspace=workspace, conversation_id=conversation.id,
-                    role="assistant", content=generated.answer or "",
-                )
             await session.commit()
             return AssistantReply(
                 conversation.id, run.id, route.value, "no_match", generated.answer, (), None, None
@@ -3343,7 +3329,11 @@ class AssistantService:
             stored_proposals.append(stored)
         session.add_all(approvals)
         await session.commit()
-        if not defer_conversation_persistence:
+        if route == AssistantRoute.UPDATE_NOTE and not defer_conversation_persistence:
+            await self.workspace_service.record_conversation_message(
+                session, user=user, workspace=workspace, conversation_id=conversation.id,
+                role="user", content=prompt,
+            )
             await self.workspace_service.record_conversation_message(
                 session, user=user, workspace=workspace, conversation_id=conversation.id,
                 role="assistant", content=proposal.preview,

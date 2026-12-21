@@ -3407,7 +3407,7 @@ async def test_personal_llamaparse_key_is_encrypted_and_isolated_from_groq(
 
 
 @pytest.mark.anyio
-async def test_note_question_persists_audit_and_validated_citation(
+async def test_note_question_persists_audit_and_validated_citation_without_transcript(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await context(db_session)
@@ -3439,10 +3439,7 @@ async def test_note_question_persists_audit_and_validated_citation(
     assert provider.sources[0].content.startswith("# Plan")
     run = await db_session.get(AiRun, result.run_id)
     assert run is not None and run.status == "completed"
-    assert [
-        message.split(":", 1)[0]
-        for message in workspace_service.conversation_messages[result.conversation_id]
-    ] == ["user", "assistant"]
+    assert workspace_service.conversation_messages == {}
 
 
 @pytest.mark.anyio
@@ -4232,20 +4229,103 @@ async def test_update_drafting_uses_indexed_content_without_a_drive_read(
         retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
-    await service.submit(
+    answer_service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="A transient answer.")),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+    answer_result = await answer_service.submit(
+        db_session, user=user, workspace=workspace, prompt="Question before update",
+        note_ids=[], explicit_route="general_answer",
+    )
+    conversation_id = answer_result.conversation_id
+    assert workspace_service.conversation_messages == {}
+
+    result = await service.submit(
         db_session,
         user=user,
         workspace=workspace,
         prompt="Update the plan",
         note_ids=["note-1"],
         explicit_route="update_note",
+        conversation_id=conversation_id,
     )
 
+    assert result.conversation_id == conversation_id
+    assert workspace_service.conversation_messages[conversation_id] == [
+        "user: Update the plan",
+        "assistant: Update the plan.",
+    ]
     assert workspace_service.update_grounding_calls == ["note-1", "note-1"]
     # The explicit update preflight refreshes the selected live revision before
     # drafting; grounding itself continues to use indexed content without a Drive read.
     assert workspace_service.get_note_calls == ["note-1"]
     assert provider.calls[0]["max_completion_tokens"] == 160
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("route", "generated"),
+    [
+        ("answer_from_notes", GeneratedResult(kind="answer", answer="A grounded answer.")),
+        ("general_answer", GeneratedResult(kind="answer", answer="A general answer.")),
+        ("combined_answer", GeneratedResult(kind="answer", answer="A combined answer.")),
+        (
+            "create_note",
+            GeneratedResult(
+                kind="proposal",
+                proposal=GeneratedProposal(
+                    operation="create_note", target_id=None, name="Draft.md",
+                    content="# Draft", tag_ids=(), preview="Create the draft.",
+                    reason="Requested draft.",
+                ),
+            ),
+        ),
+    ],
+)
+async def test_non_update_assistant_routes_do_not_write_drive_transcripts(
+    db_session: AsyncSession, route: str, generated: GeneratedResult
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(generated),
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    await service.submit(
+        db_session, user=user, workspace=workspace, prompt="Do the request",
+        note_ids=[], explicit_route=route,
+    )
+
+    assert workspace_service.conversation_messages == {}
+
+
+@pytest.mark.anyio
+async def test_update_provider_error_does_not_write_drive_transcripts(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    class FailingProvider(FakeProvider):
+        async def generate(self, **_: object) -> GeneratedResult:
+            raise GenerativeAiError("Provider failed.")
+
+    provider = FailingProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GenerativeAiError):
+        await service.submit(
+            db_session, user=user, workspace=workspace, prompt="Update the plan",
+            note_ids=["note-1"], explicit_route="update_note",
+        )
+
+    assert workspace_service.conversation_messages == {}
 
 
 @pytest.mark.anyio
