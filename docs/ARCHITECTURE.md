@@ -1007,6 +1007,8 @@ stateDiagram-v2
     SurfaceTransition --> Library: fade workspace when motion is allowed; otherwise immediate
     Library --> KeySettings: Configure keys beside Sync Drive; shared reduced-motion-aware route transition
     KeySettings --> ProviderSetup: open key configuration page
+    ProviderSetup --> ProviderConsole: open official provider key console
+    ProviderConsole --> ProviderSetup: return to save encrypted personal key
     ProviderSetup --> Library: return to workspace; statuses remain masked
     Library --> NotesPanel: Show notes; rows are passive with Re-index
     NotesPanel --> Reindex: explicit Re-index action

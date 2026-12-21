@@ -494,6 +494,18 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText('LlamaParse', { exact: true })).toBeVisible();
   });
 
+  test('hides MCP token controls while keeping provider links available', async ({ page }) => {
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await expect(page.getByText('MCP client connections', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'MCP connection label' })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'MCP token expiry in days' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Create MCP token' })).toHaveCount(0);
+    for (const label of ['Get a LlamaParse API key', 'Get gemini API key', 'Get NVIDIA NIM API key', 'Get openrouter API key']) {
+      await expect(page.getByRole('link', { name: new RegExp(label) })).toBeVisible();
+    }
+    await expect(page.getByRole('link', { name: /Get.*API key/ })).toHaveCount(4);
+  });
+
   test('shows only configured provider models and locks configured key inputs', async ({ page }) => {
     await page.route('**/api/v1/assistant/credentials/gemini', async (route) => {
       await json(route, { configured: true });
