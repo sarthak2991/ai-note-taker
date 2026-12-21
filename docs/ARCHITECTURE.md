@@ -32,8 +32,9 @@ ai-note-taker/
   optional group for both `api` and `worker`; the worker always retains its document/OCR
   dependencies. The API wheel includes the shared proposal Markdown JavaScript asset.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
-  correlation, and mounts versioned routers. It maps all failures to a stable,
-  privacy-safe public error contract while retaining correlated server diagnostics.
+  correlation, and mounts versioned routers. Each HTTP request receives a fresh
+  server UUID; 4xx/5xx responses can email the request-isolated formatted log file
+  as an attachment through optional SMTP settings without changing the public error contract.
 - `apps/api/src/ai_notes/drive_sync_scheduler.py` runs as a dedicated deployment process.
   It leases due Drive subscriptions, reconciles through `WorkspaceService`, and advances the
   processed notification watermark only after a successful sync.
@@ -44,6 +45,9 @@ ai-note-taker/
 - `apps/api/src/ai_notes/core/logging.py` configures operational logging.
   Request logs carry `scope=system`, a request or operation identifier, and the
   emitting `source=file:line`; exception logs retain their traceback for the failing call site.
+  A contextvar-backed handler writes every formatted record to a unique temporary file per
+  request, isolated across concurrent requests. On 4xx/5xx, `core/request_alerts.py` attaches
+  the complete file to the SMTP alert; the temporary file is removed after delivery is attempted.
 - `apps/api/src/ai_notes/api/routes/internal_logs.py` exposes a privacy-safe,
   newest-first operational-event viewer only to email addresses configured for internal access.
   It filters by service, API, level/status, method, actor, request ID, search text, and time;
@@ -706,8 +710,12 @@ with even one new chunk fails with a capacity error. Completed sections are appe
 with a title and stable path headings when the user's requested format allows them; CREATE makes no
 final merge call and citations remain original source refs.
 Conversation transcript content is written
-only to marked per-note Drive companion files; PostgreSQL retains opaque conversation/provenance
-metadata and does not store prompts or replies. Completed idempotency retries are rejected rather
+only to marked Drive companion files (transient workspace-root files and linked per-note files); PostgreSQL retains opaque conversation/provenance
+metadata and does not store prompts or replies. Assistant submissions persist conversation text
+only after a validated UPDATE proposal and its approval records commit, then append the user prompt
+followed by the proposal preview. CREATE proposals, answers, no-change results, and failed requests
+do not add transcript messages. MCP requests continue deferring transcript persistence until their
+approval-time provenance flow. Completed idempotency retries are rejected rather
 rather than replaying a response stored in PostgreSQL. Approval decisions additionally persist a
 durable execution identity before any Drive write; Drive markers and intended post-state are
 reconciled before recovery retries, so a confirmed write is finalized without a second write and
@@ -733,6 +741,8 @@ flowchart TD
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
+    L -->|generated request UUID context| RC[Request isolated temporary log file]
+    RC -->|4xx/5xx only; SMTP optional| EM[Email summary with attached complete request log file]
     API --> LAUD[No transcript persistence in LLM audit path]
     API --> EH[Safe error boundary]
     EH -->|code, safe message, request ID| M
@@ -1095,12 +1105,18 @@ stateDiagram-v2
     NoteViewer -->|authorized note access| ConversationDrive[Read per-note Drive conversation file]
     ConversationDrive --> ConversationCards
     ConversationDrive -.->|marked appProperties| IngestionExclusion[Skip conversation artifact]
-    AskAI --> ConversationWrite[Append transcript through existing Drive connection]
+    AskAI --> UpdateProposal{Validated UPDATE proposal?}
+    UpdateProposal -->|yes: approval records committed| UpdateConversation[Append prompt, then proposal preview]
+    UpdateConversation --> ConversationWrite[Write transcript through existing Drive connection]
     ConversationWrite --> ConversationDrive
+    UpdateProposal -->|no: CREATE, QA, no-change, or failure| NoTranscript[No transcript write]
     MCPKnowledge --> MCPHost: ask_knowledge returns answer; transcript write deferred
     Reconcile --> IngestionExclusion
     IngestionExclusion --> Library
     Library --> Reindex: inspect current extraction status
+    Library --> NoteStatus: read or list notes and compare current revision with indexed extraction
+    NoteStatus --> IndexJob: missing current extraction; enqueue exact revision once
+    IndexJob --> Extract: worker indexes queued revision
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: current unindexed note or attachment revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
     Chunks --> Checkpoint: persist extraction and chunks before embeddings/cards
