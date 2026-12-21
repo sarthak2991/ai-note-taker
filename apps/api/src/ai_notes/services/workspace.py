@@ -377,10 +377,17 @@ class WorkspaceService:
             )
         )
         result: list[NoteView] = []
+        queued = False
         for note in notes:
             item = self._cached_drive_item(note, default_mime_type="text/markdown")
             if include_trashed or not item.trashed:
-                result.append(await self._note_with_extraction_status(session, note, item))
+                view, enqueued = await self._note_with_extraction_status(
+                    session, note, item, enqueue_mismatch=True, user=user
+                )
+                queued = queued or enqueued
+                result.append(view)
+        if queued:
+            await session.commit()
         return result
 
     async def list_attachments(
@@ -586,7 +593,12 @@ class WorkspaceService:
                 content = raw.decode("utf-8")
             except UnicodeDecodeError as error:
                 raise WorkspaceContentError("This file is not editable text.") from error
-        return await self._note_with_extraction_status(session, note, item, content)
+        view, queued = await self._note_with_extraction_status(
+            session, note, item, content, enqueue_mismatch=True, user=user
+        )
+        if queued:
+            await session.commit()
+        return view
 
     async def list_note_conversations(
         self,
@@ -1376,7 +1388,8 @@ class WorkspaceService:
         await self.ingestion.requeue(session, job=job)
         await session.commit()
         self._log("Note reindex completed", workspace, user, note.id)
-        return await self._note_with_extraction_status(session, note, item)
+        view, _ = await self._note_with_extraction_status(session, note, item)
+        return view
 
     async def reindex_attachment(
         self, session: AsyncSession, *, user: User, workspace: Workspace, attachment_id: str
@@ -1890,9 +1903,50 @@ class WorkspaceService:
         return await self.drive.download(token, item.id)
 
     async def _note_with_extraction_status(
-        self, session: AsyncSession, note: Note, item: DriveItem, content: str | None = None
-    ) -> NoteView:
+        self,
+        session: AsyncSession,
+        note: Note,
+        item: DriveItem,
+        content: str | None = None,
+        *,
+        enqueue_mismatch: bool = False,
+        user: User | None = None,
+    ) -> tuple[NoteView, bool]:
         version = await self._note_version(session, note, item)
+        enqueued = False
+        if enqueue_mismatch and not item.trashed and supports_ingestion_mime_type(item.mime_type):
+            revision = self._item_revision(item, fallback=f"unknown:{note.drive_file_id}")
+            if version is None:
+                version = self._record_version(session, note, item)
+                await session.flush()
+            extraction = await session.scalar(
+                select(ContentExtraction).where(
+                    ContentExtraction.note_version_id == version.id,
+                    ContentExtraction.source_revision_id == revision,
+                    ContentExtraction.status == "indexed",
+                )
+            )
+            if extraction is None:
+                job = await self.ingestion.enqueue(
+                    session,
+                    workspace_id=note.workspace_id,
+                    note_version_id=version.id,
+                    attachment_id=None,
+                    source_revision_id=revision,
+                    mime_type=item.mime_type,
+                    ocr_tier=_user_ocr_tier(user) if user is not None else DEFAULT_OCR_TIER,
+                )
+                if job.status in {"failed_retryable", "indexed"}:
+                    await self.ingestion.requeue(session, job=job)
+                enqueued = job.status in {"pending", "extracting"}
+                if enqueued and user is not None:
+                    logger.info(
+                        "Note revision auto queued household_id=%s actor_email=%s note_id=%s revision_id=%s",
+                        note.workspace_id,
+                        user.email.strip().casefold(),
+                        note.id,
+                        revision,
+                    )
         job = (
             await session.scalar(
                 select(ExtractionJob).where(ExtractionJob.note_version_id == version.id)
@@ -1905,7 +1959,7 @@ class WorkspaceService:
             extraction_status=self._extraction_status(item, job),
             extraction_error_code=job.error_code if job else None,
             section_sources=version.section_sources if version else None,
-        )
+        ), enqueued
 
     async def _attachment_with_extraction_status(
         self, session: AsyncSession, attachment: Attachment, item: DriveItem

@@ -335,6 +335,120 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
 
 
 @pytest.mark.anyio
+async def test_note_read_requeues_current_revision_when_index_is_stale_idempotently(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Reindex.md", content="# Current"
+    )
+    version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == note.id)
+    )
+    assert version is not None
+    await db_session.execute(
+        ExtractionJob.__table__.delete().where(ExtractionJob.note_version_id == version.id)
+    )
+    db_session.add(
+        ContentExtraction(
+            note_version_id=version.id,
+            source_revision_id="older-revision",
+            status="indexed",
+            extracted_text="# Older",
+        )
+    )
+    await db_session.commit()
+
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+
+    jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(ExtractionJob.note_version_id == version.id)
+        )
+    )
+    assert len(jobs) == 1
+    assert jobs[0].source_revision_id == version.drive_revision_id
+    assert jobs[0].status == "pending"
+
+
+@pytest.mark.anyio
+async def test_note_read_does_not_requeue_current_indexed_revision(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Indexed.md", content="# Current"
+    )
+    version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == note.id)
+    )
+    assert version is not None
+    await db_session.execute(
+        ExtractionJob.__table__.delete().where(ExtractionJob.note_version_id == version.id)
+    )
+    db_session.add(
+        ContentExtraction(
+            note_version_id=version.id,
+            source_revision_id=version.drive_revision_id,
+            status="indexed",
+            extracted_text="# Current",
+        )
+    )
+    await db_session.commit()
+
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+
+    assert await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.note_version_id == version.id)
+    ) is None
+
+
+@pytest.mark.anyio
+async def test_note_read_reactivates_failed_current_revision_job_without_duplicate(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Retry.md", content="# Current"
+    )
+    job = await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.note_version_id.is_not(None))
+    )
+    assert job is not None
+    job.status = "failed_retryable"
+    job.error_code = "temporary_failure"
+    await db_session.commit()
+
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+
+    jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(ExtractionJob.note_version_id == job.note_version_id)
+        )
+    )
+    assert len(jobs) == 1
+    assert jobs[0].id == job.id
+    assert jobs[0].status == "pending"
+
+
+@pytest.mark.anyio
 async def test_update_note_rejects_freshly_trashed_drive_item_without_writes(
     db_session: AsyncSession,
 ) -> None:
