@@ -596,7 +596,7 @@ ai-note-taker/
   milestones in the composer, including multi-note Update proposal counts. The client ignores unknown
   progress labels and requires a terminal result event; candidate retrieval and other long actions
   continue to show contextual progress.
-  Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection.
+  Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection. Its header places Open conversations beside Close, with long titles shrinking and truncating to keep both actions visible; the conversation control does not appear in the note content. Approved linked conversations are accessed from an explicit right-anchored drawer; opening a card expands its messages inline, with at most one card expanded at a time.
   Create note opens an editable title/body draft. Upload supported file sends Markdown or plain-text bytes to an authenticated transient extraction endpoint; native formats are UTF-8 validated while preserving their original Markdown line breaks, and  Extraction returns text without writing to Drive, the database, or the index. The user can review and edit the draft, cancel it, or explicitly create a note; only explicit creation persists a Drive note and queues its own indexing. A canceled draft leaves no uploaded source item.
   Read-only assistant answers and proposal previews and comparisons
   display Markdown as readable text; proposal editors retain the original Markdown.
@@ -1082,7 +1082,12 @@ stateDiagram-v2
     ConversationCleanupCheck -->|no| ConversationRetain[Keep transcript for review or recovery]
     NoteConversationLink --> NoteViewer: linked conversation available in note reader
     NoteViewer --> NoteLoad{Load note and linked conversations}
-    NoteLoad -->|current request| ConversationCards[Markdown note and conversation cards]
+    NoteLoad -->|current request| ConversationReader[Markdown note reader]
+    ConversationReader -->|Header: Open conversations beside Close| ConversationDrawer[Right-anchored conversation drawer]
+    ConversationDrawer -->|Close conversations| ConversationReader
+    ConversationDrawer -->|tap card| ConversationCards[Conversation cards]
+    ConversationCards -->|toggle one card| InlineMessages[Messages expanded inline in that card]
+    InlineMessages -->|toggle another card| ConversationCards
     NoteLoad -->|failure| NoteLoadError[Local error and retry action]
     NoteLoadError --> NoteLoad: retry current note
     NoteLoad -->|stale request or closed reader| IgnoreNoteResponse[Ignore late response]

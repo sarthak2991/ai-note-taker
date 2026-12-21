@@ -1327,6 +1327,55 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByText('Roadmap', { exact: true })).toBeVisible();
   });
 
+  test('opens note conversations in a right drawer and preserves the note when it closes', async ({ page }) => {
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      await json(route, { ...notes[0], content: '# Persistent project plan\n\nKeep this note visible.' });
+    });
+    await page.route('**/api/v1/notes/note-1/conversations', async (route) => {
+      await json(route, [{
+        id: 'conversation-linked',
+        title: 'Planning discussion',
+        created_at: '2026-01-02T00:00:00Z',
+        updated_at: '2026-01-02T00:00:00Z',
+        messages: [
+          { id: 'message-user', role: 'user', content: 'Summarize the project plan.', created_at: '2026-01-02T00:00:00Z' },
+          { id: 'message-assistant', role: 'assistant', content: 'The plan is ready for review.', created_at: '2026-01-02T00:00:01Z' },
+        ],
+      }]);
+    });
+
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await page.getByText('Project plan', { exact: true }).click();
+    const reader = page.getByRole('dialog').last();
+    await expect(reader.getByText('Persistent project plan', { exact: false })).toBeVisible();
+
+    const readerClose = reader.getByRole('button', { name: 'Close' });
+    const openConversations = reader.getByRole('button', { name: 'Open conversations' });
+    await expect(readerClose).toBeVisible();
+    await expect(openConversations).toBeVisible();
+    expect(await readerClose.evaluate(
+      (button, openButton) => button.parentElement === openButton.parentElement,
+      await openConversations.elementHandle(),
+    )).toBe(true);
+    await expect(reader.getByRole('button')).toHaveCount(2);
+
+    await openConversations.click();
+    const drawer = page.getByRole('dialog', { name: 'Conversations' });
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByText('Planning discussion', { exact: true })).toBeVisible();
+
+    await drawer.getByRole('button', { name: /Planning discussion.*2 messages.*Open conversation/ }).click();
+    await expect(drawer.getByText('Summarize the project plan.', { exact: true })).toBeVisible();
+    await expect(drawer.getByText('The plan is ready for review.', { exact: true })).toBeVisible();
+    await drawer.getByRole('button', { name: 'Close conversation' }).click();
+    await expect(drawer.getByText('Summarize the project plan.', { exact: true })).toHaveCount(0);
+
+    await drawer.getByRole('button', { name: 'Close conversations' }).click();
+    await expect(page.getByText('Persistent project plan', { exact: false })).toBeVisible();
+    await expect(reader.getByRole('button', { name: 'Open conversations' })).toBeVisible();
+    await expect(page.getByText('Keep this note visible.', { exact: true })).toBeVisible();
+  });
+
   test('keeps assistant request context visible while the API is pending', async ({ page }) => {
     let releaseRequest: (() => void) | undefined;
     await page.route('**/api/v1/assistant/requests', async (route) => {
@@ -1418,6 +1467,7 @@ async function installApiFixture(page: Page): Promise<void> {
     if (path === '/api/v1/assistant/approvals') return json(route, []);
     if (path === '/api/v1/assistant/requests/update-candidates') return json(route, []);
     if (path.startsWith('/api/v1/assistant/credentials/')) return json(route, { configured: false });
+    if (path === '/api/v1/mcp/connections') return json(route, []);
     if (path === '/api/v1/assistant/user/ai-preferences') {
       return json(route, {
         schema_version: 1,

@@ -111,7 +111,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const [noteViewer, setNoteViewer] = useState<NoteViewer | null>(null);
   const [citationViewer, setCitationViewer] = useState<CitationViewer | null>(null);
   const [noteConversations, setNoteConversations] = useState<NoteConversation[]>([]);
-  const [openConversation, setOpenConversation] = useState<NoteConversation | null>(null);
+  const [conversationsDrawerOpen, setConversationsDrawerOpen] = useState(false);
+  const [expandedConversationId, setExpandedConversationId] = useState<string | null>(null);
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [assistantRequestStatus, setAssistantRequestStatus] = useState<AssistantRequestStatus>({ kind: 'idle' });
@@ -347,7 +348,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setNotesPanelOpen(false);
     setNoteViewer({ note, status: 'loading' });
     setNoteConversations([]);
-    setOpenConversation(null);
+    setConversationsDrawerOpen(false);
+    setExpandedConversationId(null);
     try {
       const [detail, conversations] = await Promise.all([
         getNote(sessionToken, note.id),
@@ -367,7 +369,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
   const closeNoteViewer = () => {
     noteViewerRequest.current += 1;
     setNoteViewer(null);
-    setOpenConversation(null);
+    setConversationsDrawerOpen(false);
+    setExpandedConversationId(null);
   };
 
   const sync = async () => {
@@ -1217,7 +1220,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
               <View style={styles.noteReaderBackdrop}>
                 <View style={styles.noteReaderPanel}>
                 <View style={[styles.headingRow, styles.noteReaderHeader]}>
-                  <Text style={styles.subheading}>{noteViewer.note.name}</Text>
+                  <Text numberOfLines={1} style={[styles.subheading, styles.noteReaderTitle]}>{noteViewer.note.name}</Text>
+                  {!conversationsDrawerOpen ? (
+                    <SmallButton label="Open conversations" onPress={() => setConversationsDrawerOpen(true)} secondary />
+                  ) : null}
                   <Pressable accessibilityRole="button" onPress={closeNoteViewer} style={styles.textButton}>
                     <Text style={styles.textButtonLabel}>Close</Text>
                   </Pressable>
@@ -1232,33 +1238,38 @@ export function WorkspacePanel({ sessionToken }: Props) {
                     </View>
                   ) : <>
                     <MarkdownText value={noteViewer.note.content ?? ''} style={styles.resultText} />
-                    <Text style={styles.helper}>Conversations used to create or update this note</Text>
-                    {noteConversations.length ? noteConversations.map((conversation) => (
-                      <Pressable
-                        accessibilityRole="button"
-                        key={conversation.id}
-                        onPress={() => setOpenConversation(conversation)}
-                        style={styles.approvalCard}
-                      >
-                        <Text style={styles.noteName}>{conversation.title ?? 'Assistant conversation'}</Text>
-                        <Text style={styles.helper}>{conversation.messages.length} messages · Open conversation</Text>
-                      </Pressable>
-                    )) : <Text style={styles.empty}>No approved assistant conversations are linked to this note.</Text>}
-                    {openConversation ? (
-                      <View style={styles.approvalCard}>
-                        <Text style={styles.subheading}>{openConversation.title ?? 'Assistant conversation'}</Text>
-                        {openConversation.messages.map((message) => (
-                          <View key={message.id}>
-                            <Text style={styles.helper}>{message.role}</Text>
-                            <MarkdownText value={message.content} style={styles.resultText} />
-                          </View>
-                        ))}
-                        <SmallButton label="Close conversation" onPress={() => setOpenConversation(null)} secondary />
-                      </View>
-                    ) : null}
                   </>}
                 </ScrollView>
               </View>
+              {conversationsDrawerOpen ? (
+                <View accessibilityLabel="Conversations" accessibilityRole="dialog" style={styles.conversationsDrawer}>
+                  <View style={styles.headingRow}>
+                    <Text style={styles.subheading}>Conversations</Text>
+                    <Pressable accessibilityRole="button" onPress={() => setConversationsDrawerOpen(false)} style={styles.textButton}>
+                      <Text style={styles.textButtonLabel}>Close conversations</Text>
+                    </Pressable>
+                  </View>
+                  <ScrollView contentContainerStyle={styles.documentsList}>
+                    {noteConversations.length ? noteConversations.map((conversation) => {
+                      const expanded = expandedConversationId === conversation.id;
+                      return (
+                        <View key={conversation.id} style={styles.approvalCard}>
+                          <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpandedConversationId(expanded ? null : conversation.id)}>
+                            <Text style={styles.noteName}>{conversation.title ?? 'Assistant conversation'}</Text>
+                            <Text style={styles.helper}>{conversation.messages.length} messages · {expanded ? 'Close' : 'Open'} conversation</Text>
+                          </Pressable>
+                          {expanded ? conversation.messages.map((message) => (
+                            <View key={message.id}>
+                              <Text style={styles.helper}>{message.role}</Text>
+                              <MarkdownText value={message.content} style={styles.resultText} />
+                            </View>
+                          )) : null}
+                        </View>
+                      );
+                    }) : <Text style={styles.empty}>No approved assistant conversations are linked to this note.</Text>}
+                  </ScrollView>
+                </View>
+              ) : null}
             </View>
           </Modal>
         ) : null}
@@ -1660,6 +1671,22 @@ const styles = StyleSheet.create({
   noteReaderHeader: { backgroundColor: colors.paper, elevation: 2, position: 'relative', zIndex: 2 },
   noteReaderContent: { flex: 1 },
   noteReaderScrollContent: { gap: spacing.md, paddingBottom: spacing.lg },
+  noteReaderTitle: { flex: 1, minWidth: 0 },
+  conversationsDrawer: {
+    backgroundColor: colors.paper,
+    borderLeftColor: colors.line,
+    borderLeftWidth: 1,
+    bottom: 0,
+    elevation: 12,
+    gap: spacing.md,
+    maxWidth: 400,
+    padding: spacing.lg,
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    width: '88%',
+    zIndex: 10,
+  },
   noteViewerContent: { maxHeight: 220 },
   documentsList: { gap: spacing.sm, paddingBottom: spacing.lg },
   documentRow: {
