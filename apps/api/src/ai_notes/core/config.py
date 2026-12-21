@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     app_name: str = "AI Notes API"
     environment: str = "development"
     log_level: str = "INFO"
+    request_error_email_to: str | None = None
+    request_error_email_from: str | None = None
+    request_error_smtp_host: str | None = None
+    request_error_smtp_port: int = Field(default=587, ge=1, le=65535)
+    request_error_smtp_username: str | None = None
+    request_error_smtp_password: SecretStr | None = None
+    request_error_smtp_starttls: bool = True
     internal_log_viewer_emails: list[str] = Field(default_factory=list)
     llm_audit_enabled: bool = False
     llm_audit_retention_days: int = Field(default=7, ge=1, le=30)
