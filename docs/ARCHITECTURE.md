@@ -30,10 +30,14 @@ ai-note-taker/
   changes do not reinstall API or ML dependencies. The shared
   `AI_NOTES_INSTALL_ML_DEPS` build flag independently enables the sentence-transformers
   optional group for both `api` and `worker`; the worker always retains its document/OCR
-  dependencies.
+  dependencies. The API wheel includes the shared proposal Markdown JavaScript asset.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
-  correlation, and mounts versioned routers. It maps all failures to a stable,
-  privacy-safe public error contract while retaining correlated server diagnostics.
+  correlation, and mounts versioned routers. Each HTTP request receives a fresh
+  server UUID; 4xx/5xx responses can email the request-isolated formatted log file
+  as an attachment through optional SMTP settings without changing the public error contract.
+- `apps/api/src/ai_notes/drive_sync_scheduler.py` runs as a dedicated deployment process.
+  It leases due Drive subscriptions, reconciles through `WorkspaceService`, and advances the
+  processed notification watermark only after a successful sync.
 - `apps/api/src/ai_notes/core/config.py` is the typed environment boundary.
   Secrets must be added through settings and environment files, never committed.
 - `apps/api/src/ai_notes/core/security.py` encrypts provider credentials with
@@ -41,6 +45,9 @@ ai-note-taker/
 - `apps/api/src/ai_notes/core/logging.py` configures operational logging.
   Request logs carry `scope=system`, a request or operation identifier, and the
   emitting `source=file:line`; exception logs retain their traceback for the failing call site.
+  A contextvar-backed handler writes every formatted record to a unique temporary file per
+  request, isolated across concurrent requests. On 4xx/5xx, `core/request_alerts.py` attaches
+  the complete file to the SMTP alert; the temporary file is removed after delivery is attempted.
 - `apps/api/src/ai_notes/api/routes/internal_logs.py` exposes a privacy-safe,
   newest-first operational-event viewer only to email addresses configured for internal access.
   It filters by service, API, level/status, method, actor, request ID, search text, and time;
@@ -49,25 +56,38 @@ ai-note-taker/
   exposes an authenticated SSE status stream, and provides a token-protected claim/update protocol
   for the VM-side controller. The API itself never receives Docker daemon access.
 - `apps/api/src/ai_notes/db/models.py` defines onboarding and workspace membership
-  records plus personal/folder/global Drive scope metadata, app-owned note references,
+  records plus personal/folder/global Drive scope metadata, app-created note references,
   versions/extractions, idempotent ingestion jobs,
   citation-aware chunks, embedding state, and revision-scoped heading-aware card metadata,
   links, AI audit
   records, and approvals. Conversation rows retain only opaque IDs and
   provenance; transcript content is stored in per-note Drive companion files,
   not PostgreSQL. It intentionally has no general Drive file/folder mirror;
-  `db/session.py` owns the async SQLAlchemy engine and session factory.
+  legacy IDs map to promoted attachments, and typed workspace-item relationship records preserve
+  imported-document links and conversation provenance without dangling note foreign keys.
+  Drive subscriptions retain received and processed watermarks, coalescing deadlines, retry state,
+  and an expiring scheduler lease. `db/session.py` owns the async SQLAlchemy engine and session factory.
 - `apps/api/src/ai_notes/api/dependencies.py` authenticates bearer sessions,
-  resolves their personal workspace, and provides onboarding/workspace services.
+  resolves their personal workspace, provides onboarding/workspace services, and
+  shares one lock-initialized local embedding encoder between API indexing and retrieval.
   `routes/auth.py` serves platform-specific public OAuth configuration from API
-  settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows.
+  settings and exposes the onboarding endpoints; `routes/drive.py` serves Drive flows. Change
+  webhooks validate channel identity and commit a monotonic receipt watermark without calling Drive.
 - `apps/api/src/ai_notes/api/routes/notes.py` exposes Drive-backed note creation and update,
-  raw file upload, trash, manual synchronization, current extraction status, explicit re-index
+  raw Drive-backed file upload and a transient `/files/extract-preview` route that returns
+  extracted draft text without creating Drive, database, or index records; it also exposes trash,
+  manual synchronization, current extraction status, explicit re-index
   controls, authorized current-revision attachment text reads for citation viewing, and
   workspace-scoped operational metrics.
   `organization.py`
   exposes read-only folder listing and link/backlink operations; `assistant.py`
-  exposes grounded assistant requests and approval decisions.
+  exposes grounded assistant requests and approval decisions. The existing JSON assistant
+  request routes remain available alongside authenticated POST SSE routes for single requests
+  and multi-note updates; the SSE routes stream only service milestone labels and proposal counts.
+- `apps/api/src/ai_notes/services/best_fit_chunk_cards.py` selects the smallest eligible
+  per-model chunk-card adapter and retries eligible providers after quota or runtime failures.
+  It keeps authentication failures terminal, splits batches only after provider attempts fail,
+  and tags each card with the provider that produced it.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
   text plus LlamaParse PDF-to-Markdown extraction. Before chunks or embeddings are created,
   the shared document layer removes document wrapper tags and collapses layout whitespace.
@@ -76,18 +96,18 @@ ai-note-taker/
   performs Unicode normalization,
   structure-first citation chunks with heading-aware retrieval text, durable
   idempotent jobs, and local embedding persistence. App-created notes are mutable output
-  artifacts and keep only canonical chunks and embeddings for direct retrieval. Imported
-  supported documents (including synced Google Docs, Markdown, plain text, and attachments)
-  enter the derived knowledge index through citation-aware chunks and local embeddings. For
-  imported documents, the background worker also creates section cards using the smallest eligible
+  artifacts and keep only canonical chunks and embeddings for direct retrieval. Every user-origin
+  supported document (including synced Google Docs, Markdown, plain text, and uploaded files) is an
+  attachment and enters the derived knowledge index through citation-aware chunks and local embeddings.
+  For user-origin attachments, the background worker also creates section cards using the smallest eligible
   capacity among the source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, and Groq credentials.
   Card metadata stores the extensionless source filename plus the first root heading as document title (when present)
   and the chunk heading path as section topic;
   description embeddings prefix that heading metadata before the generated description. It packs
-  larger-provider batches to a 45K-token input target and falls back after quota or
-  provider failures. The fallback wrapper records the provider that actually produced each card
-  alongside the selected model revision; legacy cards use the wrapper identity `sequential` and
-  remain readable by API create retrieval;
+  larger-provider batches to a 45K-token input target and uses best-fit provider selection,
+  falling back after quota or runtime failures. The dispatcher records the provider that actually
+  produced each card alongside the selected model revision; legacy cards use the wrapper identity
+  `sequential` and remain readable by API create retrieval;
   if no key is
   configured, imported-document ingestion fails with `missing_provider_key`; no shared server credential is used.
   `worker.py` is the separately
@@ -105,24 +125,43 @@ ai-note-taker/
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with equal-weight combined-score sorting, a post-hybrid cosine gate for note-grounded Q&A, and
   a SQLite-safe lexical fallback
-  for lightweight development and tests. `services/retrieval_strategy.py` validates
+  for lightweight development and tests. API workspace indexing and retrieval receive the
+  same process-local encoder instance; the separate ingestion worker loads its own encoder.
+  `services/retrieval_strategy.py` validates
   retrieval metadata constraints and selects broad-document, topic-hybrid, or Q&A-hybrid paths without
   duplicating retrieval, authorization, revision, or ranking behavior.
 - `apps/api/src/ai_notes/services/mcp_knowledge.py` is an internal, transport-neutral
   notes-only answer boundary. It invokes the existing assistant/provider path and returns a
-  deterministic no-evidence result if verified citations are unavailable. `mcp_add_sessions.py`
+  deterministic no-evidence result if verified citations are unavailable. It defers assistant
+  transcript writes so MCP answers are returned to the host without entering Drive conversation
+  history. `mcp_add_sessions.py`
   stores exact host-supplied Add-to-Notes content only in an encrypted, owner/workspace-scoped,
-  expiring session. The MCP answer-marker service records owner/workspace-scoped markers and
-  content digests for grounded answers so Add-to-Notes can reject them; the MCP host can ask the
-  user which eligible conversation items to select before calling Add-to-Notes. `add_to_notes.py` reads that content only for its owner, labels it as untrusted
-  host-selected data, extracts cleaned actionable content per item, and retains the original
+  expiring session. The opaque browser capability is retained encrypted so the session can
+  reproduce its usable fallback link; its hash remains the lookup key. Every `add_to_notes` tool
+  invocation receives a fresh internal idempotency key, independent of the host request ID, so a
+  repeated host call creates a separate session and proposal flow. The MCP
+  answer-marker service records owner/workspace-scoped markers and
+  content digests for grounded answers so Add-to-Notes can reject them. The host calls
+  `add_to_notes` with supplied content; the tool returns proposals for a later review step.
+  When its result is `proposal_ready` and includes `browser_url`, the host presents that exact
+  URL as a clickable review link in the user-facing response.
+  `add_to_notes.py` reads that content only for its owner, labels it as untrusted
+  host-supplied data, extracts cleaned actionable content per item, and retains the original
   encrypted selection for the viewer and provenance only. Cleaned content is the only MCP content
   passed to chunking, embeddings, mapping, or proposal providers. Explicitly named notes resolve
   against the user's permission-filtered, non-trashed note list before proposal creation. Its
   extraction calls receive selected items and the shared instruction only, packed with the
-  assistant's serialized-request token budget. Each batch uses the per-item completion-token
-  calculation and tells the model an approximate character allowance at four characters per
-  output token. Structured results include separate actionable content and destination note names
+  assistant's serialized-request token budget while reserving each batch's computed output cap.
+  The desired output is derived from source characters as
+  `max(1, ceil(ceil(characters / 4) * 0.4))` tokens, then capped by the active provider's completion
+  limit. Sources whose individual desired output exceeds that limit are split into deterministic
+  fragments before batching; batches are kept within the same aggregate output limit. Fragment
+  responses are validated against their exact refs, then cleaned text and destinations are merged
+  in original item order. The model receives the corresponding approximate character allowance at
+  four characters per output token. MCP content, question, and answer fields have no individual
+  20,000-character limit; selected content remains bounded to 20 items with no aggregate
+  character ceiling, enforced both at input validation and encrypted-session validation.
+  Structured results include separate actionable content and destination note names
   keyed to each item; they contain no note candidates or metadata. Destinations come only from the
   instruction, never from selected text. Explicit target IDs apply every selected item to each
   target and reject any extracted name assignment. Without IDs, named items retain normalized
@@ -139,29 +178,77 @@ ai-note-taker/
   header, preserving DNS-rebinding protection behind Caddy. `services/mcp_auth.py` validates Auth0 RS256/JWKS tokens or
   hash-only personal tokens, maps an Auth0 Action's namespaced verified email to an existing user/workspace, and never accepts
   user or workspace identity from a tool argument. It exposes grounded `ask_knowledge` plus
-  proposal-only `add_to_notes`; the latter requires `notes:propose`, persists encrypted
-  host-supplied content, filters Q&A-origin content and known grounded-answer digests,
-  and never executes a Drive write. `main.py` runs the mounted FastMCP session
+  proposal-only `add_to_notes`; grounded answers defer transcript writes, while the latter
+  requires `notes:propose`, persists encrypted host-supplied content, filters Q&A-origin content
+  and known grounded-answer digests,
+  and never executes a Drive write. Proposal generation and review defer both user and assistant
+  transcript messages; accepting a proposal writes its preview to the Drive conversation before
+  any existing explicit, named, mapped, or routed note destination is checked against its live
+  Drive revision and matching indexed extraction. Stale targets queue or observe durable ingestion
+  and return a retry-later result with no approvals or review URL; all existing targets pass this
+  barrier before proposal generation begins.
+  linking that conversation to the resulting note. After the first successful approval, the original
+  encrypted selected items referenced by the approved proposal are appended to the linked Drive
+  conversation as separate user messages prefixed with their source labels. Conversation items with
+  question/answer fields retain that exact pair in the transcript; missing or expired session content
+  fails the approval transaction. Rejected items and confirmation replays do not append them.
+  The public tool sequence is `add_to_notes` proposal creation,
+  later `review_add_to_notes` editing and confirmation-token preparation, then
+  `confirm_add_to_notes` token consumption and grouped approval/write processing. A host UI may
+  render the returned proposals for review; no pre-call UI selection or confirmation is required
+  by the tool. Add-to-Notes sessions expire 30 minutes after creation; expiration clears their
+  encrypted selection and rejects pending linked approvals. The periodic `mcp_expiry_worker.py`
+  performs cleanup through a dedicated column-limited database role: it reads only session IDs and
+  deadlines, clears encrypted selections and confirmation hashes, and rejects linked pending approvals
+  without reading content or proposal bodies. Its worker-specific projection keeps cleanup atomic;
+  the API expiry path retains its owner-scoped ORM behavior. Approval listing, editing, confirmation, and direct group decisions also
+  check the session deadline so a late web request cannot approve an expired proposal. `main.py`
+  runs the mounted FastMCP session
   manager for the API lifespan. `routes/mcp_connections.py` is the website
   control plane for one-time personal-token display, listing, and revocation. `routes/mcp_review.py`
-  is the owner-scoped review boundary for an opaque Add-to-Notes browser state: it returns encrypted
-  selected content and grouped proposals only to the session owner, requires an origin-bound CSRF token
-  for editing, regeneration, cancellation, and proposal decisions, emits no-store/CSP/frame
-  protections, and exposes no Drive-write action. The MCP adapter also publishes a small `ui://`
-  review resource that renders the same checkbox/edit/confirmation flow when a host supports MCP Apps;
+  is the review boundary for opaque Add-to-Notes browser capabilities: bearer-authenticated JSON
+  APIs return selected content and grouped proposals only to the session owner, and the HTML fallback
+  resolves a high-entropy capability stored only as a hash plus encrypted replay copy. The page
+  requires origin-bound CSRF for proposal edits and decisions, checks expiry on every request, and
+  emits no-store/CSP/frame protections without exposing a Drive-write action outside explicit review.
+  Add proposals can select an existing top-level heading to append generated content, or enter a new
+  heading; the same constrained edit is available in the mobile workspace through the assistant API.
+  The MCP adapter also publishes a small `ui://`
+  review resource as `text/html;profile=mcp-app` and advertises it on `add_to_notes` through the
+  standard `_meta.ui.resourceUri` tool metadata, with the OpenAI output-template alias. It renders
+  the same checkbox/edit/confirmation flow when
+  a host supports MCP Apps;
   its proposal previews show readable Markdown and MathML text while the edit fields retain the source.
-  the secure browser route remains the fallback. An explicit review action mints a hash-only,
+  Changed fields on selected MCP App proposals, including Add section choices, are saved before
+  confirmation; a failed save stops the confirmation path. Workspace proposal previews, the MCP
+  App, and the browser fallback parse Markdown with the same packaged JavaScript core. The browser
+  pages build text-only DOM nodes, while the workspace maps the shared nodes to React. Native
+  proposal previews retain the plain-text fallback.
+  The secure browser route remains the fallback and uses the opaque browser capability in its URL,
+  so the originating invocation can return a usable link. Service-level idempotency still reuses
+  proposals when the same internal key is retried, though each host invocation gets a fresh key.
+  The route requires the capability, CSRF validation,
+  and an unexpired session. An explicit review action mints a hash-only,
   single-use confirmation token tied to the exact reviewed and selected approval IDs;
   `confirm_add_to_notes` consumes only that token and stored identifiers before delegating grouped
-  writes and confirmed unchecked rejections to the existing approval service. Complete pending
+  writes and confirmed unchecked rejections to the existing approval service. MCP tool logs record
+  tool, outcome, stage, and correlation ID; after principal resolution they include household ID
+  and normalized actor email. Pre-authentication events use system scope. Unexpected failures retain
+  stack frames without exception text, and tool inputs, outputs, and credentials are excluded.
+  `main.py` registers the SDK's protected-resource metadata route in the FastAPI host before its
+  root FastMCP mount, advertising both `notes:read` and `notes:propose`; FastMCP token validation
+  still requires only `notes:read`, while proposal tools enforce `notes:propose` themselves.
+  Complete pending
   update-note groups are required; stale conflicts return a replayable, privacy-safe MCP result.
+  Selected create proposal titles use the same workspace validation as note creation before the durable
+  approval execution claim; unsupported slash or NUL characters leave the proposal pending for correction.
 - `apps/api/src/ai_notes/services/retention.py` selects stale derived extractions
   only after a newer source revision has remained successfully indexed through
   the configured grace period. `retention_worker.py` runs it separately with a
   limited database role; it has no Drive/OAuth access and retains its activity
   records for seven days.
 - `apps/api/src/ai_notes/local_lab.py` is a development-only, no-Drive/no-database
-  command-line harness. It reuses production extraction, chunking, embedding, the sequential
+  command-line harness. It reuses production extraction, chunking, embedding, the best-fit
   Gemini → NVIDIA NIM → OpenRouter → Groq chunk-card fallback, persisted local quota reservations
   that survive restarts, dynamically packed input-plus-output card payloads, router-selected retrieval without exposing index metadata to the router, optional create-source-path filtering, bounded create-draft merging,
   and SQLite-style hybrid update retrieval for local HTML/CSV reports. Its local chunk metadata
@@ -239,38 +326,60 @@ ai-note-taker/
   global knowledge, folder inheritance, organization ownership, relationships, and direct
   Drive `RULES.md` reads without rule inheritance or resolution. Citation attachment reads reuse
   its workspace and personal ownership checks, refresh Drive metadata, and return extraction text
-  only when the stored extraction matches the current Drive revision.
+  only when the stored extraction matches the current Drive revision. The notes list contains only
+  app-created notes. Every user-origin Drive file, including synced Google Docs, Markdown, and plain
+  text, is an attachment; imported-note history and associations migrate to attachment-scoped records.
 - `apps/api/src/ai_notes/services/assistant_routes.py` defines the small set of typed
   assistant operations. `services/assistant.py` routes all read-only requests through Q&A
   (including requests to summarize or identify tasks), and accepts only explicit `/create` and `/update`
   commands for note changes, supplying a safe default instruction when their prompt is
-  blank; the mobile UI has users select up to ten sources before an
-  action; `/update` retrieves workspace-wide, permission-checked note-section candidates from
-  the direct query or Add-to-Note context, then resolves one or more target notes. Semantic and
-  lexical scores are combined equally, sorted directly, and note retrieval is capped at eight
-  chunks. Source chunks map to target chunks at a combined score of at least `0.70`, while
+  blank; the mobile UI lets users select up to ten sources and may leave update targets empty;
+  `/update` retrieves workspace-wide, permission-checked note-section candidates using a 50/50
+  semantic and lexical score, filters at `0.75` without a count limit, and resolves one or
+  more target notes. Source chunks map to target chunks at a combined score of at least `0.70`, while
   section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
-  updates are rejected;
+  updates are rejected. Live assistant POST streams receive a per-request progress callback and
+  queue, so concurrent Q&A, Create, and Update requests cannot mix events. Only approved stage labels
+  and completed/total Update proposal counts are sent; JSON request responses and replay guards remain
+  available;
   `/create` accepts indexed supported attachments (PDF, Markdown, and plain text) while
   keeping app-created notes out of create-source selection;
-  destinations stored with their approval. Otherwise the
-  the mobile client defaults to Q&A for read-only requests; Create and Update are explicit command
+  destinations stored with their approval. Approval listing remains workspace-scoped and returns
+  only pending requests. The
+  mobile client defaults to Q&A for read-only requests; Create and Update are explicit command
   flows selected from the composer.
   It loads selected Drive notes, reads the direct `RULES.md` for their folder (or the `AI Notes`
   root when selected sources span folders), and uses
   the best-fit configured provider with the requesting user's personal key to produce section patches, persists AI audit records, validates
-  citations/proposals, and creates separately approvable proposals per changed section.
+  citations/proposals, and creates separately approvable proposals per changed section. Update
+  evidence is packed by serialized request capacity; oversized section evidence continues across
+  sequential calls, carrying the full latest patch draft, validating each response, and unioning
+  original citations into one final patch for that section. The Update route has no aggregate
+  character-count rejection; other route limits remain in force.
   `services/user_ai_preferences.py` validates one non-secret, versioned JSON
   preference object per user: model allowlists and the LlamaParse Parse v2 OCR
   tier (default `fast`). Credentials remain encrypted in `AiProviderCredential`.
   `/create` requires indexed supported attachment knowledge. Its router receives only the request:
-  `/update` accepts indexed non-image documents as supporting sources, retrieves their
-  current chunks alongside selected note sections, inverts qualifying document-to-note matches
-  into note-section groups, and packs those indivisible groups into bounded provider calls.
+  `/update` accepts indexed non-image documents as supporting sources and routes selected document
+  retrieval through the shared broad-document/topic-hybrid classifier. Broad-document retrieval
+  selects current-revision attachment cards and passes all selected chunks to each authorized
+  target: mapped chunks are grouped with matching sections and unmapped chunks remain separate update
+  context. Explicitly selected targets can receive an Add proposal even when no document chunk maps
+  to an existing section; without explicit targets, at least one mapping is required. Topic-hybrid
+  keeps all prompt-matched chunks at a hybrid score of at least `0.75`, with the
+  existing all-current-core/supporting fallback. With no selected documents,
+  update target retrieval is unchanged.
+  Document chunks retrieve workspace note candidates at a hybrid score of at least `0.70`
+  without a count limit; explicitly selected note IDs restrict that
+  candidate set. With no selected documents, the prompt retrieves workspace note sections at `0.75`
+  or above, and explicit note IDs restrict the final targets. Each resolved target gets a separately
+  approvable proposal; a no-match result returns a clear error without creating a General proposal.
+  Document chunks also retrieve sections from each resolved target note, including sections missed
+  by prompt-only candidate retrieval. It then inverts qualifying document-to-note matches into
+  note-section groups, and packs those indivisible groups into bounded provider calls.
   Each provider-visible group contains the source note section heading/path and content followed
   by mapped document chunks; mapping scores remain internal retrieval metadata. Unmapped source
-  chunks are grouped as shared update context; when no suitable target exists they update or propose
-  the shared `General` note. MCP Add-to-Notes chunks cleaned extraction output for mapping and
+  chunks are separate update context sources for bounded provider packing. MCP Add-to-Notes chunks cleaned extraction output for mapping and
   provider evidence; original selected content remains encrypted for viewer display and provenance.
   Explicit target IDs remain authoritative. Unnamed items without explicit targets search
   permission-checked, non-trashed workspace note chunks, group mapped evidence by note, and route
@@ -283,12 +392,12 @@ ai-note-taker/
   items, and an optional instruction; a typed extraction call processes selected items in
   token-aware batches with the shared instruction, returning one separately keyed actionable result
   and a list of instruction-driven destination names per item, without note candidates or metadata. The
-  extraction stage uses token-aware source packing and a dedicated 400-token-per-item action
-  completion budget; its provider instructions give an approximate 1,600-character-per-item
-  output limit at four characters per token. The 1,600-character value is generation guidance,
-  while the response schema remains the hard validation boundary.
-  Each batch's references are checked against its own selected items, then results are merged back
-  into source order. Explicit target IDs receive all cleaned items and reject any extracted
+  extraction stage requests 40% of estimated source tokens, bounded by the provider completion
+  cap. Oversized items are split into stable fragments and batches remain within aggregate output
+  and serialized-input capacity. Provider instructions give the corresponding approximate output
+  character allowance at four characters per token. Each batch's references are checked against
+  its fragments, then cleaned text and destinations are merged back into source order. Explicit
+  target IDs receive all cleaned items and reject any extracted
   destination assignment. Otherwise, named items retain exact-name and create behavior; one item can
   belong to multiple named groups. Unnamed cleaned items are chunked and mapped across authorized,
   non-trashed workspace note chunks. Accepted mappings use the existing 50/50 semantic+BM25 score
@@ -318,12 +427,17 @@ ai-note-taker/
   rather than sending unrelated evidence. Evidence is packed from the serialized create request into
   the full set of selected attachment revisions, rather than the preliminary eight-result Q&A
   retrieval, and then
-  token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create skips
-  merging while multi-batch creates are merged into
-  one cited proposal when a single call would exceed the configured batch budget; an unindexed
+  token-bounded Groq drafts, reserving completion and safety tokens; a one-batch create keeps its
+  direct path, while oversized creates draft sections in stable source order. A continued section
+  carries only its unfinished generated draft, its original refs, and new raw evidence; completed
+  sections and prior raw chunks are omitted from subsequent calls. Sections are appended
+  deterministically into one cited proposal without a final merge call; an unindexed
   selection queues or observes background ingestion and delays the proposal.
-  It executes approved operations with revision checks. Stale,
-  section-patch-only updates are rebased only when every targeted section is unchanged;
+  It executes approved operations with revision checks. An Add patch appends under its selected
+  heading when it already exists, resolving `Parent > Child` against Markdown heading ancestry;
+  otherwise it creates the missing heading under an existing parent or at the top level. Stale section-patch updates
+  rebase only when each target section snapshot is unchanged, including an existing Add destination.
+  Add appends union the section's existing provenance references with the new patch references;
   full-document or overlapping updates require a fresh proposal.
   Every non-general assistant request keeps its immutable safety, grounding, approval, and output
   contract. For note creation and updates, the current user request controls authoring scope,
@@ -341,6 +455,11 @@ ai-note-taker/
   proposals, and combined answers each use a least-privileged route-specific
   system prompt; create/update prompts include only the immediately prior
   compatible create/update exchange.
+  Before saving a generated create proposal, the shared persistence path replaces `/` with ` - `,
+  removes NUL, collapses whitespace, and falls back to `Untitled note`; it preserves a generated
+  `.md` suffix and updates the leading `#` heading only when that heading exactly matches the
+  generated title or its `.md` stem. Explicit requested titles are kept exact and validated before
+  proposal persistence. Approval-time title validation remains a guard for edited or legacy proposals.
   Interrupted executions are recovered to an explicit safe-dismiss state rather
   than replayed automatically.
 - `apps/api/src/ai_notes/integrations/google_oauth.py` and `google_drive.py` are
@@ -354,12 +473,28 @@ ai-note-taker/
   runs before reads; the existing stored Google connection is reused, with no new OAuth
   flow. Marked companion files are excluded from sync, import, re-index, retry, worker,
   chunk, embedding, and retrieval paths.
+  The periodic `conversation_cleanup_worker.py` examines aged transient conversation
+  files in workspace Drive roots. It trashes only marker-identified files whose
+  conversations have no note or workspace-item links and whose proposals are
+  all rejected, no run remains active, and the matching Drive file's modification
+  time is past the grace period. Its Drive listing reads every page; missing,
+  ambiguous, or recent files log a skip reason. Cleanup and assistant reuse
+  lock the conversation row so a new run cannot race the trash decision.
+  `deploy/postgres-conversation-cleanup-role.sql` grants this worker only the
+  columns needed for eligibility, owner OAuth token refresh, and soft deletion.
+  The local launch entry reads `.env.conversation-cleanup.debug`; set its
+  `AI_NOTES_DATABASE_URL` to the dedicated role's PostgreSQL URL and include
+  the existing Google OAuth and token encryption settings.
   `generative_ai.py` provides the model-independent contract, shared OpenAI-compatible structured
   assistant adapter, and best-fit dispatcher for Groq, NVIDIA NIM, OpenRouter, and Gemini.
   `langchain_models.py` and `langchain_provider.py` provide the request-scoped LangChain transport
   for that same contract. It creates a model per credential-bearing attempt, enforces the configured
   route-specific structured-output strategy, disables reasoning for structured NVIDIA NIM and OpenRouter
-  routes, and retains provider finish metadata for audit diagnosis; the general-answer route leaves
+  routes, and retains provider finish metadata for audit diagnosis. It classifies OpenAI's
+  `LengthFinishReasonError` before LangChain can return its raw response as `provider_truncated`,
+  preserving only the `length` finish reason and integer usage totals for BestFit fallback and the
+  household-scoped run log; transport timeouts, including LangChain-wrapped timeout exceptions,
+  retain the safe `provider_timeout` reason through BestFit fallback logs; the general-answer route leaves
   provider reasoning enabled;
   it declares explicit vision capability while the existing dispatcher continues to own model selection, quota, and
   fallback. Every
@@ -405,12 +540,18 @@ ai-note-taker/
 - `apps/mobile/AGENTS.md` contains SDK-specific contribution rules inherited
   from the official Expo template. `LICENSE` retains the template license.
 - `apps/mobile/src/app/_layout.tsx` is the Expo Router root and provides native
-  safe-area context plus shared stack configuration.
+  safe-area context plus a reduced-motion-aware transition policy for every visible
+  route push and pop. OAuth callback handling remains instantaneous; transition
+  policy lives in `src/navigation/transitions.ts`, and `use-reduced-motion.ts` tracks
+  the platform setting and updates it when the preference changes.
 - `apps/mobile/src/app/index.tsx` is the current home route. It renders the combined
   signed-out login hero with the Drive CTA and workflow cards, replaces that surface with
   the connected workspace and retained notification control after Drive setup succeeds,
-  deduplicates the page-load health check, and performs a fresh health call only when the user
-  selects Retry.
+  fades deliberate signed-out and connected surface changes when platform motion is allowed,
+  and leaves initial restoration and loading/status changes immediate,
+  offers local sign-out that clears the application session and notification state without
+  revoking the stored Google Drive connection, deduplicates the page-load health check, and
+  performs a fresh health call only when the user selects Retry.
 - `apps/mobile/src/app/keys.tsx` is the authenticated key-management route opened beside
   Sync Drive. It restores the session token from platform-secure storage and hosts the focused
   provider, LlamaParse credential, model-selection, and OCR-tier preference screen.
@@ -423,7 +564,9 @@ ai-note-taker/
   notification button, unread count, and accessible notification panel.
 - `apps/mobile/src/auth/use-google-onboarding.ts` runs Google authorization-code
   PKCE, exchanges the result through FastAPI, resumes sessions, and provisions
-  the Drive root. `session-storage.ts` uses native secure storage and web
+  the Drive root. OAuth requests offline access and incrementally granted scopes
+  without forcing a repeated consent prompt. `google-oauth-config.ts` owns those
+  authorization parameters. `session-storage.ts` uses native secure storage and web
   session-only storage for the application token.
 - `apps/mobile/src/components/StatusCard.tsx` presents API availability as a compact
   status control with accessible text and a retry action when unavailable, shared by mobile and web.
@@ -432,18 +575,34 @@ ai-note-taker/
   an operational summary, selected-source or workspace-grounded assistant and approval controls for an
   authenticated workspace. Completed workspace actions use the shared top-right success toast, while
   progress and blocking guidance remains inline. The main workspace keeps the editor and assistant uncluttered while `Show notes` and
-  `Show documents` open their respective lists in modals; `Show notes` exposes note re-index controls, while the assistant `+` menu
-  offers note selection separately from attaching indexed documents.
+  `Show documents` open their respective lists in reduced-motion-aware page modals; the full note reader
+  and citation viewer use the same policy. `Show notes` exposes note re-index controls, while the assistant `+` menu
+  offers multi-note selection separately from attaching indexed documents; both share a ten-source
+  cap whose combined count is shown in the composer and selection panels.
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
-  proposals; each update-note group writes once with revision checks. The assistant composer
+  proposals. Clear group confirms rejection of every pending proposal and uses a database-only
+  group decision without writing to Drive. Add edits can append under a selected existing section or create a new heading, while
+  Replace edits preserve whole-section replacement. Each update-note group writes once with revision checks.
+  The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
   idempotency key. Its Notes panel uses passive rows with an explicit Re-index action, while
-  Choose note uses an explicit Select action; the `+` picker attaches indexed Drive documents to the
-  next request. Q&A answers remain read-only in the composer; Drive-backed citation taps open a
+  Choose note toggles multiple notes without closing the panel; the `+` picker also toggles indexed
+  Drive documents without closing its panel. Selected note and document chips are removable in the
+  composer, and selected source IDs are sent with compatible assistant requests. Create uses its
+  selected documents only; the most recently selected note is the deterministic target for Add
+  answer. Update retrieves matching workspace targets from the prompt or selected documents, with
+  selected note IDs restricting the target set. Q&A answers remain read-only in the composer;
+  Drive-backed citation taps open a
   separate read-only Markdown viewer through note or attachment IDs, with pending, unavailable,
   unsupported, and failed states. Web citations continue to open externally. Note changes use the explicit Update
-  flow and its visible prompt. Read-only assistant answers and proposal previews and comparisons
+  flow and its visible prompt; assistant requests use authenticated POST SSE and show live backend
+  milestones in the composer, including multi-note Update proposal counts. The client ignores unknown
+  progress labels and requires a terminal result event; candidate retrieval and other long actions
+  continue to show contextual progress.
+  Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection. Its header places Open conversations beside Close, with long titles shrinking and truncating to keep both actions visible; the conversation control does not appear in the note content. Approved linked conversations are accessed from an explicit right-anchored drawer; opening a card expands its messages inline, with at most one card expanded at a time.
+  Create note opens an editable title/body draft. Upload supported file sends Markdown or plain-text bytes to an authenticated transient extraction endpoint; native formats are UTF-8 validated while preserving their original Markdown line breaks, and  Extraction returns text without writing to Drive, the database, or the index. The user can review and edit the draft, cancel it, or explicitly create a note; only explicit creation persists a Drive note and queues its own indexing. A canceled draft leaves no uploaded source item.
+  Read-only assistant answers and proposal previews and comparisons
   display Markdown as readable text; proposal editors retain the original Markdown.
   Trash actions are not exposed in the workspace UI. Drive revision history/revert and
   trashed-note restore are not part of the product surface.
@@ -452,7 +611,8 @@ ai-note-taker/
   three flows: Q&A (the default), Create, and Update; legacy Notes, General, and Combined mode
   controls are not rendered. The active flow is shown with the primary control styling; Create
   uses the documents already attached in the composer rather than destination or source panels.
-  Update targets the currently selected note, and Create uses the backend default destination.
+  Update may use selected notes as target restrictions or resolve matching workspace notes when no
+  note target is selected; Create uses the backend default destination.
   Selected documents appear as removable chips inside the composer above the prompt, and assistant
   progress/completion copy is delivered through the shared notification surface.
 - `apps/mobile/src/components/KeyConfigurationPanel.tsx` manages personal provider and
@@ -463,6 +623,12 @@ ai-note-taker/
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded readable chunk previews.
 - `apps/mobile/src/components/markdown-text.ts` provides the native-safe plain-text fallback;
   `MarkdownText.tsx` uses react-markdown, remark-math, and rehype-katex on web for Markdown and LaTeX.
+- `apps/api/src/ai_notes/static/proposal-markdown-core.js` parses proposal Markdown for the
+  MCP App and secure browser review; `services/proposal_markdown.py` reads it for inlining under
+  the secure page CSP. `apps/mobile/src/proposal-markdown/proposal-markdown-core.js` carries the
+  same dependency-free parser inside the Vercel mobile project root; its focused test enforces
+  byte-for-byte parity with the API asset. `ProposalMarkdown.tsx` maps safe nodes to React, while
+  the API review pages use the DOM adapter. `apps/mobile/metro.config.js` allows monorepo imports.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
   and allowlisted Docker maintenance behind mobile-friendly internal-tool tabs; each list uses
   bounded server-side pagination, including per-document ingestion chunks.
@@ -492,32 +658,64 @@ application data and encrypted connections; Google Drive remains canonical for
 user-visible content and Drive metadata. The application does not maintain a
 local Drive file/folder mirror: it stores stable IDs, policy metadata, and a
 small cached display/reconciliation snapshot for notes and attachments. Workspace
-open/refresh reads that snapshot without a Drive call; explicit Sync Drive,
-Drive change notifications, and write paths refresh it. Provider-specific Google
+open/refresh reads that snapshot without a Drive call; explicit Sync Drive refreshes immediately.
+Drive change notifications are coalesced for five minutes by the dedicated scheduler, which records
+the captured watermark only after successful reconciliation and preserves later arrivals for a follow-up.
+Provider-specific Google
 code stays behind gateway contracts. Shared model transport and embedding
 primitives come from `ai_kit`; AI Notes wraps them with its own prompts, schemas,
 permissions, audit records, and approvals.
-Sync fetches active and trashed metadata to reconcile known deletions, but counts
-and queues only active items; unknown trashed files are ignored.
+Sync fetches active and trashed metadata and traverses nested folders even when
+a folder is trashed. It treats every descendant of a trashed folder as trashed,
+marks known notes and attachments deleted, and never imports unseen descendants
+until the folder is restored. Counts and queues include only effectively active
+items; restoring a folder clears deletion for known descendants and imports new
+active descendants. Sync creates notes only for app-created files; every other supported file is
+registered as an attachment, including native Google Docs, Markdown, and plain text. The migration
+promotes previously synced non-app-created notes while retaining source, extraction, job, chunk,
+embedding, card, relationship, and provenance IDs.
 
 ## Application State Flow
 
 The current implementation indexes native text plus LlamaParse PDF Markdown
 into citation-aware, heading-aware chunks, persists local BGE Small
 embeddings when the bundled local model is available, generates revision-scoped heading-aware cards
-through the sequential Gemini/NVIDIA NIM/OpenRouter/Groq fallback from each chunk's scoped heading
+through the best-fit Gemini/NVIDIA NIM/OpenRouter/Groq fallback from each chunk's scoped heading
 path and complete sections, dynamically packing requests from their serialized prompt and configured quota with 400-character card descriptions
 and a per-card completion cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
 citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
+When an OpenAI-compatible client raises `LengthFinishReasonError` before LangChain returns its raw
+response, the provider adapter records the safe `length` finish reason, classifies the attempt as
+`provider_truncated`, and lets BestFit continue to the next eligible provider. HTTP 200 responses
+that fail structured parsing are classified as `invalid_structured_response`, so they also enter
+bounded fallback. The assistant logs each attempt's disposition and safe reason with household ID,
+normalized actor email, and run ID, then records the selected provider, model, and fallback count
+after success; provider response content and credentials stay out of application logs. MCP
+`add_to_notes` target extraction runs before an assistant run is created, so its dispatcher logs
+carry household ID, normalized actor email, and a generated operation ID instead of a run ID.
+Dispatcher events include disposition, safe provider reason, and available status/finish metadata;
+raw response content is retained only when the local capture flag is explicitly enabled.
 Create-note evidence batches use the smaller of the configured request target and the active
-chat adapter's context-window/per-minute-token capacity, reserving a default of 160 completion tokens per
-grounded source chunk and a 512-token safety margin; multiple draft batches are merged into one cited
-proposal through an internal `merge_note` prompt that retains the original draft content and
-returns only its original chunk refs as citations. Conversation transcript content is written
-only to marked per-note Drive companion files; PostgreSQL retains opaque conversation/provenance
-metadata and does not store prompts or replies. Completed idempotency retries are rejected rather
+chat adapter's context-window/per-minute-token capacity, reserving a default of 300 completion tokens per
+grounded source chunk and a 512-token safety margin. Input estimates serialize the same route-specific
+system and user messages sent to providers, including optional default CREATE guidance. Each CREATE batch
+also holds its requested output within the 16,384-token ceiling (54 source chunks at the default reserve); update batching remains governed
+by its serialized input budget. Oversized creates group sources by document revision and section path,
+then draft groups in stable first-seen order. A continuation sends the unfinished generated section as a synthetic grounding
+source with its original refs and only the next raw chunk batch; its serialized request budget includes
+the carried draft, and output reserve includes room for the revised draft. A section that cannot fit
+with even one new chunk fails with a capacity error. Completed sections are appended deterministically
+with a title and stable path headings when the user's requested format allows them; CREATE makes no
+final merge call and citations remain original source refs.
+Conversation transcript content is written
+only to marked Drive companion files (transient workspace-root files and linked per-note files); PostgreSQL retains opaque conversation/provenance
+metadata and does not store prompts or replies. Assistant submissions persist conversation text
+only after a validated UPDATE proposal and its approval records commit, then append the user prompt
+followed by the proposal preview. CREATE proposals, answers, no-change results, and failed requests
+do not add transcript messages. MCP requests continue deferring transcript persistence until their
+approval-time provenance flow. Completed idempotency retries are rejected rather
 rather than replaying a response stored in PostgreSQL. Approval decisions additionally persist a
 durable execution identity before any Drive write; Drive markers and intended post-state are
 reconciled before recovery retries, so a confirmed write is finalized without a second write and
@@ -532,6 +730,10 @@ key reuse with a different payload before a second model call or proposal can be
 ```mermaid
 flowchart TD
     U[User on iOS, Android, or web] --> M[Expo React Native client]
+    M -->|read platform reduced-motion preference| MOT[Shared navigation motion policy]
+    MOT -->|all visible route pushes and pops: short fade or none| M
+    MOT -->|home surface and page modals: fade or slide or none| M
+    M -->|OAuth callback route: no transition| OAUTH[OAuth callback handler]
     M -->|synchronous in-flight lock + opaque idempotency key| ID[Assistant request replay guard]
     ID -->|first matching request| API
     ID -->|completed exact retry: safe conflict; no stored response| M
@@ -539,11 +741,15 @@ flowchart TD
     M -->|health, public OAuth config, and PKCE code| API[FastAPI HTTP layer]
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
+    L -->|generated request UUID context| RC[Request isolated temporary log file]
+    RC -->|4xx/5xx only; SMTP optional| EM[Email summary with attached complete request log file]
     API --> LAUD[No transcript persistence in LLM audit path]
     API --> EH[Safe error boundary]
     EH -->|code, safe message, request ID| M
     EH -->|safe error code/message or bounded provider cause| OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
+    API -->|POST SSE request-scoped progress queue| AS[Assistant stream stages]
+    AS -->|approved labels and Update counts only| M
     M --> IT[Tabbed internal tools]
     IT --> OE
     IT --> II
@@ -561,34 +767,61 @@ flowchart TD
     PG --- SCHEMA[App records schema; stable Drive IDs only]
     API -->|scoped access token| D[Google Drive]
     D -->|HTTPS changes notification| API
+    API -->|validate channel; commit received watermark and due time| PG
+    PG -->|durable due work + lease| DSS[Drive sync scheduler]
+    DSS -->|sync after five-minute coalescing window| WS[Workspace reconciliation]
+    WS -->|list and reconcile| D
+    WS -->|success: advance captured watermark; retain later arrivals| PG
+    WS -->|failure: release lease and persist retry time| PG
+    M -->|manual Sync Drive: immediate reconciliation| API
     D -->|discover or create app root| API
     API -->|app session and root status| M
     API -->|lifespan starts session manager| MCP
+    H[MCP host] -->|RFC 9728 metadata: notes:read + notes:propose| API
     H[MCP host] -->|canonical Host + Bearer token| MCP[Streamable HTTP /mcp]
+    McpExpiryWorker[MCP expiry worker / limited DB role] -->|bounded session metadata and cleanup updates| PG
     MCP -->|JWKS, issuer, audience, scope| AUTH0[Auth0]
     MCP -->|namespaced verified email maps server-side| API
     MCP -->|ask_knowledge| AK[MCP knowledge service]
-    AK --> C
-    MCP -->|notes:propose + exact host content| ATN[Add-to-Notes proposal service]
+    AK -->|grounded answer; defer transcript persistence| C
+    MCP -->|add_to_notes: notes:propose + supplied content| ATN[Add-to-Notes proposal service]
     ATN -->|encrypted session + pending approvals| PG
-    ATN -->|opaque state + grouped reviewable proposals; no Drive write| H
-    H -->|MCP App checkbox/edit/confirm; readable proposal previews| MR[ui:// grouped review]
-    H -->|HTTPS fallback link| BR[CSRF-protected grouped review]
-    MR -->|select, edit, confirm| ATN
-    BR -->|select, edit, confirm; no direct execution| ATN
-    BR -->|reviewed + selected IDs; single-use token| MCP
-    MCP -->|stored decision IDs + token only| A
+    ATN -->|proposal result + stable opaque-capability review URL; no Drive write| H
+    PMM[Parity-checked mobile Markdown core] -->|React proposal preview| M
+    PMA[API proposal Markdown core] -->|safe DOM preview| MR
+    PMA -->|safe DOM preview| BR
+    H -->|later review in MCP App; readable proposal previews| MR[ui:// grouped review]
+    H -->|HTTPS fallback link with browser capability| BR[CSRF-protected grouped review page]
+    MR -->|edit; prepare token for reviewed/selected IDs| MCP
+    BR -->|edit and mint token through review route; no direct execution| API
+    MCP -->|review_add_to_notes: persist edit or prepare token| PG
+    MR -->|confirm with single-use token + reviewed/selected IDs| MCP
+    BR -->|confirm with single-use token + reviewed/selected IDs| MCP
+    MCP -->|confirm_add_to_notes: stored IDs + token| A
     M -->|workspace open/refresh: cached notes and attachments| API
     M -->|Sync Drive: reconcile then reload cached lists| API
-    M -->|Show notes| NL[Notes panel and note re-index controls]
+    M -->|Show notes: reduced-motion-aware page modal| NL[Notes panel and note re-index controls]
     M -->|read-only answers and proposals| RT[Markdown shown as readable text]
-    M -->|+ → Choose note; passive rows with Select| NS[Note selection panel]
-    NS -->|Select note| M
+    M -->|+ → Choose note; rows toggle Select / Selected| NS[Multi-note selection panel; shared 10-source count]
+    NS -->|Toggle notes while combined source count is below 10; panel stays open| NS
+    NS -->|Close or backdrop| M
     NL -->|Re-index note| API
-    M -->|Show documents| DL[Documents panel]
-    M -->|+ → Attach indexed document; Select only| DS[Indexed document selection panel]
-    DS -->|Select document| M
-    M -->|Approve selected: platform confirmation, then grouped decision| A
+    M -->|Create note| NM[Editable title and body draft modal]
+    NM -->|edit title/body or review draft; modal stays open| NM
+    NM -->|Upload supported file: authenticated raw bytes| API
+    API -->|validate and preserve Markdown/text| EX[Transient extraction]
+    EX -->|draft content; no Drive, DB, or index write| NM
+    NM -->|backdrop, Close, or Cancel; discard draft| M
+    NM -->|explicit Create note only| API
+    API -->|create Drive note and enqueue indexing| M
+    M -->|Show documents: reduced-motion-aware page modal| DL[Documents panel]
+    NL -->|open note: reader transition| NR[Full note reader]
+    RT -->|open Drive citation: viewer transition| CV[Read-only citation viewer]
+    M -->|+ → Attach indexed document; indexed rows toggle Select / Selected| DS[Indexed document selection panel; shared 10-source count]
+    DS -->|Toggle indexed documents while combined count is below 10; panel stays open| DS
+    DS -->|Close or backdrop| M
+    M -->|Approve selected: platform confirmation, then grouped decision| A[Approval service]
+    A -->|selected create title invalid: controlled error; proposal remains pending| M
     API --> S[Workspace application service]
     S -->|app metadata and policy| PG
     S --> K{Knowledge scope}
@@ -606,20 +839,29 @@ flowchart TD
     S -->|app-created note body: remove generated source-ID citation lines| CLEAN[Sanitized Google Docs body]
     CLEAN -->|write without source IDs; retain provenance in note version| D
     D -->|current revisions| S
+    S -->|note update: fetch current Drive item| NUG[Fresh note update guard]
+    NUG -->|trashed: reject as not found before any write| EH
+    NUG -->|active: check revision, then apply metadata or content update| D
     S --> R[Read one direct RULES.md]
     R --> UC[Extract target notes and actionable content]
     UC --> MAP[Internal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
     MAP --> INVERT[Invert to note-section groups; omit scores from provider context]
-    INVERT --> PACK[Pack complete note-section groups plus shared unmapped context]
+    INVERT --> PACK[Measure serialized Update calls; pack whole mapped document chunks]
+    PACK -->|oversized section: preserve section context, carry full patch draft, validate each response, union citations| CONT[Sequential section continuation]
     PACK --> C[Provider update proposal]
+    CONT -->|one final patch per section| C
     C -->|cited section patches + source provenance| A
+    C -->|missing supporting citations: reject before approval| EH
     C -->|no suitable target| GN[Update or propose shared General note]
     GN --> A
     S -->|persist section source refs with note revision| PG
     S -->|enqueue job| J[(Idempotent extraction job)]
     S -->|renew changes watch when configured| D
     J --> PG
-    API --> APIIMG[Slim API image: no ML/OCR libraries]
+    API --> AIE[Process-local API embedding encoder provider]
+    AIE -->|one lock-guarded local model load| S
+    AIE -->|same encoder instance| RET[Hybrid retrieval service]
+    API --> APIIMG[Slim API image with optional embedding dependencies; OCR remains in worker]
     W[Separate ML ingestion worker] -->|claim with lease, classified retry up to 3 attempts| J
     W -->|provider 401/403: permanent credential failure| J
     W --> WORKERIMG[ML worker image: OCR and embeddings]
@@ -655,7 +897,7 @@ flowchart TD
     LE -->|optional replay of saved router response/transcript| LRRP[Replay router decisions]
     LL -->|write complete sanitized request; wait for y| LA[.local/llm_api_content.json]
     LL -->|record card candidates and every local LLM request's content-free packing| LCP[.local/chunk_card_packing.json]
-    LA -->|approved request| LGC[Sequential cards: Gemini minimal thinking → NIM/OpenRouter reasoning off → Groq]
+    LA -->|approved request| LGC[Best-fit card models: Gemini minimal thinking → NIM/OpenRouter reasoning off → Groq]
     LGC -->|immediately record raw reply and validation outcome| LAR[.local/llm_api_response.json + transcript]
     LGC -->|retry with backoff after failure| LGC
     LL -->|/create: optional --source-path filter, production thresholds, bounded draft merge| LQ[Best-fit provider proposal with request-scoped configured keys]
@@ -666,7 +908,7 @@ flowchart TD
     MV -->|read-only cross-encoder reranking| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Permission/scope-filtered equal-weight FTS/cosine retrieval; Q&A post-hybrid cosine ≥ 0.70]
+    PG --> H[Permission/scope-filtered retrieval of current non-trashed sources; Q&A post-hybrid cosine ≥ 0.70]
     H -->|chunk evidence and candidate notes| UC[Update candidate retrieval: note sections + selected indexed document chunks]
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
@@ -677,12 +919,12 @@ flowchart TD
     CR --> TH[Extract ≤5 topics; lexical topics top 20 + semantic top 20]
     TH --> RR[Combined-score sort; cross-encoder threshold; max 10 chunks]
     TC -->|no| SQ[Normal create source path]
-    DL --> GC[Best-fit card dispatcher: smallest eligible quota/context; larger-provider fallback; persist selected provider + model]
+    DL --> GC[Best-fit card dispatcher: per-model smallest eligible quota/context; retry quota/runtime failures; authentication is terminal; persist selected provider + model]
     GC -->|quota unavailable| J
     SQ --> LQ[Selected grounded chunks]
     RA --> LQ
     RR --> LQ
-    LQ -->|serialized token pack: configured model context and quota capacity; 4,096-token draft reservation| AK
+    LQ -->|serialized input pack plus CREATE output cap: 54 chunks × 300 default tokens; provider capacity| AK
     M --> WS[Drive folder context]
     WS --> RF{Selected sources span folders?}
     RF -->|yes| WR[AI Notes/RULES.md]
@@ -696,7 +938,16 @@ flowchart TD
     PX --> QL[(PostgreSQL per-key quota ledger: reservations, usage, cooldown)]
     QL --> PX
     PX -->|model failure: bounded dispatcher fallback| PX
-    PX -->|structured proposal or answer| S
+    PX -->|OpenAI LengthFinishReasonError before raw response| TRUNC[Classify provider_truncated; retain length + integer usage]
+    TRUNC -->|record failed attempt; household_id + normalized actor_email + run_id| PX
+    PX -->|LangChain-wrapped transport timeout| TIMEOUT[Classify provider_timeout]
+    TIMEOUT -->|record safe timeout reason with scoped context| PX
+    PX -->|MCP add_to_notes pre-run extraction| MLOG[Scoped provider logs: household + actor + operation ID]
+    MLOG -->|safe reason/status/finish; raw content opt-in only| PX
+    PX -->|HTTP 200 structured parse or validation failure| INVALID[Classify invalid_structured_response]
+    INVALID -->|record disposition + safe reason; no response body| PX
+    PX -->|structured answer; create proposal with generated title normalized before approval| S
+    PX -->|success: selected provider, model, fallback count| LCX
     Q -->|/update note| UC
     UC -->|selected note revisions + selected indexed attachment revisions| UT[Verified update targets and source evidence]
     UT --> UM[Internal 50/50 semantic + lexical mapping; score ≥ 0.70]
@@ -714,10 +965,13 @@ flowchart TD
     S -->|matching extracted text and status| API
     API -->|viewer response| CV
     M -->|tap web citation URL| WEB[External browser]
-    M -->|show eligible conversation items; user selects and confirms| CS[Host selection step]
-    CS -->|selected content| CF[Server provenance filter]
-    CF -->|eligible content| MCPADD[MCP Add-to-Notes proposal]
-    MCPADD --> MX[Extract cleaned item updates; retain raw selection encrypted for viewer]
+    M -->|host calls add_to_notes with supplied content| MCPADD[add_to_notes tool call]
+    MCPADD --> CF[Server provenance filter]
+    CF -->|eligible content| MX[Extract cleaned item updates; retain raw selection encrypted for viewer]
+    CF -->|app Q&A content removed| M
+    HREV -->|optional edits; prepare token for reviewed/selected IDs| MCPREVIEW[review_add_to_notes]
+    MCPREVIEW -->|single-use token; no write yet| HREV
+    HREV -->|confirm token and IDs| MCPCONFIRM[confirm_add_to_notes]
     MX -->|explicit target IDs| MT[Map cleaned chunks to selected targets]
     MX -->|named destinations| MN[Resolve exact names]
     MX -->|unnamed; no target IDs| MR[Retrieve authorized, non-trashed workspace note chunks]
@@ -730,10 +984,10 @@ flowchart TD
     MN -->|missing name| MC[Exact-title approval create proposal]
     MC --> A
     MG -->|proposal only| A
-    CF -->|app Q&A content removed| M
-    MCPADD -->|review required; no direct write| A
-    M -->|select proposals; confirm unchecked rejection| A[Approval service]
-    A -->|atomically claim group; one Docs write per selected note patches| S
+    MG -->|pending grouped proposals; no write| HREV
+    MC -->|pending exact-title proposal; no write| HREV
+    MCPCONFIRM -->|selected proposals apply; unchecked reviewed proposals reject| A
+    A -->|valid group: atomically claim; one Docs write per selected note patches| S
 ```
 
 ### Current and planned user journey
@@ -751,20 +1005,50 @@ stateDiagram-v2
     ServiceCheck --> Retry: API unavailable
     Retry --> ServiceCheck
     LoginSurface --> SignIn: user connects Google Drive
-    SignIn --> TokenExchange: authorization code + PKCE
+    Library --> SignOut: user signs out; clear app token and in-memory notifications
+    SignOut --> SurfaceTransition: clear app state; preserve Google Drive connection
+    SurfaceTransition --> LoginSurface: fade signed-out surface when motion is allowed; otherwise immediate
+    SignIn --> TokenExchange: authorization code + PKCE; offline access; incremental scopes; no forced consent
     TokenExchange --> DriveSetup: verified identity + encrypted connection
     DriveSetup --> Conflict: AI Notes folder already exists
     DriveSetup --> Reconcile: root created
     Conflict --> DriveSetup: user resolves name conflict
-    Reconcile --> Library: current Drive tree and revisions checked
-    Library --> KeySettings: Configure keys beside Sync Drive
+    Reconcile --> SurfaceTransition: current Drive tree and revisions checked
+    SurfaceTransition --> Library: fade workspace when motion is allowed; otherwise immediate
+    Library --> KeySettings: Configure keys beside Sync Drive; shared reduced-motion-aware route transition
     KeySettings --> ProviderSetup: open key configuration page
+    ProviderSetup --> ProviderConsole: open official provider key console
+    ProviderConsole --> ProviderSetup: return to save encrypted personal key
     ProviderSetup --> Library: return to workspace; statuses remain masked
     Library --> NotesPanel: Show notes; rows are passive with Re-index
     NotesPanel --> Reindex: explicit Re-index action
     Reindex --> NotesPanel: queued; refresh note status
+    Library --> DriveRootCheck: create note or upload file
+    DriveRootCheck --> ScopeResolution: validate active AI Notes root
+    DriveRootCheck --> ProvisionRoot: missing, deleted, or trashed root; provision through onboarding
+    ProvisionRoot --> ScopeResolution: reload and validate provisioned root
+    ScopeResolution --> ScopeFolderCheck: resolve personal or global scope
+    ScopeFolderCheck --> ScopeFolderWrite: cached folder is active; write into folder
+    ScopeFolderCheck --> RootFallback: cached folder is trashed; retain mapping and write at root
+    ScopeFolderCheck --> ScopeFolderCreate: no cached folder; find or create managed folder
+    ScopeFolderCreate --> ScopeFolderWrite
+    ScopeFolderWrite --> NotesPanel
+    RootFallback --> NotesPanel
     Library --> NoteSelection: Choose note from the assistant add menu
-    NoteSelection --> AskAI: selected note grounds assistant requests
+    NoteSelection --> NoteSelection: toggle notes while combined note and attachment count is below 10
+    NoteSelection --> AskAI: all selected note IDs ground assistant requests; most recently selected note is Add answer target
+    Library --> DocumentSelection: Attach indexed document from the assistant add menu
+    DocumentSelection --> DocumentSelection: toggle indexed documents while combined count is below 10
+    DocumentSelection --> AskAI: selected attachment IDs ground assistant requests
+    Library --> NoteDraft: Create note; edit title and body
+    NoteDraft --> TransientExtraction: upload Markdown or plain text
+    TransientExtraction --> NoteDraft: extracted text returned; no persisted source
+    NoteDraft --> NoteDraft: review and edit; upload errors stay in draft
+    NoteDraft --> Library: Cancel; discard draft and uploaded bytes
+    NoteDraft --> CreateNote: explicit Create note
+    CreateNote --> WorkspaceRefresh: create Drive note, enqueue indexing, refresh workspace
+    WorkspaceRefresh --> Library
+    Library --> DocumentsReview: Show documents; review attachment status
     PersonalScope --> ExistingPersonalFolder{Existing exact-match personal folder?}
     ExistingPersonalFolder -->|yes| PersonalFolder[Reuse and register folder]
     ExistingPersonalFolder -->|no| PersonalFolderCreate[Create and register folder]
@@ -779,30 +1063,62 @@ stateDiagram-v2
     DeploymentQueue --> DeploymentLive: authenticated SSE status updates
     DeploymentLive --> DeploymentQueue: newer request cancels current controller work
     RuleSetup --> RuleCombine: direct file text is selected; no resolution
-    UpdateSource[Explicit Update request] --> CandidateSearch: visible update prompt retrieves note sections and selected indexed document chunks
-    CandidateSearch --> ScopeFilter: user selects or deselects targets, note evidence sections, and document sources
-    ScopeFilter --> UpdateEvidence: current note sections plus source-document chunks
-    ScopeFilter --> VisionRoute: images route to Groq vision within image and rate limits
-    UpdateEvidence --> UpdateMapper: internal 50/50 semantic + lexical mapping; score ≥ 0.70
-    UpdateMapper --> UpdateGroups: invert by note section; keep document refs in registry
-    UpdateGroups --> GroqJudge: target heading/path and content plus mapped document evidence
-    VisionRoute --> GroqJudge: semantic chunks map to relevant Markdown sections; no match supplies a heading outline for an add patch
+    UpdateSource[Explicit Update request] --> ScopeFilter: submit prompt and selected note/document chips without target preflight
+    ScopeFilter --> UpdateRouter{Selected-document retrieval route}
+    UpdateRouter -->|broad_document| UpdateBroad: retrieve current-revision selected attachment cards
+    UpdateRouter -->|topic_hybrid| UpdateEvidence: retrieve all prompt-matched chunks at hybrid score ≥ 0.75
+    UpdateBroad --> UpdateWorkspaceSearch: retrieve authorized note candidates per selected card chunk at score ≥ 0.70 without count limit
+    UpdateBroad -->|no card chunks| UpdateNoMatch
+    UpdateEvidence -->|no chunks| UpdateFallback: load all current core/supporting chunks
+    UpdateFallback --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk at score ≥ 0.70 without count limit
+    ScopeFilter --> UpdateWorkspaceSearch: no documents; retrieve workspace note chunks at hybrid score ≥ 0.75
+    UpdateWorkspaceSearch --> UpdateMapper: explicit note IDs restrict targets; map document evidence at 50/50 score ≥ 0.70
+    UpdateWorkspaceSearch --> UpdateGroups: no documents; selected note IDs restrict matching workspace targets
+    UpdateMapper --> UpdateGroups: invert mapped chunks by section; pack unmapped chunks as separate update sources; explicit targets may Add without a map
+    UpdateGroups --> GroqJudge: one bounded proposal per resolved note target
+    UpdateWorkspaceSearch --> UpdateNoMatch: no note matches; return a safe clear error, no General fallback
+    ScopeFilter --> UpdateSourceError: image selected; reject unsupported update source
     GroqJudge --> ActionBudget: 400 completion tokens per extracted update item (~1600 characters)
     ActionBudget --> Approval: one independent update proposal per note
-    Approval -->|accepted after Drive write| NoteConversationLink[Persist note ↔ conversation link]
-    Approval -->|rejected/conflict/recovery| NoConversationLink[No provenance link]
-    NoteConversationLink --> NoteViewer[Authenticated note viewer side panel]
-    NoteViewer --> ConversationCards[Conversation cards and opened messages]
+    state "Persist note ↔ conversation link" as NoteConversationLink
+    state "Append referenced original sources with labels and exact Q&A pairs" as McpTranscript
+    Approval --> NoteConversationLink: accepted after Drive write
+    Approval --> McpTranscript: accepted MCP proposal with matching host-session refs
+    McpTranscript --> NoteConversationLink
+    Approval --> NoConversationLink: rejected, conflict, or recovery
+    NoConversationLink --> ConversationCleanup: settled rejected transcript past grace period
+    ConversationCleanup --> ConversationCleanupCheck{No links or unsettled approvals?}
+    ConversationCleanupCheck -->|yes; row locked and Drive file old| ConversationTrash[Trash marked transient Drive file]
+    ConversationCleanupCheck -->|no| ConversationRetain[Keep transcript for review or recovery]
+    NoteConversationLink --> NoteViewer: linked conversation available in note reader
+    NoteViewer --> NoteLoad{Load note and linked conversations}
+    NoteLoad -->|current request| ConversationReader[Markdown note reader]
+    ConversationReader -->|Header: Open conversations beside Close| ConversationDrawer[Right-anchored conversation drawer]
+    ConversationDrawer -->|Close conversations| ConversationReader
+    ConversationDrawer -->|tap card| ConversationCards[Conversation cards]
+    ConversationCards -->|toggle one card| InlineMessages[Messages expanded inline in that card]
+    InlineMessages -->|toggle another card| ConversationCards
+    NoteLoad -->|failure| NoteLoadError[Local error and retry action]
+    NoteLoadError --> NoteLoad: retry current note
+    NoteLoad -->|stale request or closed reader| IgnoreNoteResponse[Ignore late response]
+    NoteViewer -->|close| Library
     NoteViewer -->|authorized note access| ConversationDrive[Read per-note Drive conversation file]
     ConversationDrive --> ConversationCards
     ConversationDrive -.->|marked appProperties| IngestionExclusion[Skip conversation artifact]
-    AskAI --> ConversationWrite[Append transcript through existing Drive connection]
+    AskAI --> UpdateProposal{Validated UPDATE proposal?}
+    UpdateProposal -->|yes: approval records committed| UpdateConversation[Append prompt, then proposal preview]
+    UpdateConversation --> ConversationWrite[Write transcript through existing Drive connection]
     ConversationWrite --> ConversationDrive
+    UpdateProposal -->|no: CREATE, QA, no-change, or failure| NoTranscript[No transcript write]
+    MCPKnowledge --> MCPHost: ask_knowledge returns answer; transcript write deferred
     Reconcile --> IngestionExclusion
     IngestionExclusion --> Library
     Library --> Reindex: inspect current extraction status
+    Library --> NoteStatus: read or list notes and compare current revision with indexed extraction
+    NoteStatus --> IndexJob: missing current extraction; enqueue exact revision once
+    IndexJob --> Extract: worker indexes queued revision
     Reindex --> Extract: discard derived current revision and retry
-    Extract --> Chunks: current unindexed revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
+    Extract --> Chunks: current unindexed note or attachment revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
     Chunks --> Checkpoint: persist extraction and chunks before embeddings/cards
     Checkpoint --> RetryStage: transient stage failure; resume from checkpoint
     RetryStage --> Checkpoint: reuse completed extraction, embeddings, and cards
@@ -811,12 +1127,18 @@ stateDiagram-v2
     Extract --> Library: current revision already indexed; skip duplicate work
     Chunks --> Retention: newer revision indexed, then 24-hour grace period
     Retention --> Chunks: delete stale derived extraction, chunks, embeddings, and cards
-    Chunks --> GC: imported supported document; generate retrieval cards
+    Chunks --> GC: supported user-origin attachment; generate retrieval cards
     Chunks --> Search: app-created note artifact; direct retrieval only
     Chunks --> Library: show operational summary
-    Chunks --> Search: hybrid retrieval for selected current revisions
+    Chunks --> Search: hybrid retrieval for selected current non-trashed revisions
     Library --> AskAI: Q&A by default, or choose Create or Update command flow
-    AskAI --> AssistantPending: press Enter; synchronous client lock plus idempotency key
+    AskAI --> AssistantPending: press Enter; synchronous lock and authenticated POST SSE (single request has an idempotency key)
+    AssistantPending --> AssistantProgress: request-scoped safe stage events from backend milestones
+    AssistantProgress --> AssistantProgress: Q&A Finding relevant sources or Preparing answer, Generating answer, Saving response
+    AssistantProgress --> AssistantProgress: Create Checking selected documents when selected, Finding supporting content, Drafting note, Saving proposal
+    AssistantProgress --> AssistantProgress: Update Finding matching notes, Matching supporting content when mapped, Drafting changes with proposal counts, Saving proposals
+    AssistantProgress --> Answer: Answer ready and terminal result
+    AssistantProgress --> Approval: Ready for review and terminal proposals
     AssistantPending --> AssistantReplay: exact retry is a safe conflict; active duplicate is rejected
     AssistantReplay --> Answer
     AssistantPending --> Answer: selected sources
@@ -826,11 +1148,12 @@ stateDiagram-v2
     AssistantPending --> QARerank: qa_hybrid combined-score top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
     QARerank --> Answer: retain reranked evidence and citations
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
-    Answer --> McpSelection: MCP host shows eligible conversation items; user selects and confirms
-    McpSelection --> McpAdd: host submits selected content to add_to_notes
-    McpAdd --> McpFilter: server filters ask_knowledge provenance, answer IDs, and known answer digests
-    McpFilter --> McpExtract: token-packed batches return cleaned content and instruction-driven names per item
-    McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance
+    Answer --> McpAddCall: host calls add_to_notes with supplied content; fresh internal idempotency key per invocation
+    McpAddCall --> McpFilter: add_to_notes filters supplied content; no write
+    McpFilter --> McpExtract: fragment supplied content and extract update intent
+    McpTargetPreflight --> McpIndexPending: stale/missing target; queue or observe durable ingestion and return retry-later before proposals
+    McpTargetPreflight --> McpReview: all resolved targets current; create reviewable proposals
+    McpExtract --> McpResolve: validate refs; raw selection remains encrypted for viewer and provenance; pack oversized sources to provider budgets
     McpResolve --> McpExplicit: explicit IDs remain authoritative; map cleaned chunks to selected targets
     McpResolve --> McpNamed: named items use exact-name matching and existing create behavior
     McpResolve --> McpWorkspaceSearch: unnamed items without explicit IDs; chunk cleaned text and retrieve authorized, non-trashed workspace notes
@@ -839,16 +1162,37 @@ stateDiagram-v2
     McpMap --> McpUnmapped: chunks with no accepted mapping
     McpUnmapped --> McpRoute: structured LLM choices limited to General or mapping-discovered notes; validate refs and destinations
     McpRoute --> McpMappedGroups: add unmapped chunks to allowed destination groups
-    McpExplicit --> McpUpdateProposal
-    McpNamed --> McpUpdateProposal: existing note; cleaned evidence
+    McpExplicit --> McpTargetPreflight: selected targets
+    McpNamed --> McpTargetPreflight: existing named note; cleaned evidence
+    McpMappedGroups --> McpTargetPreflight: discovered or routed note targets
+    McpTargetPreflight --> McpUpdateProposal: all resolved target revisions have matching indexed extraction
+    McpTargetPreflight --> McpIndexPending: stale/missing target; queue/observe ingestion and return retry-later before proposals
     McpNamed --> McpCreate: missing named note; exact-title approval proposal
-    McpMappedGroups --> McpUpdateProposal: cleaned evidence by note and section
     McpRoute --> McpMappedGroups: merge each routed chunk into its allowed destination group
-    McpUpdateProposal --> Approval: reviewable update proposals; Q&A is not inserted or re-indexed
-    McpCreate --> Approval: exact-title create proposal awaits review; no direct Drive write
-    McpGeneral --> Approval: General proposal awaits review; no direct Drive write
+    McpUpdateProposal --> McpReview: return reviewable update proposals; Q&A is not inserted or re-indexed
+    McpCreate --> McpReview: return exact-title create proposal; no direct Drive write
+    McpGeneral --> McpReview: return General proposal; no direct Drive write
+    state "Host presents exact browser_url as a clickable review link" as McpReviewLink
+    McpReview --> McpReviewLink: proposal_ready with browser_url
+    McpReview --> McpEdit: selected MCP App edits use review_add_to_notes before confirmation
+    McpEdit --> McpReview: persist changed fields, including Add section; no Drive write
+    state "Check 30-minute session deadline" as McpExpiryCheck
+    state "Reject expired MCP drafts" as McpRejectExpired
+    state "Periodic MCP expiry worker" as McpExpiryWorker
+    McpReview --> McpToken: prepare token for reviewed and selected IDs
+    McpToken --> McpConfirm: call confirm_add_to_notes with token and IDs
+    McpConfirm --> Approval: apply selected proposals; reject reviewed unchecked proposals
+    McpReview --> McpExpiryCheck
+    McpExpiryCheck --> McpReview: session remains active
+    McpExpiryCheck --> McpRejectExpired: deadline reached; clear selection and reject pending drafts
+    McpExpiryWorker --> McpRejectExpired: periodic cleanup without a user request
+    McpConfirm --> McpRejectExpired: direct decision gate rejects expired drafts
+    McpConfirm --> McpTranscript: accepted proposal after Drive write
     AskAI --> ActionSelection: choose /create or /update, then select sources, targets, and destination
-    ActionSelection --> UpdateSource: /update uses the visible prompt and selected targets
+    ActionSelection --> UpdatePreflight: /create and /update refresh selected Drive revisions and verify matching ingestion
+    UpdatePreflight --> IndexPending: stale or missing selected revision; queue durable ingestion and return retry-later response
+    UpdatePreflight --> UpdateSource: all selected inputs are current; resolve targets and draft proposals
+    UpdatePreflight --> IndexPending: stale auto-resolved update target; queue ingestion before any proposal
     ActionSelection --> IndexPending: /create source is unindexed; queue or observe ingestion
     IndexPending --> QuotaWait: Groq card capacity is unavailable
     QuotaWait --> IndexPending: worker resumes at quota window
@@ -857,8 +1201,12 @@ stateDiagram-v2
     TopicSelect --> CrossEncoder: broad document metadata filter and full rerank
     TopicSelect --> TopicRank: topic/section extracts ≤5 topics, retrieves lexical and semantic top 20
     TopicRank --> CrossEncoder: Combined-score ranking, card-metadata-enriched sigmoid reranking, relative-max 0.7 filter, no topic chunk cap
-    CrossEncoder --> RuleCombine: token-bounded evidence batches
-    RuleCombine --> RuleCombine: best-fit provider returns each draft; internal merge_note combines batches and returns cited original chunks
+    CrossEncoder --> RuleCombine: input-budget batches; CREATE caps output at 16,384 tokens (54 chunks × 300 default)
+    RuleCombine --> CreateSectionGroups: multi-batch CREATE groups by document revision + section path in first-seen order; one batch keeps direct path
+    CreateSectionGroups --> CreateSectionDraft: sequential CREATE section draft over that section's raw chunks
+    CreateSectionDraft --> CreateSectionDraft: oversized section carries unfinished draft + original refs and only new raw chunks; budget includes continuation and output reserve
+    CreateSectionDraft --> CreateAppend: completed section; no prior raw chunks or completed sections are resent
+    CreateAppend --> Approval: deterministic section append and original refs; no final merge call
     AskAI --> DraftSelect: optionally select one owned pending persisted draft after refresh
     DraftSelect --> AssistantPending: send explicit draft_approval_id; never inject implicit prior create/update conversation
     ProviderSetup --> CredentialConfirm: confirm encrypted LlamaParse/provider save
@@ -891,8 +1239,16 @@ stateDiagram-v2
     LocalGroqWait --> LocalApproval: retry delay elapses; write next request and wait for y
     LocalCreate --> LocalProposal: proposal JSON; explicit apply writes local Markdown
     LocalUpdate --> LocalProposal
-    RuleCombine --> Approval: create or update proposal group with editable preview
+    RuleCombine --> Approval: single-batch CREATE or UPDATE proposal
+    Approval --> Decision: create or update proposal group with editable preview
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
+    Approval --> Decision: GET lists pending workspace approvals
+    Decision --> AddSectionChoice: edit an Add proposal
+    Decision --> RejectGroup: clear group; confirm reject all pending proposals without Drive write
+    AddSectionChoice --> AppendSection: choose an existing top-level heading
+    AddSectionChoice --> CreateSection: enter a new heading
+    AppendSection --> Decision: append content; union section provenance refs
+    CreateSection --> Decision: create a new top-level heading
     Decision --> DurableApproval: persist execution ID and reviewed/selected IDs before Drive
     DurableApproval --> BatchByNote: group decision claims selected and unchecked IDs atomically
     BatchByNote --> Rejected: confirmed unchecked proposals become rejected
@@ -906,16 +1262,27 @@ stateDiagram-v2
     RecoveryRequired --> ReconcileApproval: explicit user reconcile and retry
     RecoveryRequired --> Rejected: user dismisses safely
     FinalizeApproval --> NoteConversationLink
-    NoteWrite --> Sync: matching revision or safe section rebase, update, then re-ingest chunks and embeddings; eligible imported notes also rebuild cards
-    Approval --> ApprovalConflict: stale full-document or overlapping section change
+    NoteWrite --> Sync: app-created note revision; update and re-ingest chunks and embeddings
+    Approval --> ApprovalConflict: stale full-document change or edited Add target section changed since proposal
     ApprovalConflict --> Library: submit a fresh proposal
     Approval --> Library: cancel
     BatchByNote --> Recovery: uncertain cross-system outcome is recovery_required; do not automatically retry
-    Sync --> Reconcile: manual Sync Drive or Drive change notification
+    Sync --> Reconcile: manual Sync Drive immediately
+    DriveNotification --> SyncQueue: validate channel; persist monotonic received watermark
+    SyncQueue --> DriveSyncScheduler: coalesce five minutes; claim durable lease
+    DriveSyncScheduler --> Reconcile: sync workspace after due time
+    Reconcile --> SyncProcessed: success advances only captured processed watermark
+    Reconcile --> SyncRetry: failure releases lease and persists retry time
+    SyncRetry --> DriveSyncScheduler: retry after backoff
+    Reconcile --> SyncQueue: later arrivals remain pending for the next rate-limited pass
     Reconcile --> DriveMetadata: fetch active and trashed Drive metadata
-    DriveMetadata --> DeletedState: mark known trashed records deleted; ignore unknown trashed items
-    DriveMetadata --> ActiveState: count active items only; clear deletion on restored records
-    ActiveState --> Extract: enqueue changed active revisions only
+    DriveMetadata --> TrashedFolderWalk: recurse into nested folders with inherited trash state
+    TrashedFolderWalk --> DeletedState: mark known descendants deleted; do not import unseen descendants
+    DriveMetadata --> ActiveState: count active items only; clear deletion or import descendants after restore
+    ActiveState --> ItemKind{App-created note?}
+    ItemKind -->|yes| Extract: enqueue changed note revision
+    ItemKind -->|no; supported user-origin file| AttachmentRecord[Create or refresh attachment]
+    AttachmentRecord --> Extract: enqueue attachment revision, including Google Docs and text
     Library --> Recovery: interrupted approval detected
     Recovery --> Library: safely dismiss, then submit again if desired
 ```

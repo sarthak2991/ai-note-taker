@@ -17,6 +17,26 @@ export type DockerOperation = {
   created_at: string;
 };
 export type DockerOperationEvent = Pick<DockerOperation, 'status' | 'message'>;
+export type AssistantProgressStage =
+  | 'Finding relevant sources'
+  | 'Generating answer'
+  | 'Saving response'
+  | 'Answer ready'
+  | 'Preparing answer'
+  | 'Checking selected documents'
+  | 'Finding supporting content'
+  | 'Drafting note'
+  | 'Saving proposal'
+  | 'Ready for review'
+  | 'Finding matching notes'
+  | 'Matching supporting content'
+  | 'Drafting changes'
+  | 'Saving proposals';
+export type AssistantProgressEvent = {
+  stage: AssistantProgressStage;
+  completed?: number;
+  total?: number;
+};
 
 export type GoogleOAuthPublicConfig = {
   client_id: string;
@@ -552,6 +572,32 @@ export function createNote(
   );
 }
 
+export type FileExtractPreview = {
+  name: string;
+  mime_type: string;
+  content: string;
+};
+
+export function extractFilePreview(
+  sessionToken: string,
+  file: { name: string; mimeType: string; content: ArrayBuffer },
+  fetcher: Fetcher = fetch,
+): Promise<FileExtractPreview> {
+  return requestJson<FileExtractPreview>(
+    '/api/v1/notes/files/extract-preview',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+        'Content-Type': file.mimeType,
+        'X-File-Name': file.name,
+      },
+      body: file.content,
+    },
+    fetcher,
+  );
+}
+
 export function updateNote(
   sessionToken: string,
   noteId: string,
@@ -796,6 +842,37 @@ export function submitAssistantRequest(
   );
 }
 
+type AssistantRequestPayload = {
+  prompt: string;
+  add_to_note_answer?: string;
+  note_ids?: string[];
+  source_note_ids?: string[];
+  attachment_ids?: string[];
+  selected_chunk_ids?: string[];
+  knowledge_scope?: 'personal' | 'global';
+  grounding_scope?: 'selected' | 'workspace';
+  route?: string;
+  response_mode?: 'notes' | 'general' | 'combined';
+  conversation_id?: string;
+  draft_approval_id?: string;
+};
+
+export function submitAssistantRequestStream(
+  sessionToken: string,
+  payload: AssistantRequestPayload,
+  idempotencyKey: string,
+  onProgress: (event: AssistantProgressEvent) => void,
+  fetcher: Fetcher = fetch,
+): Promise<AssistantResult> {
+  const init = authorizedJson('POST', sessionToken, payload);
+  return requestAssistantEventStream<AssistantResult>(
+    '/api/v1/assistant/requests/stream',
+    { ...init, headers: { ...init.headers, 'Idempotency-Key': idempotencyKey } },
+    onProgress,
+    fetcher,
+  );
+}
+
 export function submitSelectedNoteUpdates(
   sessionToken: string,
   payload: {
@@ -812,6 +889,116 @@ export function submitSelectedNoteUpdates(
     authorizedJson('POST', sessionToken, payload),
     fetcher,
   );
+}
+
+export function submitSelectedNoteUpdatesStream(
+  sessionToken: string,
+  payload: {
+    prompt: string;
+    note_ids: string[];
+    source_note_ids?: string[];
+    attachment_ids?: string[];
+    selected_chunk_ids?: string[];
+  },
+  onProgress: (event: AssistantProgressEvent) => void,
+  fetcher: Fetcher = fetch,
+): Promise<AssistantBatchResult> {
+  return requestAssistantEventStream<AssistantBatchResult>(
+    '/api/v1/assistant/requests/updates/stream',
+    authorizedJson('POST', sessionToken, payload),
+    onProgress,
+    fetcher,
+  );
+}
+
+const assistantProgressStages = new Set<AssistantProgressStage>([
+  'Finding relevant sources',
+  'Generating answer',
+  'Saving response',
+  'Answer ready',
+  'Preparing answer',
+  'Checking selected documents',
+  'Finding supporting content',
+  'Drafting note',
+  'Saving proposal',
+  'Ready for review',
+  'Finding matching notes',
+  'Matching supporting content',
+  'Drafting changes',
+  'Saving proposals',
+]);
+
+async function requestAssistantEventStream<T>(
+  path: string,
+  init: RequestInit,
+  onProgress: (event: AssistantProgressEvent) => void,
+  fetcher: Fetcher,
+): Promise<T> {
+  const response = await fetcher(`${getApiBaseUrl()}${path}`, {
+    ...init,
+    headers: { Accept: 'text/event-stream', ...init.headers },
+  });
+  if (!response.ok) throw await publicApiError(response);
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Live assistant updates are unavailable on this device.');
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result: T | undefined;
+  const consume = (frame: string) => {
+    let eventName = 'message';
+    const data: string[] = [];
+    for (const line of frame.split(/\r?\n/)) {
+      if (line.startsWith('event:')) eventName = line.slice(6).trim();
+      else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+    }
+    if (!data.length) return;
+    const value = JSON.parse(data.join('\n')) as unknown;
+    if (eventName === 'progress' && value && typeof value === 'object') {
+      const candidate = value as { stage?: unknown; completed?: unknown; total?: unknown };
+      if (
+        typeof candidate.stage === 'string'
+        && assistantProgressStages.has(candidate.stage as AssistantProgressStage)
+      ) {
+        const event: AssistantProgressEvent = { stage: candidate.stage as AssistantProgressStage };
+        if (Number.isInteger(candidate.completed) && Number.isInteger(candidate.total)) {
+          event.completed = candidate.completed as number;
+          event.total = candidate.total as number;
+        }
+        onProgress(event);
+      }
+    } else if (eventName === 'result') {
+      result = value as T;
+    } else if (eventName === 'error') {
+      const candidate = value && typeof value === 'object'
+        ? value as { code?: unknown; message?: unknown; request_id?: unknown }
+        : {};
+      const message = typeof candidate.message === 'string'
+        ? candidate.message
+        : 'The assistant request could not be completed.';
+      throw new PublicApiError(
+        message,
+        typeof candidate.code === 'string' ? candidate.code : undefined,
+        typeof candidate.request_id === 'string' ? candidate.request_id : undefined,
+      );
+    }
+  };
+  try {
+    while (true) {
+      const next = await reader.read();
+      buffer += decoder.decode(next.value, { stream: !next.done });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? '';
+      for (const frame of frames) consume(frame);
+      if (next.done) break;
+    }
+    if (buffer.trim()) consume(buffer);
+    if (result === undefined) {
+      throw new Error('The assistant stream ended before a result arrived.');
+    }
+    return result;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
 }
 
 export function retrieveUpdateCandidates(
@@ -897,7 +1084,7 @@ export function decideNoteApprovals(
 export function editApprovalProposal(
   sessionToken: string,
   approvalId: string,
-  values: { content?: string; name?: string },
+  values: { content?: string; name?: string; section?: string },
   fetcher: Fetcher = fetch,
 ): Promise<Approval> {
   return requestJson<Approval>(

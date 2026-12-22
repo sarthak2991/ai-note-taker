@@ -1,6 +1,9 @@
+import asyncio
+import logging
 from datetime import datetime
+from pathlib import PurePath
 
-from ai_kit.documents import MAX_DOCUMENT_BYTES
+from ai_kit.documents import MAX_DOCUMENT_BYTES, TEXT_MIME_TYPES, DocumentConversionError, extract_native_text
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
@@ -20,6 +23,7 @@ from ai_notes.services.workspace import (
 )
 
 router = APIRouter(tags=["notes-and-files"])
+logger = logging.getLogger(__name__)
 
 
 class NoteCreateRequest(BaseModel):
@@ -71,6 +75,12 @@ class FileResponse(BaseModel):
     parent_ids: list[str]
     trashed: bool
     modified_at: datetime | None
+
+
+class FileExtractPreviewResponse(BaseModel):
+    name: str
+    mime_type: str
+    content: str
 
 
 class AttachmentResponse(BaseModel):
@@ -277,6 +287,31 @@ async def get_attachment_content(
         _raise_api_error(error)
 
 
+@router.get(
+    "/attachments/{attachment_id}/conversations",
+    response_model=list[NoteConversationResponse],
+)
+async def list_attachment_conversations(
+    attachment_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> list[NoteConversationResponse]:
+    try:
+        conversations: list[NoteConversationView] = await operations.list_attachment_conversations(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            attachment_id=attachment_id,
+        )
+        return [
+            NoteConversationResponse.model_validate(value, from_attributes=True)
+            for value in conversations
+        ]
+    except Exception as error:
+        _raise_api_error(error)
+
+
 @router.get("/operations/metrics", response_model=OperationMetricsResponse)
 async def get_operation_metrics(
     auth: CurrentAuth,
@@ -445,6 +480,49 @@ async def upload_file(
         return _file_response(item)
     except Exception as error:
         _raise_api_error(error)
+
+
+@router.post("/files/extract-preview", response_model=FileExtractPreviewResponse)
+async def extract_file_preview(
+    request: Request,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    x_file_name: str = Header(min_length=1, max_length=255),
+) -> FileExtractPreviewResponse:
+    """Extract a draft source in memory without creating a Drive or index record."""
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded file cannot be empty.")
+    if len(raw) > MAX_DOCUMENT_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds 25 MB.")
+    mime_type = request.headers.get("content-type", "application/octet-stream")
+    mime_type = mime_type.split(";", 1)[0].strip().lower()
+    filename = PurePath(x_file_name.replace("\\", "/")).name.strip() or "Untitled"
+    if not filename.lower().endswith((".md", ".txt")) or mime_type not in TEXT_MIME_TYPES:
+        logger.info(
+            "Draft source extraction rejected household_id=%s actor_email=%s source_mime=%s",
+            auth.workspace.id,
+            auth.user.email.strip().casefold(),
+            mime_type,
+        )
+        raise HTTPException(status_code=400, detail="This file type does not support extraction.")
+
+    try:
+        extract_native_text(raw, mime_type=mime_type)
+        content = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as error:
+        raise HTTPException(status_code=400, detail="The text file encoding is not supported.") from error
+    except DocumentConversionError as error:
+        raise HTTPException(status_code=400, detail="This file could not be extracted.") from error
+    if len(content) > 5_000_000:
+        raise HTTPException(status_code=413, detail="Extracted text exceeds the note size limit.")
+    logger.info(
+        "Draft source extraction completed household_id=%s actor_email=%s source_mime=%s",
+        auth.workspace.id,
+        auth.user.email.strip().casefold(),
+        mime_type,
+    )
+    return FileExtractPreviewResponse(name=filename, mime_type=mime_type, content=content)
 
 
 @router.post(

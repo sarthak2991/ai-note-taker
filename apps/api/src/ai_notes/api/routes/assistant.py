@@ -1,9 +1,12 @@
+import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +17,7 @@ from ai_notes.api.dependencies import (
     CurrentAuth,
     DatabaseSession,
 )
+from ai_notes.api.errors import public_http_exception_handler
 from ai_notes.integrations.generative_ai import (
     GenerativeAiConfigurationError,
     GenerativeAiError,
@@ -29,6 +33,7 @@ from ai_notes.services.assistant import (
     AssistantUnsupportedError,
     AssistantUnavailableError,
     Citation,
+    MissingSupportingCitationsError,
     NoIndexedEvidenceError,
     NoWorkspaceEvidenceError,
 )
@@ -40,6 +45,7 @@ from ai_notes.services.user_ai_preferences import (
     enabled_model_map,
     parse_user_ai_preferences,
 )
+from ai_notes.services.workspace import WorkspaceItemNotFoundError
 from ai_notes.db.models import AssistantRequestReplay
 
 router = APIRouter(tags=["assistant"])
@@ -90,6 +96,95 @@ class AssistantResponse(BaseModel):
 
 class AssistantBatchResponse(BaseModel):
     results: list[AssistantResponse] = Field(default_factory=list)
+
+
+ProgressCallback = Callable[[str, int | None, int | None], Awaitable[None]]
+AssistantStreamOperation = Callable[[ProgressCallback], Awaitable[BaseModel]]
+
+
+async def _assistant_event_stream(
+    *,
+    request: Request,
+    operation: AssistantStreamOperation,
+    replay: AssistantRequestReplay | None = None,
+    session: DatabaseSession | None = None,
+) -> StreamingResponse:
+    """Run one assistant operation and stream only approved progress metadata."""
+    events: asyncio.Queue[tuple[str, object]] = asyncio.Queue(maxsize=32)
+    replay_completed = False
+
+    async def report(stage: str, completed: int | None, total: int | None) -> None:
+        data: dict[str, object] = {"stage": stage}
+        if completed is not None and total is not None:
+            data.update(completed=completed, total=total)
+        try:
+            events.put_nowait(("progress", data))
+        except asyncio.QueueFull:
+            # Progress is advisory; keep the request moving if a slow client falls behind.
+            pass
+
+    async def run() -> None:
+        nonlocal replay_completed
+        try:
+            result = await operation(report)
+            if replay is not None and session is not None:
+                if not isinstance(result, AssistantResponse):
+                    raise TypeError("Replay-protected assistant streams require a single response.")
+                await _complete_request_replay(session, replay, result)
+                replay_completed = True
+            await events.put(("result", result.model_dump(mode="json")))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if replay is not None and session is not None and not replay_completed:
+                try:
+                    await _release_request_replay(session, replay)
+                except Exception:
+                    pass
+            _record_provider_failure(request, error)
+            try:
+                _raise_api_error(error)
+            except HTTPException as api_error:
+                public_response = await public_http_exception_handler(request, api_error)
+                public_body = json.loads(public_response.body)
+                await events.put(("error", public_body))
+            except Exception:
+                await events.put(("error", {
+                    "code": "internal_error",
+                    "message": "Something went wrong. Please try again shortly.",
+                    "request_id": getattr(request.state, "request_id", None),
+                }))
+        finally:
+            await events.put(("end", {}))
+
+    async def body() -> AsyncIterator[str]:
+        task = asyncio.create_task(run())
+        disconnected = False
+        try:
+            while True:
+                if not disconnected and await request.is_disconnected():
+                    disconnected = True
+                try:
+                    event, data = await asyncio.wait_for(events.get(), timeout=0.25)
+                except TimeoutError:
+                    continue
+                if event == "end":
+                    break
+                if not disconnected:
+                    yield f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+        finally:
+            # Keep the replay record and DB session alive until any started operation ends.
+            while not task.done():
+                try:
+                    await asyncio.wait_for(events.get(), timeout=0.25)
+                except TimeoutError:
+                    continue
+
+    return StreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 def _request_hash(payload: AssistantRequest) -> str:
@@ -182,13 +277,14 @@ class UpdateCandidateRequest(BaseModel):
 
 class GroupApprovalDecisionRequest(BaseModel):
     reviewed_approval_ids: list[str] = Field(min_length=1, max_length=100)
-    selected_approval_ids: list[str] = Field(min_length=1, max_length=100)
+    selected_approval_ids: list[str] = Field(min_length=0, max_length=100)
     decision: str = Field(pattern="^approve_selected_reject_unselected$")
 
 
 class ApprovalProposalEditRequest(BaseModel):
     content: str | None = Field(default=None, max_length=100_000)
     name: str | None = Field(default=None, max_length=255)
+    section: str | None = Field(default=None, max_length=500)
 
 
 class ProviderCredentialStatus(BaseModel):
@@ -262,7 +358,7 @@ def _approval(value: object) -> ApprovalResponse:
 
 
 def _raise_api_error(error: Exception) -> None:
-    if isinstance(error, AssistantNotFoundError):
+    if isinstance(error, AssistantNotFoundError | WorkspaceItemNotFoundError):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
     if isinstance(error, AssistantConflictError):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error
@@ -295,6 +391,14 @@ def _raise_api_error(error: Exception) -> None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "unsupported_action", "message": str(error)},
+        ) from error
+    if isinstance(error, MissingSupportingCitationsError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "missing_supporting_citations",
+                "message": str(error),
+            },
         ) from error
     if isinstance(error, NoEnabledEligibleModelError):
         raise HTTPException(
@@ -431,6 +535,63 @@ async def submit_assistant_request(
         _raise_api_error(error)
 
 
+@router.post("/requests/stream")
+async def submit_assistant_request_stream(
+    payload: AssistantRequest,
+    request: Request,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+    idempotency_key: str = Header(alias="Idempotency-Key"),
+) -> StreamingResponse:
+    replay = await _claim_request_replay(
+        session, auth=auth, payload=payload, idempotency_key=idempotency_key
+    )
+    if isinstance(replay, AssistantResponse):
+        async def replay_result(_progress: ProgressCallback) -> AssistantResponse:
+            return replay
+
+        return await _assistant_event_stream(
+            request=request,
+            operation=replay_result,
+        )
+
+    async def execute(progress: ProgressCallback) -> AssistantResponse:
+        result = await operations.submit(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            prompt=payload.prompt,
+            add_to_note_answer=payload.add_to_note_answer,
+            note_ids=payload.note_ids,
+            source_note_ids=payload.source_note_ids,
+            attachment_ids=payload.attachment_ids,
+            selected_chunk_ids=payload.selected_chunk_ids,
+            create_knowledge_scope=payload.knowledge_scope,
+            grounding_scope=payload.grounding_scope,
+            explicit_route=payload.route,
+            response_mode=payload.response_mode,
+            conversation_id=payload.conversation_id,
+            draft_approval_id=payload.draft_approval_id,
+            progress=progress,
+        )
+        return AssistantResponse(
+            conversation_id=result.conversation_id,
+            run_id=result.run_id,
+            route=result.route,
+            kind=result.kind,
+            answer=result.answer,
+            citations=[_citation(value) for value in result.citations],
+            approval_id=result.approval_id,
+            proposal=result.proposal,
+            response_mode=result.response_mode,
+        )
+
+    return await _assistant_event_stream(
+        request=request, operation=execute, replay=replay, session=session
+    )
+
+
 @router.post("/requests/updates", response_model=AssistantBatchResponse)
 async def submit_selected_note_updates(
     payload: AssistantRequest,
@@ -439,7 +600,7 @@ async def submit_selected_note_updates(
     operations: AssistantOperations,
 ) -> AssistantBatchResponse:
     try:
-        results = await operations.submit_note_updates(
+        results = await operations.submit_update_flow(
             session,
             user=auth.user,
             workspace=auth.workspace,
@@ -467,6 +628,48 @@ async def submit_selected_note_updates(
         )
     except Exception as error:
         _raise_api_error(error)
+
+
+@router.post("/requests/updates/stream")
+async def submit_selected_note_updates_stream(
+    payload: AssistantRequest,
+    request: Request,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: AssistantOperations,
+) -> StreamingResponse:
+    async def execute(progress: ProgressCallback) -> AssistantBatchResponse:
+        results = await operations.submit_update_flow(
+            session,
+            user=auth.user,
+            workspace=auth.workspace,
+            prompt=payload.prompt,
+            note_ids=payload.note_ids,
+            source_note_ids=payload.source_note_ids,
+            attachment_ids=payload.attachment_ids,
+            selected_chunk_ids=payload.selected_chunk_ids,
+            progress=progress,
+        )
+        response = AssistantBatchResponse(
+            results=[
+                AssistantResponse(
+                    conversation_id=result.conversation_id,
+                    run_id=result.run_id,
+                    route=result.route,
+                    kind=result.kind,
+                    answer=result.answer,
+                    citations=[_citation(value) for value in result.citations],
+                    approval_id=result.approval_id,
+                    proposal=result.proposal,
+                    response_mode=result.response_mode,
+                )
+                for result in results
+            ]
+        )
+        await progress("Ready for review", None, None)
+        return response
+
+    return await _assistant_event_stream(request=request, operation=execute)
 
 
 @router.post("/requests/update-candidates", response_model=list[UpdateCandidateResponse])
@@ -575,7 +778,9 @@ async def list_approvals(
     await operations.recover_interrupted_approvals(
         session, user=auth.user, workspace=auth.workspace
     )
-    values = await operations.list_approvals(session, workspace=auth.workspace)
+    values = await operations.list_approvals(
+        session, user=auth.user, workspace=auth.workspace
+    )
     return [_approval(value) for value in values]
 
 
@@ -608,7 +813,7 @@ async def edit_approval_proposal(
     operations: AssistantOperations,
 ) -> ApprovalResponse:
     try:
-        if payload.content is None and payload.name is None:
+        if payload.content is None and payload.name is None and payload.section is None:
             raise AssistantError("An editable proposal field is required.")
         return _approval(
             await operations.edit_approval_proposal(
@@ -618,6 +823,7 @@ async def edit_approval_proposal(
                 approval_id=approval_id,
                 content=payload.content,
                 name=payload.name,
+                section=payload.section,
             )
         )
     except Exception as error:

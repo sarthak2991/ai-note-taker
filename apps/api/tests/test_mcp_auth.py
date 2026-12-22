@@ -12,6 +12,7 @@ from jwt.algorithms import RSAAlgorithm
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from ai_notes import main as main_module
 from ai_notes.core.config import Settings
 from ai_notes.db.models import Base, User, Workspace, WorkspaceMember
 from ai_notes.mcp.server import McpTokenVerifier, create_mcp_server
@@ -230,6 +231,28 @@ def test_mcp_server_publishes_protected_resource_and_challenges_without_token() 
 
 
 @pytest.mark.anyio
+async def test_host_metadata_advertises_read_and_propose_scopes(monkeypatch) -> None:
+    settings = _settings()
+    settings.mcp_enabled = True
+    monkeypatch.setattr(main_module, "settings", settings)
+    app = main_module.create_app()
+    server = create_mcp_server(settings)
+
+    assert server.settings.auth is not None
+    assert server.settings.auth.required_scopes == ["notes:read"]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://notes.example.test") as client:
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
+
+    assert response.status_code == 200
+    metadata = response.json()
+    assert metadata["resource"] == settings.mcp_canonical_url
+    assert metadata["authorization_servers"] == [settings.mcp_auth0_issuer]
+    assert metadata["scopes_supported"] == ["notes:read", "notes:propose"]
+
+
+@pytest.mark.anyio
 async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     server = create_mcp_server(_settings())
     tools = await server.list_tools()
@@ -238,10 +261,55 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     assert set(by_name) == {
         "ask_knowledge", "add_to_notes", "review_add_to_notes", "confirm_add_to_notes",
     }
+    descriptions = {
+        name: (tool.description or "").casefold()
+        for name, tool in by_name.items()
+    }
+    assert "authorized" in descriptions["ask_knowledge"]
+    assert "evidence" in descriptions["ask_knowledge"]
+    assert "verified citations" in descriptions["ask_knowledge"]
+    assert "qa_hybrid for ordinary questions" in descriptions["ask_knowledge"]
+    assert "topic_hybrid for a specific topic or section" in descriptions["ask_knowledge"]
+    assert "broad_document for broad coverage" in descriptions["ask_knowledge"]
+    assert "not eligible" in descriptions["ask_knowledge"]
+    assert "exact content supplied" in descriptions["add_to_notes"]
+    assert "host tool call" in descriptions["add_to_notes"]
+    assert "non-writing" in descriptions["add_to_notes"]
+    assert "does not" in descriptions["add_to_notes"]
+    assert "drive write" in descriptions["add_to_notes"]
+    assert "filters out" in descriptions["add_to_notes"]
+    assert "ai_notes.ask_knowledge" in descriptions["add_to_notes"]
+    assert "review" in descriptions["add_to_notes"]
+    assert "confirmation token" in descriptions["add_to_notes"]
+    assert "proposal_ready" in descriptions["add_to_notes"]
+    assert "exact url" in descriptions["add_to_notes"]
+    assert "use browser_url verbatim as the link target" in descriptions["add_to_notes"]
+    assert "clickable review link" in descriptions["add_to_notes"]
+    assert "choose one destination method per call" in descriptions["add_to_notes"]
+    assert "if the user's instruction names a note to update" in descriptions["add_to_notes"]
+    assert "pass that instruction and omit target_note_ids" in descriptions["add_to_notes"]
+    assert "only when the instruction has no named destination" in descriptions["add_to_notes"]
+    assert "those ids apply to every supplied item" in descriptions["add_to_notes"]
+    assert "combining target_note_ids with named destinations returns" in descriptions["add_to_notes"]
+    assert "add_to_notes_destination_conflict" in descriptions["add_to_notes"]
+    assert "never infer a destination from selected content" in descriptions["add_to_notes"]
+    assert "proposal edit" in descriptions["review_add_to_notes"]
+    assert "single-use" in descriptions["review_add_to_notes"]
+    assert "confirmation token" in descriptions["review_add_to_notes"]
+    assert "reviewed and selected approval ids" in descriptions["review_add_to_notes"]
+    assert "does not execute proposals" in descriptions["review_add_to_notes"]
+    assert "single-use token" in descriptions["confirm_add_to_notes"]
+    assert "reviewed and selected stored approval ids" in descriptions["confirm_add_to_notes"]
+    assert "selected proposals are applied" in descriptions["confirm_add_to_notes"]
+    assert "reviewed unchecked proposals are rejected" in descriptions["confirm_add_to_notes"]
     annotations = by_name["add_to_notes"].annotations
     assert annotations is not None
     assert annotations.readOnlyHint is False
     assert annotations.destructiveHint is False
+    assert by_name["add_to_notes"].meta == {
+        "ui": {"resourceUri": "ui://ai-notes/add-to-notes-review.html"},
+        "openai/outputTemplate": "ui://ai-notes/add-to-notes-review.html",
+    }
     assert by_name["confirm_add_to_notes"].annotations is not None
     resources = await server.list_resources()
     assert [str(resource.uri) for resource in resources] == [
@@ -250,6 +318,7 @@ async def test_mcp_server_advertises_proposal_only_add_to_notes() -> None:
     contents = list(await server.read_resource("ui://ai-notes/add-to-notes-review.html"))
     assert "window.openai.toolOutput" in contents[0].content
     assert "transcript" not in contents[0].content
+    assert contents[0].mime_type == "text/html;profile=mcp-app"
 
 
 @pytest.mark.anyio

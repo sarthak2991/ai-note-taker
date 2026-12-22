@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     app_name: str = "AI Notes API"
     environment: str = "development"
     log_level: str = "INFO"
+    request_error_email_to: str | None = None
+    request_error_email_from: str | None = None
+    request_error_smtp_host: str | None = None
+    request_error_smtp_port: int = Field(default=587, ge=1, le=65535)
+    request_error_smtp_username: str | None = None
+    request_error_smtp_password: SecretStr | None = None
+    request_error_smtp_starttls: bool = True
     internal_log_viewer_emails: list[str] = Field(default_factory=list)
     llm_audit_enabled: bool = False
     llm_audit_retention_days: int = Field(default=7, ge=1, le=30)
@@ -153,10 +160,9 @@ class Settings(BaseSettings):
     )
     create_rerank_retention_fraction: float = Field(default=0.15, gt=0, le=1)
     create_topic_reranker_max_ratio: float = Field(default=0.7, ge=0, le=1)
-    # Create batches are packed from the serialized chat request, not raw source
-    # characters. Action completions reserve the ingestion card budget per source.
+    # Create batches use serialized chat input and a per-source output reserve.
     create_target_total_tokens: int = Field(default=50_000, ge=1_024, le=1_000_000)
-    create_reserved_completion_tokens: int = Field(default=160, ge=128, le=16_384)
+    create_reserved_completion_tokens: int = Field(default=300, ge=128, le=16_384)
     extracted_update_reserved_completion_tokens: int = Field(default=400, ge=128, le=16_384)
     create_safety_margin_tokens: int = Field(default=512, ge=0, le=8_192)
     ingestion_worker_poll_seconds: float = 180.0
@@ -164,11 +170,20 @@ class Settings(BaseSettings):
     ingestion_worker_lease_seconds: int = 900
     ingestion_worker_max_attempts: int = 3
     retention_worker_interval_seconds: int = Field(default=21_600, ge=60)
+    mcp_add_expiry_worker_interval_seconds: int = Field(default=60, ge=5)
+    conversation_cleanup_worker_interval_seconds: int = Field(default=3_600, ge=60)
+    conversation_cleanup_grace_hours: int = Field(default=24, ge=1)
+    conversation_cleanup_batch_size: int = Field(default=100, ge=1, le=1_000)
     retention_grace_hours: int = Field(default=24, ge=1)
     retention_batch_size: int = Field(default=100, ge=1, le=1_000)
     retention_log_days: int = Field(default=7, ge=1, le=365)
     drive_notification_callback_url: str | None = None
     drive_notification_renewal_seconds: int = 86_400
+    drive_sync_scheduler_poll_seconds: float = Field(default=10.0, gt=0)
+    drive_sync_scheduler_lease_seconds: int = Field(default=900, ge=60)
+    drive_sync_coalesce_seconds: int = Field(default=300, ge=300)
+    drive_sync_retry_base_seconds: int = Field(default=30, ge=1)
+    drive_sync_retry_max_seconds: int = Field(default=900, ge=1)
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:8081", "http://localhost:19006"]
     )

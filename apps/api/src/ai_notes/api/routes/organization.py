@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 
 from ai_notes.api.dependencies import CurrentAuth, DatabaseSession, WorkspaceOperations
 from ai_notes.api.routes.notes import FileResponse, _file_response, _raise_api_error
-from ai_notes.db.models import NoteLink
+from ai_notes.db.models import NoteLink, WorkspaceItemLink
 
 router = APIRouter(tags=["organization"])
 
@@ -31,11 +31,11 @@ class WorkspaceAiSettingsResponse(BaseModel):
     default_create_instruction: str | None
 
 
-def _link_response(link: NoteLink) -> LinkResponse:
+def _link_response(link: NoteLink | WorkspaceItemLink) -> LinkResponse:
     return LinkResponse(
         id=link.id,
-        source_note_id=link.source_note_id,
-        target_note_id=link.target_note_id,
+        source_note_id=link.source_note_id if isinstance(link, NoteLink) else link.source_id,
+        target_note_id=link.target_note_id if isinstance(link, NoteLink) else link.target_id,
         link_type=link.link_type,
         created_at=link.created_at,
     )
@@ -92,6 +92,27 @@ async def list_links(
             _link_response(value)
             for value in await operations.list_links(
                 session, workspace=auth.workspace, note_id=note_id
+            )
+        ]
+    except Exception as error:
+        _raise_api_error(error)
+
+
+@router.get("/attachments/{attachment_id}/links", response_model=list[LinkResponse])
+async def list_attachment_links(
+    attachment_id: str,
+    auth: CurrentAuth,
+    session: DatabaseSession,
+    operations: WorkspaceOperations,
+) -> list[LinkResponse]:
+    try:
+        return [
+            _link_response(value)
+            for value in await operations.list_attachment_links(
+                session,
+                user=auth.user,
+                workspace=auth.workspace,
+                attachment_id=attachment_id,
             )
         ]
     except Exception as error:

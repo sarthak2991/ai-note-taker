@@ -13,7 +13,8 @@ async def test_health_returns_service_readiness() -> None:
         response = await client.get("/api/v1/health", headers={"x-request-id": "test-request"})
 
     assert response.status_code == 200
-    assert response.headers["x-request-id"] == "test-request"
+    assert response.headers["x-request-id"]
+    assert response.headers["x-request-id"] != "test-request"
     assert response.json() == {
         "status": "ok",
         "service": "AI Notes API",

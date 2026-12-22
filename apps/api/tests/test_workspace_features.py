@@ -26,6 +26,7 @@ from ai_notes.db.models import (
     WorkspaceMember,
 )
 from ai_notes.db.session import get_session
+from ai_notes.drive_sync_scheduler import DriveSyncScheduler
 from ai_notes.integrations.google_drive import (
     FOLDER_MIME_TYPE,
     GOOGLE_DOCUMENT_MIME_TYPE,
@@ -46,9 +47,24 @@ class FakeOnboarding:
     def __init__(self, drive: "FakeDrive") -> None:
         self.drive_gateway = drive
         self.settings = SimpleNamespace(drive_notification_callback_url=None)
+        self.provision_calls = 0
 
     async def get_drive_access_token(self, *_: object, **__: object) -> str:
         return "drive-token"
+
+    async def provision_drive_root(
+        self, session: AsyncSession, *, user: User, workspace: Workspace
+    ) -> SimpleNamespace:
+        self.provision_calls += 1
+        root_id = "root"
+        if self.drive_gateway.items.get(root_id) and self.drive_gateway.items[root_id].trashed:
+            root_id = "provisioned-root"
+            self.drive_gateway.items[root_id] = self.drive_gateway._item(
+                root_id, "AI Notes", FOLDER_MIME_TYPE, ()
+            )
+        session.add(DriveRoot(workspace_id=workspace.id, drive_file_id=root_id, name="AI Notes"))
+        await session.commit()
+        return SimpleNamespace(drive_file_id=root_id, name="AI Notes", status="created")
 
 
 class FakeDrive:
@@ -153,7 +169,10 @@ class FakeDrive:
         self.get_item_calls += 1
         if file_id in self.denied_file_ids:
             raise GoogleDriveError("not shared")
-        return self.items[file_id]
+        try:
+            return self.items[file_id]
+        except KeyError as error:
+            raise GoogleDriveError("Google Drive operation failed (404).") from error
 
     async def find_operation_item(self, _: str, operation_id: str) -> DriveItem | None:
         return next(
@@ -313,6 +332,179 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == uploaded.id)
     )
+
+
+@pytest.mark.anyio
+async def test_note_read_requeues_current_revision_when_index_is_stale_idempotently(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Reindex.md", content="# Current"
+    )
+    version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == note.id)
+    )
+    assert version is not None
+    await db_session.execute(
+        ExtractionJob.__table__.delete().where(ExtractionJob.note_version_id == version.id)
+    )
+    db_session.add(
+        ContentExtraction(
+            note_version_id=version.id,
+            source_revision_id="older-revision",
+            status="indexed",
+            extracted_text="# Older",
+        )
+    )
+    await db_session.commit()
+
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+
+    jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(ExtractionJob.note_version_id == version.id)
+        )
+    )
+    assert len(jobs) == 1
+    assert jobs[0].source_revision_id == version.drive_revision_id
+    assert jobs[0].status == "pending"
+
+
+@pytest.mark.anyio
+async def test_note_read_does_not_requeue_current_indexed_revision(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Indexed.md", content="# Current"
+    )
+    version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == note.id)
+    )
+    assert version is not None
+    await db_session.execute(
+        ExtractionJob.__table__.delete().where(ExtractionJob.note_version_id == version.id)
+    )
+    db_session.add(
+        ContentExtraction(
+            note_version_id=version.id,
+            source_revision_id=version.drive_revision_id,
+            status="indexed",
+            extracted_text="# Current",
+        )
+    )
+    await db_session.commit()
+
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+
+    assert await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.note_version_id == version.id)
+    ) is None
+
+
+@pytest.mark.anyio
+async def test_note_read_reactivates_failed_current_revision_job_without_duplicate(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Retry.md", content="# Current"
+    )
+    job = await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.note_version_id.is_not(None))
+    )
+    assert job is not None
+    job.status = "failed_retryable"
+    job.error_code = "temporary_failure"
+    await db_session.commit()
+
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+
+    jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(ExtractionJob.note_version_id == job.note_version_id)
+        )
+    )
+    assert len(jobs) == 1
+    assert jobs[0].id == job.id
+    assert jobs[0].status == "pending"
+
+
+@pytest.mark.anyio
+async def test_update_note_rejects_freshly_trashed_drive_item_without_writes(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    created = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Plan.md",
+        content="# Original",
+    )
+    original_item = drive.items[created.drive_file_id]
+    drive.items[created.drive_file_id] = drive._item(
+        original_item.id,
+        original_item.name,
+        original_item.mime_type,
+        original_item.parent_ids,
+        trashed=True,
+        app_properties=original_item.app_properties,
+    )
+    write_count = drive.counter
+    original_content = drive.content[created.drive_file_id]
+    version_count = len(
+        list(
+            await db_session.scalars(
+                select(NoteVersion.id).where(NoteVersion.note_id == created.id)
+            )
+        )
+    )
+
+    with pytest.raises(WorkspaceItemNotFoundError, match="Note not found"):
+        await service.update_note(
+            db_session,
+            user=user,
+            workspace=workspace,
+            note_id=created.id,
+            name="Renamed.md",
+            content="# Changed",
+        )
+
+    assert drive.counter == write_count
+    assert drive.items[created.drive_file_id].name == "Plan"
+    assert drive.content[created.drive_file_id] == original_content
+    assert len(drive.revisions[created.drive_file_id]) == 1
+    assert len(
+        list(
+            await db_session.scalars(
+                select(NoteVersion.id).where(NoteVersion.note_id == created.id)
+            )
+        )
+    ) == version_count
 
 
 @pytest.mark.anyio
@@ -507,6 +699,115 @@ async def test_default_content_is_personal_and_hidden_from_other_members(
 
 
 @pytest.mark.anyio
+async def test_note_creation_uses_drive_root_when_cached_scope_folder_is_trashed(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    drive.items["old-scope-folder"] = drive._item(
+        "old-scope-folder", "My Notes", FOLDER_MIME_TYPE, ("root",), trashed=True
+    )
+    cached_scope = KnowledgeScopeFolder(
+        workspace_id=workspace.id,
+        scope_key=f"personal:{user.id}",
+        scope_type="personal",
+        drive_folder_id="old-scope-folder",
+        owner_user_id=user.id,
+    )
+    db_session.add(cached_scope)
+    await db_session.commit()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Root fallback.md", content="Body"
+    )
+
+    stored_note = await db_session.get(Note, note.id)
+    assert stored_note is not None
+    assert note.parent_ids == ("root",)
+    assert stored_note.scope_folder_id == "root"
+    assert stored_note.knowledge_scope == "personal"
+    assert cached_scope.drive_folder_id == "old-scope-folder"
+    assert await db_session.get(KnowledgeScopeFolder, cached_scope.id) is not None
+
+
+@pytest.mark.anyio
+async def test_note_creation_provisions_missing_drive_root(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert root is not None
+    await db_session.delete(root)
+    await db_session.commit()
+    drive = FakeDrive()
+    onboarding = FakeOnboarding(drive)
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Provisioned.md", content="Body"
+    )
+
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert onboarding.provision_calls == 1
+    assert root is not None and root.drive_file_id == "root"
+    assert note.parent_ids
+
+
+@pytest.mark.anyio
+async def test_note_creation_replaces_drive_root_row_for_deleted_drive_folder(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert root is not None
+    root.drive_file_id = "deleted-root"
+    await db_session.commit()
+    drive = FakeDrive()
+    onboarding = FakeOnboarding(drive)
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Recovered root.md", content="Body"
+    )
+
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert onboarding.provision_calls == 1
+    assert root is not None and root.drive_file_id == "root"
+    assert note.parent_ids
+
+
+@pytest.mark.anyio
+async def test_note_creation_replaces_trashed_drive_root_folder(db_session: AsyncSession) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    drive.items["root"] = drive._item(
+        "root", "AI Notes", FOLDER_MIME_TYPE, (), trashed=True
+    )
+    onboarding = FakeOnboarding(drive)
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="New root.md", content="Body"
+    )
+
+    root = await db_session.scalar(select(DriveRoot).where(DriveRoot.workspace_id == workspace.id))
+    assert onboarding.provision_calls == 1
+    assert root is not None and root.drive_file_id == "provisioned-root"
+    assert note.parent_ids
+
+
+@pytest.mark.anyio
 async def test_list_workspace_items_uses_cached_drive_metadata(
     db_session: AsyncSession,
 ) -> None:
@@ -616,6 +917,29 @@ async def test_sync_reconciles_known_trashed_items_without_reindexing(
 
 
 @pytest.mark.anyio
+async def test_note_reads_reject_live_and_cached_drive_trash(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Gone.md", content="secret text"
+    )
+    await drive.update_metadata("drive-token", note.drive_file_id, trashed=True)
+
+    with pytest.raises(WorkspaceItemNotFoundError):
+        await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+    with pytest.raises(WorkspaceItemNotFoundError):
+        await service.get_note_update_grounding(
+            db_session, user=user, workspace=workspace, note_id=note.id
+        )
+
+
+@pytest.mark.anyio
 async def test_sync_ignores_unknown_trashed_items_but_imports_active_items(
     db_session: AsyncSession,
 ) -> None:
@@ -660,12 +984,12 @@ async def test_sync_ignores_unknown_trashed_items_but_imports_active_items(
     result = await service.sync(db_session, user=user, workspace=workspace)
 
     assert result.items_seen == 2
-    assert result.notes_added == 1
-    assert result.attachments_added == 1
+    assert result.notes_added == 0
+    assert result.attachments_added == 2
     assert result.notes_updated == 0
     assert result.attachments_updated == 0
     assert await db_session.scalar(
-        select(Note).where(Note.drive_file_id == active_note.id)
+        select(Attachment).where(Attachment.drive_file_id == active_note.id)
     ) is not None
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == active_attachment.id)
@@ -676,6 +1000,83 @@ async def test_sync_ignores_unknown_trashed_items_but_imports_active_items(
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == trashed_attachment.id)
     ) is None
+
+
+@pytest.mark.anyio
+async def test_sync_reconciles_nested_contents_of_trashed_and_restored_folders(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    outer = await drive.create_folder("drive-token", parent_id="root", name="Outer")
+    inner = await drive.create_folder("drive-token", parent_id=outer.id, name="Inner")
+    known_note = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Known.md",
+        mime_type="text/markdown",
+        content=b"known",
+    )
+    known_attachment = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Known.pdf",
+        mime_type="application/pdf",
+        content=b"pdf",
+    )
+
+    initial = await service.sync(db_session, user=user, workspace=workspace)
+    assert initial.notes_added == 0
+    assert initial.attachments_added == 2
+    cached_note = await db_session.scalar(select(Attachment).where(Attachment.drive_file_id == known_note.id))
+    cached_attachment = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == known_attachment.id)
+    )
+    assert cached_note is not None and cached_attachment is not None
+
+    late_note = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Late.md",
+        mime_type="text/markdown",
+        content=b"late",
+    )
+    late_attachment = await drive.create_file(
+        "drive-token",
+        parent_id=inner.id,
+        name="Late.pdf",
+        mime_type="application/pdf",
+        content=b"late pdf",
+    )
+    await drive.update_metadata("drive-token", outer.id, trashed=True)
+
+    trashed = await service.sync(db_session, user=user, workspace=workspace)
+    await db_session.refresh(cached_note)
+    await db_session.refresh(cached_attachment)
+    assert cached_note.drive_trashed is True and cached_note.deleted_at is not None
+    assert cached_attachment.drive_trashed is True and cached_attachment.deleted_at is not None
+    assert trashed.notes_added == trashed.attachments_added == 0
+    assert await db_session.scalar(select(Note).where(Note.drive_file_id == late_note.id)) is None
+    assert await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == late_attachment.id)
+    ) is None
+
+    await drive.update_metadata("drive-token", outer.id, trashed=False)
+    restored = await service.sync(db_session, user=user, workspace=workspace)
+    await db_session.refresh(cached_note)
+    await db_session.refresh(cached_attachment)
+    assert cached_note.drive_trashed is False and cached_note.deleted_at is None
+    assert cached_attachment.drive_trashed is False and cached_attachment.deleted_at is None
+    assert restored.notes_added == 0
+    assert restored.attachments_added == 2
+    assert await db_session.scalar(select(Attachment).where(Attachment.drive_file_id == late_note.id)) is not None
+    assert await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == late_attachment.id)
+    ) is not None
 
 
 @pytest.mark.anyio
@@ -908,7 +1309,9 @@ async def test_default_personal_scope_reuses_existing_my_notes_folder(
 
 
 @pytest.mark.anyio
-async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> None:
+async def test_manual_sync_registers_user_documents_only_as_attachments(
+    db_session: AsyncSession,
+) -> None:
     user, workspace = await workspace_context(db_session)
     drive = FakeDrive()
     folder = await drive.create_folder("drive-token", parent_id="root", name="Research")
@@ -918,6 +1321,19 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
         name="Imported.md",
         mime_type="text/markdown",
         content=b"Imported",
+    )
+    await drive.create_google_document(
+        "drive-token",
+        parent_id="root",
+        name="Imported Google Doc",
+        content="# Google source\n\nImported source text.",
+    )
+    await drive.create_file(
+        "drive-token",
+        parent_id="root",
+        name="Imported.txt",
+        mime_type="text/plain",
+        content=b"Plain text source",
     )
     await drive.create_file(
         "drive-token",
@@ -941,14 +1357,47 @@ async def test_manual_sync_registers_drive_content(db_session: AsyncSession) -> 
 
     result = await service.sync(db_session, user=user, workspace=workspace)
 
-    assert result.notes_added == 1
-    assert result.attachments_added == 1
-    assert result.items_seen == 4
-    imported_note = await db_session.scalar(
-        select(Note).where(Note.drive_file_id != "root")
+    assert result.notes_added == 0
+    assert result.attachments_added == 4
+    assert result.items_seen == 6
+    assert await db_session.scalar(
+        select(Note).where(Note.is_app_created.is_(False))
+    ) is None
+
+    imported_ids = {
+        item.id
+        for item in drive.items.values()
+        if (
+            item.mime_type
+            in {
+                GOOGLE_DOCUMENT_MIME_TYPE,
+                "text/markdown",
+                "text/plain",
+                "application/pdf",
+            }
+            and item.name != "looks-like-a-document.md"
+        )
+    }
+    attachments = list(
+        await db_session.scalars(
+            select(Attachment).where(Attachment.drive_file_id.in_(imported_ids))
+        )
     )
-    assert imported_note is not None
-    assert imported_note.is_app_created is False
+    assert {attachment.drive_file_id for attachment in attachments} == imported_ids
+    jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(
+                ExtractionJob.attachment_id.in_([attachment.id for attachment in attachments])
+            )
+        )
+    )
+    assert len(jobs) == 4
+    assert {job.mime_type for job in jobs} == {
+        GOOGLE_DOCUMENT_MIME_TYPE,
+        "text/markdown",
+        "text/plain",
+        "application/pdf",
+    }
 
 
 @pytest.mark.anyio
@@ -1060,7 +1509,9 @@ async def test_reindex_controls_replace_current_derived_output(db_session: Async
 
 
 @pytest.mark.anyio
-async def test_drive_notification_triggers_reconciliation_once(db_session: AsyncSession) -> None:
+async def test_drive_notification_records_pending_work_without_syncing(
+    db_session: AsyncSession,
+) -> None:
     user, workspace = await workspace_context(db_session)
     drive = FakeDrive()
     service = WorkspaceService(
@@ -1085,6 +1536,10 @@ async def test_drive_notification_triggers_reconciliation_once(db_session: Async
         message_number="2",
     )
     assert subscription.last_message_number == 2
+    assert subscription.processed_message_number == 0
+    scheduled_at = subscription.next_sync_at
+    assert scheduled_at is not None
+    assert drive.list_children_calls == 0
     assert await service.handle_drive_change_notification(
         db_session,
         channel_id="channel-1",
@@ -1092,6 +1547,255 @@ async def test_drive_notification_triggers_reconciliation_once(db_session: Async
         resource_id="resource-1",
         message_number="2",
     )
+    assert subscription.next_sync_at == scheduled_at
+    assert drive.list_children_calls == 0
+    assert await service.handle_drive_change_notification(
+        db_session,
+        channel_id="channel-1",
+        channel_token="notification-token",
+        resource_id="resource-1",
+        message_number="3",
+    )
+    assert subscription.last_message_number == 3
+    assert subscription.processed_message_number == 0
+    assert subscription.next_sync_at == scheduled_at
+    assert drive.list_children_calls == 0
+
+    await service.sync(db_session, user=user, workspace=workspace)
+    assert drive.list_children_calls > 0
+
+
+class RecordingSyncOperations:
+    def __init__(self, on_sync=None, *, fail: bool = False) -> None:
+        self.calls = 0
+        self.on_sync = on_sync
+        self.fail = fail
+
+    async def sync(self, session: AsyncSession, *, user: User, workspace: Workspace) -> None:
+        self.calls += 1
+        if self.on_sync is not None:
+            await self.on_sync(session)
+        if self.fail:
+            raise RuntimeError("sync failed")
+
+
+@pytest.mark.anyio
+async def test_drive_sync_scheduler_preserves_arrivals_during_scan_and_coalesces(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    now = datetime.now(UTC)
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-scheduled",
+        resource_id="resource-scheduled",
+        channel_token="notification-token",
+        last_message_number=2,
+        processed_message_number=0,
+        next_sync_at=now - timedelta(seconds=1),
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    clock_now = now
+
+    def clock() -> datetime:
+        return clock_now
+
+    injected_arrival = False
+
+    async def renew_and_receive_during_scan(session: AsyncSession) -> None:
+        nonlocal injected_arrival
+        if injected_arrival:
+            return
+        in_flight = await session.get(DriveChangeSubscription, subscription.id)
+        assert in_flight is not None
+        # Renewal gives the subscription a new channel with its own message sequence.
+        in_flight.channel_id = "channel-scheduled-renewed"
+        in_flight.resource_id = "resource-scheduled-renewed"
+        in_flight.channel_token = "renewed-token"
+        in_flight.last_message_number = 1
+        in_flight.processed_message_number = 0
+        in_flight.next_sync_at = clock_now + timedelta(seconds=300)
+        injected_arrival = True
+
+    operations = RecordingSyncOperations(renew_and_receive_during_scan)
+    scheduler = DriveSyncScheduler(
+        sessions=async_sessionmaker(
+            db_session.bind, expire_on_commit=False  # type: ignore[arg-type]
+        ),
+        operations=operations,  # type: ignore[arg-type]
+        coalesce_seconds=300,
+        clock=clock,
+    )
+
+    assert await scheduler.run_once()
+    await db_session.refresh(subscription)
+    assert operations.calls == 1
+    assert subscription.channel_id == "channel-scheduled-renewed"
+    assert subscription.last_message_number == 1
+    assert subscription.processed_message_number == 0
+    assert subscription.last_sync_at.replace(tzinfo=UTC) == now
+    assert subscription.next_sync_at.replace(tzinfo=UTC) == now + timedelta(seconds=300)
+    assert subscription.sync_lease_until is None
+
+    clock_now = now + timedelta(seconds=299)
+    assert not await scheduler.run_once()
+    assert operations.calls == 1
+
+    clock_now = now + timedelta(seconds=301)
+    assert await scheduler.run_once()
+    await db_session.refresh(subscription)
+    assert operations.calls == 2
+    assert subscription.processed_message_number == 1
+    assert subscription.next_sync_at is None
+
+
+@pytest.mark.anyio
+async def test_drive_sync_scheduler_leaves_failed_work_retryable_and_respects_lease(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    now = datetime.now(UTC)
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-retry",
+        resource_id="resource-retry",
+        channel_token="notification-token",
+        last_message_number=4,
+        processed_message_number=2,
+        next_sync_at=now - timedelta(seconds=1),
+        sync_lease_until=now + timedelta(seconds=10),
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    clock_now = now
+
+    def clock() -> datetime:
+        return clock_now
+
+    operations = RecordingSyncOperations(fail=True)
+    scheduler = DriveSyncScheduler(
+        sessions=async_sessionmaker(
+            db_session.bind, expire_on_commit=False  # type: ignore[arg-type]
+        ),
+        operations=operations,  # type: ignore[arg-type]
+        retry_base_seconds=30,
+        clock=clock,
+    )
+
+    assert not await scheduler.run_once()
+    assert operations.calls == 0
+    subscription.sync_lease_until = None
+    await db_session.commit()
+
+    assert await scheduler.run_once()
+    await db_session.refresh(subscription)
+    assert operations.calls == 1
+    assert subscription.last_message_number == 4
+    assert subscription.processed_message_number == 2
+    assert subscription.next_sync_at.replace(tzinfo=UTC) == now + timedelta(seconds=30)
+    assert subscription.sync_lease_until is None
+
+
+@pytest.mark.anyio
+async def test_drive_watch_renewal_reschedules_pending_sync(db_session: AsyncSession) -> None:
+    class RenewingDrive(FakeDrive):
+        async def get_start_change_token(self, _: str) -> str:
+            return "start-token"
+
+        async def watch_changes(self, _: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                channel_id=kwargs["channel_id"],
+                resource_id="resource-renewed",
+                expiration_at=kwargs["expiration_at"],
+            )
+
+    user, workspace = await workspace_context(db_session)
+    drive = RenewingDrive()
+    onboarding = FakeOnboarding(drive)
+    onboarding.settings.drive_notification_callback_url = "https://example.test/drive-events"
+    onboarding.settings.drive_notification_renewal_seconds = 86_400
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-expired",
+        resource_id="resource-expired",
+        channel_token="old-token",
+        expiration_at=datetime.now(UTC) - timedelta(seconds=1),
+        last_message_number=7,
+        processed_message_number=5,
+        next_sync_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    assert await service.ensure_drive_change_subscription(
+        db_session, user=user, workspace=workspace
+    )
+    # Google restarts message numbering for a newly-created watch channel.
+    assert subscription.last_message_number == 0
+    assert subscription.processed_message_number == 0
+    assert subscription.next_sync_at is not None
+
+
+@pytest.mark.anyio
+async def test_renewed_drive_channel_accepts_fresh_message_number_after_completed_sync(
+    db_session: AsyncSession,
+) -> None:
+    class RenewingDrive(FakeDrive):
+        async def get_start_change_token(self, _: str) -> str:
+            return "start-token"
+
+        async def watch_changes(self, _: str, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                channel_id=kwargs["channel_id"],
+                resource_id="resource-renewed",
+                expiration_at=kwargs["expiration_at"],
+            )
+
+    user, workspace = await workspace_context(db_session)
+    drive = RenewingDrive()
+    onboarding = FakeOnboarding(drive)
+    onboarding.settings.drive_notification_callback_url = "https://example.test/drive-events"
+    onboarding.settings.drive_notification_renewal_seconds = 86_400
+    service = WorkspaceService(
+        onboarding=onboarding,  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    subscription = DriveChangeSubscription(
+        workspace_id=workspace.id,
+        user_id=user.id,
+        channel_id="channel-old-complete",
+        resource_id="resource-old-complete",
+        channel_token="old-token",
+        expiration_at=datetime.now(UTC) - timedelta(seconds=1),
+        last_message_number=7,
+        processed_message_number=7,
+    )
+    db_session.add(subscription)
+    await db_session.commit()
+
+    assert await service.ensure_drive_change_subscription(
+        db_session, user=user, workspace=workspace
+    )
+    assert await service.handle_drive_change_notification(
+        db_session,
+        channel_id=subscription.channel_id,
+        channel_token=subscription.channel_token,
+        resource_id=subscription.resource_id,
+        message_number="1",
+    )
+    assert subscription.last_message_number == 1
+    assert subscription.processed_message_number == 0
+    assert subscription.next_sync_at is not None
 
 
 @pytest.mark.anyio
@@ -1172,6 +1876,7 @@ async def test_note_conversation_view_returns_only_approved_linked_conversations
     db_session.add(conversation)
     await db_session.flush()
     db_session.add(NoteConversationLink(note_id=note.id, conversation_id=conversation.id))
+    baseline_list_calls = drive.list_children_calls
     await service.record_conversation_message(
         db_session,
         user=user,
@@ -1180,6 +1885,7 @@ async def test_note_conversation_view_returns_only_approved_linked_conversations
         role="user",
         content="Update launch plan.",
     )
+    assert drive.list_children_calls == baseline_list_calls + 1
     await service.record_conversation_message(
         db_session,
         user=user,
@@ -1188,6 +1894,7 @@ async def test_note_conversation_view_returns_only_approved_linked_conversations
         role="assistant",
         content="Add the launch date.",
     )
+    assert drive.list_children_calls == baseline_list_calls + 2
     await db_session.commit()
 
     viewer = User(

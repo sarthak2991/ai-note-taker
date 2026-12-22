@@ -6,6 +6,10 @@ from ai_notes.integrations.langchain_models import LangChainModelConfig, LangCha
 from ai_notes.integrations.langchain_provider import LangChainGenerativeAiProvider
 
 
+def test_create_completion_reservation_defaults_to_300_tokens() -> None:
+    assert Settings(_env_file=None).create_reserved_completion_tokens == 300
+
+
 def test_factory_builds_non_retrying_request_scoped_model() -> None:
     config = LangChainModelConfig("groq", "model", "https://provider.test/v1", 12, 256)
     first = LangChainModelFactory().create(config=config, api_key="first-key")

@@ -35,6 +35,17 @@
       },
       "justMyCode": true,
       "console": "integratedTerminal"
+    },
+    {
+      "name": "AI Notes conversation cleanup worker (local Postgres)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "ai_notes.conversation_cleanup_worker",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "envFile": "${workspaceFolder}/.env.conversation-cleanup.debug",
+      "justMyCode": true,
+      "console": "integratedTerminal"
     }
   ]
 }

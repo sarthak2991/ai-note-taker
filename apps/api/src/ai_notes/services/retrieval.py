@@ -42,10 +42,12 @@ class RetrievedChunk:
     line_start: int | None
     line_end: int | None
     embedding: tuple[float, ...] = ()
+    card_importance: str = ""
     card_description: str = ""
     card_topics: tuple[str, ...] = ()
     card_section_topic: str = ""
     card_description_embedding: tuple[float, ...] = ()
+    score: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -326,7 +328,8 @@ class RetrievalService:
         prompt: str,
         revisions_by_note_id: dict[str, str],
         revisions_by_attachment_id: dict[str, str] | None = None,
-        limit: int = 8,
+        limit: int | None = 8,
+        min_score: float | None = None,
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
@@ -350,6 +353,8 @@ class RetrievalService:
                 .where(
                     ContentChunk.workspace_id == workspace_id,
                     Note.id.in_(revisions_by_note_id),
+                    Note.deleted_at.is_(None),
+                    Note.drive_trashed.is_(False),
                     NoteVersion.drive_revision_id.in_(revisions_by_note_id.values()),
                 )
             )
@@ -371,6 +376,7 @@ class RetrievalService:
                     ContentChunk.workspace_id == workspace_id,
                     Attachment.id.in_(revisions_by_attachment_id),
                     Attachment.deleted_at.is_(None),
+                    Attachment.drive_trashed.is_(False),
                     ContentExtraction.source_revision_id.in_(revisions_by_attachment_id.values()),
                     ContentExtraction.status == "indexed",
                 )
@@ -384,6 +390,7 @@ class RetrievalService:
             rows,
             prompt=prompt,
             limit=limit,
+            min_score=min_score,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
             rerank=rerank,
         )
@@ -395,6 +402,7 @@ class RetrievalService:
         workspace_id: str,
         prompt: str,
         limit: int = 8,
+        min_score: float | None = None,
         viewer_user_id: str | None = None,
         candidate_scope: str | None = None,
         scope_folder_id: str | None = None,
@@ -419,6 +427,7 @@ class RetrievalService:
             ContentChunk.workspace_id == workspace_id,
             Note.workspace_id == workspace_id,
             Note.deleted_at.is_(None),
+            Note.drive_trashed.is_(False),
             ContentExtraction.status == "indexed",
             ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
         ]
@@ -481,6 +490,7 @@ class RetrievalService:
             ContentChunk.workspace_id == workspace_id,
             Attachment.workspace_id == workspace_id,
             Attachment.deleted_at.is_(None),
+            Attachment.drive_trashed.is_(False),
             ContentExtraction.status == "indexed",
         ]
         if viewer_user_id is not None:
@@ -503,8 +513,7 @@ class RetrievalService:
                     .join(Attachment, Attachment.id == ContentExtraction.attachment_id)
                     .join(
                         latest_attachment_jobs,
-                        (latest_attachment_jobs.c.attachment_id == Attachment.id)
-                        & (latest_attachment_jobs.c.created_at == ExtractionJob.created_at),
+                        latest_attachment_jobs.c.attachment_id == Attachment.id,
                     )
                     .join(
                         ExtractionJob,
@@ -532,6 +541,7 @@ class RetrievalService:
             + [("attachment", *row) for row in attachment_rows],
             prompt=prompt,
             limit=limit,
+            min_score=min_score,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
             rerank=rerank,
         )
@@ -543,7 +553,8 @@ class RetrievalService:
         rows: list[tuple[object, ...]],
         *,
         prompt: str,
-        limit: int,
+        limit: int | None,
+        min_score: float | None = None,
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
@@ -552,34 +563,38 @@ class RetrievalService:
         except Exception:
             query_vector = ()
         by_id = {row[1].id: row for row in rows}
-        selected = [
-            chunk_id
-            for chunk_id, _ in sorted(
+        scored = sorted(
+            (
                 (
-                    (
-                        row[1].id,
-                        0.5 * lexical_score
-                        + 0.5
-                        * max(
-                            0.0,
-                            self._cosine(
-                                query_vector,
-                                tuple(row[2].vector_data or ()),
-                            )
-                            if row[2]
-                            else 0.0,
-                        ),
-                    )
-                    for row, lexical_score in zip(
-                        rows,
-                        _bm25_scores(prompt, [_retrieval_text(row[1]) for row in rows]),
-                        strict=True,
-                    )
-                ),
-                key=lambda item: (item[1], item[0]),
-                reverse=True,
-            )[:limit]
-        ]
+                    row[1].id,
+                    0.5 * lexical_score
+                    + 0.5
+                    * max(
+                        0.0,
+                        self._cosine(
+                            query_vector,
+                            tuple(row[2].vector_data or ()),
+                        )
+                        if row[2]
+                        else 0.0,
+                    ),
+                )
+                for row, lexical_score in zip(
+                    rows,
+                    _bm25_scores(prompt, [_retrieval_text(row[1]) for row in rows]),
+                    strict=True,
+                )
+            ),
+            key=lambda item: (item[1], item[0]),
+            reverse=True,
+        )
+        if min_score is not None:
+            if not 0 <= min_score <= 1:
+                raise ValueError("min_score_must_be_between_zero_and_one")
+            scored = [item for item in scored if item[1] >= min_score]
+        selected_scores = scored if limit is None else scored[:limit]
+        scores_by_id = dict(selected_scores)
+        selected = [chunk_id for chunk_id, _ in selected_scores]
         if post_rrf_cosine_threshold is not None:
             if query_vector:
                 selected = [
@@ -619,6 +634,7 @@ class RetrievalService:
                         else revision.source_revision_id
                     ),
                     text=chunk.text,
+                    score=scores_by_id[chunk_id],
                     section_path=tuple(chunk.section_path or ()),
                     line_start=chunk.line_start,
                     line_end=chunk.line_end,
@@ -637,6 +653,7 @@ class RetrievalService:
                 replace(
                     chunk,
                     card_description=card.description if card else "",
+                    card_importance=card.importance if card else "",
                     card_topics=tuple(card.topics or ()) if card else (),
                     card_section_topic=card.section_topic if card else "",
                     card_description_embedding=(

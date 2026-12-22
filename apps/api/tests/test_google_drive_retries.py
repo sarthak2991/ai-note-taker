@@ -45,6 +45,31 @@ async def test_safe_drive_read_retries_transient_provider_failure(
 
 
 @pytest.mark.anyio
+async def test_drive_list_children_reads_all_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_params: list[dict[str, object]] = []
+    responses = [
+        {"files": [{"id": "first", "name": "First"}], "nextPageToken": "next"},
+        {"files": [{"id": "second", "name": "Second"}]},
+    ]
+
+    async def fake_request(self, method, url, token, *, params):
+        seen_params.append(params)
+        return httpx.Response(
+            200, json=responses.pop(0),
+            request=httpx.Request("GET", "https://example.test/files"),
+        )
+
+    monkeypatch.setattr(GoogleDriveGateway, "_request", fake_request)
+    items = await GoogleDriveGateway().list_children("token", "root")
+
+    assert [item.id for item in items] == ["first", "second"]
+    assert "pageToken" not in seen_params[0]
+    assert seen_params[1]["pageToken"] == "next"
+
+
+@pytest.mark.anyio
 async def test_drive_malformed_json_is_typed_as_gateway_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -55,7 +55,13 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     notify,
     reportError,
     dismiss: (id) => { notificationsRef.current = notificationsRef.current.filter((item) => item.id !== id); setNotifications(notificationsRef.current); },
-    clear: () => { notificationsRef.current = []; setNotifications([]); },
+    clear: () => {
+      notificationsRef.current = [];
+      setNotifications([]);
+      setToast(null);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
+    },
     markRead: () => { notificationsRef.current = notificationsRef.current.map((item) => ({ ...item, read: true })); setNotifications(notificationsRef.current); },
   }), [notifications, notify, reportError, toast]);
 

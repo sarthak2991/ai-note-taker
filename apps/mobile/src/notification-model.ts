@@ -85,6 +85,9 @@ function genericPublicMessage(code: string, action: string, status?: number): Pi
   if (code === 'unsupported_action') {
     return { title: 'Unsupported assistant action', message: 'That assistant action is not supported. Choose a supported action and try again.' };
   }
+  if (code === 'missing_supporting_citations') {
+    return { title: 'Note not changed', message: 'The note was not changed because this update could not be verified. Retry the update.' };
+  }
   if (code === 'sign_in_required') return { title: `Sign in required for ${lowerFirst(feature)}`, message: `Sign in again, then ${actionText}.` };
   if (code === 'access_denied') return { title: `Access denied for ${lowerFirst(feature)}`, message: `You don’t have permission to ${actionText}.` };
   if (code === 'not_found') return { title: `${feature} unavailable`, message: `The item needed to ${actionText} is no longer available. Refresh and try again.` };
@@ -102,7 +105,9 @@ export function notificationForError(error: unknown, action: string): NotifyInpu
     const actionCopy = code === 'internal_error' && error.status !== 500
       ? undefined
       : actionMessages[action]?.[code];
-    const copy = actionCopy?.title && actionCopy.message
+    const copy = code === 'source_indexing'
+      ? { title: 'Selected source is being refreshed', message: error.message }
+      : actionCopy?.title && actionCopy.message
       ? { title: actionCopy.title, message: actionCopy.message }
       : genericPublicMessage(code, action, error.status);
     return { severity: 'error', action, requestId: error.requestId, ...copy };

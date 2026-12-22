@@ -13,6 +13,7 @@ def test_log_format_includes_emitting_source_and_line_number() -> None:
             "pathname": "/srv/ai_notes/api/errors.py",
             "filename": "errors.py",
             "lineno": 82,
+            "request_id": "request-123",
             "msg": "Unhandled request failed scope=system request_id=request-123",
             "args": (),
         }

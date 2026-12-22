@@ -78,4 +78,30 @@ describe('notifications', () => {
       message: 'No matching indexed evidence was found. Re-index the source or select different sources.',
     });
   });
+
+  it('explains that an unsupported update did not change the note and preserves the support reference', () => {
+    expect(notificationForError(
+      new PublicApiError('internal validator details', 'missing_supporting_citations', 'req-citations', 422),
+      'Assistant request',
+    )).toEqual({
+      severity: 'error',
+      action: 'Assistant request',
+      title: 'Note not changed',
+      message: 'The note was not changed because this update could not be verified. Retry the update.',
+      requestId: 'req-citations',
+    });
+  });
+
+  it('shows the safe source indexing message with queued names and retry guidance', () => {
+    expect(notificationForError(
+      new PublicApiError('Plan.md is being refreshed. Wait for indexing to finish, then retry this request.', 'source_indexing', 'req-indexing', 409),
+      'Assistant request',
+    )).toEqual({
+      severity: 'error',
+      action: 'Assistant request',
+      title: 'Selected source is being refreshed',
+      message: 'Plan.md is being refreshed. Wait for indexing to finish, then retry this request.',
+      requestId: 'req-indexing',
+    });
+  });
 });

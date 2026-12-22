@@ -1,9 +1,9 @@
 import { StatusBar } from 'expo-status-bar';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -16,6 +16,8 @@ import { StatusCard } from '../components/StatusCard';
 import { InternalToolsPanel } from '../components/InternalToolsPanel';
 import { WorkspacePanel } from '../components/WorkspacePanel';
 import { NotificationButton, useNotifications } from '../notifications';
+import { shouldAnimateHomeSurface } from '../navigation/transitions';
+import { useReducedMotion } from '../navigation/use-reduced-motion';
 import { colors, radius, spacing } from '../theme';
 
 type LoadState =
@@ -46,7 +48,34 @@ function loadInitialApiState(): Promise<LoadState> {
 export default function App() {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const google = useGoogleOnboarding(state.kind === 'ready');
-  const { reportError } = useNotifications();
+  const { reportError, clear } = useNotifications();
+  const logoutGoogle = google.logout;
+  const reducedMotion = useReducedMotion();
+  const [homeOpacity] = useState(() => new Animated.Value(1));
+  const previousGoogleState = useRef(google.state.kind);
+  useLayoutEffect(() => {
+    const previous = previousGoogleState.current;
+    const current = google.state.kind;
+    previousGoogleState.current = current;
+    homeOpacity.stopAnimation();
+    if (!shouldAnimateHomeSurface(previous, current, reducedMotion)) {
+      homeOpacity.setValue(1);
+      return;
+    }
+    homeOpacity.setValue(0);
+    const animation = Animated.timing(homeOpacity, {
+      toValue: 1,
+      duration: 220,
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [google.state.kind, homeOpacity, reducedMotion]);
+
+  const logout = useCallback(async () => {
+    clear();
+    await logoutGoogle();
+  }, [clear, logoutGoogle]);
 
   const checkApi = useCallback(async () => {
     setState({ kind: 'loading' });
@@ -74,82 +103,85 @@ export default function App() {
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style={google.state.kind === 'complete' ? 'dark' : 'light'} />
-      <ScrollView contentContainerStyle={styles.page}>
+      <Animated.ScrollView contentContainerStyle={styles.page} style={{ opacity: homeOpacity }}>
         {(state.kind === 'error' || (google.state.kind !== 'complete' && google.state.kind !== 'restoring')) ? (
           <View style={styles.hero}>
-          <View style={styles.brandRow}>
-            <View style={styles.brandMark}>
-              <Text style={styles.brandGlyph}>N</Text>
+            <View style={styles.brandRow}>
+              <View style={styles.brandMark}>
+                <Text style={styles.brandGlyph}>N</Text>
+              </View>
+              <Text style={styles.brand}>AI Notes</Text>
+              <View style={styles.stagePill}>
+                <Text style={styles.stageText}>NOTES + ORGANIZATION</Text>
+              </View>
+              <NotificationButton />
             </View>
-            <Text style={styles.brand}>AI Notes</Text>
-            <View style={styles.stagePill}>
-              <Text style={styles.stageText}>NOTES + ORGANIZATION</Text>
-            </View>
-            <NotificationButton />
-          </View>
 
-          <Text style={styles.eyebrow}>YOUR KNOWLEDGE, WITH YOU</Text>
-          <Text style={styles.title}>A calmer home for every idea.</Text>
-          <Text style={styles.subtitle}>
-            Capture notes on any device, keep the originals in your Google Drive,
-            and bring in AI only when it is useful.
-          </Text>
-
-          <View style={styles.actions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Connect Google Drive"
-              disabled={!google.canConnect}
-              onPress={google.connect}
-              style={[
-                styles.primaryButton,
-                !google.canConnect && styles.buttonDisabled,
-              ]}
-            >
-              <Text style={styles.primaryButtonText}>
-                {google.state.kind === 'authorizing'
-                  ? 'Opening Google…'
-                  : google.state.kind === 'provisioning'
-                    ? 'Preparing your Drive…'
-                    : google.needsDriveRetry
-                      ? 'Retry Drive setup'
-                      : 'Connect Google Drive'}
-              </Text>
-              <Text style={styles.buttonArrow}>→</Text>
-            </Pressable>
-            <Text style={styles.actionHint}>
-              {google.clientConfigured
-                ? 'Sign in securely; the app requests access only to files it creates or you select.'
-                : 'Google sign-in is not configured by the API yet.'}
+            <Text style={styles.eyebrow}>YOUR KNOWLEDGE, WITH YOU</Text>
+            <Text style={styles.title}>A calmer home for every idea.</Text>
+            <Text style={styles.subtitle}>
+              Capture notes on any device, keep the originals in your Google Drive,
+              and bring in AI only when it is useful.
             </Text>
-          </View>
 
-          <View style={styles.workflowSection}>
-            <Text style={styles.workflowLabel}>BUILT FOR YOUR WORKFLOW</Text>
-            <View style={styles.featureGrid}>
-              <FeatureCard
-                number="01"
-                title="Write in your Drive"
-                body="Create, edit, trash, and synchronize notes you own."
-              />
-              <FeatureCard
-                number="02"
-                title="One app, every screen"
-                body="A shared React Native experience for iOS, Android, and web."
-              />
-              <FeatureCard
-                number="03"
-                title="Organized your way"
-                body="Use folders and links, with direct workspace or folder RULES.md instructions."
-              />
+            <View style={styles.actions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Connect Google Drive"
+                disabled={!google.canConnect}
+                onPress={google.connect}
+                style={[
+                  styles.primaryButton,
+                  !google.canConnect && styles.buttonDisabled,
+                ]}
+              >
+                <Text style={styles.primaryButtonText}>
+                  {google.state.kind === 'authorizing'
+                    ? 'Opening Google…'
+                    : google.state.kind === 'provisioning'
+                      ? 'Preparing your Drive…'
+                      : google.needsDriveRetry
+                        ? 'Retry Drive setup'
+                        : 'Connect Google Drive'}
+                </Text>
+                <Text style={styles.buttonArrow}>→</Text>
+              </Pressable>
+              <Text style={styles.actionHint}>
+                {google.clientConfigured
+                  ? 'Sign in securely; the app requests access only to files it creates or you select.'
+                  : 'Google sign-in is not configured by the API yet.'}
+              </Text>
             </View>
-          </View>
+
+            <View style={styles.workflowSection}>
+              <Text style={styles.workflowLabel}>BUILT FOR YOUR WORKFLOW</Text>
+              <View style={styles.featureGrid}>
+                <FeatureCard
+                  number="01"
+                  title="Write in your Drive"
+                  body="Create, edit, trash, and synchronize notes you own."
+                />
+                <FeatureCard
+                  number="02"
+                  title="One app, every screen"
+                  body="A shared React Native experience for iOS, Android, and web."
+                />
+                <FeatureCard
+                  number="03"
+                  title="Organized your way"
+                  body="Use folders and links, with direct workspace or folder RULES.md instructions."
+                />
+              </View>
+            </View>
           </View>
         ) : null}
 
         {google.state.kind === 'complete' ? (
           <View style={styles.connectedToolbar}>
             <NotificationButton />
+            <Pressable accessibilityRole="button" onPress={() => void logout()} style={styles.signOutButton}>
+              <Text style={styles.signOutText}>Sign out</Text>
+            </Pressable>
           </View>
         ) : null}
 
@@ -182,7 +214,7 @@ export default function App() {
           ) : null}
 
         </View>
-      </ScrollView>
+      </Animated.ScrollView>
     </SafeAreaView>
   );
 }
@@ -357,11 +389,22 @@ const styles = StyleSheet.create({
     paddingVertical: 40,
   },
   connectedToolbar: {
-    alignItems: 'flex-end',
+    alignItems: 'center',
     backgroundColor: colors.paper,
+    flexDirection: 'row',
+    gap: spacing.sm,
+    justifyContent: 'flex-end',
     paddingHorizontal: spacing.lg,
     paddingTop: spacing.md,
   },
+  signOutButton: {
+    borderColor: colors.line,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+  },
+  signOutText: { color: colors.inkMuted, fontSize: 11, fontWeight: '800' },
   workspacePanel: {
     marginTop: 40,
   },

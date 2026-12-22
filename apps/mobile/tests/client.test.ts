@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   createNote,
+  extractFilePreview,
   decideApprovalGroup,
   retryInterruptedApproval,
   exchangeGoogleCode,
@@ -21,7 +22,9 @@ import {
   setNoteTrashed,
   suggestAttachmentNoteUpdate,
   submitAssistantRequest,
+  submitAssistantRequestStream,
   submitSelectedNoteUpdates,
+  submitSelectedNoteUpdatesStream,
   importDriveFile,
   uploadFile,
   updateWorkspaceAiSettings,
@@ -97,6 +100,39 @@ describe('API client', () => {
       }),
     );
     expect(fetcher.mock.calls[0]?.[0]).not.toContain('drive-file-1');
+  });
+
+  it('extracts a temporary file preview from raw bytes without using a Drive upload route', async () => {
+    const previewResponse = {
+      name: 'meeting-notes.md',
+      mime_type: 'text/markdown',
+      content: '# Meeting notes\n\nExtracted text.',
+    };
+    const bytes = new Uint8Array([35, 32, 72, 105]).buffer;
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify(previewResponse), { status: 200 }),
+    );
+
+    await expect(extractFilePreview(
+      'app-session',
+      { name: 'meeting-notes.md', mimeType: 'text/markdown', content: bytes },
+      fetcher,
+    )).resolves.toEqual(previewResponse);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/notes/files/extract-preview',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer app-session',
+          'Content-Type': 'text/markdown',
+          'X-File-Name': 'meeting-notes.md',
+        },
+        body: bytes,
+      }),
+    );
+    expect(fetcher.mock.calls[0]?.[0]).not.toContain('/files/upload');
   });
 
   it('surfaces a non-successful API response', async () => {
@@ -447,6 +483,90 @@ describe('API client', () => {
     );
   });
 
+  it('parses split assistant progress and returns the terminal result', async () => {
+    const encoder = new TextEncoder();
+    const frames = [
+      'event: progress\ndata: {"stage":"Drafting changes","completed":1,"total":2}\n\n',
+      'event: result\ndata: {"results":[]}\n\n',
+    ];
+    const bytes = encoder.encode(frames.join(''));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, 19));
+        controller.enqueue(bytes.slice(19));
+        controller.close();
+      },
+    });
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(body, { status: 200 }));
+    const progress: unknown[] = [];
+
+    await expect(submitSelectedNoteUpdatesStream(
+      'app-session',
+      { prompt: 'Update notes', note_ids: ['note-1', 'note-2'] },
+      (event) => progress.push(event),
+      fetcher,
+    )).resolves.toEqual({ results: [] });
+
+    expect(progress).toEqual([{ stage: 'Drafting changes', completed: 1, total: 2 }]);
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/assistant/requests/updates/stream',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          Accept: 'text/event-stream',
+          Authorization: 'Bearer app-session',
+        }),
+      }),
+    );
+  });
+
+  it('rejects an assistant stream that ends before its result event', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'event: progress\ndata: {"stage":"Finding relevant sources"}\n\n',
+        ));
+        controller.close();
+      },
+    });
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(body, { status: 200 }));
+
+    await expect(submitAssistantRequestStream(
+      'app-session',
+      { prompt: 'Summarize', note_ids: [] },
+      'assistant-key',
+      () => undefined,
+      fetcher,
+    )).rejects.toThrow('The assistant stream ended before a result arrived.');
+  });
+
+  it('surfaces safe stream errors and cancels the reader', async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'event: error\ndata: {"code":"no_matching_evidence",'
+          + '"message":"No matching evidence.","request_id":"request-42"}\n\n',
+        ));
+      },
+      cancel,
+    });
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(new Response(body, { status: 200 }));
+
+    await expect(submitAssistantRequestStream(
+      'app-session',
+      { prompt: 'Summarize', note_ids: [] },
+      'assistant-key',
+      () => undefined,
+      fetcher,
+    )).rejects.toMatchObject({
+      name: 'PublicApiError',
+      code: 'no_matching_evidence',
+      requestId: 'request-42',
+    });
+    expect(cancel).toHaveBeenCalled();
+  });
+
   it('reads and updates the workspace default create instruction', async () => {
     const fetcher = vi.fn<Fetcher>()
       .mockResolvedValueOnce(new Response(JSON.stringify({ default_create_instruction: null }), { status: 200 }))
@@ -537,6 +657,26 @@ describe('API client', () => {
         body: JSON.stringify({
           reviewed_approval_ids: ['approval-1', 'approval-2'],
           selected_approval_ids: ['approval-1'],
+          decision: 'approve_selected_reject_unselected',
+        }),
+      }),
+    );
+  });
+
+  it('sends an empty selection for an explicit reject-all group decision', async () => {
+    const fetcher = vi.fn<Fetcher>().mockResolvedValue(
+      new Response(JSON.stringify([]), { status: 200 }),
+    );
+
+    await decideApprovalGroup('app-session', ['approval-1', 'approval-2'], [], fetcher);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://localhost:8000/api/v1/assistant/approvals/group-decision',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          reviewed_approval_ids: ['approval-1', 'approval-2'],
+          selected_approval_ids: [],
           decision: 'approve_selected_reject_unselected',
         }),
       }),

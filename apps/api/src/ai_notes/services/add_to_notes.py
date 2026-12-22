@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import ApprovalRequest, User, Workspace
-from ai_notes.integrations.generative_ai import GroundingSource
+from ai_notes.integrations.generative_ai import GenerativeAiError, GroundingSource
 from ai_notes.services.assistant import AssistantReply, AssistantService
 from ai_notes.services.mcp_add_sessions import McpAddSessionService
 from ai_notes.services.retrieval import RetrievedChunk, map_update_chunks
@@ -45,6 +45,10 @@ class AddToNotesService:
         targets = list(dict.fromkeys(target_note_ids or []))
         if len(targets) > 10:
             raise ValueError("add_to_notes_target_limit")
+        if targets:
+            await self._assistant._ensure_update_inputs_current(
+                session, user=user, workspace=workspace, note_ids=targets
+            )
         selected = await self._sessions.read_content(
             session, workspace=workspace, user=user, session_id=session_id
         )
@@ -82,6 +86,12 @@ class AddToNotesService:
                 additional_sources=original_sources,
             )
             item_contents = extracted.item_contents
+            expected_refs = [source.ref for source in original_sources]
+            extracted_refs = [item_ref for item_ref, _, _ in item_contents]
+            if len(extracted_refs) != len(expected_refs) or set(extracted_refs) != set(expected_refs):
+                raise GenerativeAiError(
+                    "Update item extraction returned mismatched item references."
+                )
             has_destinations = any(names for _, _, names in item_contents)
             if has_destinations and targets:
                 raise ValueError("add_to_notes_destination_conflict")
@@ -118,6 +128,7 @@ class AddToNotesService:
                     prompt=grouped_prompt,
                     note_ids=targets,
                     additional_sources=sources,
+                    defer_conversation_persistence=True,
                 )
         elif item_contents:
             named_groups: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {}
@@ -140,6 +151,38 @@ class AddToNotesService:
             if not callable(note_list):
                 raise ValueError("add_to_notes_target_not_found")
             notes = await note_list(session, user=user, workspace=workspace)
+            existing_target_ids: list[str] = []
+            for key in named_groups:
+                matches = [note for note in notes if _normalize_note_match_text(note.name) == key]
+                if len(matches) > 1:
+                    raise ValueError("add_to_notes_target_ambiguous")
+                existing_target_ids.extend(note.id for note in matches)
+            mapped_by_note: dict[str, tuple[NoteView, list[RetrievedChunk]]] = {}
+            unmapped_chunks: list[RetrievedChunk] = []
+            if unnamed_items:
+                mapped_by_note, unmapped_chunks = await self._map_unnamed_items(
+                    session,
+                    workspace=workspace,
+                    user=user,
+                    items=unnamed_items,
+                    sources_by_ref=source_by_ref,
+                )
+            all_existing_target_ids = list(dict.fromkeys([
+                *targets,
+                *existing_target_ids,
+                *mapped_by_note.keys(),
+            ]))
+            if unmapped_chunks:
+                all_existing_target_ids.extend(
+                    note.id for note in notes
+                    if _normalize_note_match_text(note.name) == "general"
+                    and note.id not in all_existing_target_ids
+                )
+            if all_existing_target_ids:
+                await self._assistant._ensure_update_inputs_current(
+                    session, user=user, workspace=workspace,
+                    note_ids=all_existing_target_ids,
+                )
             for key, typed_items in named_groups.items():
                 destination_name = group_names[key]
                 group_sources = [
@@ -164,6 +207,7 @@ class AddToNotesService:
                             prompt=group_prompt,
                             note_ids=[matches[0].id],
                             additional_sources=group_sources,
+                            defer_conversation_persistence=True,
                         )
                     )
                 elif key == "general" and destination_name.casefold() == "general":
@@ -191,16 +235,10 @@ class AddToNotesService:
                             prompt=group_prompt,
                             name=destination_name,
                             additional_sources=group_sources,
+                            defer_conversation_persistence=True,
                         )
                     )
             if unnamed_items:
-                mapped_by_note, unmapped_chunks = await self._map_unnamed_items(
-                    session,
-                    workspace=workspace,
-                    user=user,
-                    items=unnamed_items,
-                    sources_by_ref=source_by_ref,
-                )
                 mapped_notes = {
                     note_id: value[0]
                     for note_id, value in mapped_by_note.items()
@@ -215,6 +253,7 @@ class AddToNotesService:
                             prompt=prompt,
                             note_ids=[note_id],
                             additional_sources=note_sources,
+                            defer_conversation_persistence=True,
                         )
                     )
                 if unmapped_chunks:
@@ -251,6 +290,7 @@ class AddToNotesService:
                                     workspace=workspace,
                                     prompt=routed_prompt,
                                     additional_sources=routed_sources,
+                                    defer_conversation_persistence=True,
                                 )
                             )
                         else:
@@ -265,6 +305,7 @@ class AddToNotesService:
                                     prompt=routed_prompt,
                                     note_ids=[destination_id],
                                     additional_sources=routed_sources,
+                                    defer_conversation_persistence=True,
                                 )
                             )
         else:

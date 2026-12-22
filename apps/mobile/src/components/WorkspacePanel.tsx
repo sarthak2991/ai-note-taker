@@ -4,6 +4,8 @@ import { ActivityIndicator, Alert, Linking, Modal, Platform, Pressable, ScrollVi
 
 import {
   decideApprovalGroup,
+  createNote,
+  extractFilePreview,
   editApprovalProposal,
   getAttachmentViewer,
   getNote,
@@ -15,24 +17,35 @@ import {
   listNotes,
   reindexAttachment,
   reindexNote,
-  retrieveUpdateCandidates,
-  submitAssistantRequest,
+  submitSelectedNoteUpdatesStream,
+  submitAssistantRequestStream,
   synchronizeNotes,
   uploadFile,
   type Approval,
   type Attachment,
+  type AssistantProgressEvent,
   type AssistantResult,
   type AssistantCitation,
   type Note,
   type NoteConversation,
 } from '../api/client';
 import { router } from 'expo-router';
+import { pageModalAnimation } from '../navigation/transitions';
+import { useReducedMotion } from '../navigation/use-reduced-motion';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
-import { assistantFlowLabels, workspaceLibraryLabels } from './workspace-library';
+import { assistantProgressHistory } from './assistant-progress';
+import {
+  assistantFlowLabels,
+  assistantSourceSelectionCount,
+  MAX_ASSISTANT_SELECTED_SOURCES,
+  workspaceLibraryLabels,
+} from './workspace-library';
+import { buildProposalPreview, markdownSectionHeadings, type SectionPatchOperation } from './proposal-preview';
 import { markdownText } from './markdown-text';
 import { MarkdownText } from './MarkdownText';
+import { ProposalMarkdown } from './ProposalMarkdown';
 
 type Props = {
   sessionToken: string;
@@ -49,6 +62,7 @@ type CitationViewer = {
   content: string | null;
   detail: string | null;
 };
+type NoteViewer = { note: Note; status: 'loading' | 'ready' | 'failed' };
 
 function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -57,38 +71,69 @@ function createIdempotencyKey(): string {
   return `assistant-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+function resolveDraftMimeType(name: string, mimeType?: string | null): string {
+  const normalizedMimeType = mimeType?.split(';', 1)[0].trim().toLowerCase();
+  if (normalizedMimeType && normalizedMimeType !== 'application/octet-stream') return normalizedMimeType;
+  const lowerName = name.toLowerCase();
+  if (lowerName.endsWith('.md') || lowerName.endsWith('.markdown')) return 'text/markdown';
+  if (lowerName.endsWith('.txt')) return 'text/plain';
+  return normalizedMimeType || 'application/octet-stream';
+}
+
+function draftNoteTitle(filename: string): string {
+  const basename = filename.replace(/\\/g, '/').split('/').pop()?.trim() ?? '';
+  const stem = basename.replace(/\.(?:md|txt)$/i, '').trim();
+  return stem || 'Untitled note';
+}
+
 export function WorkspacePanel({ sessionToken }: Props) {
+  const reducedMotion = useReducedMotion();
+  const pageAnimation = pageModalAnimation(reducedMotion);
   const { notify, reportError } = useNotifications();
   const notifySuccess = (action: string, title: string, successMessage: string) => {
     notify({ severity: 'success', action, title, message: successMessage });
   };
   const [notes, setNotes] = useState<Note[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
   const [notesPanelOpen, setNotesPanelOpen] = useState(false);
   const [documentsPanelOpen, setDocumentsPanelOpen] = useState(false);
   const [documentsSelectionMode, setDocumentsSelectionMode] = useState(false);
+  const [createNoteModalOpen, setCreateNoteModalOpen] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftContent, setDraftContent] = useState('');
+  const [draftExtractionBusy, setDraftExtractionBusy] = useState(false);
+  const [draftSaveBusy, setDraftSaveBusy] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [selected, setSelected] = useState<Note | null>(null);
-  const [noteViewer, setNoteViewer] = useState<Note | null>(null);
+  const [noteViewer, setNoteViewer] = useState<NoteViewer | null>(null);
   const [citationViewer, setCitationViewer] = useState<CitationViewer | null>(null);
   const [noteConversations, setNoteConversations] = useState<NoteConversation[]>([]);
-  const [openConversation, setOpenConversation] = useState<NoteConversation | null>(null);
+  const [conversationsDrawerOpen, setConversationsDrawerOpen] = useState(false);
+  const [expandedConversationId, setExpandedConversationId] = useState<string | null>(null);
   const [assistantPrompt, setAssistantPrompt] = useState('');
   const [assistantResult, setAssistantResult] = useState<AssistantResult | null>(null);
   const [assistantRequestStatus, setAssistantRequestStatus] = useState<AssistantRequestStatus>({ kind: 'idle' });
+  const [assistantProgress, setAssistantProgress] = useState<AssistantProgressEvent[]>([]);
   const [pendingNoteAction, setPendingNoteAction] = useState<PendingNoteAction | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [selectedApprovalIds, setSelectedApprovalIds] = useState<Record<string, string[]>>({});
   const [editingApproval, setEditingApproval] = useState<Approval | null>(null);
   const [editProposalContent, setEditProposalContent] = useState('');
   const [editProposalName, setEditProposalName] = useState('');
+  const [editProposalSection, setEditProposalSection] = useState('');
   const [savingProposalEdit, setSavingProposalEdit] = useState(false);
   const [selectedDraftApprovalId, setSelectedDraftApprovalId] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
+  const [busyMessage, setBusyMessage] = useState('Loading workspace…');
   const [message, setMessage] = useState<string | null>(null);
   const assistantRequestInFlight = useRef(false);
   const citationViewerRequest = useRef(0);
+  const noteViewerRequest = useRef(0);
+  const draftExtractionRequest = useRef(0);
+  const draftSaveInFlight = useRef(false);
 
   const closeCitationViewer = () => {
     citationViewerRequest.current += 1;
@@ -145,14 +190,96 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
   const refresh = useCallback(async () => {
     setBusy(true);
+    setBusyMessage('Refreshing workspace…');
     try {
       await loadWorkspaceRecords();
     } catch (error) {
       reportError(error, 'Load workspace');
     } finally {
       setBusy(false);
+      setBusyMessage('');
     }
   }, [loadWorkspaceRecords, reportError]);
+
+  const openCreateNote = () => {
+    draftExtractionRequest.current += 1;
+    setDraftTitle('');
+    setDraftContent('');
+    setDraftError(null);
+    setCreateNoteModalOpen(true);
+  };
+
+  const closeCreateNote = () => {
+    if (draftSaveInFlight.current) return;
+    draftExtractionRequest.current += 1;
+    setCreateNoteModalOpen(false);
+    setDraftExtractionBusy(false);
+    setDraftError(null);
+  };
+
+  const uploadDraftSource = async () => {
+    const requestId = draftExtractionRequest.current + 1;
+    draftExtractionRequest.current = requestId;
+    setDraftError(null);
+    let result: DocumentPicker.DocumentPickerResult;
+    try {
+      result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+        type: ['text/markdown', 'text/plain', 'text/x-markdown'],
+      });
+    } catch (error) {
+      if (draftExtractionRequest.current === requestId) {
+        setDraftError(error instanceof Error ? error.message : 'The file could not be selected.');
+      }
+      return;
+    }
+    if (result.canceled || draftExtractionRequest.current !== requestId) return;
+    const asset = result.assets[0];
+    const name = asset.name.trim() || 'Untitled source';
+    if (!/\.(?:md|txt)$/i.test(name)) {
+      setDraftError('Only .md and .txt files are supported.');
+      return;
+    }
+    const mimeType = resolveDraftMimeType(name, asset.mimeType);
+    setDraftExtractionBusy(true);
+    try {
+      const response = await fetch(asset.uri);
+      const extracted = await extractFilePreview(sessionToken, {
+        name,
+        mimeType,
+        content: await response.arrayBuffer(),
+      });
+      if (draftExtractionRequest.current !== requestId) return;
+      setDraftTitle(draftNoteTitle(extracted.name));
+      setDraftContent(extracted.content);
+    } catch (error) {
+      if (draftExtractionRequest.current === requestId) {
+        setDraftError(error instanceof Error ? error.message : 'The file could not be extracted.');
+      }
+    } finally {
+      if (draftExtractionRequest.current === requestId) setDraftExtractionBusy(false);
+    }
+  };
+
+  const saveDraftNote = async () => {
+    const name = draftTitle.trim();
+    if (!name || draftSaveInFlight.current || draftExtractionBusy) return;
+    draftSaveInFlight.current = true;
+    setDraftSaveBusy(true);
+    setDraftError(null);
+    try {
+      await createNote(sessionToken, { name, content: draftContent });
+      draftSaveInFlight.current = false;
+      closeCreateNote();
+      notifySuccess('Create note', 'Note created', `${name} was created.`);
+      await refresh();
+    } catch (error) {
+      setDraftError(error instanceof Error ? error.message : 'The note could not be created.');
+    } finally {
+      draftSaveInFlight.current = false;
+      setDraftSaveBusy(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -164,36 +291,91 @@ export function WorkspacePanel({ sessionToken }: Props) {
         }
       })
       .finally(() => {
-        if (active) setBusy(false);
+        if (active) {
+          setBusy(false);
+          setBusyMessage('');
+        }
       });
     return () => {
       active = false;
     };
   }, [loadWorkspaceRecords, reportError]);
 
-  const selectNoteForAssistant = (note: Note) => {
-    setNotesPanelOpen(false);
-    setSelected(note);
+  const toggleNoteForAssistant = (note: Note) => {
+    const isSelected = selectedNoteIds.includes(note.id);
+    if (
+      !isSelected
+      && assistantSourceSelectionCount(selectedNoteIds, selectedAttachmentIds)
+        >= MAX_ASSISTANT_SELECTED_SOURCES
+    ) {
+      return;
+    }
+    const nextIds = isSelected
+      ? selectedNoteIds.filter((id) => id !== note.id)
+      : [...selectedNoteIds, note.id];
+    setSelectedNoteIds(nextIds);
+    if (!isSelected) {
+      setSelected(note);
+    } else if (selected?.id === note.id) {
+      const fallbackId = nextIds[nextIds.length - 1];
+      setSelected(notes.find((value) => value.id === fallbackId) ?? null);
+    }
   };
 
+  const toggleAttachmentForAssistant = (attachmentId: string) => {
+    const isSelected = selectedAttachmentIds.includes(attachmentId);
+    if (
+      !isSelected
+      && assistantSourceSelectionCount(selectedNoteIds, selectedAttachmentIds)
+        >= MAX_ASSISTANT_SELECTED_SOURCES
+    ) {
+      return;
+    }
+    setSelectedAttachmentIds((ids) => ids.includes(attachmentId)
+      ? ids.filter((id) => id !== attachmentId)
+      : [...ids, attachmentId]);
+  };
+
+  const assistantSourceCount = assistantSourceSelectionCount(
+    selectedNoteIds,
+    selectedAttachmentIds,
+  );
+  const assistantSourceLimitReached = assistantSourceCount >= MAX_ASSISTANT_SELECTED_SOURCES;
+
   const openNoteViewer = async (note: Note) => {
-    setNoteViewer(note);
-    setOpenConversation(null);
+    const requestId = noteViewerRequest.current + 1;
+    noteViewerRequest.current = requestId;
+    setNotesPanelOpen(false);
+    setNoteViewer({ note, status: 'loading' });
+    setNoteConversations([]);
+    setConversationsDrawerOpen(false);
+    setExpandedConversationId(null);
     try {
       const [detail, conversations] = await Promise.all([
         getNote(sessionToken, note.id),
         listNoteConversations(sessionToken, note.id),
       ]);
-      setNoteViewer(detail);
+      if (noteViewerRequest.current !== requestId) return;
+      setNoteViewer({ note: detail, status: 'ready' });
       setNoteConversations(conversations);
-    } catch (error) {
-      reportError(error, 'Load note conversations');
-      setNoteConversations([]);
+    } catch {
+      if (noteViewerRequest.current === requestId) {
+        setNoteViewer({ note, status: 'failed' });
+        setNoteConversations([]);
+      }
     }
+  };
+
+  const closeNoteViewer = () => {
+    noteViewerRequest.current += 1;
+    setNoteViewer(null);
+    setConversationsDrawerOpen(false);
+    setExpandedConversationId(null);
   };
 
   const sync = async () => {
     setBusy(true);
+    setBusyMessage('Syncing Google Drive…');
     try {
       const result = await synchronizeNotes(sessionToken);
       notifySuccess(
@@ -205,11 +387,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Sync Google Drive');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
   const reindex = async (kind: 'note' | 'attachment', id: string) => {
     setBusy(true);
+    setBusyMessage(`Queueing ${kind} for indexing…`);
     try {
       if (kind === 'note') {
         await reindexNote(sessionToken, id);
@@ -225,6 +409,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Re-index file');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -233,6 +418,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true, type: 'image/*' });
     if (result.canceled) return;
     setBusy(true);
+    setBusyMessage('Uploading attachment…');
     try {
       const asset = result.assets[0];
       const response = await fetch(asset.uri);
@@ -245,14 +431,25 @@ export function WorkspacePanel({ sessionToken }: Props) {
       const latestAttachments = await listAttachments(sessionToken);
       setAttachments(latestAttachments);
       const uploadedAttachment = latestAttachments.find((attachment) => attachment.drive_file_id === uploaded.drive_file_id);
+      let attachedToAssistant = false;
       if (uploadedAttachment) {
-        setSelectedAttachmentIds((ids) => ids.includes(uploadedAttachment.id) ? ids : [...ids, uploadedAttachment.id]);
+        const sourceCount = assistantSourceSelectionCount(selectedNoteIds, selectedAttachmentIds);
+        if (selectedAttachmentIds.includes(uploadedAttachment.id) || sourceCount < MAX_ASSISTANT_SELECTED_SOURCES) {
+          setSelectedAttachmentIds((ids) => ids.includes(uploadedAttachment.id) ? ids : [...ids, uploadedAttachment.id]);
+          attachedToAssistant = true;
+        }
       }
-      notifySuccess('Add image', 'Image added', `${asset.name} added to the assistant.`);
+      if (attachedToAssistant) {
+        notifySuccess('Add image', 'Image added', `${asset.name} added to the assistant.`);
+      } else {
+        notify({ severity: 'warning', action: 'Add image', title: 'Image uploaded', message: `The assistant already has ${MAX_ASSISTANT_SELECTED_SOURCES} selected sources. Remove one before attaching ${asset.name}.` });
+      }
       setBusy(false);
+      setBusyMessage('');
     } catch (error) {
       reportError(error, 'Add image');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -264,6 +461,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     sourceAttachmentIds?: string[],
     selectedChunkIds?: string[],
     addToNoteAnswer?: string,
+    batchUpdate = false,
   ) => {
     const requestPrompt = promptOverride ?? assistantPrompt;
     const answerToAdd = addToNoteAnswer?.trim();
@@ -271,6 +469,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     // This changes synchronously, before React can render the disabled control.
     assistantRequestInFlight.current = true;
     setAssistantRequestStatus({ kind: 'sending' });
+    setAssistantProgress([]);
     notify({
       severity: 'success',
       action: 'Assistant request',
@@ -278,24 +477,42 @@ export function WorkspacePanel({ sessionToken }: Props) {
       message: 'Preparing your response…',
     });
     setBusy(true);
+    setBusyMessage('Sending assistant request…');
     try {
-      const result = await submitAssistantRequest(sessionToken, {
+      const payload = {
         prompt: requestPrompt.trim(),
         ...(answerToAdd ? { add_to_note_answer: answerToAdd } : {}),
-        note_ids: noteIds ?? (selected ? [selected.id] : []),
+        note_ids: noteIds ?? selectedNoteIds,
         ...(sourceNoteIds ? { source_note_ids: sourceNoteIds } : {}),
         ...(selectedChunkIds ? { selected_chunk_ids: selectedChunkIds } : {}),
         attachment_ids: sourceAttachmentIds ?? selectedAttachmentIds,
-        grounding_scope: 'selected',
+        grounding_scope: 'selected' as const,
         ...(route ? { route } : {}),
         ...(selectedDraftApprovalId ? { draft_approval_id: selectedDraftApprovalId } : {}),
-      }, createIdempotencyKey());
+      };
+      const results = batchUpdate
+        ? (await submitSelectedNoteUpdatesStream(
+          sessionToken,
+          payload,
+          (event) => setAssistantProgress((current) => [...current, event]),
+        )).results
+        : [await submitAssistantRequestStream(
+          sessionToken,
+          payload,
+          createIdempotencyKey(),
+          (event) => setAssistantProgress((current) => [...current, event]),
+        )];
+      const result = results[0];
+      if (!result) throw new Error('No update proposals were returned.');
       setAssistantResult(result);
       setAssistantPrompt('');
       notifySuccess(
         'Assistant request',
-        result.kind === 'proposal' ? 'Proposal ready' : 'Assistant response ready',
-        result.kind === 'proposal'
+        batchUpdate ? `${results.length} update proposal${results.length === 1 ? '' : 's'} ready`
+          : result.kind === 'proposal' ? 'Proposal ready' : 'Assistant response ready',
+        batchUpdate
+          ? `Review all ${results.length} update proposals in Approvals.`
+          : result.kind === 'proposal'
           ? 'Review the assistant proposal before approving it.'
           : 'Assistant response completed.',
       );
@@ -306,8 +523,10 @@ export function WorkspacePanel({ sessionToken }: Props) {
       reportError(error, 'Assistant request');
       setAssistantRequestStatus({ kind: 'idle' });
       setBusy(false);
+      setBusyMessage('');
       return false;
     } finally {
+      setAssistantProgress([]);
       assistantRequestInFlight.current = false;
     }
   };
@@ -329,6 +548,8 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`${source.name} is still indexing. You can create a note when indexing finishes.`);
       return;
     }
+    setBusy(true);
+    setBusyMessage(`Queueing ${kind} for indexing…`);
     try {
       if (kind === 'note') {
         const indexedNote = await reindexNote(sessionToken, source.id);
@@ -344,6 +565,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
       setMessage(`${source.name} is being indexed. You can create a note when indexing finishes.`);
     } catch (error) {
       reportError(error, 'Queue file for indexing');
+    } finally {
+      setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -365,27 +589,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
       );
       return;
     }
-    if (pendingNoteAction.route === '/update' && !selected) {
-      notify({ severity: 'warning', action: 'Choose note', title: 'Choose a note', message: 'Select at least one note to update, then try again.' });
-      return;
-    }
-    let selectedChunkIds: string[] | undefined;
-    if (pendingNoteAction.route === '/update') {
-      try {
-        const candidates = await retrieveUpdateCandidates(sessionToken, requestPrompt);
-        selectedChunkIds = candidates.map((candidate) => candidate.chunk_id);
-      } catch (error) {
-        reportError(error, 'Load update targets');
-        return;
-      }
-    }
     const submitted = await askAssistant(
       pendingNoteAction.route,
       requestPrompt,
-      selected ? [selected.id] : undefined,
+      pendingNoteAction.route === '/update' ? selectedNoteIds : [],
       undefined,
       selectedAttachmentIds,
-      selectedChunkIds,
+      undefined,
+      undefined,
+      pendingNoteAction.route === '/update',
     );
     if (submitted) setPendingNoteAction(null);
   };
@@ -398,7 +610,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     void askAssistant(
       undefined,
       assistantPrompt,
-      selected ? [selected.id] : [],
+      selectedNoteIds,
       undefined,
       selectedAttachmentIds,
     );
@@ -439,19 +651,29 @@ export function WorkspacePanel({ sessionToken }: Props) {
     const patches = Array.isArray(proposal.patches) ? proposal.patches : [];
     const patch = patches[0] && typeof patches[0] === 'object' ? patches[0] as Record<string, unknown> : null;
     setEditingApproval(approval);
-    setEditProposalContent(typeof proposal.content === 'string'
-      ? proposal.content
-      : typeof patch?.content === 'string' ? patch.content : '');
+    setEditProposalContent(approval.operation === 'create_note'
+      ? typeof proposal.content === 'string' ? proposal.content : ''
+      : typeof patch?.content === 'string' ? patch.content
+        : typeof proposal.content === 'string' ? proposal.content : '');
     setEditProposalName(typeof proposal.name === 'string' ? proposal.name : '');
+    setEditProposalSection(typeof patch?.section === 'string' ? patch.section : '');
   };
 
   const saveApprovalEdit = async () => {
     if (!editingApproval) return;
     setSavingProposalEdit(true);
+    setBusy(true);
+    setBusyMessage('Saving proposal edit…');
     try {
+      const proposal = proposalValue(editingApproval);
+      const patches = Array.isArray(proposal.patches) ? proposal.patches : [];
+      const patch = recordValue(patches[0]);
       const values = editingApproval.operation === 'create_note'
         ? { content: editProposalContent, name: editProposalName }
-        : { content: editProposalContent };
+        : {
+          content: editProposalContent,
+          ...(patch?.operation === 'add' ? { section: editProposalSection } : {}),
+        };
       await editApprovalProposal(sessionToken, editingApproval.id, values);
       setEditingApproval(null);
       notifySuccess('Save proposal edit', 'Proposal edit saved', 'Proposal edit saved.');
@@ -460,32 +682,40 @@ export function WorkspacePanel({ sessionToken }: Props) {
       reportError(error, 'Save proposal edit');
     } finally {
       setSavingProposalEdit(false);
+      setBusy(false);
+      setBusyMessage('');
     }
   };
 
-  const approveProposalGroup = (group: Approval[]) => {
+  const approveProposalGroup = (group: Approval[], rejectAll = false) => {
     const key = proposalGroupKey(group[0]);
-    const selected = selectedApprovalIds[key] ?? [];
-    if (!selected.length) return;
+    const selected = rejectAll ? [] : selectedApprovalIds[key] ?? [];
+    if (!rejectAll && !selected.length) return;
     const unchecked = group.length - selected.length;
     const subject = group[0].operation === 'create_note'
       ? 'this new note'
       : group[0].operation === 'update_note' ? 'this note' : 'this change';
-    const confirmationMessage = `Approve ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`;
+    const confirmationMessage = rejectAll
+      ? `Reject all ${group.length} pending changes for ${subject}? This cannot be undone.`
+      : `Apply ${selected.length} selected change${selected.length === 1 ? '' : 's'} for ${subject}? ${unchecked} unchecked change${unchecked === 1 ? '' : 's'} will be rejected.`;
     const applyDecision = () => {
       void (async () => {
         setBusy(true);
+        setBusyMessage(rejectAll ? 'Rejecting proposal group…' : 'Applying selected changes…');
         try {
           await decideApprovalGroup(sessionToken, group.map((approval) => approval.id), selected);
           notifySuccess(
-            'Apply proposal decision',
-            'Proposal decision applied',
-            `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
+            rejectAll ? 'Reject proposal group' : 'Apply selected changes',
+            rejectAll ? 'Proposal group rejected' : 'Selected changes applied',
+            rejectAll
+              ? `Rejected all ${group.length} pending changes.`
+              : `Applied ${selected.length} proposal${selected.length === 1 ? '' : 's'}; rejected ${unchecked} unchecked.`,
           );
           await refresh();
         } catch (error) {
-          reportError(error, 'Apply proposal decision');
+          reportError(error, 'Apply selected changes');
           setBusy(false);
+          setBusyMessage('');
         }
       })();
     };
@@ -497,12 +727,12 @@ export function WorkspacePanel({ sessionToken }: Props) {
       return;
     }
     Alert.alert(
-      'Confirm proposal decision',
+      'Confirm changes',
       confirmationMessage,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Confirm',
+          text: 'Apply changes',
           onPress: applyDecision,
         },
       ],
@@ -511,6 +741,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
   const dismissInterrupted = async (approvalId: string) => {
     setBusy(true);
+    setBusyMessage('Dismissing interrupted proposal…');
     try {
       await dismissInterruptedApproval(sessionToken, approvalId);
       notifySuccess(
@@ -522,11 +753,13 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Dismiss proposal');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
   const retryInterrupted = async (approvalId: string) => {
     setBusy(true);
+    setBusyMessage('Reconciling Drive changes…');
     try {
       await retryInterruptedApproval(sessionToken, approvalId);
       notifySuccess(
@@ -538,6 +771,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
     } catch (error) {
       reportError(error, 'Retry proposal');
       setBusy(false);
+      setBusyMessage('');
     }
   };
 
@@ -551,34 +785,130 @@ export function WorkspacePanel({ sessionToken }: Props) {
     setNotesPanelOpen(true);
   };
 
+  const editingProposal = editingApproval ? proposalValue(editingApproval) : null;
+  const editingPatch = editingProposal && Array.isArray(editingProposal.patches)
+    ? recordValue(editingProposal.patches[0])
+    : null;
+  const editingSectionChoices = editingProposal
+    ? markdownSectionHeadings(textValue(recordValue(editingProposal.before)?.content))
+    : [];
+  const editingAddSection = editingApproval?.operation === 'update_note' && editingPatch?.operation === 'add';
+
   return (
     <View style={styles.panel}>
       <View style={styles.headingRow}>
         <View>
           <Text style={styles.kicker}>YOUR LIBRARY</Text>
           <Text style={styles.heading}>Notes workspace</Text>
+          {busy && busyMessage ? <Text accessibilityLiveRegion="polite" style={styles.helper}>{busyMessage}</Text> : null}
         </View>
         {busy ? <ActivityIndicator color={colors.ink} /> : null}
       </View>
       <View style={styles.toolbar}>
-        <SmallButton label="Sync Drive" onPress={sync} secondary />
-        <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary />
+        <SmallButton label="Create manual note" onPress={openCreateNote} />
+        <SmallButton label={busy && busyMessage === 'Syncing Google Drive…' ? 'Syncing Drive…' : 'Sync Drive'} onPress={sync} secondary disabled={busy} />
+        <SmallButton label="Configure keys" onPress={() => router.push('/keys')} secondary disabled={busy} />
         <SmallButton label={workspaceLibraryLabels.showNotes} onPress={() => openNotes()} secondary />
         <SmallButton label={workspaceLibraryLabels.showDocuments} onPress={() => openDocuments(false)} secondary />
       </View>
       {message ? <Text style={styles.message}>{message}</Text> : null}
 
+      {createNoteModalOpen ? (
+        <Modal
+          animationType={pageAnimation}
+          onRequestClose={closeCreateNote}
+          transparent
+          visible
+        >
+          <View style={styles.documentsBackdrop}>
+            <Pressable
+              accessibilityLabel="Close create note modal"
+              accessibilityRole="button"
+              onPress={closeCreateNote}
+              style={StyleSheet.absoluteFill}
+            />
+            <View accessibilityRole="dialog" style={styles.createNotePanel}>
+              <View style={styles.headingRow}>
+                <Text style={styles.subheading}>Create note</Text>
+                <Pressable accessibilityRole="button" onPress={closeCreateNote} style={styles.textButton}>
+                  <Text style={styles.textButtonLabel}>Close</Text>
+                </Pressable>
+              </View>
+              <Text style={styles.helper}>Write a note or upload a supported file to extract its text into this draft. Only .md and .txt files are supported. Uploads are not saved to Drive or indexed.</Text>
+              <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.createNoteFields}>
+                <TextInput
+                  accessibilityLabel="Note title"
+                  editable={!draftExtractionBusy && !draftSaveBusy}
+                  onChangeText={setDraftTitle}
+                  placeholder="Note title"
+                  style={styles.input}
+                  value={draftTitle}
+                />
+                <TextInput
+                  accessibilityLabel="Note content"
+                  editable={!draftExtractionBusy && !draftSaveBusy}
+                  multiline
+                  onChangeText={setDraftContent}
+                  placeholder="Paste or write note content"
+                  style={[styles.input, styles.createNoteContent]}
+                  textAlignVertical="top"
+                  value={draftContent}
+                />
+                <View style={styles.toolbar}>
+                  <SmallButton label="Upload supported file" onPress={() => void uploadDraftSource()} secondary disabled={draftExtractionBusy || draftSaveBusy} />
+                  {draftExtractionBusy ? (
+                    <View style={styles.citationState}>
+                      <ActivityIndicator color={colors.coral} />
+                      <Text accessibilityLiveRegion="polite" style={styles.helper}>Extracting file…</Text>
+                    </View>
+                  ) : null}
+                </View>
+                {draftError ? <Text accessibilityRole="alert" style={styles.citationStateText}>{draftError}</Text> : null}
+                <View style={styles.toolbar}>
+                  <SmallButton label="Cancel" onPress={closeCreateNote} secondary disabled={draftSaveBusy} />
+                  <SmallButton label="Create note" onPress={() => void saveDraftNote()} disabled={!draftTitle.trim() || draftExtractionBusy || draftSaveBusy} />
+                </View>
+              </ScrollView>
+            </View>
+          </View>
+        </Modal>
+      ) : null}
+
       <View style={styles.assistant}>
         <Text style={styles.subheading}>Assistant</Text>
         <Text style={styles.helper}>
-          {selected
-            ? `Grounding requests in ${selected.name}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`
+          {selectedNoteIds.length
+            ? `Grounding requests in ${selectedNoteIds.map((id) => notes.find((note) => note.id === id)?.name).filter(Boolean).join(', ')}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`
             : selectedAttachmentIds.length
               ? 'Grounding read-only requests in selected attachments.'
-              : 'Select a note or attachment for grounded answers and summaries.'}
+              : 'Select notes or attachments for grounded answers and summaries.'}
+        </Text>
+        <Text accessibilityLiveRegion="polite" style={styles.helper}>
+          Selected sources: {assistantSourceCount} of {MAX_ASSISTANT_SELECTED_SOURCES}
         </Text>
         <View style={styles.assistantComposer}>
           <View style={styles.assistantInputShell}>
+            {selectedNoteIds.length ? (
+              <View accessibilityLabel="Selected notes" style={styles.attachmentChips}>
+                {selectedNoteIds.map((noteId) => {
+                  const note = notes.find((value) => value.id === noteId);
+                  if (!note) return null;
+                  return (
+                    <View key={note.id} style={styles.attachmentChip}>
+                      <Text numberOfLines={1} style={styles.attachmentChipText}>{note.name}</Text>
+                      <Pressable
+                        accessibilityLabel={`Remove ${note.name}`}
+                        accessibilityRole="button"
+                        onPress={() => toggleNoteForAssistant(note)}
+                        style={styles.attachmentChipRemove}
+                      >
+                        <Text style={styles.attachmentChipRemoveText}>×</Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
             {selectedAttachmentIds.length ? (
               <View accessibilityLabel="Attached documents" style={styles.attachmentChips}>
                 {selectedAttachmentIds.map((attachmentId) => {
@@ -611,7 +941,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                   sendAssistantRequest();
                 }
               } : undefined}
-              placeholder="Ask about the selected note, then press Enter to send…"
+              placeholder="Ask about selected sources, then press Enter to send…"
               returnKeyType="send"
               submitBehavior="submit"
               style={[styles.input, styles.assistantInput]}
@@ -654,6 +984,22 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 secondary
               />
             ))}
+          </View>
+        ) : null}
+        {assistantRequestStatus.kind === 'sending' && assistantProgress.length ? (
+          <View style={styles.assistantProgress}>
+            {assistantProgressHistory(assistantProgress).map((message, index, messages) => {
+              const current = index === messages.length - 1;
+              return (
+                <Text
+                  key={`${index}-${message}`}
+                  {...(current ? { accessibilityLiveRegion: 'polite' as const } : {})}
+                  style={[styles.assistantStatus, !current && styles.assistantProgressComplete]}
+                >
+                  {current ? '•' : '✓'} {message}
+                </Text>
+              );
+            })}
           </View>
         ) : null}
         {assistantResult?.answer ? (
@@ -708,7 +1054,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
               onEdit={openApprovalEdit}
               onToggle={toggleApprovalSelection}
               onSelectAll={() => setSelectedApprovalIds((current) => ({ ...current, [key]: group.map((approval) => approval.id) }))}
-              onClear={() => setSelectedApprovalIds((current) => ({ ...current, [key]: [] }))}
+              onClear={() => approveProposalGroup(group, true)}
             />
           );
         })}
@@ -733,7 +1079,46 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <View style={styles.editPanelBackdrop}>
               <View style={styles.editPanel}>
                 <Text style={styles.subheading}>Edit proposal</Text>
-                <Text style={styles.helper}>Only the generated proposal content can be edited. The target, citations, and destination stay fixed.</Text>
+                <Text style={styles.helper}>
+                  {editingAddSection
+                    ? 'Choose an existing section to append this content, or create a new section. The target note and citations stay fixed.'
+                    : 'Only the generated proposal content can be edited. The target, citations, and destination stay fixed.'}
+                </Text>
+                {editingAddSection ? (
+                  <View>
+                    <Text style={styles.comparisonLabel}>Section heading · choose an existing section or enter a new one</Text>
+                    {editingSectionChoices.length ? (
+                      <View style={styles.sectionChoices} accessibilityLabel="Existing sections">
+                        {editingSectionChoices.map((section) => (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: editProposalSection === section }}
+                            key={section}
+                            onPress={() => setEditProposalSection(section)}
+                            style={[styles.sectionChoice, editProposalSection === section ? styles.sectionChoiceSelected : null]}
+                          >
+                            <Text style={[styles.sectionChoiceText, editProposalSection === section ? styles.sectionChoiceTextSelected : null]}>{section}</Text>
+                          </Pressable>
+                        ))}
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => setEditProposalSection('')}
+                          style={styles.sectionChoice}
+                        >
+                          <Text style={styles.sectionChoiceText}>Create new section</Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                    <TextInput
+                      accessibilityLabel="Section heading"
+                      maxLength={500}
+                      onChangeText={setEditProposalSection}
+                      placeholder="Create a new section"
+                      style={styles.input}
+                      value={editProposalSection}
+                    />
+                  </View>
+                ) : null}
                 {editingApproval.operation === 'create_note' ? (
                   <TextInput
                     accessibilityLabel="Proposed note name"
@@ -765,7 +1150,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
             <Pressable onPress={() => setAttachmentMenuOpen(false)} style={styles.attachmentMenuBackdrop}>
               <View onStartShouldSetResponder={() => true} style={styles.attachmentMenu}>
                 <Text style={styles.subheading}>Add to assistant</Text>
-                <SmallButton label="Upload image" onPress={() => void addImage()} secondary />
+                <SmallButton label="Upload image" onPress={() => void addImage()} secondary disabled={busy} />
                 <SmallButton label={workspaceLibraryLabels.chooseNote} onPress={openNotes} secondary />
                 <SmallButton label={workspaceLibraryLabels.attachIndexedDocument} onPress={() => { setAttachmentMenuOpen(false); openDocuments(true); }} secondary />
                 <SmallButton label="Cancel" onPress={() => setAttachmentMenuOpen(false)} secondary />
@@ -775,7 +1160,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ) : null}
         {notesPanelOpen ? (
           <Modal
-            animationType="slide"
+            animationType={pageAnimation}
             onRequestClose={() => setNotesPanelOpen(false)}
             transparent
             visible
@@ -793,7 +1178,9 @@ export function WorkspacePanel({ sessionToken }: Props) {
                     <Text style={styles.textButtonLabel}>Close</Text>
                   </Pressable>
                 </View>
-                <Text style={styles.helper}>Choose a note to use as the assistant’s selected source.</Text>
+                <Text accessibilityLiveRegion="polite" style={styles.helper}>
+                  Select notes to ground assistant requests. The most recently selected note is the target for Add answer. {assistantSourceCount} of {MAX_ASSISTANT_SELECTED_SOURCES} selected.
+                </Text>
                 <ScrollView contentContainerStyle={styles.documentsList}>
                   {notes.length ? notes.map((note) => (
                     <View key={note.id} style={styles.documentRow}>
@@ -807,10 +1194,16 @@ export function WorkspacePanel({ sessionToken }: Props) {
                       </Pressable>
                       {!note.trashed ? (
                         <View style={styles.toolbar}>
-                          <Pressable accessibilityRole="button" onPress={() => selectNoteForAssistant(note)} style={styles.textButton}>
-                            <Text style={styles.textButtonLabel}>Use</Text>
+                          <Pressable
+                            accessibilityLabel={`${selectedNoteIds.includes(note.id) ? 'Remove' : 'Select'} ${note.name}`}
+                            accessibilityRole="button"
+                            disabled={!selectedNoteIds.includes(note.id) && assistantSourceLimitReached}
+                            onPress={() => toggleNoteForAssistant(note)}
+                            style={[styles.textButton, !selectedNoteIds.includes(note.id) && assistantSourceLimitReached && styles.buttonDisabled]}
+                          >
+                            <Text style={styles.textButtonLabel}>{selectedNoteIds.includes(note.id) ? 'Selected' : 'Select'}</Text>
                           </Pressable>
-                          <Pressable accessibilityRole="button" onPress={() => void reindex('note', note.id)} style={styles.textButton}>
+                          <Pressable accessibilityRole="button" disabled={busy} onPress={() => void reindex('note', note.id)} style={[styles.textButton, busy && styles.buttonDisabled]}>
                             <Text style={styles.textButtonLabel}>Re-index</Text>
                           </Pressable>
                         </View>
@@ -823,52 +1216,65 @@ export function WorkspacePanel({ sessionToken }: Props) {
           </Modal>
         ) : null}
         {noteViewer ? (
-          <Modal animationType="slide" onRequestClose={() => setNoteViewer(null)} transparent visible>
-            <Pressable onPress={() => setNoteViewer(null)} style={styles.documentsBackdrop}>
-              <View onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
-                <View style={styles.headingRow}>
-                  <Text style={styles.subheading}>{noteViewer.name}</Text>
-                  <Pressable accessibilityRole="button" onPress={() => setNoteViewer(null)} style={styles.textButton}>
+          <Modal animationType={pageAnimation} onRequestClose={closeNoteViewer} visible>
+              <View style={styles.noteReaderBackdrop}>
+                <View style={styles.noteReaderPanel}>
+                <View style={[styles.headingRow, styles.noteReaderHeader]}>
+                  <Text numberOfLines={1} style={[styles.subheading, styles.noteReaderTitle]}>{noteViewer.note.name}</Text>
+                  {!conversationsDrawerOpen ? (
+                    <SmallButton label="Open conversations" onPress={() => setConversationsDrawerOpen(true)} secondary />
+                  ) : null}
+                  <Pressable accessibilityRole="button" onPress={closeNoteViewer} style={styles.textButton}>
                     <Text style={styles.textButtonLabel}>Close</Text>
                   </Pressable>
                 </View>
-                {noteViewer.content ? (
-                  <ScrollView style={styles.noteViewerContent}>
-                    <MarkdownText value={noteViewer.content} style={styles.resultText} />
-                  </ScrollView>
-                ) : null}
-                <Text style={styles.helper}>Conversations used to create or update this note</Text>
-                <ScrollView contentContainerStyle={styles.documentsList}>
-                  {noteConversations.length ? noteConversations.map((conversation) => (
-                    <Pressable
-                      accessibilityRole="button"
-                      key={conversation.id}
-                      onPress={() => setOpenConversation(conversation)}
-                      style={styles.approvalCard}
-                    >
-                      <Text style={styles.noteName}>{conversation.title ?? 'Assistant conversation'}</Text>
-                      <Text style={styles.helper}>{conversation.messages.length} messages · Open conversation</Text>
-                    </Pressable>
-                  )) : <Text style={styles.empty}>No approved assistant conversations are linked to this note.</Text>}
+                <ScrollView contentContainerStyle={styles.noteReaderScrollContent} style={styles.noteReaderContent}>
+                  {noteViewer.status === 'loading' ? (
+                    <View style={styles.citationState}><ActivityIndicator color={colors.coral} /><Text style={styles.helper}>Loading note…</Text></View>
+                  ) : noteViewer.status === 'failed' ? (
+                    <View style={styles.citationState}>
+                      <Text style={styles.citationStateText}>This note could not be loaded.</Text>
+                      <SmallButton label="Retry" onPress={() => void openNoteViewer(noteViewer.note)} secondary />
+                    </View>
+                  ) : <>
+                    <MarkdownText value={noteViewer.note.content ?? ''} style={styles.resultText} />
+                  </>}
                 </ScrollView>
-                {openConversation ? (
-                  <View style={styles.approvalCard}>
-                    <Text style={styles.subheading}>{openConversation.title ?? 'Assistant conversation'}</Text>
-                    {openConversation.messages.map((message) => (
-                      <View key={message.id}>
-                        <Text style={styles.helper}>{message.role}</Text>
-                        <MarkdownText value={message.content} style={styles.resultText} />
-                      </View>
-                    ))}
-                    <SmallButton label="Close conversation" onPress={() => setOpenConversation(null)} secondary />
-                  </View>
-                ) : null}
               </View>
-            </Pressable>
+              {conversationsDrawerOpen ? (
+                <View accessibilityLabel="Conversations" accessibilityRole="dialog" style={styles.conversationsDrawer}>
+                  <View style={styles.headingRow}>
+                    <Text style={styles.subheading}>Conversations</Text>
+                    <Pressable accessibilityRole="button" onPress={() => setConversationsDrawerOpen(false)} style={styles.textButton}>
+                      <Text style={styles.textButtonLabel}>Close conversations</Text>
+                    </Pressable>
+                  </View>
+                  <ScrollView contentContainerStyle={styles.documentsList}>
+                    {noteConversations.length ? noteConversations.map((conversation) => {
+                      const expanded = expandedConversationId === conversation.id;
+                      return (
+                        <View key={conversation.id} style={styles.approvalCard}>
+                          <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpandedConversationId(expanded ? null : conversation.id)}>
+                            <Text style={styles.noteName}>{conversation.title ?? 'Assistant conversation'}</Text>
+                            <Text style={styles.helper}>{conversation.messages.length} messages · {expanded ? 'Close' : 'Open'} conversation</Text>
+                          </Pressable>
+                          {expanded ? conversation.messages.map((message) => (
+                            <View key={message.id}>
+                              <Text style={styles.helper}>{message.role}</Text>
+                              <MarkdownText value={message.content} style={styles.resultText} />
+                            </View>
+                          )) : null}
+                        </View>
+                      );
+                    }) : <Text style={styles.empty}>No approved assistant conversations are linked to this note.</Text>}
+                  </ScrollView>
+                </View>
+              ) : null}
+            </View>
           </Modal>
         ) : null}
         {citationViewer ? (
-          <Modal animationType="slide" onRequestClose={closeCitationViewer} transparent visible>
+          <Modal animationType={pageAnimation} onRequestClose={closeCitationViewer} transparent visible>
             <Pressable onPress={closeCitationViewer} style={styles.documentsBackdrop}>
               <View accessibilityRole="dialog" onStartShouldSetResponder={() => true} style={styles.documentsPanel}>
                 <View style={styles.headingRow}>
@@ -898,7 +1304,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
         ) : null}
         {documentsPanelOpen ? (
           <Modal
-            animationType="slide"
+            animationType={pageAnimation}
             onRequestClose={() => setDocumentsPanelOpen(false)}
             transparent
             visible
@@ -913,7 +1319,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
                 </View>
                 <Text style={styles.helper}>
                   {documentsSelectionMode
-                    ? 'Choose indexed documents to attach to your next assistant request.'
+                    ? `Choose indexed documents to attach to your next assistant request. ${assistantSourceCount} of ${MAX_ASSISTANT_SELECTED_SOURCES} selected.`
                     : 'Review documents and their current indexing status.'}
                 </Text>
                 <ScrollView contentContainerStyle={styles.documentsList}>
@@ -931,17 +1337,15 @@ export function WorkspacePanel({ sessionToken }: Props) {
                           <Pressable
                             accessibilityLabel={`${selectedForAssistant ? 'Remove' : 'Select'} ${attachment.name}`}
                             accessibilityRole="button"
-                            onPress={() => {
-                              setSelectedAttachmentIds((ids) => ids.includes(attachment.id) ? ids.filter((id) => id !== attachment.id) : [...ids, attachment.id]);
-                              setDocumentsPanelOpen(false);
-                            }}
-                            style={styles.textButton}
+                            disabled={!selectedForAssistant && assistantSourceLimitReached}
+                            onPress={() => toggleAttachmentForAssistant(attachment.id)}
+                            style={[styles.textButton, !selectedForAssistant && assistantSourceLimitReached && styles.buttonDisabled]}
                           >
                             <Text style={styles.textButtonLabel}>{selectedForAssistant ? 'Selected' : 'Select'}</Text>
                           </Pressable>
                         ) : null}
                         {!documentsSelectionMode && status !== 'unsupported' ? (
-                          <Pressable accessibilityRole="button" onPress={() => void reindex('attachment', attachment.id)} style={styles.textButton}>
+                          <Pressable accessibilityRole="button" disabled={busy} onPress={() => void reindex('attachment', attachment.id)} style={[styles.textButton, busy && styles.buttonDisabled]}>
                             <Text style={styles.textButtonLabel}>Re-index</Text>
                           </Pressable>
                         ) : null}
@@ -987,10 +1391,10 @@ function ProposalReviewGroup({
   return (
     <View style={styles.approvalCard}>
       <Text style={styles.subheading}>{title}</Text>
-      <Text style={styles.helper}>{selectedIds.length} of {approvals.length} selected. Unchecked proposals will be rejected after confirmation.</Text>
+      <Text style={styles.helper}>{selectedIds.length} of {approvals.length} selected. Unchecked changes will be rejected after confirmation.</Text>
       <View style={styles.toolbar}>
         <SmallButton label="Select all" onPress={onSelectAll} secondary disabled={busy} />
-        <SmallButton label="Clear" onPress={onClear} secondary disabled={busy} />
+        <SmallButton label="Clear group" onPress={onClear} secondary disabled={busy} />
       </View>
       {approvals.map((approval) => (
         <ProposalSelectionRow
@@ -1003,7 +1407,7 @@ function ProposalReviewGroup({
       ))}
       <SmallButton
         disabled={busy || selectedIds.length === 0}
-        label={`Approve selected (${selectedIds.length})`}
+        label={`Apply selected changes (${selectedIds.length})`}
         onPress={onApprove}
       />
     </View>
@@ -1027,10 +1431,27 @@ function ProposalSelectionRow({
   const patch = recordValue(patches[0]);
   const patchSection = textValue(patch?.section);
   const patchContent = textValue(patch?.content);
+  const patchOperation = patch?.operation;
+  const sectionAction = patchOperation === 'add' || patchOperation === 'remove' || patchOperation === 'replace'
+    ? patchOperation
+    : null;
   const currentName = textValue(before?.name) ?? (approval.operation === 'create_note' ? 'New note' : 'Selected note');
-  const currentContent = textValue(before?.content);
   const proposedName = textValue(proposal.name) ?? currentName;
-  const proposedContent = textValue(proposal.content) ?? patchContent ?? 'No content change';
+  const sectionPreview = approval.operation === 'update_note'
+    && patchSection
+    && sectionAction
+    ? buildProposalPreview({
+      operation: sectionAction as SectionPatchOperation,
+      section: patchSection,
+      patchContent,
+      currentContent: textValue(before?.content),
+    })
+    : null;
+  const proposedContent = approval.operation === 'create_note'
+    ? textValue(proposal.content) ?? 'No note content available.'
+    : patchContent ?? (patch?.operation === 'remove'
+      ? `Remove the “${patchSection ?? 'selected'}” section from ${currentName}.`
+      : 'Patch details are unavailable.');
   const editable = approval.operation === 'create_note' || (
     approval.operation === 'update_note' && (patch?.operation === 'add' || patch?.operation === 'replace')
   );
@@ -1046,10 +1467,49 @@ function ProposalSelectionRow({
         <Text style={styles.checkboxText}>{checked ? '☑' : '☐'}</Text>
       </Pressable>
       <View style={styles.proposalCopy}>
-        <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
-        <MarkdownText value={textValue(proposal.preview) ?? 'Review this proposed change.'} style={styles.helper} />
-        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Current: </Text>{currentContent ? <MarkdownText value={currentContent} style={styles.comparisonBody} /> : <Text style={styles.comparisonBody}>no content</Text>}</View>
-        <View style={styles.comparisonRow}><Text style={styles.comparisonBody}>Proposed: </Text><MarkdownText value={proposedContent} style={styles.comparisonBody} /></View>
+        <View style={styles.proposalHeadingRow}>
+          <Text style={styles.noteName}>{patchSection ? `${currentName} · ${patchSection}` : proposedName}</Text>
+          {sectionPreview && sectionAction ? (
+            <Text
+              accessibilityLabel={`${sectionAction} section action`}
+              testID="proposal-action-pill"
+              style={[
+                styles.actionPill,
+                sectionAction === 'add'
+                  ? styles.addActionPill
+                  : sectionAction === 'remove'
+                    ? styles.removeActionPill
+                    : styles.replaceActionPill,
+              ]}
+            >
+              {sectionAction}
+            </Text>
+          ) : null}
+        </View>
+        {approval.operation !== 'create_note' && textValue(proposal.preview) ? (
+          <ProposalMarkdown value={textValue(proposal.preview) ?? ''} style={styles.helper} />
+        ) : null}
+        {sectionPreview ? (
+          <View style={styles.sectionPreview}>
+            <View style={[styles.proposalChange, styles.sectionProposalChange]}>
+              <Text style={styles.comparisonLabel}>Current section</Text>
+              {sectionPreview.currentSection
+                ? <View testID="proposal-current-section"><ProposalMarkdown value={sectionPreview.currentSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                : <Text style={styles.comparisonBody} testID="proposal-current-section">{sectionPreview.currentContentAvailable ? 'Section does not exist yet.' : 'Current note content is unavailable.'}</Text>}
+            </View>
+            <View style={[styles.proposalChange, styles.sectionProposalChange]}>
+              <Text style={[styles.comparisonLabel, styles.resultingSectionLabel]}>Resulting section</Text>
+              {sectionPreview.resultingSection
+                ? <View testID="proposal-resulting-section"><ProposalMarkdown value={sectionPreview.resultingSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                : <Text style={styles.comparisonBody} testID="proposal-resulting-section">{sectionPreview.applicable ? 'This section will be absent.' : sectionPreview.currentContentAvailable ? 'This change cannot be applied to the current note.' : 'Current note content is unavailable.'}</Text>}
+            </View>
+          </View>
+        ) : (
+          <View style={styles.proposalChange}>
+            <Text style={styles.comparisonLabel}>{approval.operation === 'create_note' ? 'Proposed note' : 'Proposed change'}</Text>
+            <ProposalMarkdown value={proposedContent} style={styles.comparisonBody} />
+          </View>
+        )}
       </View>
       {editable ? <SmallButton label="Edit" onPress={onEdit} secondary /> : null}
     </View>
@@ -1165,6 +1625,8 @@ const styles = StyleSheet.create({
   addImageText: { color: colors.ink, fontSize: 22, fontWeight: '500', lineHeight: 24 },
   sendButtonText: { color: colors.white, fontSize: 22, fontWeight: '500', lineHeight: 24 },
   assistantStatus: { color: colors.inkSoft, fontSize: 12 },
+  assistantProgress: { gap: 3, marginBottom: spacing.xs },
+  assistantProgressComplete: { color: colors.muted },
   assistantError: { color: colors.coral, fontWeight: '700' },
   attachmentMenuBackdrop: {
     alignItems: 'center',
@@ -1193,6 +1655,37 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     maxHeight: '82%',
     padding: spacing.lg,
+  },
+  createNotePanel: {
+    backgroundColor: colors.paper,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    gap: spacing.sm,
+    maxHeight: '90%',
+    padding: spacing.lg,
+  },
+  createNoteFields: { gap: spacing.sm, paddingBottom: spacing.lg },
+  createNoteContent: { minHeight: 220 },
+  noteReaderBackdrop: { backgroundColor: colors.paper, flex: 1 },
+  noteReaderPanel: { flex: 1, gap: spacing.sm, padding: spacing.lg },
+  noteReaderHeader: { backgroundColor: colors.paper, elevation: 2, position: 'relative', zIndex: 2 },
+  noteReaderContent: { flex: 1 },
+  noteReaderScrollContent: { gap: spacing.md, paddingBottom: spacing.lg },
+  noteReaderTitle: { flex: 1, minWidth: 0 },
+  conversationsDrawer: {
+    backgroundColor: colors.paper,
+    borderLeftColor: colors.line,
+    borderLeftWidth: 1,
+    bottom: 0,
+    elevation: 12,
+    gap: spacing.md,
+    maxWidth: 400,
+    padding: spacing.lg,
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    width: '88%',
+    zIndex: 10,
   },
   noteViewerContent: { maxHeight: 220 },
   documentsList: { gap: spacing.sm, paddingBottom: spacing.lg },
@@ -1239,6 +1732,11 @@ const styles = StyleSheet.create({
   checkbox: { paddingTop: 2 },
   checkboxText: { color: colors.ink, fontSize: 22, lineHeight: 24 },
   proposalCopy: { flex: 1, gap: 3 },
+  proposalHeadingRow: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  actionPill: { borderRadius: radius.pill, borderWidth: 1, fontSize: 10, fontWeight: '800', overflow: 'hidden', paddingHorizontal: 9, paddingVertical: 3, textTransform: 'uppercase' },
+  addActionPill: { backgroundColor: '#E7F5E8', borderColor: '#98C99D', color: '#246B2D' },
+  removeActionPill: { backgroundColor: '#FBE8E5', borderColor: '#E7A69A', color: '#9A3325' },
+  replaceActionPill: { backgroundColor: '#FFF0D9', borderColor: '#E9BD78', color: '#8A5300' },
   editPanelBackdrop: {
     alignItems: 'center',
     backgroundColor: 'rgba(17, 24, 39, 0.45)',
@@ -1254,16 +1752,22 @@ const styles = StyleSheet.create({
     padding: spacing.lg,
     width: '100%',
   },
+  sectionChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  sectionChoice: { backgroundColor: colors.paper, borderColor: colors.line, borderRadius: radius.pill, borderWidth: 1, paddingHorizontal: spacing.sm, paddingVertical: 5 },
+  sectionChoiceSelected: { backgroundColor: colors.ink, borderColor: colors.ink },
+  sectionChoiceText: { color: colors.inkSoft, fontSize: 12 },
+  sectionChoiceTextSelected: { color: colors.white, fontWeight: '700' },
   proposalEditInput: { minHeight: 220 },
-  comparisonRow: { flexDirection: 'row', gap: spacing.sm },
-  comparisonColumn: {
+  proposalChange: {
     backgroundColor: colors.paper,
     borderRadius: radius.md,
-    flex: 1,
     gap: 4,
     padding: spacing.sm,
   },
+  sectionPreview: { gap: spacing.xs },
+  sectionProposalChange: { gap: 2, paddingHorizontal: 8, paddingVertical: 6 },
   comparisonLabel: { color: colors.inkSoft, fontSize: 10, fontWeight: '800' },
+  resultingSectionLabel: { marginBottom: 6 },
   comparisonTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' },
   comparisonBody: { color: colors.inkSoft, fontSize: 12, lineHeight: 17 },
   helper: { color: colors.inkSoft, fontSize: 12, lineHeight: 18 },

@@ -47,6 +47,7 @@ async def test_knowledge_service_uses_notes_only_and_returns_origin_marker() -> 
     assert assistant.calls[0]["explicit_route"] == "answer_from_notes"
     assert assistant.calls[0]["response_mode"] == "notes"
     assert assistant.calls[0]["retrieval_strategy"] == RetrievalStrategy.QA_HYBRID
+    assert assistant.calls[0]["defer_conversation_persistence"] is True
 
 
 @pytest.mark.anyio

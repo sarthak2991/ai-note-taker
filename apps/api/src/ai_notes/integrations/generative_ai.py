@@ -2,7 +2,9 @@
 
 import json
 import logging
+import re
 import time
+from contextvars import ContextVar
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -29,6 +31,9 @@ from ai_notes.services.assistant_routes import AssistantRoute
 from ai_notes.services.provider_quota import ProviderQuotaService, ProviderQuotaUnavailableError
 
 logger = logging.getLogger(__name__)
+_best_fit_manages_provider_failure_logs: ContextVar[bool] = ContextVar(
+    "best_fit_manages_provider_failure_logs", default=False
+)
 
 
 CREATE_NOTE_SYSTEM_PROMPT = assistant_prompts.CREATE_NOTE_SYSTEM_PROMPT
@@ -45,7 +50,16 @@ def assistant_system_prompt(*, route: AssistantRoute) -> str:
 
 
 class GenerativeAiError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.metadata = metadata or {}
 
 
 class GenerativeAiAuthenticationError(GenerativeAiError):
@@ -273,7 +287,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
         include_default_create_guidance: bool = False,
     ) -> GeneratedResult:
         self.last_request = None
-        active_key = api_key or (api_keys or {}).get(self.provider_name) or self.api_key
+        active_key = (api_keys or {}).get(self.provider_name) or api_key or self.api_key
         if not active_key:
             raise GenerativeAiConfigurationError(f"{self.provider_name} API key is not configured.")
         if not self.models:
@@ -444,6 +458,8 @@ class BestFitGenerativeAiProvider:
         self.last_attempts = []
         quota_session = kwargs.pop("quota_session", None)
         enabled_models = kwargs.pop("enabled_models", None)
+        log_context = kwargs.pop("log_context", None)
+        log_scope = self._log_scope(log_context)
         api_keys = kwargs.get("api_keys") or {}
         completion = int(
             kwargs.get("max_completion_tokens")
@@ -478,10 +494,12 @@ class BestFitGenerativeAiProvider:
                 )
             raise GenerativeAiConfigurationError("No configured provider can fit this request.")
         failures: list[str] = []
+        last_error_code: str | None = None
+        last_error_metadata: dict[str, object] = {}
         for _, _, provider in sorted(candidates, key=lambda value: (value[0], value[1])):
             reservation = None
+            active_key = api_keys.get(provider.provider_name) or provider.api_key
             if self.quota_service is not None and isinstance(quota_session, AsyncSession):
-                active_key = api_keys.get(provider.provider_name) or provider.api_key
                 if active_key:
                     try:
                         reservation = await self.quota_service.reserve(
@@ -499,7 +517,11 @@ class BestFitGenerativeAiProvider:
                         continue
             try:
                 self.last_provider = provider
-                result = await provider.generate(**kwargs)
+                logging_token = _best_fit_manages_provider_failure_logs.set(True)
+                try:
+                    result = await provider.generate(**{**kwargs, "api_key": active_key})
+                finally:
+                    _best_fit_manages_provider_failure_logs.reset(logging_token)
                 self._record_attempt(provider)
                 if reservation is not None:
                     total_tokens = result.metadata.get("total_tokens")
@@ -509,6 +531,32 @@ class BestFitGenerativeAiProvider:
                         actual_tokens=total_tokens if isinstance(total_tokens, int) else None,
                     )
                 self.model = str(result.metadata.get("model", provider.model))
+                response_fields = getattr(provider, "last_response", None)
+                response_fields = response_fields if isinstance(response_fields, dict) else {}
+                response_status = response_fields.get("error_status")
+                response_finish = response_fields.get("finish_reason")
+                safe_response_finish = (
+                    re.sub(r"[^a-zA-Z0-9_-]", "_", response_finish[:64])
+                    if isinstance(response_finish, str) and response_finish
+                    else "unknown"
+                )
+                raw_response_state = (
+                    "recorded"
+                    if isinstance(response_fields.get("content"), str)
+                    else "not_captured"
+                )
+                logger.info(
+                    "Best-fit provider selected %s provider=%s model=%s "
+                    "disposition=selected fallback_count=%s status=%s "
+                    "finish_reason=%s raw_response=%s",
+                    log_scope,
+                    provider.provider_name,
+                    self.model,
+                    len(failures),
+                    response_status if isinstance(response_status, int) else "unknown",
+                    safe_response_finish,
+                    raw_response_state,
+                )
                 return GeneratedResult(
                     kind=result.kind,
                     answer=result.answer,
@@ -524,6 +572,12 @@ class BestFitGenerativeAiProvider:
                 )
             except GenerativeAiAuthenticationError as error:
                 self._record_attempt(provider, error)
+                self._log_attempt(
+                    provider,
+                    error,
+                    log_scope=log_scope,
+                    disposition="terminal",
+                )
                 if reservation is not None:
                     persisted = await self._fail_reservation(
                         quota_session, reservation=reservation, provider_name=provider.provider_name
@@ -535,6 +589,9 @@ class BestFitGenerativeAiProvider:
                 raise
             except GenerativeAiError as error:
                 self._record_attempt(provider, error)
+                last_error_code = error.error_code or last_error_code
+                if error.metadata:
+                    last_error_metadata = error.metadata
                 if reservation is not None:
                     persisted = await self._fail_reservation(
                         quota_session, reservation=reservation, provider_name=provider.provider_name
@@ -544,10 +601,11 @@ class BestFitGenerativeAiProvider:
                             "Provider quota accounting is unavailable."
                         ) from error
                 failures.append(provider.provider_name)
-                logger.info(
-                    "Best-fit fallback recorded scope=system operation_id=best_fit_generation "
-                    "provider=%s",
-                    provider.provider_name,
+                self._log_attempt(
+                    provider,
+                    error,
+                    log_scope=log_scope,
+                    disposition="fallback",
                 )
             except (httpx.HTTPError, OSError, TimeoutError) as error:
                 self._record_attempt(provider, error)
@@ -560,18 +618,28 @@ class BestFitGenerativeAiProvider:
                             "Provider quota accounting is unavailable."
                         ) from error
                 failures.append(provider.provider_name)
-                logger.info(
-                    "Best-fit transport fallback recorded scope=system "
-                    "operation_id=best_fit_generation provider=%s error_type=%s",
-                    provider.provider_name,
-                    type(error).__name__,
+                self._log_attempt(
+                    provider,
+                    error,
+                    log_scope=log_scope,
+                    disposition="fallback",
                 )
             except Exception as error:
                 # Preserve audit visibility for control-flow and programming
                 # errors, but never mistake them for provider failures.
                 self._record_attempt(provider, error)
+                self._log_attempt(
+                    provider,
+                    error,
+                    log_scope=log_scope,
+                    disposition="aborted",
+                )
                 raise
-        raise GenerativeAiError("All eligible assistant providers failed.")
+        raise GenerativeAiError(
+            "All eligible assistant providers failed.",
+            error_code=last_error_code,
+            metadata=last_error_metadata,
+        )
 
     async def _fail_reservation(
         self,
@@ -618,7 +686,17 @@ class BestFitGenerativeAiProvider:
             "response": response,
             "request": request,
             "validation": (
-                {"status": "error", "error": {"type": type(error).__name__}}
+                {
+                    "status": "error",
+                    "error": {
+                        "type": type(error).__name__,
+                        **(
+                            {"code": error.error_code}
+                            if isinstance(error, GenerativeAiError) and error.error_code
+                            else {}
+                        ),
+                    },
+                }
                 if error is not None
                 else {"status": "success"}
             ),
@@ -626,6 +704,83 @@ class BestFitGenerativeAiProvider:
         self.last_attempts.append(attempt)
         if self._attempt_observer is not None:
             self._attempt_observer(attempt)
+
+    @staticmethod
+    def _log_scope(context: object) -> str:
+        if isinstance(context, dict):
+            household_id = context.get("household_id")
+            actor_email = context.get("actor_email")
+            operation_id = context.get("operation_id")
+            if all(isinstance(value, str) and value for value in (household_id, actor_email, operation_id)):
+                safe_actor = actor_email.strip().casefold()
+                safe_operation = re.sub(r"[^a-zA-Z0-9_.:-]", "_", operation_id[:100])
+                return (
+                    f"household_id={household_id} actor_email={safe_actor} "
+                    f"operation_id={safe_operation}"
+                )
+        return "scope=system operation_id=best_fit_generation"
+
+    @staticmethod
+    def _log_attempt(
+        provider: Any,
+        error: Exception,
+        *,
+        log_scope: str,
+        disposition: str,
+    ) -> None:
+        response = getattr(provider, "last_response", None)
+        response = response if isinstance(response, dict) else {}
+        error_code = response.get("error_code")
+        if not isinstance(error_code, str) and isinstance(error, GenerativeAiError):
+            error_code = error.error_code
+        allowed_codes = {
+            "provider_timeout",
+            "provider_truncated",
+            "provider_incomplete",
+            "invalid_structured_response",
+            "invalid_request_error",
+            "rate_limit_exceeded",
+            "insufficient_quota",
+            "model_not_found",
+            "authentication_error",
+            "permission_error",
+        }
+        safe_error_code = (
+            error_code
+            if isinstance(error_code, str) and error_code in allowed_codes
+            else "unknown"
+        )
+        finish_reason = response.get("finish_reason")
+        if not isinstance(finish_reason, str) and isinstance(error, GenerativeAiError):
+            finish_reason = error.metadata.get("finish_reason")
+        safe_finish_reason = (
+            re.sub(r"[^a-zA-Z0-9_-]", "_", finish_reason[:64])
+            if isinstance(finish_reason, str) and finish_reason
+            else "unknown"
+        )
+        status_code = response.get("error_status")
+        if not isinstance(status_code, int):
+            candidate_status = getattr(error, "status_code", None)
+            status_code = candidate_status if isinstance(candidate_status, int) else None
+        error_type = type(error).__name__
+        safe_error_type = re.sub(r"[^a-zA-Z0-9_]", "_", error_type[:64]) or "provider_error"
+        raw_response_state = (
+            "recorded" if isinstance(response.get("content"), str) else "not_captured"
+        )
+        logger.info(
+            "Best-fit provider attempt failed %s provider=%s model=%s "
+            "disposition=%s reason=%s error_code=%s status=%s finish_reason=%s "
+            "raw_response=%s",
+            log_scope,
+            getattr(provider, "provider_name", "unknown"),
+            getattr(provider, "model", "unknown"),
+            disposition,
+            safe_error_code if safe_error_code != "unknown" else safe_error_type,
+            safe_error_code,
+            status_code if status_code is not None else "unknown",
+            safe_finish_reason,
+            raw_response_state,
+        )
 
     @staticmethod
     def _estimate(values: dict[str, Any]) -> int:

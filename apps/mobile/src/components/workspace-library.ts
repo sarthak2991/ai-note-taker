@@ -10,3 +10,12 @@ export const assistantFlowLabels = {
   create: 'Create',
   update: 'Update',
 } as const;
+
+export const MAX_ASSISTANT_SELECTED_SOURCES = 10;
+
+export function assistantSourceSelectionCount(
+  noteIds: readonly string[],
+  attachmentIds: readonly string[],
+): number {
+  return noteIds.length + attachmentIds.length;
+}

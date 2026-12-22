@@ -66,6 +66,14 @@ const pendingApproval = {
   error_code: null,
   error_message: null,
 };
+const addApproval = {
+  ...pendingApproval,
+  proposal: {
+    before: { name: 'Project plan', content: '# Summary\nCurrent summary.\n\n# Timeline\nCurrent timeline.' },
+    patches: [{ operation: 'add', section: 'New section', content: 'New proposal text.' }],
+    preview: 'Add project plan content.',
+  },
+};
 
 test.describe('workspace UI contract', () => {
   test.beforeEach(async ({ page }) => {
@@ -81,7 +89,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
 
-    const panel = page.getByText('Choose a note to use as the assistant’s selected source.').locator('..');
+    const panel = page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..');
     await expect(page.getByText('Notes', { exact: true })).toBeVisible();
     await expect(page.getByText('Project plan', { exact: true })).toBeVisible();
     await expect(panel.getByRole('button', { name: /Select/ })).toBeVisible();
@@ -89,13 +97,111 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('button', { name: 'Project plan', exact: true })).toHaveCount(0);
   });
 
-  test('selects a note through Select without tapping the note row', async ({ page }) => {
+  test('keeps the note picker open while selecting multiple notes', async ({ page }) => {
+    const secondNote = {
+      ...notes[0],
+      id: 'note-2',
+      drive_file_id: 'drive-note-2',
+      name: 'Meeting notes',
+      revision_id: 'revision-3',
+    };
+    await page.route('**/api/v1/notes', async (route) => json(route, [...notes, secondNote]));
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
 
-    await page.getByRole('button', { name: 'Select Project plan' }).click();
-    await expect(page.getByText('Grounding requests in Project plan.')).toBeVisible();
+    const panel = page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..');
+    await panel.getByRole('button', { name: 'Select Project plan' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Project plan' })).toBeVisible();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Select Meeting notes' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Project plan' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Remove Meeting notes' })).toBeVisible();
+    await panel.getByRole('button', { name: 'Remove Meeting notes' }).click();
+    await expect(panel.getByRole('button', { name: 'Select Meeting notes' })).toBeVisible();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+    await panel.getByRole('button', { name: 'Select Meeting notes' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Meeting notes' })).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Close' }).click();
     await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
+
+    let requestPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      requestPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, { kind: 'answer', answer: 'Notes selected.', citations: [] });
+    });
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Summarize both selected notes.');
+    await input.press('Enter');
+    await expect.poll(() => requestPayload).toMatchObject({ note_ids: ['note-1', 'note-2'] });
+  });
+
+  test('caps combined note and document selection at ten while allowing removal', async ({ page }) => {
+    const manyNotes = Array.from({ length: 10 }, (_, index) => ({
+      ...notes[0],
+      id: `note-${index + 1}`,
+      drive_file_id: `drive-note-${index + 1}`,
+      name: `Project note ${index + 1}`,
+    }));
+    const manyAttachments = Array.from({ length: 2 }, (_, index) => ({
+      ...attachments[0],
+      id: `attachment-${index + 1}`,
+      drive_file_id: `drive-attachment-${index + 1}`,
+      name: `Research brief ${index + 1}.pdf`,
+    }));
+    let imageUploaded = false;
+    await page.route('**/api/v1/notes', async (route) => json(route, manyNotes));
+    await page.route('**/api/v1/notes/attachments', async (route) => json(route, imageUploaded ? [
+      ...manyAttachments,
+      {
+        ...manyAttachments[0],
+        id: 'attachment-uploaded-image',
+        drive_file_id: 'drive-uploaded-image',
+        name: 'uploaded.png',
+        mime_type: 'image/png',
+      },
+    ] : manyAttachments));
+    await page.route('**/api/v1/notes/files/upload**', async (route) => {
+      imageUploaded = true;
+      await json(route, {
+        drive_file_id: 'drive-uploaded-image',
+        name: 'uploaded.png',
+        mime_type: 'image/png',
+        parent_ids: [],
+        trashed: false,
+        modified_at: '2026-01-03T00:00:00Z',
+      });
+    });
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Choose note' }).click();
+    const notePanel = page.getByText(/Select notes to ground assistant requests\./).locator('..');
+    for (let index = 1; index <= 9; index += 1) {
+      await notePanel.getByRole('button', { name: `Select Project note ${index}` }).click();
+    }
+    await expect(notePanel.getByText('9 of 10 selected')).toBeVisible();
+    await notePanel.getByRole('button', { name: 'Close' }).click();
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Attach indexed document' }).click();
+    const documentPanel = page.getByText('Choose indexed documents to attach to your next assistant request.', { exact: false }).locator('..');
+    await documentPanel.getByRole('button', { name: 'Select Research brief 1.pdf' }).click();
+    await expect(documentPanel.getByText('10 of 10 selected')).toBeVisible();
+    await expect(documentPanel.getByRole('button', { name: 'Select Research brief 2.pdf' })).toBeDisabled();
+
+    await documentPanel.getByRole('button', { name: 'Remove Research brief 1.pdf' }).click();
+    await expect(documentPanel.getByText('9 of 10 selected')).toBeVisible();
+    await expect(documentPanel.getByRole('button', { name: 'Select Research brief 2.pdf' })).toBeEnabled();
+    await documentPanel.getByRole('button', { name: 'Select Research brief 2.pdf' }).click();
+    await documentPanel.getByRole('button', { name: 'Close' }).click();
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    const chooser = page.waitForEvent('filechooser');
+    await page.getByRole('button', { name: 'Upload image' }).click();
+    await (await chooser).setFiles('assets/favicon.png');
+    await expect(page.getByText('Image uploaded', { exact: true })).toBeVisible();
+    await expect(page.getByText('Selected sources: 10 of 10')).toBeVisible();
   });
 
   test('shows Re-index instead of Select from the Show notes panel', async ({ page }) => {
@@ -118,14 +224,171 @@ test.describe('workspace UI contract', () => {
     await expect.poll(() => reindexRequested).toBe(true);
   });
 
-  test('opens the indexed-document panel with Select controls only', async ({ page }) => {
+  test('keeps the indexed-document picker open while selecting multiple documents', async ({ page }) => {
+    const secondAttachment = {
+      ...attachments[0],
+      id: 'attachment-2',
+      drive_file_id: 'drive-attachment-2',
+      name: 'Planning notes.txt',
+      revision_id: 'revision-4',
+    };
+    await page.route('**/api/v1/notes/attachments', async (route) => json(route, [...attachments, secondAttachment]));
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Attach indexed document' }).click();
 
+    const panel = page.getByText('Choose indexed documents to attach to your next assistant request.').locator('..');
     await expect(page.getByText('Documents', { exact: true })).toBeVisible();
     await expect(page.getByText('Research brief.pdf', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Select Research brief.pdf' })).toBeVisible();
-    await expect(page.getByRole('button', { name: /Re-index/ })).toHaveCount(0);
+    await expect(panel.getByRole('button', { name: 'Select Research brief.pdf' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: /Re-index/ })).toHaveCount(0);
+
+    await panel.getByRole('button', { name: 'Select Research brief.pdf' }).click();
+    await expect(page.getByText('Documents', { exact: true })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Remove Research brief.pdf' })).toBeVisible();
+    await panel.getByRole('button', { name: 'Select Planning notes.txt' }).click();
+    await expect(panel.getByRole('button', { name: 'Remove Research brief.pdf' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Remove Planning notes.txt' })).toBeVisible();
+
+    await panel.getByRole('button', { name: 'Close' }).click();
+    await expect(page.getByText('Documents', { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel('Attached documents').getByText('Research brief.pdf')).toBeVisible();
+    await expect(page.getByLabel('Attached documents').getByText('Planning notes.txt')).toBeVisible();
+  });
+
+  test('creates a note from pasted content only after explicit submit', async ({ page }) => {
+    let createPayload: Record<string, unknown> | null = null;
+    const createdNote = { ...notes[0], id: 'note-pasted', name: 'Meeting notes', content: 'Decisions from the meeting.' };
+    await page.route('**/api/v1/notes', async (route) => {
+      if (route.request().method() === 'POST') {
+        createPayload = route.request().postDataJSON() as Record<string, unknown>;
+        await json(route, createdNote);
+        return;
+      }
+      await json(route, [...notes, ...(createPayload ? [createdNote] : [])]);
+    });
+
+    await page.getByRole('button', { name: 'Create manual note' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('textbox', { name: 'Note title' }).fill('Meeting notes');
+    await dialog.getByRole('textbox', { name: 'Note content' }).fill('Decisions from the meeting.');
+    expect(createPayload).toBeNull();
+
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(createPayload).toBeNull();
+
+    await page.getByRole('button', { name: 'Create manual note' }).click();
+    const reopenedDialog = page.getByRole('dialog');
+    await reopenedDialog.getByRole('textbox', { name: 'Note title' }).fill('Meeting notes');
+    await reopenedDialog.getByRole('textbox', { name: 'Note content' }).fill('Decisions from the meeting.');
+    await reopenedDialog.getByRole('button', { name: 'Create note' }).click();
+
+    await expect.poll(() => createPayload).toEqual({ name: 'Meeting notes', content: 'Decisions from the meeting.' });
+    await expect(reopenedDialog).toHaveCount(0);
+    await expect(page.getByText('Note created', { exact: true })).toBeVisible();
+  });
+
+  test('keeps the manual-note dialog open while editing title and content', async ({ page }) => {
+    await page.getByRole('button', { name: 'Create manual note' }).click();
+    const dialog = page.getByRole('dialog');
+    const title = dialog.getByRole('textbox', { name: 'Note title' });
+    const content = dialog.getByRole('textbox', { name: 'Note content' });
+
+    await title.click();
+    await expect(dialog).toBeVisible();
+    await title.fill('Meeting notes');
+    await expect(dialog).toBeVisible();
+    await expect(title).toHaveValue('Meeting notes');
+
+    await content.click();
+    await expect(dialog).toBeVisible();
+    await content.fill('Decisions from the meeting.');
+    await expect(dialog).toBeVisible();
+    await expect(content).toHaveValue('Decisions from the meeting.');
+  });
+
+  test('extracts an uploaded file into an editable draft without saving it to Drive', async ({ page }) => {
+    const extractedText = '# Meeting notes\n\nDecisions from the meeting.';
+    let previewRequest: { name: string; mimeType: string; bytes: Buffer } | null = null;
+    let createPayload: Record<string, unknown> | null = null;
+    let driveUploadRequested = false;
+    const createdNote = { ...notes[0], id: 'note-uploaded-draft', name: 'Updated meeting title', content: 'Edited extracted content.' };
+
+    await page.route('**/api/v1/notes/files/extract-preview', async (route) => {
+      const request = route.request();
+      previewRequest = {
+        name: request.headers()['x-file-name'] ?? '',
+        mimeType: request.headers()['content-type'] ?? '',
+        bytes: request.postDataBuffer() ?? Buffer.alloc(0),
+      };
+      await json(route, { name: 'meeting-notes.md', mime_type: 'text/markdown', content: extractedText });
+    });
+    await page.route('**/api/v1/notes/files/upload**', async (route) => {
+      driveUploadRequested = true;
+      await route.abort();
+    });
+    await page.route('**/api/v1/notes', async (route) => {
+      if (route.request().method() === 'POST') {
+        createPayload = route.request().postDataJSON() as Record<string, unknown>;
+        await json(route, createdNote);
+        return;
+      }
+      await json(route, [...notes, ...(createPayload ? [createdNote] : [])]);
+    });
+
+    await page.getByRole('button', { name: 'Create manual note' }).click();
+    const dialog = page.getByRole('dialog');
+    const chooser = page.waitForEvent('filechooser');
+    await dialog.getByRole('button', { name: 'Upload supported file' }).click();
+    await (await chooser).setFiles({
+      name: 'meeting-notes.md',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from('# Meeting notes\n\nOriginal extraction input.'),
+    });
+
+    await expect.poll(() => previewRequest).not.toBeNull();
+    expect(previewRequest).toMatchObject({ name: 'meeting-notes.md', mimeType: 'text/markdown' });
+    expect((previewRequest as { name: string; mimeType: string; bytes: Buffer } | null)?.bytes.toString())
+      .toBe('# Meeting notes\n\nOriginal extraction input.');
+    await expect(dialog.getByRole('textbox', { name: 'Note title' })).toHaveValue('meeting-notes');
+    await expect(dialog.getByRole('textbox', { name: 'Note content' })).toHaveValue(extractedText);
+    expect(createPayload).toBeNull();
+    expect(driveUploadRequested).toBe(false);
+
+    await dialog.getByRole('textbox', { name: 'Note title' }).fill('Updated meeting title');
+    await dialog.getByRole('textbox', { name: 'Note content' }).fill('Edited extracted content.');
+    expect(createPayload).toBeNull();
+    await dialog.getByRole('button', { name: 'Create note' }).click();
+
+    await expect.poll(() => createPayload).toEqual({ name: 'Updated meeting title', content: 'Edited extracted content.' });
+    expect(driveUploadRequested).toBe(false);
+  });
+
+  test('keeps an extraction error in the draft and does not create a note', async ({ page }) => {
+    let createRequested = false;
+    await page.route('**/api/v1/notes/files/extract-preview', async (route) => {
+      await json(route, { detail: 'This file type does not support extraction.' }, 400);
+    });
+    await page.route('**/api/v1/notes', async (route) => {
+      if (route.request().method() === 'POST') createRequested = true;
+      await json(route, notes);
+    });
+
+    await page.getByRole('button', { name: 'Create manual note' }).click();
+    const dialog = page.getByRole('dialog');
+    const chooser = page.waitForEvent('filechooser');
+    await dialog.getByRole('button', { name: 'Upload supported file' }).click();
+    await (await chooser).setFiles({
+      name: 'unsupported.bin',
+      mimeType: 'application/octet-stream',
+      buffer: Buffer.from('unsupported bytes'),
+    });
+
+    await expect(dialog.getByRole('alert')).toBeVisible();
+    await expect(dialog.getByRole('alert')).toContainText('Something went wrong. Please try again shortly.');
+    expect(createRequested).toBe(false);
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeEnabled();
   });
 
   test('closes attachment, notes, and documents panels from an outside click', async ({ page }) => {
@@ -229,6 +492,18 @@ test.describe('workspace UI contract', () => {
     }
     await expect(page.getByText('Credential required', { exact: true })).toHaveCount(0);
     await expect(page.getByText('LlamaParse', { exact: true })).toBeVisible();
+  });
+
+  test('hides MCP token controls while keeping provider links available', async ({ page }) => {
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await expect(page.getByText('MCP client connections', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'MCP connection label' })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'MCP token expiry in days' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Create MCP token' })).toHaveCount(0);
+    for (const label of ['Get a LlamaParse API key', 'Get gemini API key', 'Get NVIDIA NIM API key', 'Get openrouter API key']) {
+      await expect(page.getByRole('link', { name: new RegExp(label) })).toBeVisible();
+    }
+    await expect(page.getByRole('link', { name: /Get.*API key/ })).toHaveCount(4);
   });
 
   test('shows only configured provider models and locks configured key inputs', async ({ page }) => {
@@ -375,6 +650,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
+    await page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..').getByRole('button', { name: 'Close' }).click();
 
     await expect(page.getByText('Drive version history', { exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Revert to/ })).toHaveCount(0);
@@ -585,14 +861,15 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue(markdown);
   });
 
-  test('renders proposal comparisons while retaining Markdown in the editor', async ({ page }) => {
-    const markdown = '## Updated summary\n\n**Ready** for review.';
+  test('reviews an update as a compact patch and retains Markdown in the editor', async ({ page }) => {
+    const currentMarkdown = 'Full current note body that should not be shown in review';
+    const markdown = '## Updated summary\n\n**Ready** for review.\n\n- Proposed item\n- Follow-up';
     await page.route('**/api/v1/assistant/approvals', async (route) => {
       await json(route, [{
         ...pendingApproval,
         proposal: {
           ...pendingApproval.proposal,
-          before: { name: 'Project plan', content: '**Current** plan' },
+          before: { name: 'Project plan', content: currentMarkdown },
           patches: [{ operation: 'replace', section: 'Summary', content: markdown }],
           preview: '*Review* this change.',
         },
@@ -600,11 +877,132 @@ test.describe('workspace UI contract', () => {
     });
     await page.reload();
 
-    await expect(page.getByText(/Current:.*Current.*plan/)).toBeVisible();
-    await expect(page.getByText(/Updated summary/)).toBeVisible();
-    await expect(page.getByText(/\*\*Current\*\*|## Updated summary|\*Review\*/)).toHaveCount(0);
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Summary' })).toBeVisible();
+    await expect(page.getByText('Proposed change', { exact: true })).toBeVisible();
+    await expect(page.getByText('Updated summary', { exact: true })).toBeVisible();
+    await expect(page.getByText('Ready', { exact: true })).toBeVisible();
+    await expect(page.getByText(currentMarkdown, { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Current', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Proposed', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Edit' })).toBeVisible();
+
     await page.getByRole('button', { name: 'Edit' }).click();
     await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue(markdown);
+  });
+
+  test('shows section-level add, replace, and remove results with action colors', async ({ page }) => {
+    const currentContent = '# Project plan\n\n## Summary\nOld summary.\n### Details\nOld details.\n# Timeline\nOld timeline.';
+    const makeUpdateApproval = (
+      id: string,
+      section: string,
+      operation: 'add' | 'replace' | 'remove',
+      content: string,
+    ) => ({
+      ...pendingApproval,
+      id,
+      proposal: {
+        before: { name: 'Project plan', content: currentContent },
+        patches: [{ section, operation, content }],
+        preview: `Review ${operation} for ${section}.`,
+      },
+    });
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [
+        makeUpdateApproval('approval-add', 'Next steps', 'add', 'Draft the outline.'),
+        makeUpdateApproval('approval-replace', 'Summary', 'replace', 'Revised summary.'),
+        makeUpdateApproval('approval-remove', 'Timeline', 'remove', ''),
+      ]);
+    });
+    await page.reload();
+
+    const addRow = page.getByRole('checkbox', { name: 'Select proposal Next steps' }).locator('..');
+    const replaceRow = page.getByRole('checkbox', { name: 'Select proposal Summary' }).locator('..');
+    const removeRow = page.getByRole('checkbox', { name: 'Select proposal Timeline' }).locator('..');
+    const addPill = addRow.getByTestId('proposal-action-pill');
+    const replacePill = replaceRow.getByTestId('proposal-action-pill');
+    const removePill = removeRow.getByTestId('proposal-action-pill');
+    await expect(addPill).toHaveText('add');
+    await expect(replacePill).toHaveText('replace');
+    await expect(removePill).toHaveText('remove');
+    await expect(addPill).toHaveCSS('background-color', 'rgb(231, 245, 232)');
+    await expect(addPill).toHaveCSS('color', 'rgb(36, 107, 45)');
+    await expect(removePill).toHaveCSS('background-color', 'rgb(251, 232, 229)');
+    await expect(removePill).toHaveCSS('color', 'rgb(154, 51, 37)');
+    await expect(replacePill).toHaveCSS('background-color', 'rgb(255, 240, 217)');
+    await expect(replacePill).toHaveCSS('color', 'rgb(138, 83, 0)');
+
+    await expect(addRow.getByText('Section does not exist yet.', { exact: true })).toBeVisible();
+    await expect(addRow.getByTestId('proposal-resulting-section')).toContainText('Next steps');
+    await expect(addRow.getByTestId('proposal-resulting-section')).toContainText('Draft the outline.');
+
+    const currentSummary = replaceRow.getByTestId('proposal-current-section');
+    const resultingSummary = replaceRow.getByTestId('proposal-resulting-section');
+    await expect(currentSummary).toContainText('Summary');
+    await expect(currentSummary).toContainText('Old summary.');
+    await expect(currentSummary).toContainText('Details');
+    await expect(currentSummary).toContainText('Old details.');
+    await expect(currentSummary).not.toContainText('Old timeline.');
+    await expect(resultingSummary).toContainText('Summary');
+    await expect(resultingSummary).toContainText('Revised summary.');
+    await expect(resultingSummary).not.toContainText('Old details.');
+    const expectCompactHeadingBodyGap = async (preview: typeof currentSummary) => {
+      const heading = preview.locator('.ai-notes-markdown > h2').first();
+      const body = preview.locator('.ai-notes-markdown > p').first();
+      const headingBox = await heading.boundingBox();
+      const bodyBox = await body.boundingBox();
+      expect(headingBox).not.toBeNull();
+      expect(bodyBox).not.toBeNull();
+      expect(bodyBox!.y - (headingBox!.y + headingBox!.height)).toBeLessThanOrEqual(8);
+    };
+    await expectCompactHeadingBodyGap(currentSummary);
+    await expectCompactHeadingBodyGap(resultingSummary);
+    const currentCard = replaceRow.getByText('Current section', { exact: true }).locator('..');
+    const resultingCard = replaceRow.getByText('Resulting section', { exact: true }).locator('..');
+    const currentCardBox = await currentCard.boundingBox();
+    const resultingCardBox = await resultingCard.boundingBox();
+    expect(currentCardBox).not.toBeNull();
+    expect(resultingCardBox).not.toBeNull();
+    expect(resultingCardBox!.y - (currentCardBox!.y + currentCardBox!.height)).toBeLessThanOrEqual(8);
+    const markdownBlocks = replaceRow.locator(
+      '[data-testid="proposal-current-section"] .ai-notes-markdown > h2, [data-testid="proposal-current-section"] .ai-notes-markdown > h3, [data-testid="proposal-current-section"] .ai-notes-markdown > p, [data-testid="proposal-resulting-section"] .ai-notes-markdown > h2, [data-testid="proposal-resulting-section"] .ai-notes-markdown > p',
+    );
+    const markdownMargins = await markdownBlocks.evaluateAll((blocks) => blocks.map((block) => {
+      const style = window.getComputedStyle(block);
+      return [Number.parseFloat(style.marginTop), Number.parseFloat(style.marginBottom)];
+    }));
+    expect(markdownMargins.length).toBeGreaterThan(0);
+    expect(markdownMargins.flat().every((margin) => margin <= 6)).toBe(true);
+
+    await expect(removeRow.getByTestId('proposal-current-section')).toContainText('Timeline');
+    await expect(removeRow.getByTestId('proposal-current-section')).toContainText('Old timeline.');
+    await expect(removeRow.getByTestId('proposal-resulting-section')).toHaveText('This section will be absent.');
+  });
+
+  test('keeps Create proposal review free of a Current section and editable', async ({ page }) => {
+    const createApproval = {
+      ...pendingApproval,
+      id: 'approval-create',
+      operation: 'create_note',
+      target_id: null,
+      proposal: {
+        name: 'Project brief',
+        content: '## Brief\n\nA concise new note.',
+        preview: 'Create a project brief.',
+      },
+    };
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [createApproval]);
+    });
+    await page.reload();
+
+    await expect(page.getByText('Create note proposal', { exact: true })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Project brief' })).toBeVisible();
+    await expect(page.getByText('Proposed note', { exact: true })).toBeVisible();
+    await expect(page.getByText('Brief', { exact: true })).toBeVisible();
+    await expect(page.getByText('Current', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Project plan', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByRole('textbox', { name: 'Proposed content' })).toHaveValue('## Brief\n\nA concise new note.');
   });
 
   test('does not expose an add-to-note action for a Q&A answer', async ({ page }) => {
@@ -628,6 +1026,7 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
+    await page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..').getByRole('button', { name: 'Close' }).click();
     const input = page.getByRole('textbox', { name: 'Assistant request' });
     await input.fill('Summarize the project plan.');
     await input.press('Enter');
@@ -639,7 +1038,7 @@ test.describe('workspace UI contract', () => {
     expect(requests[0]).toMatchObject({ prompt: 'Summarize the project plan.' });
   });
 
-  test('submits Create and Update assistant actions with their selected context', async ({ page }) => {
+  test('submits Update with selected note and document context as a batch', async ({ page }) => {
     const requests: Record<string, unknown>[] = [];
     await page.route('**/api/v1/assistant/requests', async (route) => {
       requests.push(JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>);
@@ -655,16 +1054,19 @@ test.describe('workspace UI contract', () => {
         response_mode: 'notes',
       });
     });
-    await page.route('**/api/v1/assistant/requests/update-candidates', async (route) => {
-      await json(route, [{
-        chunk_id: 'chunk-1',
-        note_id: 'note-1',
-        name: 'Project plan',
-        section_path: ['Summary'],
-        line_start: 1,
-        line_end: 2,
-        excerpt: 'Current project plan',
-      }]);
+    await page.route('**/api/v1/assistant/requests/updates', async (route) => {
+      requests.push(JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>);
+      await json(route, { results: [{
+        conversation_id: 'conversation-update',
+        run_id: 'run-update',
+        route: '/update',
+        kind: 'proposal',
+        answer: null,
+        citations: [],
+        approval_id: 'approval-update',
+        proposal: { preview: 'Proposal ready' },
+        response_mode: 'notes',
+      }] });
     });
 
     await page.getByRole('button', { name: 'Create' }).click();
@@ -675,16 +1077,21 @@ test.describe('workspace UI contract', () => {
     await page.getByRole('button', { name: 'Add attachment' }).click();
     await page.getByRole('button', { name: 'Choose note' }).click();
     await page.getByRole('button', { name: 'Select Project plan' }).click();
+    await page.getByText('Select one or more notes to ground assistant requests.', { exact: false }).locator('..').getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Attach indexed document' }).click();
+    const documentPanel = page.getByText('Choose indexed documents to attach to your next assistant request.').locator('..');
+    await documentPanel.getByRole('button', { name: 'Select Research brief.pdf' }).click();
+    await documentPanel.getByRole('button', { name: 'Close' }).click();
     await page.getByRole('button', { name: 'Update' }).click();
     await page.getByRole('textbox', { name: 'Assistant request' }).fill('Update the summary.');
     await page.getByRole('textbox', { name: 'Assistant request' }).press('Enter');
     await expect.poll(() => requests.length).toBe(2);
     expect(requests[0]).toMatchObject({ route: '/create', prompt: 'Create a project brief.' });
     expect(requests[1]).toMatchObject({
-      route: '/update',
       prompt: 'Update the summary.',
       note_ids: ['note-1'],
-      selected_chunk_ids: ['chunk-1'],
+      attachment_ids: ['attachment-1'],
     });
   });
 
@@ -732,7 +1139,9 @@ test.describe('workspace UI contract', () => {
       editedPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
       await json(route, { ...pendingApproval, edited_proposal: { ...pendingApproval.proposal, content: editedPayload.content } });
     });
+    let decisionPayload: Record<string, unknown> | null = null;
     await page.route('**/api/v1/assistant/approvals/group-decision', async (route) => {
+      decisionPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
       decisionMade = true;
       await json(route, []);
     });
@@ -747,9 +1156,293 @@ test.describe('workspace UI contract', () => {
 
     await page.getByRole('checkbox', { name: 'Select proposal Summary' }).click();
     page.once('dialog', (dialog) => void dialog.accept());
-    await page.getByRole('button', { name: 'Approve selected (1)' }).click();
-    await expect(page.getByText('Proposal decision applied', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Apply selected changes' }).click();
+    await expect(page.getByText('Selected changes applied', { exact: true })).toBeVisible();
     await expect.poll(() => decisionMade).toBe(true);
+    expect(decisionPayload).toMatchObject({
+      reviewed_approval_ids: ['approval-1'],
+      selected_approval_ids: ['approval-1'],
+      decision: 'approve_selected_reject_unselected',
+    });
+  });
+
+  test('lets add proposals target an existing section or enter a new heading', async ({ page }) => {
+    let editedPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [addApproval]);
+    });
+    await page.route('**/api/v1/assistant/approvals/approval-1/proposal', async (route) => {
+      editedPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, { ...addApproval, edited_proposal: { ...addApproval.proposal, patches: [{ ...addApproval.proposal.patches[0], ...editedPayload }] } });
+    });
+    await page.reload();
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByRole('button', { name: 'Summary' })).toBeVisible();
+    await page.getByRole('button', { name: 'Summary' }).click();
+    await page.getByRole('textbox', { name: 'Proposed content' }).fill('Append under summary.');
+    await page.getByRole('button', { name: 'Save edit' }).click();
+    await expect.poll(() => editedPayload).toMatchObject({
+      content: 'Append under summary.',
+      section: 'Summary',
+    });
+  });
+
+  test('applies only checked proposals and rejects unchecked proposals', async ({ page }) => {
+    const secondApproval = {
+      ...pendingApproval,
+      id: 'approval-2',
+      proposal: {
+        ...pendingApproval.proposal,
+        patches: [{ operation: 'replace', section: 'Timeline', content: 'Updated timeline' }],
+      },
+    };
+    let decisionPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [pendingApproval, secondApproval]);
+    });
+    await page.route('**/api/v1/assistant/approvals/group-decision', async (route) => {
+      decisionPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, []);
+    });
+    await page.reload();
+
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Summary' })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Timeline' })).toBeVisible();
+    await page.getByRole('checkbox', { name: 'Select proposal Timeline' }).click();
+    let confirmationMessage = '';
+    page.once('dialog', (dialog) => {
+      confirmationMessage = dialog.message();
+      void dialog.accept();
+    });
+    await page.getByRole('button', { name: 'Apply selected changes' }).click();
+    await expect.poll(() => confirmationMessage).toContain('1 unchecked change(s) will be rejected');
+    await expect.poll(() => decisionPayload).toMatchObject({
+      reviewed_approval_ids: ['approval-1', 'approval-2'],
+      selected_approval_ids: ['approval-1'],
+      decision: 'approve_selected_reject_unselected',
+    });
+  });
+
+  test('Clear confirms rejection of the whole proposal group without a note write', async ({ page }) => {
+    const secondApproval = {
+      ...pendingApproval,
+      id: 'approval-2',
+      proposal: {
+        ...pendingApproval.proposal,
+        patches: [{ operation: 'replace', section: 'Timeline', content: 'Updated timeline' }],
+      },
+    };
+    let decisionPayload: Record<string, unknown> | null = null;
+    let decisionMade = false;
+    const noteWrites: string[] = [];
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, decisionMade ? [] : [pendingApproval, secondApproval]);
+    });
+    await page.route('**/api/v1/assistant/approvals/group-decision', async (route) => {
+      decisionPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      decisionMade = true;
+      await json(route, []);
+    });
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      if (route.request().method() !== 'GET') noteWrites.push(route.request().method());
+      await json(route, { ...notes[0], content: 'Current project plan' });
+    });
+    await page.reload();
+
+    await expect(page.getByRole('button', { name: 'Select all' })).toBeVisible();
+    let confirmationMessage = '';
+    page.once('dialog', (dialog) => {
+      confirmationMessage = dialog.message();
+      void dialog.accept();
+    });
+    await page.getByRole('button', { name: /Clear( group)?/i }).click();
+
+    await expect.poll(() => confirmationMessage).toMatch(/reject all/i);
+    await expect.poll(() => decisionPayload).toMatchObject({
+      reviewed_approval_ids: ['approval-1', 'approval-2'],
+      selected_approval_ids: [],
+      decision: 'approve_selected_reject_unselected',
+    });
+    expect(noteWrites).toEqual([]);
+    await expect(page.getByRole('button', { name: 'Select all' })).toHaveCount(0);
+  });
+
+  test('shows note loading, ignores an older note response, and closes the reader', async ({ page }) => {
+    const secondNote = {
+      ...notes[0],
+      id: 'note-2',
+      drive_file_id: 'drive-note-2',
+      name: 'Roadmap',
+      content: '# Roadmap',
+    };
+    let releaseFirstNote: (() => void) | undefined;
+    let noteListRequestSeen = false;
+    await page.route(/\/api\/v1\/notes\?include_trashed=/, async (route) => {
+      noteListRequestSeen = true;
+      await json(route, [...notes, secondNote]);
+    });
+    await page.route('**/api/v1/notes/*/conversations', async (route) => {
+      await json(route, []);
+    });
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      await new Promise<void>((resolve) => { releaseFirstNote = resolve; });
+      await json(route, { ...notes[0], content: '# Older note response' });
+    });
+    await page.route('**/api/v1/notes/note-2', async (route) => {
+      await json(route, { ...secondNote, content: '# Latest roadmap' });
+    });
+
+    await page.reload();
+    await expect.poll(() => noteListRequestSeen).toBe(true);
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await expect(page.getByText('Roadmap', { exact: true })).toBeVisible();
+    await page.getByText('Project plan', { exact: true }).click();
+    const reader = page.getByRole('dialog').last();
+    const closeButton = reader.getByRole('button', { name: 'Close' });
+    await expect(closeButton).toBeVisible();
+    await expect(page.getByText(/loading note/i)).toBeVisible();
+    const readerBounds = await reader.boundingBox();
+    expect(readerBounds).not.toBeNull();
+    expect(readerBounds!.height).toBeGreaterThanOrEqual((page.viewportSize()?.height ?? 0) * 0.9);
+    await closeButton.click();
+
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Notes workspace', { exact: true })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+    await page.getByText('Roadmap', { exact: true }).click();
+    await expect(page.getByText('Latest roadmap', { exact: true })).toBeVisible();
+    releaseFirstNote?.();
+    await expect(page.getByText('Latest roadmap', { exact: true })).toBeVisible();
+    await expect(page.getByText('Older note response', { exact: true })).toHaveCount(0);
+    await page.getByRole('dialog').last().getByRole('button', { name: 'Close' }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByText('Notes', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Notes workspace', { exact: true })).toBeVisible();
+    await expect(page.getByText('Latest roadmap', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await expect(page.getByText('Notes', { exact: true })).toBeVisible();
+    await expect(page.getByText('Roadmap', { exact: true })).toBeVisible();
+  });
+
+  test('opens note conversations in a right drawer and preserves the note when it closes', async ({ page }) => {
+    await page.route('**/api/v1/notes/note-1', async (route) => {
+      await json(route, { ...notes[0], content: '# Persistent project plan\n\nKeep this note visible.' });
+    });
+    await page.route('**/api/v1/notes/note-1/conversations', async (route) => {
+      await json(route, [{
+        id: 'conversation-linked',
+        title: 'Planning discussion',
+        created_at: '2026-01-02T00:00:00Z',
+        updated_at: '2026-01-02T00:00:00Z',
+        messages: [
+          { id: 'message-user', role: 'user', content: 'Summarize the project plan.', created_at: '2026-01-02T00:00:00Z' },
+          { id: 'message-assistant', role: 'assistant', content: 'The plan is ready for review.', created_at: '2026-01-02T00:00:01Z' },
+        ],
+      }]);
+    });
+
+    await page.getByRole('button', { name: 'Show notes' }).click();
+    await page.getByText('Project plan', { exact: true }).click();
+    const reader = page.getByRole('dialog').last();
+    await expect(reader.getByText('Persistent project plan', { exact: false })).toBeVisible();
+
+    const readerClose = reader.getByRole('button', { name: 'Close' });
+    const openConversations = reader.getByRole('button', { name: 'Open conversations' });
+    await expect(readerClose).toBeVisible();
+    await expect(openConversations).toBeVisible();
+    expect(await readerClose.evaluate(
+      (button, openButton) => button.parentElement === openButton.parentElement,
+      await openConversations.elementHandle(),
+    )).toBe(true);
+    await expect(reader.getByRole('button')).toHaveCount(2);
+
+    await openConversations.click();
+    const drawer = page.getByRole('dialog', { name: 'Conversations' });
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByText('Planning discussion', { exact: true })).toBeVisible();
+
+    await drawer.getByRole('button', { name: /Planning discussion.*2 messages.*Open conversation/ }).click();
+    await expect(drawer.getByText('Summarize the project plan.', { exact: true })).toBeVisible();
+    await expect(drawer.getByText('The plan is ready for review.', { exact: true })).toBeVisible();
+    await drawer.getByRole('button', { name: 'Close conversation' }).click();
+    await expect(drawer.getByText('Summarize the project plan.', { exact: true })).toHaveCount(0);
+
+    await drawer.getByRole('button', { name: 'Close conversations' }).click();
+    await expect(page.getByText('Persistent project plan', { exact: false })).toBeVisible();
+    await expect(reader.getByRole('button', { name: 'Open conversations' })).toBeVisible();
+    await expect(page.getByText('Keep this note visible.', { exact: true })).toBeVisible();
+  });
+
+  test('keeps assistant request context visible while the API is pending', async ({ page }) => {
+    let releaseRequest: (() => void) | undefined;
+    await page.route('**/api/v1/assistant/requests', async (route) => {
+      await new Promise<void>((resolve) => { releaseRequest = resolve; });
+      await json(route, {
+        conversation_id: 'conversation-pending',
+        run_id: 'run-pending',
+        route: 'qa',
+        kind: 'answer',
+        answer: 'The requested context is ready.',
+        citations: [],
+        approval_id: null,
+        proposal: null,
+        response_mode: 'notes',
+      });
+    });
+
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Summarize the selected workspace context.');
+    await input.press('Enter');
+    await expect(page.getByText(/Preparing your response/i)).toBeVisible();
+    await expect(page.getByText('Sending assistant request…', { exact: true })).toBeVisible();
+    await expect(input).toHaveValue('Summarize the selected workspace context.');
+    await expect(page.getByRole('button', { name: 'Send assistant request' })).toBeDisabled();
+
+    releaseRequest?.();
+    await expect(page.getByText('The requested context is ready.', { exact: true })).toBeVisible();
+  });
+
+  test('submits Update without a selected note directly to the batch endpoint', async ({ page }) => {
+    let assistantPayload: Record<string, unknown> | null = null;
+    await page.route('**/api/v1/assistant/requests/updates', async (route) => {
+      assistantPayload = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+      await json(route, { results: [{
+        conversation_id: 'conversation-update-pending',
+        run_id: 'run-update-pending',
+        route: 'update',
+        kind: 'proposal',
+        answer: null,
+        citations: [],
+        approval_id: 'approval-update-pending',
+        proposal: { preview: 'The update is ready for review.' },
+        response_mode: 'notes',
+      }] });
+    });
+
+    await page.getByRole('button', { name: 'Add attachment' }).click();
+    await page.getByRole('button', { name: 'Update', exact: true }).click();
+    const input = page.getByRole('textbox', { name: 'Assistant request' });
+    await input.fill('Update the project summary.');
+    await input.press('Enter');
+
+    await expect(page.getByText('1 update proposal ready', { exact: true })).toBeVisible();
+    await expect.poll(() => assistantPayload).toMatchObject({
+      note_ids: [],
+      prompt: 'Update the project summary.',
+    });
+  });
+
+  test('signing out clears the local application session token', async ({ page }) => {
+    await page.getByRole('button', { name: /sign out|log out/i }).click();
+
+    await expect(page.getByRole('button', { name: 'Connect Google Drive' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() =>
+      window.sessionStorage.getItem('ai-notes-session-token'),
+    )).toBeNull();
+    await expect(page.getByText('Notes workspace', { exact: true })).toHaveCount(0);
   });
 });
 
@@ -774,6 +1467,7 @@ async function installApiFixture(page: Page): Promise<void> {
     if (path === '/api/v1/assistant/approvals') return json(route, []);
     if (path === '/api/v1/assistant/requests/update-candidates') return json(route, []);
     if (path.startsWith('/api/v1/assistant/credentials/')) return json(route, { configured: false });
+    if (path === '/api/v1/mcp/connections') return json(route, []);
     if (path === '/api/v1/assistant/user/ai-preferences') {
       return json(route, {
         schema_version: 1,
@@ -794,8 +1488,8 @@ async function installApiFixture(page: Page): Promise<void> {
   });
 }
 
-async function json(route: Route, body: unknown): Promise<void> {
-  await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+async function json(route: Route, body: unknown, status = 200): Promise<void> {
+  await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 }
 
 function escapeRegExp(value: string): string {

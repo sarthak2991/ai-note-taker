@@ -32,6 +32,7 @@ from ai_notes.local_lab import (
 )
 from ai_notes.services.assistant_outputs import EvaluationRouterDecisionOutput
 from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.best_fit_chunk_cards import BestFitChunkCardProvider
 from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
 from evaluation.router_retrieval_evaluation import (
     _validate_llm_decision,
@@ -845,7 +846,7 @@ async def test_local_lab_create_uses_production_evidence_batch_and_merge(
     assert calls[-1] == ["batch-1", "batch-2"]
 
 
-def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path: Path) -> None:
+def test_local_lab_uses_production_best_fit_card_providers_by_default(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
         groq_api_key="test-key",
@@ -858,8 +859,8 @@ def test_local_lab_uses_production_sequential_card_providers_by_default(tmp_path
 
     card_provider, proposal_provider = _lab_providers(args, settings, tmp_path / "quota.json")
 
-    assert isinstance(card_provider, SequentialChunkCardProvider)
-    assert len(card_provider.providers) == 7
+    assert isinstance(card_provider, BestFitChunkCardProvider)
+    assert len(card_provider.providers) == 8
     assert isinstance(card_provider.providers[-1].provider, GroqChunkCardProvider)
     assert isinstance(proposal_provider, BestFitGenerativeAiProvider)
     assert [provider.provider_name for provider in proposal_provider.providers] == [
@@ -997,9 +998,9 @@ def test_local_lab_packs_nvidia_and_openrouter_without_gemini(tmp_path: Path) ->
 
     card_provider, _ = _lab_providers(args, settings, tmp_path / "quota.json")
 
-    assert isinstance(card_provider, SequentialChunkCardProvider)
-    assert card_provider.can_accept(estimated_input_tokens=44_880, chunk_count=1)
-    assert not card_provider.can_accept(estimated_input_tokens=44_881, chunk_count=1)
+    assert isinstance(card_provider, BestFitChunkCardProvider)
+    assert card_provider.can_accept(estimated_input_tokens=44_840, chunk_count=1)
+    assert not card_provider.can_accept(estimated_input_tokens=44_841, chunk_count=1)
     targets = [
         provider.target_input_tokens
         for provider in card_provider.providers

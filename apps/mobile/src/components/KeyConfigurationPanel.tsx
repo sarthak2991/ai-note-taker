@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Linking, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
   deleteLlamaParseCredential,
@@ -271,6 +271,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
 
       <View style={styles.keyGroup}>
         <Text style={styles.subheading}>LlamaParse</Text>
+        <ConsoleLink label="Get a LlamaParse API key" url="https://cloud.llamaindex.ai/api-key" />
         <Text style={styles.helper}>
           {hasLlamaParseCredential
             ? 'A personal LlamaParse key is active for PDF extraction.'
@@ -297,6 +298,7 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
         </Text>
         {providers.map((provider) => (
           <View key={provider} style={styles.providerGroup}>
+            <ConsoleLink label={`Get ${provider === 'nvidia_nim' ? 'NVIDIA NIM' : provider} API key`} url={{ gemini: 'https://aistudio.google.com/app/apikey', nvidia_nim: 'https://build.nvidia.com/settings/api-keys', openrouter: 'https://openrouter.ai/settings/keys' }[provider]} />
             <Text style={styles.helper}>
               {provider}: {configuredProviders[provider] ? 'encrypted credential configured' : 'no credential configured'}
             </Text>
@@ -364,6 +366,11 @@ export function KeyConfigurationPanel({ sessionToken }: Props) {
       ) : null}
     </View>
   );
+}
+
+function ConsoleLink({ label, url }: { label: string; url: string }) {
+  const { reportError } = useNotifications();
+  return <Pressable accessibilityRole="link" onPress={() => void Linking.openURL(url).catch((error: unknown) => reportError(error, 'Open provider key console'))}><Text style={styles.consoleLink}>{label} ↗</Text></Pressable>;
 }
 
 function KeyInputRow({
@@ -495,6 +502,7 @@ const styles = StyleSheet.create({
   preferenceCopy: { flex: 1 },
   preferenceName: { color: colors.ink, fontSize: 16, fontWeight: '800' },
   preferenceMeta: { color: colors.inkSoft, fontSize: 11, marginTop: 3 },
+  consoleLink: { color: colors.coral, fontSize: 13, fontWeight: '700' },
   smallButton: {
     backgroundColor: colors.ink,
     borderRadius: radius.md,

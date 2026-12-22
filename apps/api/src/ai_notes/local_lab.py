@@ -58,7 +58,7 @@ from ai_notes.services.chunk_cards import (
     describe_chunk_cards,
 )
 from ai_notes.services.retrieval import rank_local_hybrid_candidates
-from ai_notes.services.sequential_chunk_cards import SequentialChunkCardProvider
+from ai_notes.services.best_fit_chunk_cards import BestFitChunkCardProvider
 
 KNOWLEDGE_BASE_FORMAT_VERSION = 5
 OCR_CACHE_FORMAT_VERSION = 1
@@ -2194,8 +2194,8 @@ async def _main_async(args: argparse.Namespace) -> int:
     encoder = SentenceTransformerEmbeddingEncoder(args.embedding_model)
     card_provider, proposal_provider = _lab_providers(args, settings)
     approval_file = Path(".local/llm_api_content.json")
-    if isinstance(card_provider, SequentialChunkCardProvider):
-        card_provider = SequentialChunkCardProvider(
+    if isinstance(card_provider, BestFitChunkCardProvider):
+        card_provider = BestFitChunkCardProvider(
             [
                 LocalApprovedChunkCardProvider(provider, approval_file)
                 for provider in card_provider.providers
@@ -2337,10 +2337,10 @@ def _lab_providers(
             for model in settings.openrouter_ingestion_models
         )
     if groq_key:
-        providers.append(
+        providers.extend(
             GroqChunkCardProvider(
                 api_key=groq_key,
-                models=settings.groq_ingestion_models,
+                models=[model],
                 base_url=settings.groq_base_url,
                 timeout_seconds=settings.groq_timeout_seconds,
                 tokens_per_minute=settings.groq_free_tokens_per_minute,
@@ -2349,6 +2349,7 @@ def _lab_providers(
                 requests_per_day=settings.groq_free_requests_per_day,
                 output_tokens_per_chunk=settings.groq_ingestion_output_tokens_per_chunk,
             )
+            for model in settings.groq_ingestion_models
         )
     for provider in providers:
         if provider.__class__.__name__ == "GeminiChunkCardProvider":
@@ -2408,7 +2409,7 @@ def _lab_providers(
                 for model in models
             )
     return (
-        SequentialChunkCardProvider(
+        BestFitChunkCardProvider(
             [
                 LocalPersistedQuotaProvider(provider, quota_state_path)
                 for provider in providers
