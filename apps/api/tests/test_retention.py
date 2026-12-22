@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -19,6 +20,14 @@ from ai_notes.db.models import (
 )
 from ai_notes.retention_worker import RetentionWorker
 from ai_notes.services.retention import RetentionService
+
+
+def test_postgres_retention_locks_only_extractions() -> None:
+    statement = RetentionService._locked_candidates(
+        cutoff=datetime.now(UTC) - timedelta(hours=24), batch_size=100
+    )
+    sql = str(statement.compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE OF content_extractions SKIP LOCKED" in sql
 
 
 @pytest.fixture

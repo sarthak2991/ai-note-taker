@@ -48,7 +48,7 @@ class RetentionService:
         cutoff = now - timedelta(hours=grace_hours)
         candidate_ids = list(
             await session.scalars(
-                self._candidates(cutoff=cutoff).with_for_update(skip_locked=True).limit(batch_size)
+                self._locked_candidates(cutoff=cutoff, batch_size=batch_size)
             )
         )
         if candidate_ids:
@@ -72,6 +72,14 @@ class RetentionService:
             deleted_extraction_count=len(candidate_ids),
             pruned_event_count=pruned.rowcount or 0,
             pruned_llm_audit_count=pruned_audits.rowcount or 0,
+        )
+
+    @staticmethod
+    def _locked_candidates(*, cutoff: datetime, batch_size: int):
+        return (
+            RetentionService._candidates(cutoff=cutoff)
+            .with_for_update(of=ContentExtraction, skip_locked=True)
+            .limit(batch_size)
         )
 
     @staticmethod
