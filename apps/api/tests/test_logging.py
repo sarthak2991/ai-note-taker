@@ -22,3 +22,25 @@ def test_log_format_includes_emitting_source_and_line_number() -> None:
     rendered = formatter.format(record)
 
     assert "source=errors.py:82" in rendered
+
+
+def test_request_alert_log_format_preserves_emitting_source() -> None:
+    formatter = logging.Formatter(LOG_FORMAT)
+    record = logging.makeLogRecord(
+        {
+            "name": "ai_notes.core.request_alerts",
+            "levelno": logging.INFO,
+            "levelname": "INFO",
+            "pathname": "/srv/ai_notes/core/request_alerts.py",
+            "filename": "request_alerts.py",
+            "lineno": 27,
+            "request_id": "request-mail-123",
+            "msg": "Request alert prepared scope=system request_id=request-mail-123",
+            "args": (),
+        }
+    )
+
+    rendered = formatter.format(record)
+
+    assert "source=request_alerts.py:27" in rendered
+    assert "request_id=request-mail-123" in rendered

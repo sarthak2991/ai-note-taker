@@ -1,9 +1,22 @@
 import httpx
 import pytest
+from fastapi import HTTPException
 
+from ai_notes.api import dependencies
 from ai_notes.api.routes import auth as auth_routes
 from ai_notes.core.config import Settings
 from ai_notes.main import app, create_app
+
+
+def test_missing_credential_key_is_a_service_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    dependencies.get_ai_credential_service.cache_clear()
+    monkeypatch.setattr(dependencies, "get_settings", lambda: Settings(token_encryption_key=None))
+    try:
+        with pytest.raises(HTTPException) as raised:
+            dependencies.get_ai_credential_service()
+        assert raised.value.status_code == 503
+    finally:
+        dependencies.get_ai_credential_service.cache_clear()
 
 
 @pytest.mark.anyio
@@ -56,6 +69,29 @@ async def test_http_errors_do_not_expose_their_detail() -> None:
     assert response.json()["code"] == "service_unavailable"
     assert response.json()["message"] == "This service is temporarily unavailable."
     assert "Google OAuth" not in response.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status", "expected_code", "expected_message"),
+    [
+        ("GET", "/api/v1/unknown-route", 404, "not_found", "The requested item is unavailable."),
+        ("POST", "/api/v1/auth/me", 405, "method_not_allowed", "This action is unavailable."),
+    ],
+)
+async def test_router_errors_use_safe_public_contract(
+    method: str, path: str, expected_status: int, expected_code: str, expected_message: str
+) -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.request(method, path)
+
+    assert response.status_code == expected_status
+    assert response.json() == {
+        "code": expected_code,
+        "message": expected_message,
+        "request_id": response.headers["x-request-id"],
+    }
 
 
 @pytest.mark.anyio

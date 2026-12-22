@@ -150,7 +150,13 @@ def get_ai_credential_service() -> AiCredentialService:
     key = (
         settings.token_encryption_key.get_secret_value() if settings.token_encryption_key else None
     )
-    return AiCredentialService(cipher=TokenCipher(key))
+    try:
+        return AiCredentialService(cipher=TokenCipher(key))
+    except SecurityConfigurationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Token encryption is not configured.",
+        ) from error
 
 
 @lru_cache
@@ -338,6 +344,7 @@ async def get_auth_context(
             detail="Workspace access denied.",
         )
     request.state.actor_email = user.email.strip().casefold()
+    request.state.household_id = workspace.id
     return AuthContext(user=user, workspace=workspace)
 
 

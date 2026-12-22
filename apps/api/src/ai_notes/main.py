@@ -7,13 +7,15 @@ from contextlib import asynccontextmanager
 from time import perf_counter
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from mcp.server.auth.routes import create_protected_resource_routes
 from mcp.server.fastmcp import FastMCP
 from pydantic import AnyHttpUrl
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ai_notes.api.errors import (
     public_http_exception_handler,
@@ -45,6 +47,87 @@ from ai_notes.mcp.server import create_mcp_server
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
+
+
+class RequestCompletionCapture:
+    """Keep request logs alive until the final ASGI response body is handed off."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = str(uuid4())
+        scope.setdefault("state", {})["request_id"] = request_id
+        descriptor, log_path = tempfile.mkstemp(prefix=f"ai-notes-{request_id}-", suffix=".log")
+        capture = RequestLogCapture(log_path, os.fdopen(descriptor, "w", encoding="utf-8"))
+        request_token = request_id_context.set(request_id)
+        capture_token = activate_request_capture(capture)
+        started_at = perf_counter()
+        method = scope["method"]
+        path = scope["path"]
+        status_code: int | None = None
+        finalized = False
+
+        async def send_and_record(message: Message) -> None:
+            nonlocal status_code, finalized
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                finalized = True
+                state = scope["state"]
+                household_id = state.get("household_id")
+                actor_email = state.get("actor_email")
+                scope_fields = (
+                    f"household_id={household_id} actor_email={actor_email}"
+                    if household_id and actor_email else "scope=system"
+                )
+                logger.info(
+                    "Request response body sent %s request_id=%s method=%s path=%s status=%s duration_ms=%s",
+                    scope_fields, request_id, method, path, status_code,
+                    round((perf_counter() - started_at) * 1000),
+                )
+                if status_code is not None and status_code >= 400:
+                    try:
+                        outcome = await asyncio.to_thread(
+                            send_request_error_email, settings, request_id=request_id,
+                            status_code=status_code, method=method, path=path,
+                            log_file_path=capture.path, scope_fields=scope_fields,
+                        )
+                        logger.info(
+                            "Request alert attempt finished %s request_id=%s outcome=%s",
+                            scope_fields, request_id, outcome,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Request alert delivery failed %s request_id=%s", scope_fields, request_id
+                        )
+
+        try:
+            await self.app(scope, receive, send_and_record)
+        finally:
+            if not finalized:
+                state = scope["state"]
+                household_id = state.get("household_id")
+                actor_email = state.get("actor_email")
+                scope_fields = (
+                    f"household_id={household_id} actor_email={actor_email}"
+                    if household_id and actor_email else "scope=system"
+                )
+                logger.warning(
+                    "Request response body incomplete %s request_id=%s method=%s path=%s status=%s",
+                    scope_fields, request_id, method, path, status_code,
+                )
+            reset_request_capture(capture_token)
+            request_id_context.reset(request_token)
+            capture.close()
+            try:
+                capture.path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Request log cleanup failed scope=system request_id=%s", request_id)
 
 
 def create_lifespan(mcp_server: FastMCP | None):
@@ -87,20 +170,18 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.add_exception_handler(HTTPException, public_http_exception_handler)
+    app.add_exception_handler(StarletteHTTPException, public_http_exception_handler)
     app.add_exception_handler(RequestValidationError, public_validation_exception_handler)
     app.add_exception_handler(Exception, public_unhandled_exception_handler)
 
     @app.middleware("http")
     async def add_request_context(request: Request, call_next) -> Response:
-        request_id = str(uuid4())
-        request.state.request_id = request_id
-        descriptor, log_path = tempfile.mkstemp(prefix=f"ai-notes-{request_id}-", suffix=".log")
-        log_stream = os.fdopen(descriptor, "w", encoding="utf-8")
-        capture = RequestLogCapture(log_path, log_stream)
-        request_token = request_id_context.set(request_id)
-        capture_token = activate_request_capture(capture)
+        request_id = request.state.request_id
         started_at = perf_counter()
+        logger.info(
+            "Request handling started scope=system request_id=%s method=%s path=%s",
+            request_id, request.method, request.url.path,
+        )
         try:
             try:
                 response = await call_next(request)
@@ -147,37 +228,24 @@ def create_app() -> FastAPI:
             completion_log = (
                 logger.error if status_code >= 500 else logger.warning if status_code >= 400 else logger.info
             )
+            household_id = getattr(request.state, "household_id", None)
+            actor_email = getattr(request.state, "actor_email", None)
+            scope_fields = (
+                f"household_id={household_id} actor_email={actor_email}"
+                if household_id and actor_email else "scope=system"
+            )
             completion_log(
-                "Request handling completed scope=system request_id=%s method=%s path=%s status=%s",
+                "Request response prepared %s request_id=%s method=%s path=%s status=%s duration_ms=%s",
+                scope_fields,
                 request_id,
                 request.method,
                 request.url.path,
                 response.status_code,
+                round((perf_counter() - started_at) * 1000),
             )
-            if status_code >= 400:
-                try:
-                    await asyncio.to_thread(
-                        send_request_error_email,
-                        settings,
-                        request_id=request_id,
-                        status_code=status_code,
-                        method=request.method,
-                        path=request.url.path,
-                        log_file_path=capture.path,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Request error email failed scope=system request_id=%s", request_id
-                    )
             return response
         finally:
-            reset_request_capture(capture_token)
-            request_id_context.reset(request_token)
-            capture.close()
-            try:
-                capture.path.unlink(missing_ok=True)
-            except OSError:
-                logger.exception("Request log cleanup failed scope=system request_id=%s", request_id)
+            logger.debug("Request preparation exited scope=system request_id=%s", request_id)
 
     app.include_router(health_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1/auth")
@@ -200,6 +268,7 @@ def create_app() -> FastAPI:
             )
         )
         app.mount("/", mcp_server.streamable_http_app())
+    app.add_middleware(RequestCompletionCapture)
     return app
 
 

@@ -90,6 +90,15 @@ async def test_http_request_ids_are_fresh_and_failures_email_captured_logs(
     assert alerts[0]["status_code"] == 422
     assert "diagnostic traceback marker" in alerts[0]["captured_file_text"]
     assert alerts[0]["request_id"] in alerts[0]["captured_file_text"]
+    assert "Request handling started scope=system" in alerts[0]["captured_file_text"]
+    assert "Request response prepared scope=system" in alerts[0]["captured_file_text"]
+    assert "Request response body sent scope=system" in alerts[0]["captured_file_text"]
+    assert alerts[0]["captured_file_text"].index("Request handling started") < alerts[0]["captured_file_text"].index(
+        "Request response prepared"
+    )
+    assert "method=GET path=/test-failure status=422" in alerts[0]["captured_file_text"]
+    assert "source=main.py:" in alerts[0]["captured_file_text"]
+    assert "exception_origin=test_request_alerts.py:" in alerts[0]["captured_file_text"]
     assert not alerts[0]["captured_file_path"].exists()
     assert not alerts[1]["captured_file_path"].exists()
     assert success.status_code == 200
@@ -126,6 +135,44 @@ async def test_http_500_email_transport_failure_does_not_change_response(
     assert "private traceback diagnostic" not in response.text
     assert len(mail_log_paths) == 1
     assert not mail_log_paths[0].exists()
+
+
+@pytest.mark.anyio
+async def test_streamed_error_alert_includes_last_body_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.responses import StreamingResponse
+    from httpx import ASGITransport, AsyncClient
+    from ai_notes import main
+
+    attachments: list[str] = []
+
+    def capture_alert(settings, **kwargs) -> str:
+        attachments.append(Path(kwargs["log_file_path"]).read_text())
+        return "sent"
+
+    monkeypatch.setattr(main, "send_request_error_email", capture_alert)
+    app_logging.configure_logging("INFO")
+    isolated_app = main.create_app()
+    stream_logger = logging.getLogger("request-alert-stream-test")
+
+    @isolated_app.get("/test-stream-error")
+    async def stream_error() -> StreamingResponse:
+        async def chunks():
+            yield b"first"
+            stream_logger.warning("Final stream chunk emitted scope=system request_id=stream-test")
+            yield b"last"
+
+        return StreamingResponse(chunks(), status_code=503)
+
+    async with AsyncClient(transport=ASGITransport(app=isolated_app), base_url="http://test") as client:
+        response = await client.get("/test-stream-error")
+
+    assert response.status_code == 503
+    assert response.content == b"firstlast"
+    assert len(attachments) == 1
+    assert "Final stream chunk emitted" in attachments[0]
+    assert attachments[0].index("Final stream chunk emitted") < attachments[0].index("Request response body sent")
 
 
 @pytest.mark.anyio
@@ -204,7 +251,7 @@ def test_request_error_email_includes_traceback_and_request_correlation(
         request_error_smtp_host="smtp.example.com",
     )
 
-    request_alerts.send_request_error_email(
+    outcome = request_alerts.send_request_error_email(
         settings,
         request_id="request-abc",
         status_code=500,
@@ -214,6 +261,7 @@ def test_request_error_email_includes_traceback_and_request_correlation(
     )
 
     assert len(sent) == 1
+    assert outcome == "sent"
     assert sent[0]["To"] == "ops@example.com"
     body = sent[0].get_body().get_content()
     assert "request-abc" in body
@@ -222,6 +270,69 @@ def test_request_error_email_includes_traceback_and_request_correlation(
     attachment_text = attachment.get_content()
     assert "Traceback (most recent call last):" in attachment_text
     assert "RuntimeError: failed" in attachment_text
+
+
+def test_request_alert_prepared_log_has_request_and_emitting_source(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            pass
+
+        def starttls(self) -> None:
+            pass
+
+        def send_message(self, message: EmailMessage) -> None:
+            pass
+
+    monkeypatch.setattr(request_alerts.smtplib, "SMTP", FakeSMTP)
+    settings = Settings(
+        _env_file=None,
+        request_error_email_to="ops@example.com",
+        request_error_smtp_host="smtp.example.com",
+    )
+    log_file = _make_log_file("captured request log")
+    original_read_bytes = Path.read_bytes
+    read_saw_prepared: list[bool] = []
+
+    def observe_attachment_read(path: Path) -> bytes:
+        read_saw_prepared.append(any("Request alert prepared" in r.getMessage() for r in caplog.records))
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", observe_attachment_read)
+
+    with caplog.at_level(logging.INFO, logger="ai_notes.core.request_alerts"):
+        result = request_alerts.send_request_error_email(
+            settings,
+            request_id="request-timeline",
+            status_code=503,
+            method="GET",
+            path="/api/failure",
+            log_file_path=log_file,
+        )
+
+    assert result == "sent"
+    record = next(r for r in caplog.records if "Request alert prepared" in r.getMessage())
+    assert "request_id=request-timeline" in record.getMessage()
+    assert record.pathname.endswith("request_alerts.py")
+    assert record.lineno > 0
+    assert read_saw_prepared == [True]
+
+
+def test_request_error_email_reports_skipped_when_unconfigured(tmp_path: Path) -> None:
+    outcome = request_alerts.send_request_error_email(
+        Settings(_env_file=None, request_error_email_to=None, request_error_smtp_host=None),
+        request_id="request-abc", status_code=500, method="GET", path="/api/test",
+        log_file_path=tmp_path / "unused.log",
+    )
+    assert outcome == "skipped"
 
 
 def test_email_transport_failure_is_propagated_to_middleware_boundary(
@@ -238,6 +349,7 @@ def test_email_transport_failure_is_propagated_to_middleware_boundary(
         request_error_smtp_host="smtp.example.com",
     )
 
+    log_file = _make_log_file("")
     with pytest.raises(OSError, match="mail transport unavailable"):
         request_alerts.send_request_error_email(
             settings,
@@ -245,8 +357,9 @@ def test_email_transport_failure_is_propagated_to_middleware_boundary(
             status_code=500,
             method="GET",
             path="/api/test",
-            log_file_path=_make_log_file(""),
+            log_file_path=log_file,
         )
+    assert log_file.exists()
 
 
 def _make_log_file(content: str) -> Path:

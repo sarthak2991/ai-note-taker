@@ -3,9 +3,10 @@
 import logging
 from uuid import uuid4
 
-from fastapi import HTTPException, Request, status
+from fastapi import Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +16,7 @@ _PUBLIC_ERRORS: dict[int, tuple[str, str]] = {
     status.HTTP_401_UNAUTHORIZED: ("sign_in_required", "Please sign in and try again."),
     status.HTTP_403_FORBIDDEN: ("access_denied", "You do not have access to this action."),
     status.HTTP_404_NOT_FOUND: ("not_found", "The requested item is unavailable."),
+    status.HTTP_405_METHOD_NOT_ALLOWED: ("method_not_allowed", "This action is unavailable."),
     status.HTTP_409_CONFLICT: ("conflict", "This item changed. Refresh and try again."),
     status.HTTP_413_CONTENT_TOO_LARGE: (
         "payload_too_large",
@@ -73,6 +75,26 @@ def _request_id(request: Request) -> str:
     )
 
 
+def _exception_origin(error: Exception) -> str:
+    """Identify the last frame that raised a handled HTTP error."""
+    from pathlib import Path
+
+    trace = error.__traceback__
+    if trace is None:
+        return "unknown"
+    while trace.tb_next is not None:
+        trace = trace.tb_next
+    return f"{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}"
+
+
+def _scope_fields(request: Request) -> str:
+    household_id = getattr(request.state, "household_id", None)
+    actor_email = getattr(request.state, "actor_email", None)
+    if household_id and actor_email:
+        return f"household_id={household_id} actor_email={actor_email}"
+    return "scope=system"
+
+
 def _response(request: Request, status_code: int, code: str, message: str) -> JSONResponse:
     request_id = _request_id(request)
     request.state.public_error_code = code
@@ -91,10 +113,12 @@ async def public_http_exception_handler(request: Request, error: HTTPException) 
         if isinstance(custom_code, str) and custom_code in _SAFE_CUSTOM_ERRORS:
             code, message = _SAFE_CUSTOM_ERRORS[custom_code]
     logger.warning(
-        "Request rejected safely scope=system request_id=%s status=%s code=%s",
+        "Request rejected safely %s request_id=%s status=%s code=%s exception_origin=%s",
+        _scope_fields(request),
         _request_id(request),
         error.status_code,
         code,
+        _exception_origin(error),
     )
     return _response(request, error.status_code, code, message)
 
@@ -104,7 +128,8 @@ async def public_validation_exception_handler(
 ) -> JSONResponse:
     code, message = _PUBLIC_ERRORS[status.HTTP_422_UNPROCESSABLE_CONTENT]
     logger.warning(
-        "Request validation failed scope=system request_id=%s code=%s",
+        "Request validation failed %s request_id=%s code=%s",
+        _scope_fields(request),
         _request_id(request),
         code,
     )
@@ -114,7 +139,7 @@ async def public_validation_exception_handler(
 async def public_unhandled_exception_handler(request: Request, error: Exception) -> JSONResponse:
     request_id = _request_id(request)
     logger.exception(
-        "Unhandled request failed scope=system request_id=%s", request_id, exc_info=error
+        "Unhandled request failed %s request_id=%s", _scope_fields(request), request_id, exc_info=error
     )
     code, message = _UNEXPECTED_ERROR
     return _response(request, status.HTTP_500_INTERNAL_SERVER_ERROR, code, message)
