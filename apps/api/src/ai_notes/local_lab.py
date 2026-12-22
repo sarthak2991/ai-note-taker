@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import mimetypes
+import os
 import re
 import tempfile
 import time
@@ -1953,11 +1954,11 @@ def _write_csv(path: Path, rows: list[dict[str, object]], fields: list[str]) -> 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run AI Notes ingestion locally without Drive or a DB."
+        description="Run AI Notes locally; DB retrieval inspection is opt in."
     )
     parser.add_argument(
         "action",
-        choices=("inspect", "create", "update", "evaluate", "evaluate-update", "evaluate-mcp-update"),
+        choices=("inspect", "inspect-db-retrieval", "create", "update", "evaluate", "evaluate-update", "evaluate-mcp-update"),
     )
     parser.add_argument("sources", nargs="*", type=Path, help="Files or folders to ingest.")
     parser.add_argument(
@@ -1993,6 +1994,15 @@ def _parser() -> argparse.ArgumentParser:
         help="Chunks embedded per local model call; use 8 for an 8 GB machine.",
     )
     parser.add_argument("--prompt")
+    parser.add_argument("--workspace")
+    parser.add_argument("--viewer-user-id")
+    parser.add_argument("--all-workspace-operator", action="store_true")
+    parser.add_argument("--database-url", help="Explicit read-only inspection DB URL; falls back to AI_NOTES_INSPECT_DATABASE_URL.")
+    parser.add_argument("--retrieval-strategy", choices=("qa_hybrid", "broad_document", "topic_hybrid"), default="qa_hybrid")
+    parser.add_argument("--auto-route", action="store_true", help="Deterministically route the prompt over indexed workspace rows.")
+    parser.add_argument("--post-rrf-cosine-threshold", type=float)
+    parser.add_argument("--attachment-id", action="append", default=[])
+    parser.add_argument("--db-inspection-output", type=Path)
     parser.add_argument(
         "--dataset",
         type=Path,
@@ -2079,6 +2089,30 @@ def _parser() -> argparse.ArgumentParser:
 
 
 async def _main_async(args: argparse.Namespace) -> int:
+    if args.action == "inspect-db-retrieval":
+        from ai_notes.inspect_db_retrieval import inspect_db_retrieval
+
+        if args.sources or args.knowledge_base:
+            raise ValueError("db_inspection_does_not_accept_local_sources")
+        result = await inspect_db_retrieval(
+            database_url=args.database_url or os.environ.get("AI_NOTES_INSPECT_DATABASE_URL", ""),
+            workspace_id=args.workspace or "",
+            prompt=args.prompt or "",
+            viewer_user_id=args.viewer_user_id,
+            all_workspace_operator=args.all_workspace_operator,
+            limit=args.retrieval_limit if args.retrieval_limit is not None else 8,
+            strategy=args.retrieval_strategy,
+            attachment_ids=tuple(args.attachment_id),
+            post_rrf_cosine_threshold=args.post_rrf_cosine_threshold,
+            auto_route=args.auto_route,
+        )
+        rendered = json.dumps(result, indent=2, ensure_ascii=False)
+        if args.db_inspection_output:
+            args.db_inspection_output.parent.mkdir(parents=True, exist_ok=True)
+            args.db_inspection_output.write_text(rendered + "\n", encoding="utf-8")
+        else:
+            print(rendered)
+        return 0
     if args.knowledge_base and args.sources:
         raise ValueError("local_knowledge_base_cannot_be_combined_with_sources")
     if not args.knowledge_base and not args.sources and args.action != "evaluate-mcp-update":

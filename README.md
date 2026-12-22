@@ -307,7 +307,7 @@ Configure the server-side Groq integration in `apps/api/.env`:
 AI_NOTES_GROQ_API_KEY=your-groq-api-key
 AI_NOTES_GROQ_MODELS=["openai/gpt-oss-20b"]
 AI_NOTES_ASSISTANT_MODEL_CONTEXT_WINDOWS={"groq:openai/gpt-oss-20b":131072}
-AI_NOTES_QA_POST_RRF_COSINE_THRESHOLD=0.70
+AI_NOTES_QA_POST_RRF_COSINE_THRESHOLD=0.60
 AI_NOTES_CREATE_EVIDENCE_BATCH_CHARACTERS=40000
 # Create reserves 300 completion tokens per grounded source chunk by default.
 AI_NOTES_CREATE_RESERVED_COMPLETION_TOKENS=300
@@ -382,6 +382,28 @@ logged or persisted.
 
 Local development uses SQLite at `ai_notes.db`; the VS Code profiles set
 `AI_NOTES_AUTO_CREATE_SCHEMA=true` and do not require Docker or PostgreSQL.
+
+The local lab also has an opt-in database retrieval inspector. Use a read-only database
+role and an SSH tunnel where needed. Set the URL through your environment; replace
+the placeholder below using your usual secret handling method:
+
+```bash
+export AI_NOTES_INSPECT_DATABASE_URL='postgresql+asyncpg://readonly@127.0.0.1:5432/ai_notes'
+cd apps/api
+../../.venv/bin/python -m ai_notes.local_lab inspect-db-retrieval \
+  --workspace WORKSPACE_ID --viewer-user-id USER_ID --prompt 'find the note about onboarding' \
+  --auto-route
+```
+
+`--auto-route` uses the deterministic local intent preprocessor as a fallback router; it does not
+call a provider. It reports the inferred strategy, topics, and requested title, then searches the
+authorized current workspace index through the shared retrieval service.
+
+To force workspace-wide broad or topic retrieval, set `--retrieval-strategy broad_document`
+or `topic_hybrid` without attachment IDs. For selected attachment inspection, repeat
+`--attachment-id ID` with either strategy. The selected-attachment topic route uses an embedding
+model only when it already exists at the configured local path. Reports are capped and
+reflect current database revisions; they do not verify live Drive freshness.
 
 ## Verify
 

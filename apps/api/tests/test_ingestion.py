@@ -1276,7 +1276,13 @@ async def test_hybrid_retrieval_applies_post_rrf_cosine_gate_after_ranking(
             normalized = text.casefold()
             if normalized == "find alpha":
                 return (1.0, 0.0)
-            return (1.0, 0.0) if "alpha evidence" in normalized else (0.0, 1.0)
+            if "alpha evidence" in normalized:
+                return (1.0, 0.0)
+            if "boundary evidence" in normalized:
+                return (0.6, 0.8)
+            if "below evidence" in normalized:
+                return (0.59, (1 - 0.59**2) ** 0.5)
+            return (0.0, 1.0)
 
     user = User(google_subject="post-rrf-user", email="post-rrf@example.com")
     workspace = Workspace(name="Post-RRF")
@@ -1309,7 +1315,12 @@ async def test_hybrid_retrieval_applies_post_rrf_cosine_gate_after_ranking(
     await ingestion.index_native_job(
         db_session,
         job=job,
-        raw=b"# Relevant\n\nAlpha evidence.\n\n# Noise\n\nUnrelated evidence.",
+        raw=(
+            b"# Relevant\n\nAlpha evidence.\n\n"
+            b"# Boundary\n\nBoundary evidence.\n\n"
+            b"# Below\n\nBelow evidence.\n\n"
+            b"# Noise\n\nUnrelated evidence."
+        ),
     )
     await db_session.commit()
 
@@ -1327,11 +1338,11 @@ async def test_hybrid_retrieval_applies_post_rrf_cosine_gate_after_ranking(
         prompt="Find alpha",
         revisions_by_note_id={note.id: version.drive_revision_id},
         limit=8,
-        post_rrf_cosine_threshold=0.70,
+        post_rrf_cosine_threshold=0.60,
     )
 
-    assert len(baseline) == 2
-    assert [chunk.section_path for chunk in filtered] == [("Relevant",)]
+    assert len(baseline) == 4
+    assert [chunk.section_path for chunk in filtered] == [("Relevant",), ("Boundary",)]
 
 
 @pytest.mark.anyio

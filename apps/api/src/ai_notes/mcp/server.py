@@ -284,7 +284,7 @@ if(output)applyOutput(output); else {status.textContent='Connecting to MCP hostâ
             "Answer a question using only authorized AI Notes evidence and verified citations. "
             "Choose retrieval_strategy from the user's request: qa_hybrid for ordinary questions, "
             "topic_hybrid for a specific topic or section, or broad_document for broad coverage "
-            "of a named document. Omit it when unsure to use qa_hybrid. "
+            "of a named document. Omit it to let AI Notes select the route from the question. "
             "This call does not create note proposals. The host may show the question and answer "
             "as conversation context, but this answer pair is not eligible for a later "
             "ai_notes.add_to_notes call."
@@ -301,7 +301,7 @@ if(output)applyOutput(output); else {status.textContent='Connecting to MCP hostâ
         question: str,
         note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
-        retrieval_strategy: RetrievalStrategy = RetrievalStrategy.QA_HYBRID,
+        retrieval_strategy: RetrievalStrategy | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         if not question.strip() or len(question) > 8_000:

@@ -35,6 +35,10 @@ ai-note-taker/
   correlation, and mounts versioned routers. Each HTTP request receives a fresh
   server UUID; 4xx/5xx responses can email the request-isolated formatted log file
   as an attachment through optional SMTP settings without changing the public error contract.
+  The middleware logs request start and response preparation with status and request ID.
+  An outer ASGI layer keeps capture open through the final response-body send, then
+  logs whether the alert was sent, skipped, or failed. The final send confirms handoff
+  to the server transport, not delivery to the remote client.
 - `apps/api/src/ai_notes/drive_sync_scheduler.py` runs as a dedicated deployment process.
   It leases due Drive subscriptions, reconciles through `WorkspaceService`, and advances the
   processed notification watermark only after a successful sync.
@@ -47,7 +51,9 @@ ai-note-taker/
   emitting `source=file:line`; exception logs retain their traceback for the failing call site.
   A contextvar-backed handler writes every formatted record to a unique temporary file per
   request, isolated across concurrent requests. On 4xx/5xx, `core/request_alerts.py` attaches
-  the complete file to the SMTP alert; the temporary file is removed after delivery is attempted.
+  the captured file through the final response-body send and alert preparation to the
+  SMTP alert; the temporary file is removed after delivery is attempted. Send outcomes
+  are recorded in server logs after the attachment snapshot is made.
 - `apps/api/src/ai_notes/api/routes/internal_logs.py` exposes a privacy-safe,
   newest-first operational-event viewer only to email addresses configured for internal access.
   It filters by service, API, level/status, method, actor, request ID, search text, and time;
@@ -125,7 +131,13 @@ ai-note-taker/
   performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with equal-weight combined-score sorting, a post-hybrid cosine gate for note-grounded Q&A, and
   a SQLite-safe lexical fallback
-  for lightweight development and tests. API workspace indexing and retrieval receive the
+  for lightweight development and tests. Answer queries make an answer-only provider call before
+  retrieval to extract title, section, and topics and select QA, topic, or broad-document retrieval;
+  invalid or failed router calls use deterministic preprocessing. Explicit strategy overrides skip
+  that provider call. Workspace retrieval checks
+  authorized current source names for title mentions, prioritizes matching chunks, and keeps its
+  final evidence bounded by the configured retrieval and context limits; topic ranking uses section
+  and optional card metadata while retaining note chunks without cards. API workspace indexing and retrieval receive the
   same process-local encoder instance; the separate ingestion worker loads its own encoder.
   `services/retrieval_strategy.py` validates
   retrieval metadata constraints and selects broad-document, topic-hybrid, or Q&A-hybrid paths without
@@ -271,6 +283,21 @@ ai-note-taker/
   LLM router batches with available document-title context, accepts metadata filters on any retrieval
   route, isolates provider/validation/retrieval failures per case, then writes a separate metrics CSV
   and optional debugger HTML.
+  Its opt-in `inspect-db-retrieval` action is a separate database-backed diagnostic: it requires
+  an explicit inspection database URL, workspace, prompt, and viewer identity or operator mode;
+  it enforces a read-only transaction and returns bounded current-revision evidence. All three
+  strategies use `RetrievalService.retrieve_workspace` without attachment IDs; explicitly selected
+  attachments use `CardContextBuilder` for broad-document and topic-hybrid. The opt-in `--auto-route` preprocesses
+  prompt intent deterministically, retrieves workspace rows through that same scoped service, then
+  ranks the bounded candidates by requested title and topic matches. Its JSON report includes the
+  chosen intent route, topics, and title. Topic-hybrid explicit attachment inspection needs an
+  already-present local embedding model and never downloads one. The report cannot recheck live
+  Drive freshness. To inspect the compose database, run the CLI in the API container or use an
+  explicitly configured reachable database endpoint; the compose database is internal to its
+  network by default.
+- `apps/api/src/ai_notes/inspect_db_retrieval.py` owns the opt-in inspector's read-only database
+  transaction, workspace/viewer or operator scoping, route-specific service calls, and bounded
+  result serialization. It never creates index rows.
   `evaluation/retrieval_evaluation.py` evaluates a frozen CSV against a previously
   generated local `knowledge-base.json` without source re-ingestion or LLM/provider calls. It routes
   create-note evaluation cases through the topic-aware hybrid ranker, which combines semantic ranking
@@ -742,9 +769,11 @@ flowchart TD
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
     L -->|generated request UUID context| RC[Request isolated temporary log file]
-    RC -->|4xx/5xx only; SMTP optional| EM[Email summary with attached complete request log file]
+    RC -->|final ASGI body send; 4xx/5xx only; SMTP optional| EM[Email summary with request log snapshot through response handoff]
+    EM -->|sent, skipped, or failed with request ID| L
     API --> LAUD[No transcript persistence in LLM audit path]
     API --> EH[Safe error boundary]
+    API -->|unknown route or unsupported HTTP method| EH
     EH -->|code, safe message, request ID| M
     EH -->|safe error code/message or bounded provider cause| OE[(Privacy-safe operational events)]
     OE -->|allowlisted internal users only| M
@@ -878,6 +907,9 @@ flowchart TD
     W -->|source-owner key; snapshotted Parse v2 tier, default Fast| DL[LlamaParse]
     DL -->|remove doc tags/layout whitespace; chunk, embed, and attribute cards to selected provider + model| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
+    LL -->|explicit inspect-db-retrieval action and DB URL| IDR[Read-only DB retrieval inspector]
+    IDR -->|workspace, viewer/operator scope, current note and attachment revisions; optional selected attachments| PG
+    IDR -->|bounded result JSON; no Drive freshness check| LC
     LL -->|PDF bytes checksum; read/write derived OCR text| OC[Local OCR cache]
     LL -->|content and model checksum; read/write card outputs| CC[Local chunk-card cache]
     LL -->|persist quota reservations and cooldowns| LQS[.local/llm_quota_state.json]
@@ -908,7 +940,7 @@ flowchart TD
     MV -->|read-only cross-encoder reranking| PG
     PG --> O[Workspace operational metrics]
     O -->|status and recoverable failures| M
-    PG --> H[Permission/scope-filtered retrieval of current non-trashed sources; Q&A post-hybrid cosine ≥ 0.70]
+    PG --> H[Permission/scope-filtered retrieval of current non-trashed sources; Q&A post-hybrid cosine ≥ 0.60]
     H -->|chunk evidence and candidate notes| UC[Update candidate retrieval: note sections + selected indexed document chunks]
     M --> AS[Action target and source selector: up to ten sources]
     AS --> S
@@ -1145,8 +1177,19 @@ stateDiagram-v2
     AssistantPending --> AssistantError: API failure creates toast and notification entry
     AssistantError --> Notifications: panel retains safe error, action, and support reference
     Notifications --> AskAI: user corrects a user-side issue or continues after service recovery
-    AssistantPending --> QARerank: qa_hybrid combined-score top-8 candidates use enriched card text, sigmoid scores, and knee-gap filtering
+    AssistantPending --> QueryPreprocess: answer-only provider extracts requested topics, section, document title, and retrieval route before evidence lookup
+    QueryPreprocess --> QueryFallback: provider or schema failure; deterministic preprocessing selects route and metadata
+    QueryFallback --> QueryRoute
+    AssistantPending --> QueryRoute: explicit strategy override skips provider router
+    QueryPreprocess --> QueryRoute{Select answer evidence path}
+    QueryRoute -->|focused factual query| QARerank: qa_hybrid combined-score candidates use enriched card text, sigmoid scores, and knee-gap filtering
+    QueryRoute -->|whole document or overview| BroadAnswer: broad_document retrieval against authorized current workspace revisions
+    QueryRoute -->|topic or section request| TopicAnswer: topic_hybrid retrieval against authorized current workspace revisions
+    QueryPreprocess --> WorkspaceEvidence: no attachment selection required; note chunks remain eligible without card metadata
     QARerank --> Answer: retain reranked evidence and citations
+    BroadAnswer --> Answer: retain grounded evidence and citations
+    TopicAnswer --> Answer: retain grounded evidence and citations
+    WorkspaceEvidence --> QueryRoute: search permission-filtered current revisions
     Answer --> ActionSelection: choose explicit Create or Update flow for note changes
     Answer --> McpAddCall: host calls add_to_notes with supplied content; fresh internal idempotency key per invocation
     McpAddCall --> McpFilter: add_to_notes filters supplied content; no write

@@ -384,6 +384,7 @@ class AssistantReply:
     approval_id: str | None
     proposal: dict[str, object] | None
     response_mode: str = "notes"
+    retrieval_strategy: RetrievalStrategy | None = None
 
 
 @dataclass(frozen=True)
@@ -413,7 +414,7 @@ class AssistantService:
         max_context_characters: int = 120_000,
         retrieval_service: RetrievalService | None = None,
         retrieval_limit: int = 8,
-        qa_post_rrf_cosine_threshold: float = 0.70,
+        qa_post_rrf_cosine_threshold: float = 0.60,
         rule_context_characters: int = 10_000,
         card_context_builder: CardContextBuilder | None = None,
         create_target_total_tokens: int = 50_000,
@@ -648,6 +649,47 @@ class AssistantService:
             AssistantRoute.UPDATE_NOTE,
         }:
             conversation_context = [*prior_context, *conversation_context]
+        router_api_keys: dict[str, str] = {}
+        if route == AssistantRoute.ANSWER_FROM_NOTES and retrieval_strategy is None and self.credential_service:
+            groq_key = await self.credential_service.groq_key(session, user=user)
+            if groq_key:
+                router_api_keys["groq"] = groq_key
+            provider_key = getattr(self.credential_service, "provider_key", None)
+            if provider_key:
+                for provider_name in (GEMINI_PROVIDER, NVIDIA_NIM_PROVIDER, OPENROUTER_PROVIDER):
+                    value = await provider_key(session, user=user, provider=provider_name)
+                    if value:
+                        router_api_keys[provider_name] = value
+        safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
+        effective_retrieval_strategy = retrieval_strategy
+        answer_topics: tuple[str, ...] = ()
+        answer_document_title: str | None = None
+        if route == AssistantRoute.ANSWER_FROM_NOTES:
+            if effective_retrieval_strategy is None:
+                router_key_missing = self.credential_service is not None and (
+                    (active_provider.provider_name == "groq" and not router_api_keys.get("groq"))
+                    or (active_provider.provider_name == "best_fit" and not router_api_keys)
+                )
+                query_decision = (
+                    RetrievalStrategyRouter.preprocess_answer_query(prompt)
+                    if router_key_missing
+                    else await self._answer_retrieval_decision(
+                        provider=active_provider, prompt=prompt, workspace=workspace, user=user,
+                        safety_identifier=safety_identifier, api_key=router_api_keys.get("groq"),
+                        api_keys=router_api_keys, enabled_models=selected_models,
+                        session=session,
+                    )
+                )
+                effective_retrieval_strategy = query_decision.strategy
+            else:
+                query_decision = None
+        if route == AssistantRoute.ANSWER_FROM_NOTES and query_decision is not None:
+            answer_topics = tuple(dict.fromkeys(
+                topic for topic in (
+                    query_decision.constraints.section_topic, *query_decision.topics
+                ) if topic
+            ))
+            answer_document_title = query_decision.constraints.document_title
         if progress and route == AssistantRoute.CREATE_NOTE:
             await progress("Finding supporting content", None, None)
         elif progress and route == AssistantRoute.UPDATE_NOTE and attachment_ids:
@@ -665,7 +707,9 @@ class AssistantService:
             selected_chunk_ids=set(selected_chunk_ids or ()),
             selected_document_chunk_ids=set(selected_document_chunk_ids or ()),
             require_indexed=route == AssistantRoute.CREATE_NOTE,
-            retrieval_strategy=retrieval_strategy,
+            retrieval_strategy=effective_retrieval_strategy,
+            retrieval_topics=answer_topics,
+            retrieval_document_title=answer_document_title,
             additional_sources=additional_sources if route == AssistantRoute.UPDATE_NOTE else None,
         )
         if additional_sources and route != AssistantRoute.UPDATE_NOTE:
@@ -737,30 +781,23 @@ class AssistantService:
                 ]
                 await session.commit()
             provider_api_key: str | None = None
-            provider_api_keys: dict[str, str] = {}
-            if self.credential_service:
+            provider_api_keys: dict[str, str] = dict(router_api_keys)
+            if self.credential_service and not router_api_keys:
                 groq_key = await self.credential_service.groq_key(session, user=user)
                 if groq_key:
                     provider_api_keys["groq"] = groq_key
                 provider_key = getattr(self.credential_service, "provider_key", None)
                 if provider_key:
-                    for provider_name in (
-                        GEMINI_PROVIDER,
-                        NVIDIA_NIM_PROVIDER,
-                        OPENROUTER_PROVIDER,
-                    ):
+                    for provider_name in (GEMINI_PROVIDER, NVIDIA_NIM_PROVIDER, OPENROUTER_PROVIDER):
                         value = await provider_key(session, user=user, provider=provider_name)
                         if value:
                             provider_api_keys[provider_name] = value
             if active_provider.provider_name == "groq":
                 provider_api_key = provider_api_keys.get("groq")
                 if not provider_api_key:
-                    raise AssistantUnavailableError(
-                        "Add your personal Groq API key before using the assistant."
-                    )
+                    raise AssistantUnavailableError("Add your personal Groq API key before using the assistant.")
             elif active_provider.provider_name == "best_fit" and not provider_api_keys:
                 raise AssistantUnavailableError("Add at least one personal AI provider key.")
-            safety_identifier = hashlib.sha256(user.id.encode()).hexdigest()
             if route == AssistantRoute.COMBINED_ANSWER:
                 if progress:
                     await progress("Generating answer", None, None)
@@ -952,6 +989,7 @@ class AssistantService:
                 route=route,
                 sources=sources,
                 generated=generated,
+                retrieval_strategy=effective_retrieval_strategy,
                 allow_no_change=allow_no_change,
                 create_knowledge_scope=create_knowledge_scope,
                 expected_create_name=expected_create_name,
@@ -1000,6 +1038,48 @@ class AssistantService:
             raise
         self._log("Assistant request processing completed", workspace, user, run.id)
         return reply
+
+    async def _answer_retrieval_decision(
+        self, *, provider: GenerativeAiProvider, prompt: str, workspace: Workspace,
+        user: User, safety_identifier: str, api_key: str | None,
+        api_keys: dict[str, str], enabled_models: dict[str, frozenset[str]],
+        session: AsyncSession,
+    ) -> RetrievalDecision:
+        operation_id = str(uuid4())
+        try:
+            provider_options: dict[str, object] = {}
+            if getattr(provider, "providers", None):
+                provider_options = {
+                    "enabled_models": enabled_models or None,
+                    "quota_session": session,
+                    "log_context": {
+                        "household_id": workspace.id,
+                        "actor_email": user.email.strip().casefold(),
+                        "operation_id": operation_id,
+                    },
+                }
+            result = await provider.generate(
+                prompt=prompt, route=AssistantRoute.ANSWER_RETRIEVAL_ROUTER,
+                sources=[], instructions=[], safety_identifier=safety_identifier,
+                api_key=api_key, api_keys=api_keys, allow_general_knowledge=False,
+                max_completion_tokens=800, **provider_options,
+            )
+            if result.kind != "answer":
+                raise ValueError("invalid_answer_router_kind")
+            decision = RetrievalStrategyRouter.from_answer_output(json.loads(result.answer or ""))
+            logger.info(
+                "Answer retrieval route selected household_id=%s actor_email=%s operation_id=%s strategy=%s",
+                workspace.id, user.email.strip().casefold(), operation_id, decision.strategy.value,
+            )
+            return decision
+        except Exception as error:
+            decision = RetrievalStrategyRouter.preprocess_answer_query(prompt)
+            logger.warning(
+                "Answer retrieval fallback selected household_id=%s actor_email=%s operation_id=%s error_type=%s strategy=%s",
+                workspace.id, user.email.strip().casefold(), operation_id,
+                type(error).__name__, decision.strategy.value,
+            )
+            return decision
 
     async def _create_retrieval_filters(
         self,
@@ -3146,6 +3226,7 @@ class AssistantService:
         sources: list[GroundingSource],
         generated: GeneratedResult,
         response_mode: str = "notes",
+        retrieval_strategy: RetrievalStrategy | None = None,
         allow_no_change: bool = False,
         create_knowledge_scope: str | None = None,
         expected_create_name: str | None = None,
@@ -3222,6 +3303,7 @@ class AssistantService:
                 None,
                 None,
                 response_mode,
+                retrieval_strategy,
             )
 
         expected_operation = PROPOSAL_OPERATIONS.get(route)
@@ -3918,6 +4000,8 @@ class AssistantService:
         selected_document_chunk_ids: set[str] | None = None,
         require_indexed: bool = False,
         retrieval_strategy: RetrievalStrategy | None = None,
+        retrieval_topics: tuple[str, ...] = (),
+        retrieval_document_title: str | None = None,
         additional_sources: list[GroundingSource] | None = None,
     ) -> list[GroundingSource]:
         effective_strategy = retrieval_strategy or RetrievalStrategy.QA_HYBRID
@@ -3931,6 +4015,9 @@ class AssistantService:
                     route, effective_strategy
                 ),
                 rerank=effective_strategy == RetrievalStrategy.QA_HYBRID,
+                strategy=effective_strategy,
+                topics=retrieval_topics,
+                document_title=retrieval_document_title,
             )
             if route == AssistantRoute.ANSWER_FROM_NOTES:
                 RetrievalStrategyRouter.log_candidate_count(
@@ -4446,6 +4533,9 @@ class AssistantService:
         prompt: str,
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
+        strategy: RetrievalStrategy = RetrievalStrategy.QA_HYBRID,
+        topics: tuple[str, ...] = (),
+        document_title: str | None = None,
     ) -> list[GroundingSource]:
         if self.retrieval_service is None:
             raise AssistantUnavailableError("Workspace grounding is unavailable on this server.")
@@ -4453,15 +4543,31 @@ class AssistantService:
             session,
             workspace_id=workspace.id,
             prompt=prompt,
-            limit=self.retrieval_limit,
+            limit=(
+                self.retrieval_limit * 4
+                if strategy in {
+                    RetrievalStrategy.BROAD_DOCUMENT,
+                    RetrievalStrategy.TOPIC_HYBRID,
+                } or document_title
+                else self.retrieval_limit
+            ),
             viewer_user_id=user.id,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
             rerank=rerank,
         )
-        sources: list[GroundingSource] = []
+        if strategy == RetrievalStrategy.TOPIC_HYBRID and topics:
+            topic_terms = {topic.casefold() for topic in topics}
+            retrieved.sort(
+                key=lambda chunk: sum(
+                    1 for value in (*chunk.section_path, chunk.card_section_topic, *chunk.card_topics)
+                    if any(term in value.casefold() for term in topic_terms)
+                ),
+                reverse=True,
+            )
+        resolved_sources: list[GroundingSource] = []
+        title_matches: list[GroundingSource] = []
         note_cache: dict[str, NoteView] = {}
         attachment_cache: dict[str, AttachmentView] = {}
-        total = 0
         for chunk in retrieved:
             try:
                 if chunk.note_id:
@@ -4491,11 +4597,7 @@ class AssistantService:
                     continue
             except WorkspaceItemNotFoundError:
                 continue
-            total += len(chunk.text)
-            if total > self.max_context_characters:
-                break
-            sources.append(
-                GroundingSource(
+            grounded = GroundingSource(
                     ref=f"chunk-{chunk.chunk_id}",
                     note_id=chunk.note_id,
                     attachment_id=chunk.attachment_id,
@@ -4515,7 +4617,34 @@ class AssistantService:
                         else ()
                     ),
                 )
-            )
+            resolved_sources.append(grounded)
+        if document_title:
+            title_matches = [
+                source for source in resolved_sources
+                if document_title.casefold() in source.name.casefold()
+            ]
+            if title_matches:
+                resolved_sources = title_matches + [
+                    source for source in resolved_sources if source not in title_matches
+                ]
+        else:
+            prompt_folded = prompt.casefold()
+            title_matches = [
+                source for source in resolved_sources
+                if source.name.strip() and source.name.casefold() in prompt_folded
+            ]
+            if title_matches:
+                resolved_sources = title_matches + [
+                    source for source in resolved_sources if source not in title_matches
+                ]
+        resolved_sources = resolved_sources[:self.retrieval_limit]
+        sources: list[GroundingSource] = []
+        total = 0
+        for source in resolved_sources:
+            if total + len(source.content) > self.max_context_characters:
+                continue
+            total += len(source.content)
+            sources.append(source)
         if not sources:
             raise NoWorkspaceEvidenceError("No current indexed workspace content matches this request.")
         return sources

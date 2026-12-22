@@ -9,6 +9,7 @@ class AssistantRoute(StrEnum):
     COMBINED_ANSWER = "combined_answer"
     CREATE_NOTE = "create_note"
     CREATE_RETRIEVAL_FILTER = "create_retrieval_filter"
+    ANSWER_RETRIEVAL_ROUTER = "answer_retrieval_router"
     EVALUATION_RETRIEVAL_ROUTER = "evaluation_retrieval_router"
     EVALUATION_UPDATE = "evaluation_update"
     EVALUATION_MCP_UPDATE = "evaluation_mcp_update"

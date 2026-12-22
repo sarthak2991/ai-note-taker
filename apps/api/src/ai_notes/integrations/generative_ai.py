@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.services import assistant_prompts
 from ai_notes.services.assistant_outputs import (
+    AnswerRetrievalOutput,
     EvaluationRouterBatchOutput,
     EvaluationUpdateBatchOutput,
     EvaluationMcpUpdateBatchOutput,
@@ -325,6 +326,10 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
             raise GenerativeAiError(
                 f"{self.provider_name} returned an invalid structured response."
             ) from error
+        if isinstance(output, AnswerRetrievalOutput):
+            return GeneratedResult(
+                kind="answer", answer=output.model_dump_json(), metadata={"model": model}
+            )
         proposal = (
             GeneratedProposal(
                 operation=output.proposal.operation,

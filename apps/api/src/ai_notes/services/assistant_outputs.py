@@ -87,6 +87,17 @@ class RetrievalFilterOutput(BaseModel):
     topics: list[str] = Field(default_factory=list, max_length=5)
 
 
+class AnswerRetrievalOutput(BaseModel):
+    """Answer-only evidence route and query metadata extracted by the provider."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_title: str | None = Field(max_length=500)
+    section_topic: str | None = Field(max_length=500)
+    retrieval_path: Literal["qa_hybrid", "broad_document", "topic_hybrid"]
+    topics: list[str] = Field(max_length=5)
+
+
 class EvaluationRouterDecisionOutput(BaseModel):
     """One provider-selected route and retrieval filter for a frozen evaluation case."""
 
@@ -251,6 +262,7 @@ RouteOutput = (
     | CreateNoteOutput
     | UpdateNoteOutput
     | RetrievalFilterOutput
+    | AnswerRetrievalOutput
     | EvaluationRouterBatchOutput
     | EvaluationUpdateBatchOutput
     | EvaluationMcpUpdateBatchOutput
@@ -269,6 +281,8 @@ def route_output_schema(route: AssistantRoute) -> type[BaseModel]:
         return AnswerOutput
     if route == AssistantRoute.CREATE_RETRIEVAL_FILTER:
         return RetrievalFilterOutput
+    if route == AssistantRoute.ANSWER_RETRIEVAL_ROUTER:
+        return AnswerRetrievalOutput
     if route == AssistantRoute.EVALUATION_RETRIEVAL_ROUTER:
         return EvaluationRouterBatchOutput
     if route == AssistantRoute.EVALUATION_UPDATE:

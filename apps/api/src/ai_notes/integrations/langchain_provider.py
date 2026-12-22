@@ -23,6 +23,7 @@ from ai_notes.integrations.generative_ai import (
 )
 from ai_notes.integrations.langchain_models import LangChainModelConfig, LangChainModelFactory
 from ai_notes.services.assistant_outputs import (
+    AnswerRetrievalOutput,
     EvaluationRouterBatchOutput,
     EvaluationUpdateBatchOutput,
     EvaluationMcpUpdateBatchOutput,
@@ -269,6 +270,7 @@ class LangChainGenerativeAiProvider:
             output,
             (
                 RetrievalFilterOutput,
+                AnswerRetrievalOutput,
                 EvaluationRouterBatchOutput,
                 EvaluationUpdateBatchOutput,
                 EvaluationMcpUpdateBatchOutput,

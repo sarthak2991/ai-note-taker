@@ -48,7 +48,7 @@ class McpKnowledgeService:
         question: str,
         note_ids: list[str] | None = None,
         attachment_ids: list[str] | None = None,
-        retrieval_strategy: RetrievalStrategy = RetrievalStrategy.QA_HYBRID,
+        retrieval_strategy: RetrievalStrategy | None = None,
     ) -> KnowledgeAnswer:
         unique_notes = list(dict.fromkeys(note_ids or []))
         unique_attachments = list(dict.fromkeys(attachment_ids or []))
@@ -66,19 +66,20 @@ class McpKnowledgeService:
             retrieval_strategy=retrieval_strategy,
             defer_conversation_persistence=True,
         )
+        selected_strategy = reply.retrieval_strategy or retrieval_strategy or RetrievalStrategy.QA_HYBRID
         citations = self._authorized_citations(
             reply,
             selected_note_ids=set(unique_notes),
             selected_attachment_ids=set(unique_attachments),
         )
         if not reply.answer or not citations:
-            self._log("MCP knowledge evidence unavailable", workspace, user, retrieval_strategy)
+            self._log("MCP knowledge evidence unavailable", workspace, user, selected_strategy)
             return KnowledgeAnswer(
                 origin="ai_notes.ask_knowledge",
                 answer_id=str(uuid4()),
                 answer=None,
                 citations=(),
-                retrieval_strategy=retrieval_strategy,
+                retrieval_strategy=selected_strategy,
                 status="no_evidence",
             )
         answer_id = str(uuid4())
@@ -91,13 +92,13 @@ class McpKnowledgeService:
                 question=question,
                 answer=reply.answer,
             )
-        self._log("MCP knowledge answer grounded", workspace, user, retrieval_strategy)
+        self._log("MCP knowledge answer grounded", workspace, user, selected_strategy)
         return KnowledgeAnswer(
             origin="ai_notes.ask_knowledge",
             answer_id=answer_id,
             answer=reply.answer,
             citations=citations,
-            retrieval_strategy=retrieval_strategy,
+            retrieval_strategy=selected_strategy,
             status="answered",
         )
 

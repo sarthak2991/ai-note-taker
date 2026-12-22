@@ -83,6 +83,7 @@ from ai_notes.services.assistant import (
     _format_chunk_grounding_content,
 )
 from ai_notes.services.assistant_routes import AssistantRoute
+from ai_notes.services.retrieval_strategy import RetrievalStrategy
 from ai_notes.services.chunk_cards import CardContextBuilder
 from ai_notes.services.provider_quota import (
     ProviderQuotaService,
@@ -491,6 +492,59 @@ def _update_flow_chunk(
         embedding=embedding,
         card_importance=importance,
     )
+
+
+@pytest.mark.anyio
+async def test_workspace_sources_prioritize_named_document_with_cardless_note() -> None:
+    chunks = [
+        RetrievedChunk(
+            chunk_id="other-note-chunk", note_id="other-note", attachment_id=None,
+            source_type="note", drive_file_id="drive-other", name="Other.md",
+            revision_id="revision-1", text="Unrelated note evidence.", section_path=("Notes",),
+            line_start=1, line_end=1,
+        ),
+        RetrievedChunk(
+            chunk_id="named-note-chunk", note_id="named-note", attachment_id=None,
+            source_type="note", drive_file_id="drive-named", name="Launch Brief.md",
+            revision_id="revision-1", text="Launch approval evidence.", section_path=("Approvals",),
+            line_start=1, line_end=1,
+        ),
+    ]
+
+    class Retrieval:
+        calls: list[dict[str, object]] = []
+
+        async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            self.calls.append(kwargs)
+            return chunks
+
+    class Workspace:
+        async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
+            name = "Launch Brief.md" if note_id == "named-note" else "Other.md"
+            return NoteView(
+                id=note_id, drive_file_id=f"drive-{note_id}", name=name,
+                mime_type="text/markdown", parent_ids=("root",), trashed=False,
+                modified_at=datetime.now(UTC), revision_id="revision-1",
+                content="body", extraction_status="indexed",
+            )
+
+    retrieval = Retrieval()
+    service = AssistantService(
+        workspace_service=Workspace(),  # type: ignore[arg-type]
+        provider=object(),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    sources = await service._workspace_sources(
+        None,  # type: ignore[arg-type]
+        user=SimpleNamespace(id="viewer"),  # type: ignore[arg-type]
+        workspace=SimpleNamespace(id="workspace"),  # type: ignore[arg-type]
+        prompt='What does "Launch Brief" say about approvals?',
+        document_title="Launch Brief",
+    )
+
+    assert [source.note_id for source in sources] == ["named-note", "other-note"]
+    assert all(not source.content.startswith("Card description:") for source in sources)
+    assert retrieval.calls[0]["limit"] == service.retrieval_limit * 4
 
 
 class FakeUpdateRetrieval:
@@ -2666,6 +2720,141 @@ async def test_create_retrieval_router_extracts_topics_without_title_context() -
     }
     assert provider.calls[0]["max_completion_tokens"] == 1600
     assert "AVAILABLE DOCUMENT TITLES" not in str(provider.calls[0]["prompt"])
+
+
+@pytest.mark.anyio
+async def test_answer_retrieval_router_uses_structured_provider_decision() -> None:
+    provider = FakeProvider(GeneratedResult(
+        kind="answer",
+        answer=json.dumps({
+            "retrieval_path": "topic_hybrid", "document_title": "Launch Brief",
+            "section_topic": "Approvals", "topics": ["owner approval", "deadline"],
+        }),
+    ))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    decision = await service._answer_retrieval_decision(
+        provider=provider, prompt='What does "Launch Brief" say about approvals?',
+        workspace=SimpleNamespace(id="workspace"),  # type: ignore[arg-type]
+        user=SimpleNamespace(id="user", email="Owner@Example.Test"),  # type: ignore[arg-type]
+        safety_identifier="safe", api_key=None, api_keys={}, enabled_models={},
+        session=None,  # type: ignore[arg-type]
+    )
+
+    assert decision.strategy == RetrievalStrategy.TOPIC_HYBRID
+    assert decision.constraints.document_title == "Launch Brief"
+    assert decision.constraints.section_topic == "Approvals"
+    assert decision.topics == ("owner approval", "deadline")
+    assert provider.calls[0]["route"] == AssistantRoute.ANSWER_RETRIEVAL_ROUTER
+    assert provider.calls[0]["sources"] == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["malformed", "provider_error"])
+async def test_answer_retrieval_router_falls_back_when_provider_fails(failure: str) -> None:
+    class FailingProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            self.calls.append(values)
+            if failure == "provider_error":
+                raise GenerativeAiError("Router unavailable")
+            return GeneratedResult(kind="answer", answer="not-json")
+
+    provider = FailingProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+    )
+
+    decision = await service._answer_retrieval_decision(
+        provider=provider, prompt="Summarize the whole project plan.",
+        workspace=SimpleNamespace(id="workspace"),  # type: ignore[arg-type]
+        user=SimpleNamespace(id="user", email="owner@example.test"),  # type: ignore[arg-type]
+        safety_identifier="safe", api_key=None, api_keys={}, enabled_models={},
+        session=None,  # type: ignore[arg-type]
+    )
+
+    assert decision.strategy == RetrievalStrategy.BROAD_DOCUMENT
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_explicit_answer_strategy_skips_llm_router(db_session: AsyncSession) -> None:
+    user, workspace = await context(db_session)
+    provider = FakeProvider(GeneratedResult(kind="answer", answer="A grounded answer."))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+
+    async def unexpected_router(**_: object) -> None:
+        raise AssertionError("Explicit strategy must bypass the LLM router")
+
+    service._answer_retrieval_decision = unexpected_router  # type: ignore[method-assign]
+    reply = await service.submit(
+        db_session, user=user, workspace=workspace, prompt="Summarize the whole plan.",
+        note_ids=[], explicit_route="answer_from_notes", grounding_scope="workspace",
+        retrieval_strategy=RetrievalStrategy.QA_HYBRID,
+    )
+
+    assert reply.retrieval_strategy == RetrievalStrategy.QA_HYBRID
+    assert all(call["route"] != AssistantRoute.ANSWER_RETRIEVAL_ROUTER for call in provider.calls)
+
+
+@pytest.mark.anyio
+async def test_auto_answer_route_flows_from_router_through_retrieval_to_reply(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    events: list[str] = []
+
+    class RoutingProvider(FakeProvider):
+        async def generate(self, **values: object) -> GeneratedResult:
+            route = values["route"]
+            self.calls.append(values)
+            events.append(str(route))
+            if route == AssistantRoute.ANSWER_RETRIEVAL_ROUTER:
+                return GeneratedResult(kind="answer", answer=json.dumps({
+                    "retrieval_path": "topic_hybrid", "document_title": "Plan",
+                    "section_topic": "Launch", "topics": ["approval"],
+                }))
+            assert route == AssistantRoute.ANSWER_FROM_NOTES
+            return GeneratedResult(
+                kind="answer", answer="The launch was approved.",
+                citations=(GeneratedCitation("chunk-chunk-1"),),
+            )
+
+    provider = RoutingProvider(GeneratedResult(kind="answer", answer="unused"))
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,
+        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+    )
+    original_workspace_sources = service._workspace_sources
+    chosen_strategies: list[RetrievalStrategy] = []
+
+    async def capture_workspace_sources(*args: object, **kwargs: object) -> list[GroundingSource]:
+        events.append("retrieval")
+        chosen_strategies.append(kwargs["strategy"])  # type: ignore[arg-type]
+        return await original_workspace_sources(*args, **kwargs)  # type: ignore[arg-type]
+
+    service._workspace_sources = capture_workspace_sources  # type: ignore[method-assign]
+    reply = await service.submit(
+        db_session, user=user, workspace=workspace,
+        prompt="What does the Plan say about launch approval?", note_ids=[],
+        explicit_route="answer_from_notes", grounding_scope="workspace",
+    )
+
+    assert events == [
+        str(AssistantRoute.ANSWER_RETRIEVAL_ROUTER), "retrieval",
+        str(AssistantRoute.ANSWER_FROM_NOTES),
+    ]
+    assert chosen_strategies == [RetrievalStrategy.TOPIC_HYBRID]
+    assert reply.retrieval_strategy == RetrievalStrategy.TOPIC_HYBRID
+    assert reply.answer == "The launch was approved."
 
 
 @pytest.fixture
