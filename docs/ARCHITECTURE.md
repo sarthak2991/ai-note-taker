@@ -68,9 +68,9 @@ ai-note-taker/
   versions/extractions, idempotent ingestion jobs,
   citation-aware chunks, embedding state, and revision-scoped heading-aware card metadata,
   links, AI audit
-  records, and approvals. Conversation rows retain only opaque IDs and
-  provenance; transcript content is stored in per-note Drive companion files,
-  not PostgreSQL. It intentionally has no general Drive file/folder mirror;
+  records, and approvals. Conversation rows retain opaque IDs, provenance, and
+  temporary pending UPDATE transcript content; approved transcript content is
+  stored in per-note Drive companion files. It intentionally has no general Drive file/folder mirror;
   legacy IDs map to promoted attachments, and typed workspace-item relationship records preserve
   imported-document links and conversation provenance without dangling note foreign keys.
   Drive subscriptions retain received and processed watermarks, coalescing deadlines, retry state,
@@ -439,9 +439,9 @@ ai-note-taker/
   ambiguous matches fail, and missing names use the exact-name approval-required create path. For
   each explicitly named existing note, the mapper compares that group's cleaned chunks with the note's current chunks
   using a 50/50 semantic and lexical score, maps matches at 0.70 or above, and keeps unmapped chunks
-  as context only within that destination's proposal. Assistant conversation content is persisted
-  only in marked per-note Drive companion files; PostgreSQL retains opaque conversation IDs and
-  provenance links. A successful approved create or update adds a deduplicated note-to-conversation
+  as context only within that destination's proposal. Pending UI UPDATE conversation content is
+  staged in PostgreSQL; approved content is persisted in marked per-note Drive companion files.
+  A successful approved create or update adds a deduplicated note-to-conversation
   provenance link; rejected, conflicted, and recovery-required proposals add no link. Authorized
   note-viewer reads expose linked conversations as cards and their messages, regardless of which
   authorized user authored the conversation, without adding conversation content to note-list
@@ -502,8 +502,9 @@ ai-note-taker/
   runs before reads; the existing stored Google connection is reused, with no new OAuth
   flow. Marked companion files are excluded from sync, import, re-index, retry, worker,
   chunk, embedding, and retrieval paths.
-  The periodic `conversation_cleanup_worker.py` examines aged transient conversation
-  files in workspace Drive roots. It trashes only marker-identified files whose
+  The periodic `conversation_cleanup_worker.py` examines aged pending database
+  transcripts and legacy transient conversation files in workspace Drive roots.
+  It clears eligible database content and trashes only marker-identified files whose
   conversations have no note or workspace-item links and whose proposals are
   all rejected, no run remains active, and the matching Drive file's modification
   time is past the grace period. Its Drive listing reads every page; missing,
@@ -553,7 +554,8 @@ ai-note-taker/
 - `apps/api/alembic/` contains the migration environment, onboarding schema, and
   complete MVP persistence migration. Local SQLite may auto-create tables;
   deployed PostgreSQL uses Alembic.
-- `apps/api/src/ai_notes/api/routes/health.py` exposes service readiness without
+- `apps/api/src/ai_notes/api/routes/health.py` exposes service readiness and the
+  canonical MCP endpoint only when MCP is enabled and fully configured, without
   touching user data or external services.
 - `apps/api/tests/` verifies health, request correlation, encrypted credentials,
   onboarding, persistence, Drive-backed lifecycle/sync, folder/link operations,
@@ -583,7 +585,8 @@ ai-note-taker/
   performs a fresh health call only when the user selects Retry.
 - `apps/mobile/src/app/keys.tsx` is the authenticated key-management route opened beside
   Sync Drive. It restores the session token from platform-secure storage and hosts the focused
-  provider, LlamaParse credential, model-selection, and OCR-tier preference screen.
+  provider, LlamaParse credential, model-selection, and OCR-tier preference screen. It also
+  loads the public health response to show MCP setup only when a canonical endpoint is available.
 - `apps/mobile/src/api/client.ts` is the only network boundary. Feature code
   should use typed functions from this module instead of calling `fetch` directly;
   it returns typed, approved public API errors with their safe code and request ID.
@@ -648,6 +651,9 @@ ai-note-taker/
   LlamaParse keys. Each secret is entered beside its Save action, encrypted through the typed
   API boundary, and represented in the workspace only by a configured/not-configured status.
   It also owns enabled-model and OCR-tier preferences so all AI configuration stays together.
+- `apps/mobile/src/components/McpSetupCard.tsx` shows Claude and ChatGPT connector setup actions,
+  the selectable canonical MCP URL, and cross-platform URL copying when MCP is configured.
+  `mcp-setup.ts` constructs the encoded Claude connector link.
 - `apps/mobile/src/components/IngestionInspectorPanel.tsx` is an allowlisted support UI for
   attachment ingestion jobs, extraction/chunk/embedding metadata, and bounded readable chunk previews.
 - `apps/mobile/src/components/markdown-text.ts` provides the native-safe plain-text fallback;
@@ -738,11 +744,10 @@ the carried draft, and output reserve includes room for the revised draft. A sec
 with even one new chunk fails with a capacity error. Completed sections are appended deterministically
 with a title and stable path headings when the user's requested format allows them; CREATE makes no
 final merge call and citations remain original source refs.
-Conversation transcript content is written
-only to marked Drive companion files (transient workspace-root files and linked per-note files); PostgreSQL retains opaque conversation/provenance
-metadata and does not store prompts or replies. Assistant submissions persist conversation text
-only after a validated UPDATE proposal and its approval records commit, then append the user prompt
-followed by the proposal preview. CREATE proposals, answers, no-change results, and failed requests
+Conversation transcript content for pending UPDATE proposals is staged in PostgreSQL
+after the validated proposal and approval records commit. Approval writes the staged prompt
+and proposal preview to a marked per-note Drive companion file and clears the staged database
+content after linking. CREATE proposals, answers, no-change results, and failed requests
 do not add transcript messages. MCP requests continue deferring transcript persistence until their
 approval-time provenance flow. Completed idempotency retries are rejected rather
 rather than replaying a response stored in PostgreSQL. Approval decisions additionally persist a
@@ -1051,6 +1056,13 @@ stateDiagram-v2
     SurfaceTransition --> Library: fade workspace when motion is allowed; otherwise immediate
     Library --> KeySettings: Configure keys beside Sync Drive; shared reduced-motion-aware route transition
     KeySettings --> ProviderSetup: open key configuration page
+    KeySettings --> McpSetup: public health response includes configured canonical MCP URL
+    McpSetup --> ClaudeConnector: open prefilled custom connector setup
+    McpSetup --> ChatGPTConnector: open ChatGPT for Plugins setup
+    McpSetup --> McpUrlCopied: copy canonical MCP URL for manual setup
+    ClaudeConnector --> McpSetup: return; host sign-in and access approval may still be required
+    ChatGPTConnector --> McpSetup: return; plan and workspace permissions apply
+    McpUrlCopied --> McpSetup: paste URL into assistant connector settings
     ProviderSetup --> ProviderConsole: open official provider key console
     ProviderConsole --> ProviderSetup: return to save encrypted personal key
     ProviderSetup --> Library: return to workspace; statuses remain masked
@@ -1114,14 +1126,18 @@ stateDiagram-v2
     ScopeFilter --> UpdateSourceError: image selected; reject unsupported update source
     GroqJudge --> ActionBudget: 400 completion tokens per extracted update item (~1600 characters)
     ActionBudget --> Approval: one independent update proposal per note
+    Approval --> PendingTranscript: validated UPDATE stores prompt and preview in database
+    PendingTranscript --> ApprovalDecision: user reviews and decides
+    ApprovalDecision --> ApprovedTranscript: accepted after note write; copy staged messages to note Drive companion
+    ApprovedTranscript --> NoteConversationLink: clear staged database content after link
+    ApprovalDecision --> NoConversationLink: rejected or unresolved
     state "Persist note ↔ conversation link" as NoteConversationLink
     state "Append referenced original sources with labels and exact Q&A pairs" as McpTranscript
-    Approval --> NoteConversationLink: accepted after Drive write
     Approval --> McpTranscript: accepted MCP proposal with matching host-session refs
     McpTranscript --> NoteConversationLink
-    Approval --> NoConversationLink: rejected, conflict, or recovery
     NoConversationLink --> ConversationCleanup: settled rejected transcript past grace period
     ConversationCleanup --> ConversationCleanupCheck{No links or unsettled approvals?}
+    ConversationCleanupCheck -->|yes; staged database content| PendingClear[Clear pending DB transcript]
     ConversationCleanupCheck -->|yes; row locked and Drive file old| ConversationTrash[Trash marked transient Drive file]
     ConversationCleanupCheck -->|no| ConversationRetain[Keep transcript for review or recovery]
     NoteConversationLink --> NoteViewer: linked conversation available in note reader
@@ -1140,8 +1156,8 @@ stateDiagram-v2
     ConversationDrive --> ConversationCards
     ConversationDrive -.->|marked appProperties| IngestionExclusion[Skip conversation artifact]
     AskAI --> UpdateProposal{Validated UPDATE proposal?}
-    UpdateProposal -->|yes: approval records committed| UpdateConversation[Append prompt, then proposal preview]
-    UpdateConversation --> ConversationWrite[Write transcript through existing Drive connection]
+    UpdateProposal -->|yes: approval records committed| UpdateConversation[Stage prompt and preview in database]
+    UpdateConversation -->|approved note write and link| ConversationWrite[Write transcript through existing Drive connection; clear staged messages]
     ConversationWrite --> ConversationDrive
     UpdateProposal -->|no: CREATE, QA, no-change, or failure| NoTranscript[No transcript write]
     MCPKnowledge --> MCPHost: ask_knowledge returns answer; transcript write deferred

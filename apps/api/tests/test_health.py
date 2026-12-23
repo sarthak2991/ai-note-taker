@@ -4,6 +4,7 @@ from fastapi import HTTPException
 
 from ai_notes.api import dependencies
 from ai_notes.api.routes import auth as auth_routes
+from ai_notes.api.routes import health as health_routes
 from ai_notes.core.config import Settings
 from ai_notes.main import app, create_app
 
@@ -32,7 +33,60 @@ async def test_health_returns_service_readiness() -> None:
         "status": "ok",
         "service": "AI Notes API",
         "environment": "development",
+        "mcp_url": None,
     }
+
+
+@pytest.mark.anyio
+async def test_health_exposes_only_the_enabled_canonical_mcp_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        mcp_enabled=True,
+        mcp_canonical_url="https://notes.example.test/mcp/",
+        mcp_auth0_issuer="https://auth.example.test/",
+        mcp_auth0_audience="notes-api",
+        mcp_auth0_jwks_url="https://auth.example.test/.well-known/jwks.json",
+        mcp_auth0_domain="auth-secret.example.test",
+    )
+    monkeypatch.setattr(health_routes, "get_settings", lambda: settings)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "service": "AI Notes API",
+        "environment": "development",
+        "mcp_url": "https://notes.example.test/mcp/",
+    }
+    assert "auth-secret.example.test" not in response.text
+    assert "notes-api" not in response.text
+
+
+@pytest.mark.anyio
+async def test_health_hides_canonical_mcp_url_when_mcp_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        mcp_enabled=True,
+        mcp_canonical_url="https://notes.example.test/mcp",
+        mcp_auth0_issuer="https://auth.example.test/",
+        mcp_auth0_audience="notes-api",
+        mcp_auth0_jwks_url=None,
+    )
+    monkeypatch.setattr(health_routes, "get_settings", lambda: settings)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/health")
+
+    assert response.status_code == 200
+    assert response.json()["mcp_url"] is None
 
 
 @pytest.mark.anyio

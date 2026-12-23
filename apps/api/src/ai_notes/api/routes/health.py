@@ -14,6 +14,7 @@ class HealthResponse(BaseModel):
     status: Literal["ok"]
     service: str
     environment: str
+    mcp_url: str | None = None
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -27,4 +28,9 @@ async def health(request: Request) -> HealthResponse:
         status="ok",
         service=settings.app_name,
         environment=settings.environment,
+        mcp_url=(
+            settings.mcp_canonical_url
+            if settings.mcp_enabled and settings.mcp_is_configured
+            else None
+        ),
     )

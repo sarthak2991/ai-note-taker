@@ -4,19 +4,25 @@ import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from
 import { router } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { getApiHealth } from '../api/client';
 import { getSessionToken } from '../auth/session-storage';
 import { KeyConfigurationPanel } from '../components/KeyConfigurationPanel';
+import { McpSetupCard } from '../components/McpSetupCard';
 import { NotificationButton } from '../notifications';
 import { colors, radius, spacing } from '../theme';
 
 export default function KeysRoute() {
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [mcpUrl, setMcpUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     void getSessionToken()
       .then(setSessionToken)
       .finally(() => setLoading(false));
+    void getApiHealth()
+      .then((health) => setMcpUrl(health.mcp_url ?? null))
+      .catch(() => setMcpUrl(null));
   }, []);
 
   return (
@@ -39,7 +45,10 @@ export default function KeysRoute() {
             <Text style={styles.helper}>Loading secure key settings…</Text>
           </View>
         ) : sessionToken ? (
-          <KeyConfigurationPanel sessionToken={sessionToken} />
+          <>
+            <KeyConfigurationPanel sessionToken={sessionToken} />
+            <McpSetupCard mcpUrl={mcpUrl} />
+          </>
         ) : (
           <Text style={styles.error}>Your session has expired. Return to the workspace and sign in again.</Text>
         )}

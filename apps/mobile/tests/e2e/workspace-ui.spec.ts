@@ -492,6 +492,7 @@ test.describe('workspace UI contract', () => {
     }
     await expect(page.getByText('Credential required', { exact: true })).toHaveCount(0);
     await expect(page.getByText('LlamaParse', { exact: true })).toBeVisible();
+    await expect(page.getByText('Connect your notes to an AI assistant', { exact: true })).toHaveCount(0);
   });
 
   test('hides MCP token controls while keeping provider links available', async ({ page }) => {
@@ -504,6 +505,24 @@ test.describe('workspace UI contract', () => {
       await expect(page.getByRole('link', { name: new RegExp(label) })).toBeVisible();
     }
     await expect(page.getByRole('link', { name: /Get.*API key/ })).toHaveCount(4);
+  });
+
+  test('shows Claude and ChatGPT setup links with a copyable canonical MCP URL', async ({ page }) => {
+    await page.route('**/api/v1/health', async (route) => {
+      await json(route, {
+        status: 'ok',
+        service: 'AI Notes API',
+        environment: 'test',
+        mcp_url: 'https://notes.example.test/mcp',
+      });
+    });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await expect(page.getByRole('link', { name: 'Set up in Claude ↗' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Open ChatGPT ↗' })).toBeVisible();
+    await expect(page.getByLabel('MCP server URL https://notes.example.test/mcp')).toBeVisible();
+    await page.getByRole('button', { name: 'Copy MCP URL' }).click();
+    await expect(page.getByRole('button', { name: 'Copied MCP URL' })).toBeVisible();
   });
 
   test('shows only configured provider models and locks configured key inputs', async ({ page }) => {

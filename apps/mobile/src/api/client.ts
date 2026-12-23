@@ -7,6 +7,7 @@ export type ApiHealth = {
   status: 'ok';
   service: string;
   environment: string;
+  mcp_url?: string | null;
 };
 export type DockerOperation = {
   id: string;
