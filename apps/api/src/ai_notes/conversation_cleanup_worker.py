@@ -1,4 +1,4 @@
-"""Periodically trash Drive transcripts for old, unlinked conversations."""
+"""Clear expired database transcripts and trash legacy Drive transcripts."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from uuid import uuid4
 from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import load_only
+from sqlalchemy.orm.attributes import flag_modified
 
 from ai_notes.core.config import Settings, get_settings
 from ai_notes.core.logging import configure_logging
@@ -72,6 +73,7 @@ class ConversationCleanupWorker:
                         AiConversation.id,
                         AiConversation.workspace_id,
                         AiConversation.updated_at,
+                        AiConversation.pending_transcript,
                     )
                         .where(
                             AiConversation.updated_at <= cutoff,
@@ -128,6 +130,7 @@ class ConversationCleanupWorker:
                             .options(load_only(
                                 AiConversation.id, AiConversation.workspace_id,
                                 AiConversation.updated_at, AiConversation.deleted_at,
+                                AiConversation.pending_transcript,
                             ))
                             .where(AiConversation.id == conversation_id)
                             .with_for_update()
@@ -147,6 +150,41 @@ class ConversationCleanupWorker:
                                 reason="eligibility_changed",
                             )
                             continue
+                        pending_transcript_cleared = locked.pending_transcript is not None
+                        if pending_transcript_cleared:
+                            # Keep the original age so a failed legacy Drive cleanup remains
+                            # eligible on the next pass despite SQLAlchemy's updated_at hook.
+                            locked.updated_at = locked.updated_at
+                            flag_modified(locked, "updated_at")
+                            locked.pending_transcript = None
+                            await session.commit()
+                            cleaned += 1
+                            self._log_candidate(
+                                "Conversation cleanup cleared pending transcript",
+                                workspace_id, actor_email, operation_id, conversation_id,
+                            )
+                            # The database cleanup is independent of Drive availability. Recheck
+                            # provenance after releasing the row lock before touching Drive.
+                            locked = await session.scalar(
+                                select(AiConversation)
+                                .options(load_only(
+                                    AiConversation.id, AiConversation.workspace_id,
+                                    AiConversation.deleted_at,
+                                ))
+                                .where(AiConversation.id == conversation_id)
+                                .with_for_update()
+                                .execution_options(populate_existing=True)
+                            )
+                            if (
+                                locked is None or locked.deleted_at is not None
+                                or not await self._eligible(session, conversation_id)
+                            ):
+                                self._log_candidate(
+                                    "Conversation cleanup skipped", workspace_id,
+                                    actor_email, operation_id, conversation_id,
+                                    reason="eligibility_changed",
+                                )
+                                continue
                         owner_user_id = await session.scalar(
                             select(WorkspaceMember.user_id)
                             .where(
@@ -191,6 +229,11 @@ class ConversationCleanupWorker:
                             ):
                                 matches.append(item)
                         if len(matches) != 1:
+                            if not matches and pending_transcript_cleared:
+                                # No legacy artifact exists to retry. Retire the now-empty,
+                                # rejected conversation so it does not rescan on every pass.
+                                locked.deleted_at = datetime.now(UTC)
+                                await session.commit()
                             self._log_candidate(
                                 "Conversation cleanup skipped", workspace_id,
                                 actor_email, operation_id, conversation_id,
@@ -211,7 +254,8 @@ class ConversationCleanupWorker:
                         )
                         locked.deleted_at = datetime.now(UTC)
                         await session.commit()
-                        cleaned += 1
+                        if not pending_transcript_cleared:
+                            cleaned += 1
                         self._log_candidate(
                             "Conversation cleanup trashed", workspace_id,
                             actor_email, operation_id, conversation_id,

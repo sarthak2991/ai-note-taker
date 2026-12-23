@@ -11,9 +11,10 @@ GRANT CONNECT ON DATABASE ai_notes TO ai_notes_conversation_cleanup;
 GRANT USAGE ON SCHEMA public TO ai_notes_conversation_cleanup;
 
 -- Candidate selection, settled approval checks, and provenance checks.
-GRANT SELECT (id, workspace_id, created_by_user_id, updated_at, deleted_at)
+GRANT SELECT (id, workspace_id, created_by_user_id, updated_at, deleted_at, pending_transcript)
     ON ai_conversations TO ai_notes_conversation_cleanup;
-GRANT UPDATE (deleted_at, updated_at) ON ai_conversations TO ai_notes_conversation_cleanup;
+GRANT UPDATE (deleted_at, updated_at, pending_transcript)
+    ON ai_conversations TO ai_notes_conversation_cleanup;
 GRANT SELECT (id, conversation_id, status) ON ai_runs TO ai_notes_conversation_cleanup;
 GRANT SELECT (id, ai_run_id, status) ON approval_requests TO ai_notes_conversation_cleanup;
 GRANT SELECT (id, conversation_id) ON note_conversation_links,

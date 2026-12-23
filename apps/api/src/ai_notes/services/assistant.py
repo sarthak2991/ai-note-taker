@@ -2796,6 +2796,7 @@ class AssistantService:
             approval.status = "rejected"
             approval.decided_by_user_id = user.id
             approval.decided_at = datetime.now(UTC)
+            await self._clear_pending_approval_transcripts(session, [approval])
             await session.commit()
             self._log("Legacy single approval rejected", workspace, user, approval.id)
             return approval
@@ -3025,6 +3026,7 @@ class AssistantService:
             # proposal validation or any workspace/Drive operation can run.
             for approval in ordered:
                 approval.status = "rejected"
+            await self._clear_pending_approval_transcripts(session, ordered)
             execution.status = "completed"
             execution.completed_at = datetime.now(UTC)
             await session.commit()
@@ -3145,6 +3147,7 @@ class AssistantService:
             approval.status = "executed"
         for approval in unchecked:
             approval.status = "rejected"
+        await self._clear_pending_approval_transcripts(session, unchecked)
         execution.status = "completed"
         execution.completed_at = datetime.now(UTC)
         await session.commit()
@@ -3176,6 +3179,7 @@ class AssistantService:
                 approval.status = "rejected"
                 approval.decided_by_user_id = user.id
                 approval.decided_at = datetime.now(UTC)
+            await self._clear_pending_approval_transcripts(session, values)
             await session.commit()
             return values
         return await self.decide_approval_group(
@@ -3186,6 +3190,32 @@ class AssistantService:
             selected_approval_ids=unique_ids,
             require_complete_update_group=False,
         )
+
+    async def _clear_pending_approval_transcripts(
+        self, session: AsyncSession, approvals: list[ApprovalRequest]
+    ) -> None:
+        """Clear rejected staged text only when linked-conversation cleanup cannot reach it."""
+        for approval in approvals:
+            if not approval.ai_run_id:
+                continue
+            conversation_id = await session.scalar(
+                select(AiRun.conversation_id).where(AiRun.id == approval.ai_run_id)
+            )
+            if not conversation_id:
+                continue
+            conversation = await session.get(AiConversation, conversation_id)
+            if conversation is None or not conversation.pending_transcript:
+                continue
+            linked = await session.scalar(
+                select(NoteConversationLink.id)
+                .where(NoteConversationLink.conversation_id == conversation_id)
+                .limit(1)
+            )
+            if linked is None or approval.id not in conversation.pending_transcript:
+                continue
+            pending = dict(conversation.pending_transcript)
+            pending.pop(approval.id, None)
+            conversation.pending_transcript = pending or None
 
     @staticmethod
     def _unverified_general_web_citation(value: GeneratedCitation) -> Citation:
@@ -3410,16 +3440,26 @@ class AssistantService:
             )
             stored_proposals.append(stored)
         session.add_all(approvals)
-        await session.commit()
         if route == AssistantRoute.UPDATE_NOTE and not defer_conversation_persistence:
-            await self.workspace_service.record_conversation_message(
-                session, user=user, workspace=workspace, conversation_id=conversation.id,
-                role="user", content=prompt,
-            )
-            await self.workspace_service.record_conversation_message(
-                session, user=user, workspace=workspace, conversation_id=conversation.id,
-                role="assistant", content=proposal.preview,
-            )
+            await session.flush()
+            pending = dict(conversation.pending_transcript or {})
+            for approval, individual_proposal in zip(approvals, proposals, strict=True):
+                pending[approval.id] = [
+                    {
+                        "id": str(uuid4()),
+                        "role": "user",
+                        "content": prompt,
+                        "created_at": datetime.now(UTC).isoformat(),
+                    },
+                    {
+                        "id": str(uuid4()),
+                        "role": "assistant",
+                        "content": individual_proposal.preview,
+                        "created_at": datetime.now(UTC).isoformat(),
+                    },
+                ]
+            conversation.pending_transcript = pending
+        await session.commit()
         return AssistantReply(
             conversation.id,
             run.id,
@@ -4771,7 +4811,7 @@ class AssistantService:
                     )
         await self.workspace_service.link_conversation_to_note(
             session, user=user, workspace=workspace, note_id=note_id,
-            conversation_id=conversation_id,
+            conversation_id=conversation_id, approval_id=approval.id,
         )
         existing = await session.scalar(
             select(NoteConversationLink).where(

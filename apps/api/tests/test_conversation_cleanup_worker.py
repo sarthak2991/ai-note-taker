@@ -37,7 +37,12 @@ async def db_session() -> AsyncIterator[AsyncSession]:
     await engine.dispose()
 
 
-async def _candidate(session: AsyncSession, *, approval_status: str | None = None):
+async def _candidate(
+    session: AsyncSession,
+    *,
+    approval_status: str | None = None,
+    pending_transcript: list[dict[str, str]] | None = None,
+):
     user = User(google_subject="cleanup-user", email=" Person@Example.test ")
     workspace = Workspace(name="Cleanup workspace")
     session.add_all([user, workspace])
@@ -50,6 +55,7 @@ async def _candidate(session: AsyncSession, *, approval_status: str | None = Non
         workspace_id=workspace.id,
         created_by_user_id=user.id,
         updated_at=datetime.now(UTC) - timedelta(days=3),
+        pending_transcript=pending_transcript,
     )
     session.add(conversation)
     await session.flush()
@@ -150,7 +156,11 @@ async def test_preserves_conversation_with_unsettled_or_recoverable_approval(
 async def test_preserves_conversation_with_durable_link(
     db_session: AsyncSession, link_kind: str
 ) -> None:
-    user, workspace, conversation = await _candidate(db_session)
+    user, workspace, conversation = await _candidate(
+        db_session,
+        approval_status="rejected",
+        pending_transcript=[{"role": "user", "content": "linked transcript"}],
+    )
     if link_kind == "note":
         note = Note(workspace_id=workspace.id, drive_file_id="note", created_by_user_id=user.id)
         db_session.add(note)
@@ -170,6 +180,8 @@ async def test_preserves_conversation_with_durable_link(
     gateway = _Gateway([_drive_item(conversation.id)])
 
     assert await _worker(db_session, gateway).run_once() == 0
+    await db_session.refresh(conversation)
+    assert conversation.pending_transcript == [{"role": "user", "content": "linked transcript"}]
     assert gateway.trashed == []
 
 
@@ -186,7 +198,11 @@ async def test_preserves_ordinary_conversation_without_approval(db_session: Asyn
 async def test_preserves_conversation_while_another_run_is_active(
     db_session: AsyncSession,
 ) -> None:
-    user, workspace, conversation = await _candidate(db_session, approval_status="rejected")
+    user, workspace, conversation = await _candidate(
+        db_session,
+        approval_status="rejected",
+        pending_transcript=[{"role": "user", "content": "active run transcript"}],
+    )
     db_session.add(AiRun(
         workspace_id=workspace.id, conversation_id=conversation.id,
         requested_by_user_id=user.id, operation="update_note", status="running",
@@ -195,6 +211,10 @@ async def test_preserves_conversation_while_another_run_is_active(
     gateway = _Gateway([_drive_item(conversation.id)])
 
     assert await _worker(db_session, gateway).run_once() == 0
+    await db_session.refresh(conversation)
+    assert conversation.pending_transcript == [
+        {"role": "user", "content": "active run transcript"}
+    ]
     assert gateway.trashed == []
 
 
@@ -249,6 +269,105 @@ async def test_missing_drive_file_logs_reason(
 
     assert await _worker(db_session, gateway).run_once() == 0
     assert "reason=file_missing" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_clears_and_retires_old_rejected_transcript_without_drive_file(
+    db_session: AsyncSession,
+) -> None:
+    _, _, conversation = await _candidate(
+        db_session,
+        approval_status="rejected",
+        pending_transcript=[{"role": "user", "content": "private transcript"}],
+    )
+    gateway = _Gateway([])
+
+    count = await _worker(db_session, gateway).run_once()
+
+    await db_session.refresh(conversation)
+    assert count == 1
+    assert conversation.pending_transcript is None
+    assert conversation.deleted_at is not None
+    assert gateway.trashed == []
+
+
+@pytest.mark.anyio
+async def test_clears_pending_transcript_and_preserves_legacy_drive_cleanup(
+    db_session: AsyncSession,
+) -> None:
+    _, _, conversation = await _candidate(
+        db_session,
+        approval_status="rejected",
+        pending_transcript=[{"role": "assistant", "content": "draft"}],
+    )
+    gateway = _Gateway([_drive_item(conversation.id)])
+
+    count = await _worker(db_session, gateway).run_once()
+
+    await db_session.refresh(conversation)
+    assert count == 1
+    assert conversation.pending_transcript is None
+    assert conversation.deleted_at is not None
+    assert gateway.trashed == [("transcript-file", True)]
+
+
+@pytest.mark.anyio
+async def test_drive_failure_after_db_cleanup_keeps_legacy_file_eligible_for_retry(
+    db_session: AsyncSession,
+) -> None:
+    _, _, conversation = await _candidate(
+        db_session,
+        approval_status="rejected",
+        pending_transcript=[{"role": "user", "content": "expired"}],
+    )
+    old_updated_at = conversation.updated_at
+    gateway = _Gateway(RuntimeError("temporary Drive outage"))
+    worker = _worker(db_session, gateway)
+
+    assert await worker.run_once() == 1
+    await db_session.refresh(conversation)
+    assert conversation.pending_transcript is None
+    refreshed_updated_at = conversation.updated_at
+    if refreshed_updated_at.tzinfo is None:
+        refreshed_updated_at = refreshed_updated_at.replace(tzinfo=UTC)
+    assert refreshed_updated_at == old_updated_at
+
+    gateway.items = [_drive_item(conversation.id)]
+    assert await worker.run_once() == 1
+    assert gateway.trashed == [("transcript-file", True)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", ["pending", "approved", "recovery_required"])
+async def test_preserves_pending_transcript_for_unsettled_or_approved_work(
+    db_session: AsyncSession, status: str
+) -> None:
+    _, _, conversation = await _candidate(
+        db_session,
+        approval_status=status,
+        pending_transcript=[{"role": "user", "content": "keep"}],
+    )
+    gateway = _Gateway([])
+
+    assert await _worker(db_session, gateway).run_once() == 0
+    await db_session.refresh(conversation)
+    assert conversation.pending_transcript == [{"role": "user", "content": "keep"}]
+
+
+@pytest.mark.anyio
+async def test_preserves_recent_pending_transcript(db_session: AsyncSession) -> None:
+    _, _, conversation = await _candidate(
+        db_session,
+        approval_status="rejected",
+        pending_transcript=[{"role": "user", "content": "recent"}],
+    )
+    conversation.updated_at = datetime.now(UTC)
+    await db_session.commit()
+    gateway = _Gateway([])
+
+    assert await _worker(db_session, gateway).run_once() == 0
+    await db_session.refresh(conversation)
+    assert conversation.pending_transcript == [{"role": "user", "content": "recent"}]
 
 
 @pytest.mark.anyio

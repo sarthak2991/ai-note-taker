@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_notes.db.models import (
     Attachment,
     AiConversation,
+    AiRun,
+    ApprovalRequest,
     ContentExtraction,
     DriveChangeSubscription,
     DriveRoot,
@@ -863,42 +865,78 @@ class WorkspaceService:
             .limit(1)
         )
         linked_row = linked.first()
+        token: str | None = None
+        drive_parent_id: str | None = None
+        drive_marker = TRANSIENT_FILE_MARKER
         if linked_row is not None:
             note = linked_row[0]
             owner = await session.get(User, note.created_by_user_id)
             if owner is None:
                 return []
             token = await self.onboarding.get_drive_access_token(session, user=owner)
-            parent_id = note.scope_folder_id or (
+            drive_parent_id = note.scope_folder_id or (
                 note.drive_parent_ids[0] if note.drive_parent_ids else None
             )
-            if parent_id is None:
-                return []
-            _, transcripts = await self.conversations.read_file(
-                token, parent_id, marker=CONVERSATION_FILE_MARKER, target_id=note.id
-            )
+            drive_marker = CONVERSATION_FILE_MARKER
+            drive_target_id = note.id
         else:
             root = await session.scalar(
                 select(DriveRoot).where(DriveRoot.workspace_id == workspace.id)
             )
-            if root is None:
-                return []
-            token = await self.onboarding.get_drive_access_token(session, user=user)
+            if root is not None:
+                drive_parent_id = root.drive_file_id
+                drive_target_id = conversation_id
+                token = await self.onboarding.get_drive_access_token(session, user=user)
+            else:
+                drive_target_id = conversation_id
+        transcripts: list[dict[str, object]] = []
+        if token is not None and drive_parent_id is not None:
             _, transcripts = await self.conversations.read_file(
-                token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER,
-                target_id=conversation_id,
+                token, drive_parent_id, marker=drive_marker, target_id=drive_target_id,
             )
         transcript = next(
             (entry for entry in transcripts if entry.get("id") == conversation_id), None
         )
-        if transcript is None:
-            return []
-        messages = transcript.get("messages", [])
-        return [f"{message['role']}: {message['content']}" for message in messages[-message_limit:]]
+        ordered: list[tuple[str, str, int, str]] = []
+        if transcript is not None:
+            messages = transcript.get("messages", [])
+            if isinstance(messages, list):
+                ordered.extend(
+                    (
+                        str(message.get("created_at", "")),
+                        str(message.get("id", "")),
+                        index,
+                        f"{message['role']}: {message['content']}",
+                    )
+                    for index, message in enumerate(messages)
+                    if isinstance(message, dict)
+                    and isinstance(message.get("role"), str)
+                    and isinstance(message.get("content"), str)
+                )
+        conversation = await session.scalar(
+            select(AiConversation).where(
+                AiConversation.id == conversation_id,
+                AiConversation.workspace_id == workspace.id,
+                AiConversation.deleted_at.is_(None),
+            )
+        )
+        if conversation is not None:
+            for approval_id, pending in sorted((conversation.pending_transcript or {}).items()):
+                for index, message in enumerate(pending):
+                    ordered.append(
+                        (
+                            str(message.get("created_at", "")),
+                            approval_id,
+                            index,
+                            f"{message['role']}: {message['content']}",
+                        )
+                    )
+        ordered.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in ordered[-message_limit:]]
 
     async def link_conversation_to_note(
         self, session: AsyncSession, *, user: User, workspace: Workspace,
-        note_id: str, conversation_id: str,
+        note_id: str, conversation_id: str, approval_id: str | None = None,
     ) -> None:
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
         owner = await session.get(User, note.created_by_user_id)
@@ -955,18 +993,113 @@ class WorkspaceService:
                 if source is not None:
                     break
         destination = next((entry for entry in linked if entry.get("id") == conversation_id), None)
+        conversation = await session.get(AiConversation, conversation_id)
+        pending_by_approval = (
+            dict(conversation.pending_transcript or {})
+            if conversation is not None
+            else None
+        )
+        pending = (
+            pending_by_approval.get(approval_id)
+            if pending_by_approval is not None and approval_id is not None
+            else None
+        )
+        if pending:
+            if destination is None:
+                first_user_message = next(
+                    (
+                        entry.get("content", "")
+                        for entry in pending
+                        if isinstance(entry, dict) and entry.get("role") == "user"
+                    ),
+                    "",
+                )
+                destination = source or {
+                    "id": conversation_id,
+                    "title": str(first_user_message).strip()[:100]
+                    or "Assistant conversation",
+                    "created_at": utc_iso(conversation.created_at),
+                    "updated_at": utc_iso(),
+                    "messages": [],
+                }
+                linked.append(destination)
+            messages = destination.setdefault("messages", [])
+            if not isinstance(messages, list):
+                raise WorkspaceContentError("Conversation transcript is malformed.")
+            if not destination.get("title"):
+                first_user_message = next(
+                    (
+                        entry.get("content", "")
+                        for entry in pending
+                        if isinstance(entry, dict) and entry.get("role") == "user"
+                    ),
+                    "",
+                )
+                destination["title"] = str(first_user_message).strip()[:100] or "Assistant conversation"
+            staged = [
+                {
+                    "id": entry.get("id") or str(uuid4()),
+                    "role": entry["role"],
+                    "content": entry["content"],
+                    "created_at": entry.get("created_at") or utc_iso(),
+                }
+                for entry in pending
+                if isinstance(entry, dict)
+                and isinstance(entry.get("role"), str)
+                and isinstance(entry.get("content"), str)
+            ]
+            if staged:
+                existing_ids = {
+                    entry.get("id")
+                    for entry in messages
+                    if isinstance(entry, dict)
+                }
+                messages.extend(
+                    entry for entry in staged if entry["id"] not in existing_ids
+                )
+                destination["updated_at"] = utc_iso()
+                await self.conversations.write_file(
+                    token, parent_id, marker=CONVERSATION_FILE_MARKER,
+                    target_id=note.id, conversations=linked, item=linked_item,
+                )
         if source is not None and destination is None:
             linked.append(source)
             await self.conversations.write_file(
                 token, parent_id, marker=CONVERSATION_FILE_MARKER,
                 target_id=note.id, conversations=linked, item=linked_item,
             )
-        if source is not None and transient:
+            destination = source
+        if source is not None and transient and destination is not None:
             transient = [entry for entry in transient if entry.get("id") != conversation_id]
             await self.conversations.write_file(
                 token, root.drive_file_id, marker=TRANSIENT_FILE_MARKER,
                 target_id=conversation_id, conversations=transient, item=transient_item,
             )
+        link = await session.scalar(
+            select(NoteConversationLink).where(
+                NoteConversationLink.note_id == note.id,
+                NoteConversationLink.conversation_id == conversation_id,
+            )
+        )
+        if link is None:
+            session.add(NoteConversationLink(note_id=note.id, conversation_id=conversation_id))
+            await session.flush()
+        if conversation is not None and pending_by_approval:
+            settled_rejected_ids = set(
+                await session.scalars(
+                    select(ApprovalRequest.id)
+                    .join(AiRun, AiRun.id == ApprovalRequest.ai_run_id)
+                    .where(
+                        AiRun.conversation_id == conversation_id,
+                        ApprovalRequest.status == "rejected",
+                    )
+                )
+            )
+            if approval_id is not None:
+                settled_rejected_ids.add(approval_id)
+            for settled_id in settled_rejected_ids:
+                pending_by_approval.pop(settled_id, None)
+            conversation.pending_transcript = pending_by_approval or None
 
     async def get_note_update_grounding(
         self,

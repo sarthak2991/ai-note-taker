@@ -11,6 +11,8 @@ from sqlalchemy.pool import StaticPool
 from ai_notes.api.dependencies import AuthContext, get_auth_context, get_workspace_service
 from ai_notes.db.models import (
     AiConversation,
+    AiRun,
+    ApprovalRequest,
     Attachment,
     Base,
     ContentExtraction,
@@ -34,7 +36,10 @@ from ai_notes.integrations.google_drive import (
     GoogleDriveError,
 )
 from ai_notes.main import create_app
-from ai_notes.services.conversation_store import CONVERSATION_FILE_MARKER
+from ai_notes.services.conversation_store import (
+    CONVERSATION_FILE_MARKER,
+    decode_conversations,
+)
 from ai_notes.services.workspace import (
     WorkspaceConflictError,
     WorkspaceContentError,
@@ -1915,6 +1920,178 @@ async def test_note_conversation_view_returns_only_approved_linked_conversations
         "Update launch plan.",
         "Add the launch date.",
     ]
+
+
+@pytest.mark.anyio
+async def test_approved_pending_transcript_moves_only_settled_entries_to_note_drive_file(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Plan.md", content="# Plan"
+    )
+    conversation = AiConversation(
+        workspace_id=workspace.id,
+        created_by_user_id=user.id,
+        pending_transcript={
+            "approval-approved": [
+                {"id": "user-1", "role": "user", "content": "Update this note"},
+                {"id": "assistant-1", "role": "assistant", "content": "Add the launch date."},
+            ],
+            "approval-rejected": [
+                {"id": "user-2", "role": "user", "content": "Update other content"},
+                {"id": "assistant-2", "role": "assistant", "content": "Rejected proposal preview."},
+            ],
+            "approval-pending": [
+                {"id": "user-3", "role": "user", "content": "Still pending"},
+                {"id": "assistant-3", "role": "assistant", "content": "Pending proposal preview."},
+            ],
+        },
+    )
+    db_session.add(conversation)
+    await db_session.flush()
+    conversation_id = conversation.id
+    workspace_id = workspace.id
+    note_id = note.id
+    user_id = user.id
+    run = AiRun(
+        workspace_id=workspace.id,
+        conversation_id=conversation.id,
+        requested_by_user_id=user.id,
+        operation="update_note",
+        status="completed",
+    )
+    db_session.add(run)
+    await db_session.flush()
+    for approval_id, status in (
+        ("approval-approved", "executed"),
+        ("approval-rejected", "rejected"),
+        ("approval-pending", "pending"),
+    ):
+        db_session.add(
+            ApprovalRequest(
+                id=approval_id,
+                workspace_id=workspace.id,
+                ai_run_id=run.id,
+                requested_by_user_id=user.id,
+                status=status,
+                operation="update_note",
+                target_type="note",
+                target_id=note.id,
+                proposal={"operation": "update_note"},
+            )
+        )
+    await db_session.commit()
+    baseline_creates = drive.counter
+
+    await service.link_conversation_to_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        note_id=note.id,
+        conversation_id=conversation_id,
+        approval_id="approval-approved",
+    )
+    await db_session.rollback()
+    workspace = await db_session.get(Workspace, workspace_id)
+    user = await db_session.get(User, user_id)
+    conversation = await db_session.get(AiConversation, conversation_id)
+    assert workspace is not None and user is not None and conversation is not None
+    await service.link_conversation_to_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        note_id=note_id,
+        conversation_id=conversation_id,
+        approval_id="approval-approved",
+    )
+
+    assert conversation.pending_transcript == {
+        "approval-pending": [
+            {"id": "user-3", "role": "user", "content": "Still pending"},
+            {"id": "assistant-3", "role": "assistant", "content": "Pending proposal preview."},
+        ]
+    }
+    assert drive.counter >= baseline_creates + 1
+    note_conversation_file = next(
+        item
+        for item in drive.items.values()
+        if (item.app_properties or {}).get("ai_notes_type") == CONVERSATION_FILE_MARKER
+        and (item.app_properties or {}).get("note_id") == note.id
+    )
+    stored = decode_conversations(drive.content[note_conversation_file.id])
+    assert len(stored) == 1
+    assert [message["content"] for message in stored[0]["messages"]] == [
+        "Update this note",
+        "Add the launch date.",
+    ]
+    assert all(message.get("id") and message.get("created_at") for message in stored[0]["messages"])
+    assert stored[0]["title"] == "Update this note"
+    assert await db_session.scalar(
+        select(NoteConversationLink).where(
+            NoteConversationLink.note_id == note.id,
+            NoteConversationLink.conversation_id == conversation.id,
+        )
+    ) is not None
+
+
+@pytest.mark.anyio
+async def test_pending_transcript_remains_assistant_context_without_note_viewer_link(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Plan.md", content="# Plan"
+    )
+    conversation = AiConversation(
+        workspace_id=workspace.id,
+        created_by_user_id=user.id,
+        pending_transcript={
+            "approval-1": [
+                {
+                    "id": "message-1",
+                    "role": "user",
+                    "content": "Update this note",
+                    "created_at": "2026-12-23T12:00:00+00:00",
+                },
+                {
+                    "id": "message-2",
+                    "role": "assistant",
+                    "content": "Add the launch date.",
+                    "created_at": "2026-12-23T12:00:01+00:00",
+                },
+            ]
+        },
+    )
+    db_session.add(conversation)
+    await db_session.flush()
+
+    context = await service.read_conversation_context(
+        db_session,
+        user=user,
+        workspace=workspace,
+        conversation_id=conversation.id,
+        message_limit=10,
+    )
+    visible = await service.list_note_conversations(
+        db_session, user=user, workspace=workspace, note_id=note.id
+    )
+
+    assert context == [
+        "user: Update this note",
+        "assistant: Add the launch date.",
+    ]
+    assert visible == []
 
 
 @pytest.mark.anyio

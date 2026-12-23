@@ -3747,7 +3747,7 @@ async def test_add_to_note_answer_builds_the_update_prompt_on_the_backend(
         retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
-    await service.submit(
+    result = await service.submit(
         db_session,
         user=user,
         workspace=workspace,
@@ -4441,10 +4441,15 @@ async def test_update_drafting_uses_indexed_content_without_a_drive_read(
     )
 
     assert result.conversation_id == conversation_id
-    assert workspace_service.conversation_messages[conversation_id] == [
+    assert result.approval_id is not None
+    conversation = await db_session.get(AiConversation, conversation_id)
+    assert conversation is not None
+    staged = conversation.pending_transcript[result.approval_id]
+    assert [f"{entry['role']}: {entry['content']}" for entry in staged] == [
         "user: Update the plan",
         "assistant: Update the plan.",
     ]
+    assert workspace_service.conversation_messages == {}
     assert workspace_service.update_grounding_calls == ["note-1", "note-1"]
     # The explicit update preflight refreshes the selected live revision before
     # drafting; grounding itself continues to use indexed content without a Drive read.
@@ -4782,7 +4787,17 @@ async def test_write_proposal_requires_approval_then_executes(
 
     assert result.kind == "proposal"
     assert workspace_service.executed == []
+    conversation = await db_session.get(AiConversation, result.conversation_id)
+    assert conversation is not None
     assert result.approval_id is not None
+    staged = conversation.pending_transcript[result.approval_id]
+    assert [entry["role"] for entry in staged] == ["user", "assistant"]
+    assert [entry["content"] for entry in staged] == [
+        "Update this note",
+        "Replace the selected note body.",
+    ]
+    assert all(entry.get("id") and entry.get("created_at") for entry in staged)
+    assert workspace_service.conversation_messages == {}
     approval = await db_session.get(ApprovalRequest, result.approval_id)
     assert approval is not None
     assert approval.proposal["before"] == {
@@ -4837,7 +4852,7 @@ async def test_section_patches_create_independent_approvals_for_one_note(
         retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
     )
 
-    await service.submit(
+    result = await service.submit(
         db_session,
         user=user,
         workspace=workspace,
@@ -4860,6 +4875,18 @@ async def test_section_patches_create_independent_approvals_for_one_note(
         for approval in approvals
         if approval.proposal["patches"][0]["section"] == "Timeline"
     )
+    assert result.approval_id is not None
+    run = await db_session.get(AiRun, accepted.ai_run_id)
+    assert run is not None and run.conversation_id is not None
+    conversation = await db_session.get(AiConversation, run.conversation_id)
+    assert conversation is not None
+    assert set(conversation.pending_transcript) == {accepted.id, rejected.id}
+    for approval in (accepted, rejected):
+        staged = conversation.pending_transcript[approval.id]
+        assert [entry["content"] for entry in staged] == [
+            "Update the plan and timeline.",
+            approval.proposal["preview"],
+        ]
     await service.decide_approval(
         db_session, user=user, workspace=workspace, approval_id=accepted.id, approve=True
     )
