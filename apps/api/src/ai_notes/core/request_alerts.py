@@ -8,6 +8,10 @@ from typing import Literal
 
 logger = logging.getLogger(__name__)
 
+# Only these responses warrant an SMTP diagnostic alert. Other client errors
+# remain visible in request logs and operational events without sending email.
+REQUEST_ALERT_STATUS_CODES = frozenset({409, 413, 500, 502, 503})
+
 
 def send_request_error_email(
     settings,

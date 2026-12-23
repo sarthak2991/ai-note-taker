@@ -33,8 +33,9 @@ ai-note-taker/
   dependencies. The API wheel includes the shared proposal Markdown JavaScript asset.
 - `apps/api/src/ai_notes/main.py` constructs FastAPI, applies CORS, adds request
   correlation, and mounts versioned routers. Each HTTP request receives a fresh
-  server UUID; 4xx/5xx responses can email the request-isolated formatted log file
-  as an attachment through optional SMTP settings without changing the public error contract.
+  server UUID; only 409, 413, 500, 502, and 503 responses can email the
+  request-isolated formatted log file as an attachment through optional SMTP settings
+  without changing the public error contract.
   The middleware logs request start and response preparation with status and request ID.
   An outer ASGI layer keeps capture open through the final response-body send, then
   logs whether the alert was sent, skipped, or failed. The final send confirms handoff
@@ -50,10 +51,11 @@ ai-note-taker/
   Request logs carry `scope=system`, a request or operation identifier, and the
   emitting `source=file:line`; exception logs retain their traceback for the failing call site.
   A contextvar-backed handler writes every formatted record to a unique temporary file per
-  request, isolated across concurrent requests. On 4xx/5xx, `core/request_alerts.py` attaches
-  the captured file through the final response-body send and alert preparation to the
-  SMTP alert; the temporary file is removed after delivery is attempted. Send outcomes
-  are recorded in server logs after the attachment snapshot is made.
+  request, isolated across concurrent requests. For alert-eligible 409, 413, 500, 502,
+  and 503 responses, `core/request_alerts.py` attaches the captured file through the
+  final response-body send and alert preparation to the SMTP alert; the temporary file
+  is removed after delivery is attempted. Send outcomes are recorded in server logs
+  after the attachment snapshot is made.
 - `apps/api/src/ai_notes/api/routes/internal_logs.py` exposes a privacy-safe,
   newest-first operational-event viewer only to email addresses configured for internal access.
   It filters by service, API, level/status, method, actor, request ID, search text, and time;
@@ -769,7 +771,7 @@ flowchart TD
     API --> C[Typed configuration]
     API --> L[Correlated system logs with source file and line]
     L -->|generated request UUID context| RC[Request isolated temporary log file]
-    RC -->|final ASGI body send; 4xx/5xx only; SMTP optional| EM[Email summary with request log snapshot through response handoff]
+    RC -->|final ASGI body send; 409/413/500/502/503 only; SMTP optional| EM[Email summary with request log snapshot through response handoff]
     EM -->|sent, skipped, or failed with request ID| L
     API --> LAUD[No transcript persistence in LLM audit path]
     API --> EH[Safe error boundary]

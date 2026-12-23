@@ -68,7 +68,7 @@ async def test_http_request_ids_are_fresh_and_failures_email_captured_logs(
         logger.error("diagnostic traceback marker")
         from fastapi import HTTPException
 
-        raise HTTPException(status_code=422, detail="invalid")
+        raise HTTPException(status_code=409, detail="conflict")
 
     @isolated_app.get("/test-success")
     async def succeed() -> dict[str, str]:
@@ -81,13 +81,13 @@ async def test_http_request_ids_are_fresh_and_failures_email_captured_logs(
         second = await client.get("/test-failure", headers={"x-request-id": "caller-id"})
         success = await client.get("/test-success")
 
-    assert first.status_code == 422
-    assert second.status_code == 422
+    assert first.status_code == 409
+    assert second.status_code == 409
     assert first.headers["x-request-id"] != "caller-id"
     assert first.headers["x-request-id"] != second.headers["x-request-id"]
     assert first.headers["x-request-id"] == alerts[0]["request_id"]
     assert second.headers["x-request-id"] == alerts[1]["request_id"]
-    assert alerts[0]["status_code"] == 422
+    assert alerts[0]["status_code"] == 409
     assert "diagnostic traceback marker" in alerts[0]["captured_file_text"]
     assert alerts[0]["request_id"] in alerts[0]["captured_file_text"]
     assert "Request handling started scope=system" in alerts[0]["captured_file_text"]
@@ -96,13 +96,45 @@ async def test_http_request_ids_are_fresh_and_failures_email_captured_logs(
     assert alerts[0]["captured_file_text"].index("Request handling started") < alerts[0]["captured_file_text"].index(
         "Request response prepared"
     )
-    assert "method=GET path=/test-failure status=422" in alerts[0]["captured_file_text"]
+    assert "method=GET path=/test-failure status=409" in alerts[0]["captured_file_text"]
     assert "source=main.py:" in alerts[0]["captured_file_text"]
     assert "exception_origin=test_request_alerts.py:" in alerts[0]["captured_file_text"]
     assert not alerts[0]["captured_file_path"].exists()
     assert not alerts[1]["captured_file_path"].exists()
     assert success.status_code == 200
     assert len(alerts) == 2
+
+
+@pytest.mark.anyio
+async def test_only_configured_http_statuses_trigger_email_alerts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.responses import Response
+    from httpx import ASGITransport, AsyncClient
+
+    from ai_notes import main
+
+    alerts: list[int] = []
+
+    def capture_alert(settings, **kwargs) -> None:
+        alerts.append(kwargs["status_code"])
+
+    monkeypatch.setattr(main, "send_request_error_email", capture_alert)
+    isolated_app = main.create_app()
+
+    @isolated_app.get("/status/{status_code}")
+    async def status_response(status_code: int) -> Response:
+        return Response(status_code=status_code)
+
+    statuses = (400, 401, 403, 404, 405, 409, 413, 422, 429, 500, 502, 503)
+    expected_alert_statuses = {409, 413, 500, 502, 503}
+    transport = ASGITransport(app=isolated_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        responses = [await client.get(f"/status/{status_code}") for status_code in statuses]
+
+    assert [response.status_code for response in responses] == list(statuses)
+    expected_alerts = [status_code for status_code in statuses if status_code in expected_alert_statuses]
+    assert alerts == expected_alerts
 
 
 @pytest.mark.anyio

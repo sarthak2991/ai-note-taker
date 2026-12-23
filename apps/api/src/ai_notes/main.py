@@ -40,7 +40,7 @@ from ai_notes.core.logging import (
     reset_request_capture,
     request_id_context,
 )
-from ai_notes.core.request_alerts import send_request_error_email
+from ai_notes.core.request_alerts import REQUEST_ALERT_STATUS_CODES, send_request_error_email
 from ai_notes.db.models import Base, OperationalEvent
 from ai_notes.db.session import engine, session_factory
 from ai_notes.mcp.server import create_mcp_server
@@ -90,7 +90,7 @@ class RequestCompletionCapture:
                     scope_fields, request_id, method, path, status_code,
                     round((perf_counter() - started_at) * 1000),
                 )
-                if status_code is not None and status_code >= 400:
+                if status_code in REQUEST_ALERT_STATUS_CODES:
                     try:
                         outcome = await asyncio.to_thread(
                             send_request_error_email, settings, request_id=request_id,
