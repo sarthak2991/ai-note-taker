@@ -11,7 +11,7 @@ orchestrator:
 roles:
   requirements_noter:
     prompt: roles/requirements-noter.md
-    model: GPT-6 medium
+    model: GPT-6 Sol light
     reports_to: orchestrator
   senior_designer:
     prompt: roles/senior-designer.md
