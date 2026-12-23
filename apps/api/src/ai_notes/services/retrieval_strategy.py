@@ -115,7 +115,15 @@ class RetrievalStrategyRouter:
                 normalized,
                 re.I,
             )
+        if title_match is None:
+            title_match = re.search(
+                r"\b(?:in|from)\s+(?:the\s+)?([\w][\w_-]{2,100})\s*$",
+                normalized,
+                re.I,
+            )
         requested = re.sub(r"[\"'“][^\"'”]+[\"'”]", " ", normalized)
+        if title_match is not None:
+            requested = requested.replace(title_match.group(1), " ")
         requested = re.sub(
             r"^(?:please\s+)?(?:what|which|who|when|where|why|how)\b(?:\s+does|\s+did|\s+are|\s+is|\s+do)?\s*",
             "", requested, flags=re.I,
@@ -125,11 +133,11 @@ class RetrievalStrategyRouter:
             "", requested, flags=re.I,
         )
         requested = re.sub(r"\b(?:in|from|of)\s+(?:the\s+)?(?:document|file|note)\b.*$", "", requested, flags=re.I)
-        stop = {"the", "a", "an", "is", "are", "was", "were", "do", "does", "did", "what", "which", "who", "when", "where", "why", "how", "say", "says", "said", "discuss", "discusses", "discussed", "of", "in", "on", "for", "to", "and", "or", "with", "about", "please", "me", "you", "this", "that", "document", "file", "note", "mentioned", "sections", "section", "topics", "topic", "chapters", "chapter", "parts", "part", "aspects", "aspect", "whole", "entire"}
+        stop = {"the", "a", "an", "is", "are", "was", "were", "do", "does", "did", "what", "which", "who", "when", "where", "why", "how", "say", "says", "said", "discuss", "discusses", "discussed", "of", "in", "on", "for", "from", "to", "and", "or", "with", "about", "please", "me", "you", "this", "that", "document", "file", "note", "mentioned", "sections", "section", "topics", "topic", "chapters", "chapter", "parts", "part", "aspects", "aspect", "whole", "entire", "fetch", "retrieve", "pull"}
         terms = [word for word in re.findall(r"[\w'-]+", requested) if word.casefold() not in stop]
         topics = tuple(" ".join(terms[index:index + 2]) for index in range(0, len(terms), 2))[:5]
         broad = bool(re.search(
-            r"\b(whole|entire|overall|all|complete|summari[sz]e|overview|key points|main points)\b",
+            r"\b(whole|entire|overall|all|complete|summari[sz]e|overview|key points|main points|list|fetch|retrieve|pull)\b",
             normalized, re.I,
         ))
         topic_intent = bool(re.search(

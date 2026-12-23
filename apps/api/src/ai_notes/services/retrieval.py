@@ -407,6 +407,11 @@ class RetrievalService:
         candidate_scope: str | None = None,
         scope_folder_id: str | None = None,
         note_only: bool = False,
+        document_title: str | None = None,
+        section_topic: str | None = None,
+        has_equation: bool = False,
+        has_table: bool = False,
+        metadata_topics: tuple[str, ...] = (),
         post_rrf_cosine_threshold: float | None = None,
         rerank: bool = False,
     ) -> list[RetrievedChunk]:
@@ -535,10 +540,22 @@ class RetrievalService:
                 )
             )
         )
+        rows = [("note", *row) for row in note_rows] + [
+            ("attachment", *row) for row in attachment_rows
+        ]
+        if document_title or section_topic or has_equation or has_table or metadata_topics:
+            rows = await self._filter_rows_by_metadata(
+                session,
+                rows,
+                document_title=document_title,
+                section_topic=section_topic,
+                has_equation=has_equation,
+                has_table=has_table,
+                topics=metadata_topics,
+            )
         results = await self._rank(
             session,
-            [("note", *row) for row in note_rows]
-            + [("attachment", *row) for row in attachment_rows],
+            rows,
             prompt=prompt,
             limit=limit,
             min_score=min_score,
@@ -546,6 +563,84 @@ class RetrievalService:
             rerank=rerank,
         )
         return results
+
+    async def _filter_rows_by_metadata(
+        self,
+        session: AsyncSession,
+        rows: list[tuple[object, ...]],
+        *,
+        document_title: str | None,
+        section_topic: str | None,
+        has_equation: bool,
+        has_table: bool,
+        topics: tuple[str, ...],
+    ) -> list[tuple[object, ...]]:
+        """Apply broad-route metadata constraints before score ranking."""
+        if not rows:
+            return rows
+        chunk_ids = [row[1].id for row in rows]
+        cards = await session.scalars(
+            select(ChunkCard)
+            .where(ChunkCard.content_chunk_id.in_(chunk_ids))
+            .order_by(ChunkCard.created_at.desc())
+        )
+        cards_by_chunk: dict[str, ChunkCard] = {}
+        for card in cards:
+            cards_by_chunk.setdefault(card.content_chunk_id, card)
+
+        title_query = " ".join(document_title.casefold().split()) if document_title else ""
+        section_query = " ".join(section_topic.casefold().split()) if section_topic else ""
+        topic_queries = tuple(" ".join(topic.casefold().split()) for topic in topics if topic.strip())
+
+        def matches(row: tuple[object, ...], *, soft_topics: bool = True) -> bool:
+            _source_type, chunk, _embedding, source, _revision = row
+            card = cards_by_chunk.get(chunk.id)
+            if title_query:
+                available_titles = (
+                    getattr(source, "drive_name", None) or "",
+                    card.document_title if card else "",
+                    *(card.document_title_candidates or () if card else ()),
+                )
+                if not any(
+                    title_query in " ".join(title.casefold().split())
+                    for title in available_titles if title
+                ):
+                    return False
+            section_metadata = " ".join(
+                " ".join(
+                    value for value in (
+                        *(chunk.section_path or ()), card.section_topic if card else ""
+                    ) if value
+                ).casefold().split()
+            )
+            if section_query and section_query not in section_metadata:
+                return False
+            # Cardless chunks remain eligible when card-only flags are unavailable.
+            if card is not None and has_equation and not card.has_equation:
+                return False
+            if card is not None and has_table and not card.has_table:
+                return False
+            if topic_queries and card is not None and soft_topics:
+                metadata = " ".join((*(card.topics or ()), card.section_topic, card.document_title)).casefold()
+                if not any(topic in metadata for topic in topic_queries):
+                    return False
+            return True
+
+        constrained = [row for row in rows if matches(row)]
+        if topic_queries and not any(
+            card is not None
+            and any(
+                topic in " ".join((*(card.topics or ()), card.section_topic, card.document_title)).casefold()
+                for topic in topic_queries
+            )
+            for card in cards_by_chunk.values()
+        ):
+            # Match CardContextBuilder's soft metadata behavior when nothing matches.
+            constrained = [
+                row for row in rows
+                if matches(row, soft_topics=False)
+            ]
+        return constrained
 
     async def _rank(
         self,

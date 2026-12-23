@@ -44,6 +44,7 @@ def test_router_rejects_unknown_or_incomplete_metadata() -> None:
     [
         ('What does "Launch Brief" say about approvals?', RetrievalStrategy.TOPIC_HYBRID, "Launch Brief"),
         ("Summarize the whole project plan", RetrievalStrategy.BROAD_DOCUMENT, None),
+        ("fetch me problems from neetcode_150", RetrievalStrategy.BROAD_DOCUMENT, "neetcode_150"),
         ("What topics are covered in the plan?", RetrievalStrategy.TOPIC_HYBRID, None),
         ("When is the review scheduled?", RetrievalStrategy.QA_HYBRID, None),
     ],
@@ -56,7 +57,7 @@ def test_preprocess_answer_query_routes_named_document_broad_topic_and_qa(
     assert decision.strategy == expected_strategy
     assert decision.constraints.document_title == expected_title
     assert len(decision.topics) <= 5
-    if expected_title is not None:
+    if expected_title == "Launch Brief":
         assert "approvals" in " ".join(decision.topics).casefold()
 
 

@@ -76,6 +76,33 @@ async def test_knowledge_answer_routes_without_selected_attachment_ids() -> None
 
 
 @pytest.mark.anyio
+async def test_knowledge_answer_leaves_exact_named_broad_prompt_for_shared_preprocessing() -> None:
+    assistant = FakeAssistant(
+        AssistantReply(
+            "conversation", "run", "answer_from_notes", "answer", "Found problems.",
+            (Citation("chunk-1", "note-1", None, "note", "drive", "neetcode_150", "rev-1"),),
+            None, None, retrieval_strategy=RetrievalStrategy.BROAD_DOCUMENT,
+        )
+    )
+    service = McpKnowledgeService(assistant=assistant)  # type: ignore[arg-type]
+    prompt = "fetch me problems from neetcode_150"
+
+    result = await service.answer(
+        None,
+        user=User(id="user", google_subject="subject", email="owner@example.test"),
+        workspace=Workspace(id="workspace", name="Workspace"),
+        question=prompt,
+        note_ids=[],
+    )
+
+    call = assistant.calls[0]
+    assert call["prompt"] == prompt
+    assert call["retrieval_strategy"] is None
+    assert call.get("attachment_ids") in (None, [])
+    assert result.retrieval_strategy == RetrievalStrategy.BROAD_DOCUMENT
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("strategy", [RetrievalStrategy.QA_HYBRID, RetrievalStrategy.TOPIC_HYBRID])
 async def test_knowledge_service_forwards_requested_retrieval_strategy(
     strategy: RetrievalStrategy,

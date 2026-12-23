@@ -42,6 +42,11 @@ async def _retrieve(
     model_path: str,
     reranker: Any = None,
     post_rrf_cosine_threshold: float | None = None,
+    document_title: str | None = None,
+    section_topic: str | None = None,
+    has_equation: bool = False,
+    has_table: bool = False,
+    metadata_topics: tuple[str, ...] = (),
 ) -> list[Any]:
     if strategy == "qa_hybrid" or not attachment_ids:
         retrieval_kwargs: dict[str, Any] = {
@@ -51,6 +56,16 @@ async def _retrieve(
             "limit": limit,
             "rerank": reranker is not None,
         }
+        if strategy == "broad_document" and (
+            document_title or section_topic or has_equation or has_table or metadata_topics
+        ):
+            retrieval_kwargs.update(
+                document_title=document_title,
+                section_topic=section_topic,
+                has_equation=has_equation,
+                has_table=has_table,
+                metadata_topics=metadata_topics,
+            )
         if post_rrf_cosine_threshold is not None:
             retrieval_kwargs["post_rrf_cosine_threshold"] = post_rrf_cosine_threshold
         rows = await service.retrieve_workspace(session, **retrieval_kwargs)
@@ -136,6 +151,10 @@ async def inspect_db_retrieval(
         raise ValueError("invalid_retrieval_strategy")
     decision = RetrievalStrategyRouter.preprocess_answer_query(prompt) if auto_route else None
     effective_strategy = decision.strategy.value if decision is not None else strategy
+    metadata_decision = decision or (
+        RetrievalStrategyRouter.preprocess_answer_query(prompt)
+        if effective_strategy == "broad_document" and not attachment_ids else None
+    )
     if auto_route and attachment_ids:
         raise ValueError("auto_route_does_not_accept_attachment_ids")
 
@@ -184,6 +203,14 @@ async def inspect_db_retrieval(
                         "query_encoder": encoder,
                         "model_path": settings.content_embedding_model_path,
                     }
+                    if metadata_decision is not None:
+                        retrieve_kwargs.update(
+                            document_title=metadata_decision.constraints.document_title,
+                            section_topic=metadata_decision.constraints.section_topic,
+                            has_equation=metadata_decision.constraints.has_equation,
+                            has_table=metadata_decision.constraints.has_table,
+                            metadata_topics=metadata_decision.topics,
+                        )
                     use_qa_options = effective_strategy == "qa_hybrid"
                     if reranker is not None and use_qa_options:
                         retrieve_kwargs["reranker"] = reranker

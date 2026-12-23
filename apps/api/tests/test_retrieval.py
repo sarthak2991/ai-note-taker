@@ -371,3 +371,42 @@ def test_card_description_embedding_reencodes_when_models_do_not_match() -> None
     )
 
     assert retrieval._card_description_embedding(card) == (1.0, 0.0)
+
+
+@pytest.mark.anyio
+async def test_document_title_metadata_filter_removes_unrelated_rows_before_ranking() -> None:
+    class Session:
+        async def scalars(self, *_: object, **__: object) -> list[object]:
+            return [
+                SimpleNamespace(
+                    content_chunk_id="named", document_title="NeetCode 150",
+                    document_title_candidates=["neetcode_150"], section_topic="Problems",
+                    topics=["problems"],
+                )
+            ]
+
+    rows = [
+        (
+            "note",
+            SimpleNamespace(id=chunk_id, section_path=()),
+            None,
+            SimpleNamespace(drive_name=name),
+            SimpleNamespace(),
+        )
+        for chunk_id, name in (("named", "neetcode_150.md"), ("unrelated", "Cooking.md"))
+    ]
+    retrieval = RetrievalService(
+        encoder=_EmbeddingEncoder(), model_name="test-model", model_revision="test-revision"
+    )
+
+    filtered = await retrieval._filter_rows_by_metadata(  # type: ignore[arg-type]
+        Session(),  # type: ignore[arg-type]
+        rows,
+        document_title="neetcode_150",
+        section_topic=None,
+        has_equation=False,
+        has_table=False,
+        topics=(),
+    )
+
+    assert [row[1].id for row in filtered] == ["named"]

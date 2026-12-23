@@ -664,14 +664,18 @@ class AssistantService:
         effective_retrieval_strategy = retrieval_strategy
         answer_topics: tuple[str, ...] = ()
         answer_document_title: str | None = None
+        answer_section_topic: str | None = None
+        answer_has_equation = False
+        answer_has_table = False
         if route == AssistantRoute.ANSWER_FROM_NOTES:
+            preprocessed_decision = RetrievalStrategyRouter.preprocess_answer_query(prompt)
             if effective_retrieval_strategy is None:
                 router_key_missing = self.credential_service is not None and (
                     (active_provider.provider_name == "groq" and not router_api_keys.get("groq"))
                     or (active_provider.provider_name == "best_fit" and not router_api_keys)
                 )
                 query_decision = (
-                    RetrievalStrategyRouter.preprocess_answer_query(prompt)
+                    preprocessed_decision
                     if router_key_missing
                     else await self._answer_retrieval_decision(
                         provider=active_provider, prompt=prompt, workspace=workspace, user=user,
@@ -682,14 +686,25 @@ class AssistantService:
                 )
                 effective_retrieval_strategy = query_decision.strategy
             else:
-                query_decision = None
-        if route == AssistantRoute.ANSWER_FROM_NOTES and query_decision is not None:
+                query_decision = preprocessed_decision
+            if query_decision.constraints.document_title is None and preprocessed_decision.constraints.document_title:
+                query_decision = replace(
+                    query_decision,
+                    constraints=replace(
+                        query_decision.constraints,
+                        document_title=preprocessed_decision.constraints.document_title,
+                    ),
+                )
+        if route == AssistantRoute.ANSWER_FROM_NOTES:
             answer_topics = tuple(dict.fromkeys(
                 topic for topic in (
                     query_decision.constraints.section_topic, *query_decision.topics
                 ) if topic
             ))
             answer_document_title = query_decision.constraints.document_title
+            answer_section_topic = query_decision.constraints.section_topic
+            answer_has_equation = query_decision.constraints.has_equation
+            answer_has_table = query_decision.constraints.has_table
         if progress and route == AssistantRoute.CREATE_NOTE:
             await progress("Finding supporting content", None, None)
         elif progress and route == AssistantRoute.UPDATE_NOTE and attachment_ids:
@@ -710,6 +725,9 @@ class AssistantService:
             retrieval_strategy=effective_retrieval_strategy,
             retrieval_topics=answer_topics,
             retrieval_document_title=answer_document_title,
+            retrieval_section_topic=answer_section_topic,
+            retrieval_has_equation=answer_has_equation,
+            retrieval_has_table=answer_has_table,
             additional_sources=additional_sources if route == AssistantRoute.UPDATE_NOTE else None,
         )
         if additional_sources and route != AssistantRoute.UPDATE_NOTE:
@@ -4042,6 +4060,9 @@ class AssistantService:
         retrieval_strategy: RetrievalStrategy | None = None,
         retrieval_topics: tuple[str, ...] = (),
         retrieval_document_title: str | None = None,
+        retrieval_section_topic: str | None = None,
+        retrieval_has_equation: bool = False,
+        retrieval_has_table: bool = False,
         additional_sources: list[GroundingSource] | None = None,
     ) -> list[GroundingSource]:
         effective_strategy = retrieval_strategy or RetrievalStrategy.QA_HYBRID
@@ -4058,6 +4079,9 @@ class AssistantService:
                 strategy=effective_strategy,
                 topics=retrieval_topics,
                 document_title=retrieval_document_title,
+                section_topic=retrieval_section_topic,
+                has_equation=retrieval_has_equation,
+                has_table=retrieval_has_table,
             )
             if route == AssistantRoute.ANSWER_FROM_NOTES:
                 RetrievalStrategyRouter.log_candidate_count(
@@ -4576,6 +4600,9 @@ class AssistantService:
         strategy: RetrievalStrategy = RetrievalStrategy.QA_HYBRID,
         topics: tuple[str, ...] = (),
         document_title: str | None = None,
+        section_topic: str | None = None,
+        has_equation: bool = False,
+        has_table: bool = False,
     ) -> list[GroundingSource]:
         if self.retrieval_service is None:
             raise AssistantUnavailableError("Workspace grounding is unavailable on this server.")
@@ -4594,6 +4621,13 @@ class AssistantService:
             viewer_user_id=user.id,
             post_rrf_cosine_threshold=post_rrf_cosine_threshold,
             rerank=rerank,
+            document_title=(
+                document_title if strategy == RetrievalStrategy.BROAD_DOCUMENT else None
+            ),
+            section_topic=section_topic if strategy == RetrievalStrategy.BROAD_DOCUMENT else None,
+            has_equation=has_equation if strategy == RetrievalStrategy.BROAD_DOCUMENT else False,
+            has_table=has_table if strategy == RetrievalStrategy.BROAD_DOCUMENT else False,
+            metadata_topics=topics if strategy == RetrievalStrategy.BROAD_DOCUMENT else (),
         )
         if strategy == RetrievalStrategy.TOPIC_HYBRID and topics:
             topic_terms = {topic.casefold() for topic in topics}
@@ -4677,7 +4711,15 @@ class AssistantService:
                 resolved_sources = title_matches + [
                     source for source in resolved_sources if source not in title_matches
                 ]
-        resolved_sources = resolved_sources[:self.retrieval_limit]
+        final_limit = (
+            16
+            if strategy in {
+                RetrievalStrategy.BROAD_DOCUMENT,
+                RetrievalStrategy.TOPIC_HYBRID,
+            }
+            else self.retrieval_limit
+        )
+        resolved_sources = resolved_sources[:final_limit]
         sources: list[GroundingSource] = []
         total = 0
         for source in resolved_sources:

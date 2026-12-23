@@ -75,6 +75,7 @@ from ai_notes.services.assistant import (
     AssistantCapacityError,
     AssistantConflictError,
     AssistantError,
+    NoWorkspaceEvidenceError,
     AssistantService,
     AssistantUnavailableError,
     Citation,
@@ -495,7 +496,7 @@ def _update_flow_chunk(
 
 
 @pytest.mark.anyio
-async def test_workspace_sources_prioritize_named_document_with_cardless_note() -> None:
+async def test_broad_workspace_sources_filter_to_named_document_before_ranking() -> None:
     chunks = [
         RetrievedChunk(
             chunk_id="other-note-chunk", note_id="other-note", attachment_id=None,
@@ -516,7 +517,8 @@ async def test_workspace_sources_prioritize_named_document_with_cardless_note() 
 
         async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
             self.calls.append(kwargs)
-            return chunks
+            title = str(kwargs.get("document_title") or "").casefold()
+            return [chunk for chunk in chunks if title in chunk.name.casefold()] if title else chunks
 
     class Workspace:
         async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
@@ -539,12 +541,120 @@ async def test_workspace_sources_prioritize_named_document_with_cardless_note() 
         user=SimpleNamespace(id="viewer"),  # type: ignore[arg-type]
         workspace=SimpleNamespace(id="workspace"),  # type: ignore[arg-type]
         prompt='What does "Launch Brief" say about approvals?',
+        strategy=RetrievalStrategy.BROAD_DOCUMENT,
         document_title="Launch Brief",
     )
 
-    assert [source.note_id for source in sources] == ["named-note", "other-note"]
+    assert [source.note_id for source in sources] == ["named-note"]
     assert all(not source.content.startswith("Card description:") for source in sources)
     assert retrieval.calls[0]["limit"] == service.retrieval_limit * 4
+    assert retrieval.calls[0]["document_title"] == "Launch Brief"
+
+
+@pytest.mark.anyio
+async def test_broad_workspace_sources_return_no_evidence_when_named_document_does_not_match() -> None:
+    unrelated = RetrievedChunk(
+        chunk_id="other-note-chunk", note_id="other-note", attachment_id=None,
+        source_type="note", drive_file_id="drive-other", name="Other.md",
+        revision_id="revision-1", text="Unrelated note evidence.",
+        section_path=("Notes",), line_start=1, line_end=1,
+    )
+
+    class Retrieval:
+        calls: list[dict[str, object]] = []
+
+        async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            self.calls.append(kwargs)
+            title = str(kwargs.get("document_title") or "").casefold()
+            return [unrelated] if title in unrelated.name.casefold() else []
+
+    class Workspace:
+        async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
+            return NoteView(
+                id=note_id, drive_file_id="drive-other", name="Other.md",
+                mime_type="text/markdown", parent_ids=("root",), trashed=False,
+                modified_at=datetime.now(UTC), revision_id="revision-1",
+                content="body", extraction_status="indexed",
+            )
+
+    retrieval = Retrieval()
+    service = AssistantService(
+        workspace_service=Workspace(),  # type: ignore[arg-type]
+        provider=object(),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(NoWorkspaceEvidenceError):
+        await service._workspace_sources(
+            None,  # type: ignore[arg-type]
+            user=SimpleNamespace(id="viewer"),  # type: ignore[arg-type]
+            workspace=SimpleNamespace(id="workspace"),  # type: ignore[arg-type]
+            prompt="fetch me problems from neetcode_150",
+            strategy=RetrievalStrategy.BROAD_DOCUMENT,
+            document_title="neetcode_150",
+        )
+    assert retrieval.calls[0]["document_title"] == "neetcode_150"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("strategy", "expected_sources", "expected_candidate_limit"),
+    [
+        (RetrievalStrategy.BROAD_DOCUMENT, 16, 32),
+        (RetrievalStrategy.TOPIC_HYBRID, 16, 32),
+        (RetrievalStrategy.QA_HYBRID, 8, 8),
+    ],
+)
+async def test_workspace_sources_apply_strategy_specific_final_limit(
+    strategy: RetrievalStrategy,
+    expected_sources: int,
+    expected_candidate_limit: int,
+) -> None:
+    chunks = [
+        RetrievedChunk(
+            chunk_id=f"chunk-{index}", note_id=f"note-{index}", attachment_id=None,
+            source_type="note", drive_file_id=f"drive-{index}", name=f"Guide {index}.md",
+            revision_id="revision-1", text=f"Evidence {index}.",
+            section_path=("target topic",), line_start=1, line_end=1,
+        )
+        for index in range(20)
+    ]
+
+    class Retrieval:
+        calls: list[dict[str, object]] = []
+
+        async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            self.calls.append(kwargs)
+            return chunks
+
+    class Workspace:
+        async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
+            suffix = note_id.removeprefix("note-")
+            return NoteView(
+                id=note_id, drive_file_id=f"drive-{suffix}", name=f"Guide {suffix}.md",
+                mime_type="text/markdown", parent_ids=("root",), trashed=False,
+                modified_at=datetime.now(UTC), revision_id="revision-1",
+                content="body", extraction_status="indexed",
+            )
+
+    retrieval = Retrieval()
+    service = AssistantService(
+        workspace_service=Workspace(),  # type: ignore[arg-type]
+        provider=object(),
+        retrieval_service=retrieval,  # type: ignore[arg-type]
+    )
+    sources = await service._workspace_sources(
+        None,  # type: ignore[arg-type]
+        user=SimpleNamespace(id="viewer"),  # type: ignore[arg-type]
+        workspace=SimpleNamespace(id="workspace"),  # type: ignore[arg-type]
+        prompt="Summarize the target topic.",
+        strategy=strategy,
+        topics=("target topic",) if strategy == RetrievalStrategy.TOPIC_HYBRID else (),
+        document_title="Guide" if strategy == RetrievalStrategy.BROAD_DOCUMENT else None,
+    )
+
+    assert len(sources) == expected_sources
+    assert retrieval.calls[0]["limit"] == expected_candidate_limit
 
 
 class FakeUpdateRetrieval:
@@ -2784,10 +2894,33 @@ async def test_answer_retrieval_router_falls_back_when_provider_fails(failure: s
 async def test_explicit_answer_strategy_skips_llm_router(db_session: AsyncSession) -> None:
     user, workspace = await context(db_session)
     provider = FakeProvider(GeneratedResult(kind="answer", answer="A grounded answer."))
+
+    class NamedWorkspace(FakeWorkspaceService):
+        async def get_note(self, *_: object, note_id: str, **__: object) -> NoteView:
+            return NoteView(
+                id=note_id, drive_file_id=f"drive-{note_id}", name="neetcode_150.md",
+                mime_type="text/markdown", parent_ids=("root",), trashed=False,
+                modified_at=datetime.now(UTC), revision_id="revision-1",
+                content="problem evidence", extraction_status="indexed",
+            )
+
+    class NamedRetrieval:
+        calls: list[dict[str, object]] = []
+
+        async def retrieve_workspace(self, *_: object, **kwargs: object) -> list[RetrievedChunk]:
+            self.calls.append(kwargs)
+            return [RetrievedChunk(
+                chunk_id="neetcode-chunk", note_id="note-1", attachment_id=None,
+                source_type="note", drive_file_id="drive-note-1", name="neetcode_150.md",
+                revision_id="revision-1", text="problem evidence", section_path=("Arrays",),
+                line_start=1, line_end=1,
+            )]
+
+    retrieval = NamedRetrieval()
     service = AssistantService(
-        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        workspace_service=NamedWorkspace(),  # type: ignore[arg-type]
         provider=provider,
-        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+        retrieval_service=retrieval,  # type: ignore[arg-type]
     )
 
     async def unexpected_router(**_: object) -> None:
@@ -2795,12 +2928,13 @@ async def test_explicit_answer_strategy_skips_llm_router(db_session: AsyncSessio
 
     service._answer_retrieval_decision = unexpected_router  # type: ignore[method-assign]
     reply = await service.submit(
-        db_session, user=user, workspace=workspace, prompt="Summarize the whole plan.",
+        db_session, user=user, workspace=workspace, prompt="fetch me problems from neetcode_150",
         note_ids=[], explicit_route="answer_from_notes", grounding_scope="workspace",
-        retrieval_strategy=RetrievalStrategy.QA_HYBRID,
+        retrieval_strategy=RetrievalStrategy.BROAD_DOCUMENT,
     )
 
-    assert reply.retrieval_strategy == RetrievalStrategy.QA_HYBRID
+    assert reply.retrieval_strategy == RetrievalStrategy.BROAD_DOCUMENT
+    assert retrieval.calls[0]["document_title"] == "neetcode_150"
     assert all(call["route"] != AssistantRoute.ANSWER_RETRIEVAL_ROUTER for call in provider.calls)
 
 

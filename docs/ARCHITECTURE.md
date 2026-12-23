@@ -135,11 +135,15 @@ ai-note-taker/
   a SQLite-safe lexical fallback
   for lightweight development and tests. Answer queries make an answer-only provider call before
   retrieval to extract title, section, and topics and select QA, topic, or broad-document retrieval;
-  invalid or failed router calls use deterministic preprocessing. Explicit strategy overrides skip
-  that provider call. Workspace retrieval checks
-  authorized current source names for title mentions, prioritizes matching chunks, and keeps its
-  final evidence bounded by the configured retrieval and context limits; topic ranking uses section
-  and optional card metadata while retaining note chunks without cards. API workspace indexing and retrieval receive the
+  invalid or failed router calls use deterministic preprocessing. All answer requests preprocess
+  query constraints, including explicit strategy requests from UI and MCP; explicit overrides skip
+  the provider router while retaining extracted constraints. Workspace broad-document retrieval
+  constrains authorized current sources by requested document name and metadata before ranking,
+  keeping unrelated sources out of named-document answers. Workspace retrieval checks
+  authorized current revisions before applying a final source cap of 16 for broad-document and
+  topic-hybrid routes, or the configured retrieval limit for Q&A-hybrid; all routes retain the
+  context-character budget. Topic ranking uses section and optional card metadata while retaining
+  note chunks without cards. API workspace indexing and retrieval receive the
   same process-local encoder instance; the separate ingestion worker loads its own encoder.
   `services/retrieval_strategy.py` validates
   retrieval metadata constraints and selects broad-document, topic-hybrid, or Q&A-hybrid paths without
@@ -288,10 +292,12 @@ ai-note-taker/
   Its opt-in `inspect-db-retrieval` action is a separate database-backed diagnostic: it requires
   an explicit inspection database URL, workspace, prompt, and viewer identity or operator mode;
   it enforces a read-only transaction and returns bounded current-revision evidence. All three
-  strategies use `RetrievalService.retrieve_workspace` without attachment IDs; explicitly selected
-  attachments use `CardContextBuilder` for broad-document and topic-hybrid. The opt-in `--auto-route` preprocesses
-  prompt intent deterministically, retrieves workspace rows through that same scoped service, then
-  ranks the bounded candidates by requested title and topic matches. Its JSON report includes the
+  strategies use `RetrievalService.retrieve_workspace` without attachment IDs; broad-document
+  inspection also preprocesses title and metadata constraints and filters current workspace rows
+  before ranking. Explicitly selected attachments use `CardContextBuilder` for broad-document
+  and topic-hybrid. The opt-in `--auto-route` preprocesses prompt intent deterministically,
+  retrieves workspace rows through that same scoped service, then ranks the bounded candidates
+  by requested title and topic matches. Its JSON report includes the
   chosen intent route, topics, and title. Topic-hybrid explicit attachment inspection needs an
   already-present local embedding model and never downloads one. The report cannot recheck live
   Drive freshness. To inspect the compose database, run the CLI in the API container or use an
@@ -1195,14 +1201,16 @@ stateDiagram-v2
     AssistantPending --> AssistantError: API failure creates toast and notification entry
     AssistantError --> Notifications: panel retains safe error, action, and support reference
     Notifications --> AskAI: user corrects a user-side issue or continues after service recovery
-    AssistantPending --> QueryPreprocess: answer-only provider extracts requested topics, section, document title, and retrieval route before evidence lookup
-    QueryPreprocess --> QueryFallback: provider or schema failure; deterministic preprocessing selects route and metadata
+    AssistantPending --> QueryPreprocess: shared UI/MCP preprocessing extracts requested topics, section, and document title before evidence lookup
+    QueryPreprocess --> QueryProvider: provider refines answer retrieval route and metadata when no explicit strategy is supplied
+    QueryProvider --> QueryRoute
+    QueryProvider --> QueryFallback: provider or schema failure; deterministic preprocessing supplies route and metadata
     QueryFallback --> QueryRoute
-    AssistantPending --> QueryRoute: explicit strategy override skips provider router
+    QueryPreprocess --> QueryRoute: explicit strategy override skips provider router but retains extracted constraints
     QueryPreprocess --> QueryRoute{Select answer evidence path}
-    QueryRoute -->|focused factual query| QARerank: qa_hybrid combined-score candidates use enriched card text, sigmoid scores, and knee-gap filtering
-    QueryRoute -->|whole document or overview| BroadAnswer: broad_document retrieval against authorized current workspace revisions
-    QueryRoute -->|topic or section request| TopicAnswer: topic_hybrid retrieval against authorized current workspace revisions
+    QueryRoute -->|focused factual query| QARerank: qa_hybrid uses configured final source cap plus context-character budget
+    QueryRoute -->|whole document or overview| BroadAnswer: broad_document verifies authorized current revisions; final cap 16 plus context-character budget
+    QueryRoute -->|topic or section request| TopicAnswer: topic_hybrid verifies authorized current revisions; final cap 16 plus context-character budget
     QueryPreprocess --> WorkspaceEvidence: no attachment selection required; note chunks remain eligible without card metadata
     QARerank --> Answer: retain reranked evidence and citations
     BroadAnswer --> Answer: retain grounded evidence and citations

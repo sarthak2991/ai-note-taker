@@ -311,6 +311,12 @@ async def test_auto_route_uses_workspace_rows_and_route_specific_retrieval(
         assert result_ids == ["other", "match"]
     expected_title = "Project Plan.md" if expected_route == "topic_hybrid" else None
     assert report["route"]["document_title"] == expected_title  # type: ignore[index]
+    if expected_route == "broad_document":
+        assert seen[0]["document_title"] is None
+        assert seen[0]["section_topic"] is None
+        assert seen[0]["has_equation"] is False
+        assert seen[0]["has_table"] is False
+        assert seen[0]["metadata_topics"] == ("Project Plan",)
     assert report["route"]["strategy"] == expected_route  # type: ignore[index]
     assert report["route"]["router"] == "deterministic_preprocess_fallback"  # type: ignore[index]
     assert report["auto_route"] is True
