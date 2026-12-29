@@ -107,6 +107,10 @@ ai-note-taker/
   artifacts and keep only canonical chunks and embeddings for direct retrieval. Every user-origin
   supported document (including synced Google Docs, Markdown, plain text, and uploaded files) is an
   attachment and enters the derived knowledge index through citation-aware chunks and local embeddings.
+  Sync and direct create, upload, import, update, and read recovery hash source bytes for every
+  supported item, including PDFs and exported Google Docs Markdown. A matching checksum and extractor version reuse the source's indexed
+  extraction without repeating OCR, chunking, embeddings, or card generation; changed content
+  queues ingestion. Current source records point to the verified indexed extraction.
   For user-origin attachments, the background worker also creates section cards using the smallest eligible
   capacity among the source owner's encrypted Gemini, NVIDIA NIM, OpenRouter, and Groq credentials.
   Card metadata stores the extensionless source filename plus the first root heading as document title (when present)
@@ -120,9 +124,8 @@ ai-note-taker/
   configured, imported-document ingestion fails with `missing_provider_key`; no shared server credential is used.
   `worker.py` is the separately
   deployed wakeable worker: PostgreSQL enqueue commits notify its dedicated listener,
-  while bounded durable queue queries recover missed signals and scheduled retries; it claims jobs with a lease, validates the source revision
-  from its one required Drive fetch, skips already-indexed current revisions, checkpoints
-  extraction/chunks before paid derivation, resumes completed stages, uses database revision
+  while bounded durable queue queries recover missed signals and scheduled retries; it claims jobs with a lease, checks source content against the queued checksum and verifies it again before publication, checkpoints
+  extraction/chunks before paid derivation, resumes completed stages, uses database checksum
   checks before publish, retries classified transient failures up to three attempts, and treats
   provider authentication failures as terminal without fallback retries
   with bounded exponential backoff. Its distinct PostgreSQL role can read only
@@ -130,7 +133,7 @@ ai-note-taker/
   source owner's encrypted Groq and LlamaParse credentials required for Drive refresh,
   card generation, and PDF conversion.
   `services/retrieval.py`
-  performs revision-scoped PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
+  performs checksum-verified current-source PostgreSQL full-text/cosine hybrid retrieval for assistant grounding,
   with equal-weight combined-score sorting, a post-hybrid cosine gate for note-grounded Q&A, and
   a SQLite-safe lexical fallback
   for lightweight development and tests. Answer queries make an answer-only provider call before
@@ -638,6 +641,9 @@ ai-note-taker/
   milestones in the composer, including multi-note Update proposal counts. The client ignores unknown
   progress labels and requires a terminal result event; candidate retrieval and other long actions
   continue to show contextual progress.
+  When the health response publishes a canonical MCP URL, the same Assistant section renders
+  `McpSetupCard` beside the composer with Claude and ChatGPT setup actions plus a copyable URL;
+  Key settings does not duplicate connector setup.
   Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection. Its header places Open conversations beside Close, with long titles shrinking and truncating to keep both actions visible; the conversation control does not appear in the note content. Approved linked conversations are accessed from an explicit right-anchored drawer; opening a card expands its messages inline, with at most one card expanded at a time.
   Create note opens an editable title/body draft. Upload supported file sends Markdown or plain-text bytes to an authenticated transient extraction endpoint; native formats are UTF-8 validated while preserving their original Markdown line breaks, and  Extraction returns text without writing to Drive, the database, or the index. The user can review and edit the draft, cancel it, or explicitly create a note; only explicit creation persists a Drive note and queues its own indexing. A canceled draft leaves no uploaded source item.
   Read-only assistant answers and proposal previews and comparisons
@@ -792,6 +798,8 @@ flowchart TD
     OE -->|allowlisted internal users only| M
     API -->|POST SSE request-scoped progress queue| AS[Assistant stream stages]
     AS -->|approved labels and Update counts only| M
+    M -->|configured canonical MCP URL in Assistant section| MC[AI connector setup card]
+    MC -->|Claude/ChatGPT setup or copy URL| H
     M --> IT[Tabbed internal tools]
     IT --> OE
     IT --> II
@@ -1062,7 +1070,7 @@ stateDiagram-v2
     SurfaceTransition --> Library: fade workspace when motion is allowed; otherwise immediate
     Library --> KeySettings: Configure keys beside Sync Drive; shared reduced-motion-aware route transition
     KeySettings --> ProviderSetup: open key configuration page
-    KeySettings --> McpSetup: public health response includes configured canonical MCP URL
+    Library --> McpSetup: Assistant section shows configured canonical MCP URL
     McpSetup --> ClaudeConnector: open prefilled custom connector setup
     McpSetup --> ChatGPTConnector: open ChatGPT for Plugins setup
     McpSetup --> McpUrlCopied: copy canonical MCP URL for manual setup
@@ -1170,9 +1178,13 @@ stateDiagram-v2
     Reconcile --> IngestionExclusion
     IngestionExclusion --> Library
     Library --> Reindex: inspect current extraction status
-    Library --> NoteStatus: read or list notes and compare current revision with indexed extraction
-    NoteStatus --> IndexJob: missing current extraction; enqueue exact revision once
-    IndexJob --> Extract: worker indexes queued revision
+    Library --> NoteStatus: read or list notes and inspect verified extraction
+    Reconcile --> SourceHash: fetch supported source and hash bytes or exported Google Docs Markdown
+    SourceHash --> VerifiedIndex: checksum and extractor match indexed content
+    VerifiedIndex --> Search: reuse indexed extraction without OCR, embeddings, or cards
+    SourceHash --> IndexJob: changed or unknown checksum; enqueue ingestion
+    NoteStatus --> IndexJob: missing verified extraction; enqueue current source
+    IndexJob --> Extract: worker verifies source checksum and indexes changed content
     Reindex --> Extract: discard derived current revision and retry
     Extract --> Chunks: current unindexed note or attachment revision; native text or LlamaParse PDF Markdown cleaned of doc tags/layout whitespace, cited, and embedded
     Chunks --> Checkpoint: persist extraction and chunks before embeddings/cards
@@ -1180,7 +1192,7 @@ stateDiagram-v2
     RetryStage --> Checkpoint: reuse completed extraction, embeddings, and cards
     Checkpoint --> Cards: generate only missing paid cards
     Checkpoint --> Search: reuse indexed chunks and embeddings
-    Extract --> Library: current revision already indexed; skip duplicate work
+    Extract --> Library: matching verified content already indexed; skip duplicate derivation
     Chunks --> Retention: newer revision indexed, then 24-hour grace period
     Retention --> Chunks: delete stale derived extraction, chunks, embeddings, and cards
     Chunks --> GC: supported user-origin attachment; generate retrieval cards
@@ -1283,7 +1295,7 @@ stateDiagram-v2
     ProviderSetup --> AiPreferences: show only configured non-Groq provider models; keep empty when none configured
     AskAI --> ProviderKeys: use configured encrypted personal provider keys
     ProviderKeys --> AskAI: display masked configured statuses only; plaintext is never returned
-    AiPreferences --> AskAI: use saved model and OCR preferences
+    AiPreferences --> AskAI: use saved model and OCR preferences; OCR tier saves immediately on change
     ActionSelection --> RuleCombine: /update creates one proposal per target
     LocalLab[Local lab] --> LocalRouter: /create supplies production-compatible document titles (filename + root heading) and section topics, then asks retrieval router for broad_document or topic_hybrid
     LocalRouter --> LocalBroad: broad_document ranks metadata-matched local cards
@@ -1349,9 +1361,9 @@ stateDiagram-v2
     TrashedFolderWalk --> DeletedState: mark known descendants deleted; do not import unseen descendants
     DriveMetadata --> ActiveState: count active items only; clear deletion or import descendants after restore
     ActiveState --> ItemKind{App-created note?}
-    ItemKind -->|yes| Extract: enqueue changed note revision
+    ItemKind -->|yes| SourceHash: verify note content
     ItemKind -->|no; supported user-origin file| AttachmentRecord[Create or refresh attachment]
-    AttachmentRecord --> Extract: enqueue attachment revision, including Google Docs and text
+    AttachmentRecord --> SourceHash: verify attachment content, including PDFs
     Library --> Recovery: interrupted approval detected
     Recovery --> Library: safely dismiss, then submit again if desired
 ```
