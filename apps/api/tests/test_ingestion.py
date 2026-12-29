@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from ai_kit.documents import MAX_DOCUMENT_BYTES
+from ai_kit.documents import MAX_DOCUMENT_BYTES, checksum
 from sqlalchemy import func, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -26,7 +26,7 @@ from ai_notes.db.models import (
 )
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
-from ai_notes.services.chunk_cards import ChunkCardService, describe_chunk_cards
+from ai_notes.services.chunk_cards import CardContextBuilder, ChunkCardService, describe_chunk_cards
 from ai_notes.services.ingestion import (
     DocumentConversionAuthenticationError,
     llamaparse_extractor_version,
@@ -295,6 +295,24 @@ class DatabaseRevisionChangingIngestion(IngestionService):
         return extraction
 
 
+class SameContentRevisionChangingIngestion(IngestionService):
+    async def index_job(self, session: AsyncSession, **kwargs: object) -> ContentExtraction:
+        extraction = await super().index_job(session, **kwargs)  # type: ignore[arg-type]
+        job = kwargs["job"]
+        assert isinstance(job, ExtractionJob) and job.note_version_id is not None
+        version = await session.get(NoteVersion, job.note_version_id)
+        assert version is not None
+        session.add(
+            NoteVersion(
+                note_id=version.note_id,
+                drive_revision_id="revision-2",
+                content_checksum=job.source_checksum,
+            )
+        )
+        await session.flush()
+        return extraction
+
+
 async def _worker_job(db_session: AsyncSession) -> ExtractionJob:
     user = User(google_subject="worker-user", email="worker@example.com")
     workspace = Workspace(name="Worker")
@@ -377,7 +395,7 @@ async def test_worker_generates_imported_document_cards_with_source_owner_provid
 
 
 @pytest.mark.anyio
-async def test_worker_skips_duplicate_current_revision_without_drive_fetch(
+async def test_worker_checks_duplicate_current_revision_source_checksum(
     db_session: AsyncSession,
 ) -> None:
     job = await _worker_job(db_session)
@@ -404,7 +422,8 @@ async def test_worker_skips_duplicate_current_revision_without_drive_fetch(
     )
 
     assert job.status == "indexed"
-    assert drive.item_reads == 1
+    assert drive.item_reads == 2
+    assert drive.download_reads == 4
     assert extraction_count == 1
 
 
@@ -455,7 +474,7 @@ async def test_worker_retries_transient_drive_failure(db_session: AsyncSession) 
 
 
 @pytest.mark.anyio
-async def test_worker_resumes_from_chunk_checkpoint_without_redownloading_source(
+async def test_worker_resumes_checkpoint_and_verifies_source_checksum(
     db_session: AsyncSession,
 ) -> None:
     job = await _worker_job(db_session)
@@ -490,7 +509,7 @@ async def test_worker_resumes_from_chunk_checkpoint_without_redownloading_source
     await db_session.refresh(job)
 
     assert job.status == "indexed"
-    assert drive.download_reads == 1
+    assert drive.download_reads == 3
     assert provider.calls == 2
 
 
@@ -555,7 +574,7 @@ async def test_worker_fails_imported_ingestion_when_provider_key_is_missing(
     await db_session.refresh(job)
     assert job.status == "failed_permanent"
     assert job.error_code == "missing_provider_key"
-    assert drive.download_reads == 0
+    assert drive.download_reads == 1
 
 
 @pytest.mark.anyio
@@ -584,7 +603,7 @@ async def test_worker_fails_pdf_ingestion_when_llamaparse_key_is_missing(
     await db_session.refresh(job)
     assert job.status == "failed_permanent"
     assert job.error_code == "missing_llamaparse_key"
-    assert drive.download_reads == 0
+    assert drive.download_reads == 1
 
 
 @pytest.mark.anyio
@@ -761,8 +780,164 @@ async def test_worker_rolls_back_when_database_revision_changes_before_commit(
     )
 
     assert job.status == "superseded"
-    assert job.error_code == "source_revision_changed"
+    assert job.error_code == "source_content_changed"
     assert extraction is None
+
+
+@pytest.mark.anyio
+async def test_worker_publishes_same_content_after_drive_revision_changes(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    raw = b"# Worker\n\nSame source bytes."
+    version = await db_session.get(NoteVersion, job.note_version_id)
+    assert version is not None
+    version.content_checksum = checksum(raw)
+    job.source_checksum = checksum(raw)
+    await db_session.commit()
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=SameContentRevisionChangingIngestion(),
+        drive=FakeWorkerDrive(raw=raw, revision_id="revision-2"),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    latest = await db_session.scalar(
+        select(NoteVersion)
+        .where(NoteVersion.note_id == version.note_id)
+        .order_by(NoteVersion.created_at.desc(), NoteVersion.id.desc())
+        .limit(1)
+    )
+    assert job.status == "indexed"
+    assert latest is not None and latest.drive_revision_id == "revision-2"
+    assert latest.content_extraction_id is not None
+
+
+@pytest.mark.anyio
+async def test_legacy_job_indexes_bytes_despite_drive_revision_change(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    raw = b"# Worker\n\nLegacy queued source bytes."
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=FakeWorkerDrive(raw=raw, revision_id="revision-2"),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    version = await db_session.get(NoteVersion, job.note_version_id)
+
+    assert job.status == "indexed"
+    assert job.source_checksum == checksum(raw)
+    assert version is not None and version.content_extraction_id is not None
+
+
+@pytest.mark.anyio
+async def test_worker_rejects_changed_content_with_unchanged_drive_revision(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    version = await db_session.get(NoteVersion, job.note_version_id)
+    assert version is not None
+    expected_raw = b"# Worker\n\nExpected source content."
+    version.content_checksum = checksum(expected_raw)
+    job.source_checksum = checksum(expected_raw)
+    await db_session.commit()
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        # The Drive revision token is unchanged, but the fetched bytes are not
+        # the content snapshot that was checksummed when this job was queued.
+        drive=FakeWorkerDrive(
+            raw=b"# Worker\n\nDifferent source content.", revision_id="revision-1"
+        ),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    extraction = await db_session.scalar(
+        select(ContentExtraction).where(ContentExtraction.note_version_id == job.note_version_id)
+    )
+
+    assert job.status == "superseded"
+    assert job.error_code == "source_content_changed"
+    assert extraction is None
+
+
+@pytest.mark.anyio
+async def test_same_content_new_revision_reuses_indexed_chunks_and_retrieval(
+    db_session: AsyncSession,
+) -> None:
+    first_job = await _worker_job(db_session)
+    raw = b"# Stable\n\nKeep this indexed evidence available."
+
+    class CountingIngestionService(IngestionService):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extraction_calls = 0
+
+        async def _create_extraction_and_chunks(self, *args: object, **kwargs: object):
+            self.extraction_calls += 1
+            return await super()._create_extraction_and_chunks(
+                *args, **kwargs  # type: ignore[arg-type]
+            )
+
+    ingestion = CountingIngestionService()
+    await ingestion.index_job(db_session, job=first_job, raw=raw, filename="stable.md")
+    first_version = await db_session.get(NoteVersion, first_job.note_version_id)
+    assert first_version is not None
+    note = await db_session.get(Note, first_version.note_id)
+    assert note is not None
+    next_version = NoteVersion(note_id=note.id, drive_revision_id="revision-2")
+    db_session.add(next_version)
+    await db_session.flush()
+    next_job = await ingestion.enqueue(
+        db_session,
+        workspace_id=first_job.workspace_id,
+        note_version_id=next_version.id,
+        attachment_id=None,
+        source_revision_id="revision-2",
+        mime_type="text/markdown",
+    )
+    await db_session.commit()
+    retrieval = RetrievalService(
+        encoder=FakeEmbeddingEncoder(), model_name="none", model_revision="none"
+    )
+    before_checksum_verification = await retrieval.retrieve(
+        db_session,
+        workspace_id=first_job.workspace_id,
+        prompt="indexed evidence",
+        revisions_by_note_id={note.id: "revision-2"},
+    )
+
+    reused = await ingestion.index_job(db_session, job=next_job, raw=raw, filename="stable.md")
+
+    chunks = list(
+        await db_session.scalars(
+            select(ContentChunk)
+            .where(ContentChunk.content_extraction_id == reused.id)
+            .order_by(ContentChunk.ordinal)
+        )
+    )
+    results = await retrieval.retrieve(
+        db_session,
+        workspace_id=first_job.workspace_id,
+        prompt="indexed evidence",
+        revisions_by_note_id={note.id: "revision-2"},
+    )
+
+    assert before_checksum_verification == []
+    assert ingestion.extraction_calls == 1
+    assert reused.source_checksum == checksum(raw)
+    assert reused.status == "indexed"
+    assert [chunk.text for chunk in chunks] == ["Keep this indexed evidence available."]
+    assert [result.text for result in results] == ["Keep this indexed evidence available."]
 
 
 def test_pdf_extractor_rejects_image_sources() -> None:
@@ -1159,6 +1334,9 @@ async def test_llamaparse_pdf_ingestion_persists_markdown_chunks(
     assert job.extractor_version == llamaparse_extractor_version("fast")
     assert extraction.extractor_version == job.extractor_version
     assert job.status == extraction.status == "indexed"
+    assert job.source_checksum == checksum(b"pdf-bytes")
+    assert attachment.content_checksum == checksum(b"pdf-bytes")
+    assert extraction.source_checksum == checksum(b"pdf-bytes")
     assert chunks[0].section_path == ["Invoice"]
     assert chunks[0].text == "Payment is due Friday."
     assert chunks[0].page_start is None
@@ -1691,8 +1869,13 @@ async def test_workspace_attachment_retrieval_sql_joins_extraction_job_before_re
         viewer_user_id=user.id,
     )
 
-    assert len(compiled_queries) == 1
-    attachment_sql = compiled_queries[0]
+    attachment_queries = [
+        query
+        for query in compiled_queries
+        if "JOIN attachments ON" in query and "JOIN content_extractions ON" in query
+    ]
+    assert attachment_queries
+    attachment_sql = attachment_queries[0]
     extraction_job_join = attachment_sql.index("JOIN extraction_jobs ON")
     latest_job_reference = attachment_sql.index("AND extraction_jobs.created_at =")
     assert extraction_job_join < latest_job_reference
@@ -1751,3 +1934,98 @@ async def test_workspace_retrieval_hides_attachment_when_newer_revision_is_not_i
     )
 
     assert results == []
+
+
+@pytest.mark.anyio
+async def test_workspace_retrieval_uses_verified_attachment_during_metadata_only_job(
+    db_session: AsyncSession,
+) -> None:
+    user = User(google_subject="same-attachment", email="same-attachment@example.com")
+    workspace = Workspace(name="Same attachment")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    attachment = Attachment(
+        workspace_id=workspace.id,
+        drive_file_id="drive-same-attachment",
+        created_by_user_id=user.id,
+    )
+    db_session.add(attachment)
+    await db_session.flush()
+    encoder = FakeEmbeddingEncoder()
+    ingestion = IngestionService(
+        embeddings=ChunkEmbeddingService(
+            encoder=encoder, model_name="test-model", model_revision="test-v1"
+        )
+    )
+    raw = b"# Verified\n\nThe same content remains searchable."
+    first = await ingestion.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=None,
+        attachment_id=attachment.id,
+        source_revision_id="revision-1",
+        mime_type="text/markdown",
+        source_checksum=checksum(raw),
+    )
+    await ingestion.index_native_job(db_session, job=first, raw=raw)
+    newer = await ingestion.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=None,
+        attachment_id=attachment.id,
+        source_revision_id="revision-2",
+        mime_type="text/markdown",
+        source_checksum=checksum(raw),
+    )
+    assert newer.status == "pending"
+    attachment.content_revision_id = "revision-2"
+    await db_session.commit()
+
+    results = await RetrievalService(
+        encoder=encoder, model_name="test-model", model_revision="test-v1"
+    ).retrieve_workspace(db_session, workspace_id=workspace.id, prompt="searchable")
+
+    assert len(results) == 1
+    assert results[0].attachment_id == attachment.id
+
+
+@pytest.mark.anyio
+async def test_attachment_cards_survive_metadata_only_revision(db_session: AsyncSession) -> None:
+    user = User(google_subject="card-reuse", email="card-reuse@example.com")
+    workspace = Workspace(name="Card reuse")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    attachment = Attachment(
+        workspace_id=workspace.id,
+        drive_file_id="drive-card-reuse",
+        created_by_user_id=user.id,
+    )
+    db_session.add(attachment)
+    await db_session.flush()
+    raw = b"# Target sum\n\nCount combinations that reach the target."
+    service = IngestionService(chunk_cards=ChunkCardService(provider=FakeChunkCardProvider()))
+    job = await service.enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=None,
+        attachment_id=attachment.id,
+        source_revision_id="revision-1",
+        mime_type="text/markdown",
+    )
+    await service.index_native_job(db_session, job=job, raw=raw)
+    reused = await service.reuse_verified_content(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=None,
+        attachment_id=attachment.id,
+        source_revision_id="revision-2",
+        mime_type="text/markdown",
+        extractor_version="native-text-v1",
+        raw=raw,
+    )
+    assert reused
+    rows = await CardContextBuilder(provider_name="fake_cards", model="test-cards")._rows(
+        db_session, workspace.id, {}, {attachment.id: "revision-2"}
+    )
+    assert len(rows) == 1
+    assert rows[0][5] == "revision-2"

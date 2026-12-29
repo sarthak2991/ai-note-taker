@@ -28,10 +28,10 @@ from ai_kit.documents import (
     retrieval_text,
     supports_ingestion_mime_type,
 )
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_notes.db.models import ContentChunk, ContentExtraction, ExtractionJob, Note, NoteVersion
+from ai_notes.db.models import Attachment, ContentChunk, ContentExtraction, ExtractionJob, Note, NoteVersion
 from ai_notes.services.chunk_cards import ChunkCardService
 from ai_notes.services.retrieval import ChunkEmbeddingService
 
@@ -87,6 +87,14 @@ class IngestionService:
         self.chunk_cards = chunk_cards
         self.document_converter = document_converter
 
+    @staticmethod
+    def extractor_version_for(mime_type: str, ocr_tier: str = "fast") -> str:
+        return (
+            llamaparse_extractor_version(ocr_tier)
+            if mime_type in PDF_MIME_TYPES
+            else NATIVE_EXTRACTOR_VERSION
+        )
+
     async def enqueue(
         self,
         session: AsyncSession,
@@ -96,16 +104,13 @@ class IngestionService:
         attachment_id: str | None,
         source_revision_id: str,
         mime_type: str,
+        source_checksum: str | None = None,
         extractor_version: str | None = None,
         ocr_tier: str = "fast",
     ) -> ExtractionJob:
         if (note_version_id is None) == (attachment_id is None):
             raise ValueError("exactly_one_source_required")
-        extractor_version = extractor_version or (
-            llamaparse_extractor_version(ocr_tier)
-            if mime_type in PDF_MIME_TYPES
-            else NATIVE_EXTRACTOR_VERSION
-        )
+        extractor_version = extractor_version or self.extractor_version_for(mime_type, ocr_tier)
         source_key = (
             f"note-version:{note_version_id}" if note_version_id else f"attachment:{attachment_id}"
         )
@@ -117,6 +122,17 @@ class IngestionService:
         )
         existing = await session.scalar(query)
         if existing is not None:
+            existing.mime_type = mime_type
+            if (
+                source_checksum is not None
+                and existing.source_checksum != source_checksum
+                and existing.status != "extracting"
+            ):
+                existing.source_checksum = source_checksum
+                existing.status = "pending"
+                existing.available_at = datetime.now(UTC)
+                existing.completed_at = None
+                existing.error_code = None
             return existing
         job = ExtractionJob(
             workspace_id=workspace_id,
@@ -124,6 +140,7 @@ class IngestionService:
             attachment_id=attachment_id,
             source_key=source_key,
             source_revision_id=source_revision_id,
+            source_checksum=source_checksum,
             mime_type=mime_type,
             extractor_version=extractor_version,
         )
@@ -145,6 +162,7 @@ class IngestionService:
         actor_email: str | None = None,
         chunk_cards: ChunkCardService | None = None,
         document_converter: MarkdownDocumentConverter | None = None,
+        defer_source_link: bool = False,
     ) -> ContentExtraction:
         """Persist one completed revision atomically; lexical chunks appear together."""
         if job.status != "extracting":
@@ -165,9 +183,60 @@ class IngestionService:
             if extraction is not None
             else []
         )
+        if raw is not None:
+            source_checksum = checksum(raw)
+            if extraction is not None and extraction.source_checksum not in (None, source_checksum):
+                await session.delete(extraction)
+                await session.flush()
+                extraction, chunks = None, []
+            job.source_checksum = source_checksum
+        else:
+            source_checksum = extraction.source_checksum if extraction is not None else None
+            job.source_checksum = source_checksum
+        await self._record_source_checksum(session, job, source_checksum)
+        current = await self._find_current_extraction(
+            session, job=job, source_checksum=source_checksum
+        )
+        if current is not None and extraction is None:
+            if not defer_source_link:
+                await self._link_source_extraction(session, job, current)
+            if self.embeddings:
+                chunks = list(
+                    await session.scalars(
+                        select(ContentChunk)
+                        .where(ContentChunk.content_extraction_id == current.id)
+                        .order_by(ContentChunk.ordinal)
+                    )
+                )
+                await self.embeddings.index(session, chunks=chunks)
+            job.status, job.completed_at, job.error_code = "indexed", datetime.now(UTC), None
+            return current
         if extraction is None or not chunks:
             if raw is None:
                 raise DocumentConversionUnavailableError("ingestion_checkpoint_missing")
+            reusable = await self._find_reusable_extraction(
+                session, job=job, source_checksum=source_checksum
+            )
+            if reusable is not None:
+                extraction = reusable
+                chunks = list(
+                    await session.scalars(
+                        select(ContentChunk)
+                        .where(ContentChunk.content_extraction_id == extraction.id)
+                        .order_by(ContentChunk.ordinal)
+                    )
+                )
+                if not defer_source_link:
+                    await self._link_source_extraction(session, job, extraction)
+                if self.embeddings:
+                    await self.embeddings.index(session, chunks=chunks)
+                job.status, job.completed_at, job.error_code = "indexed", datetime.now(UTC), None
+                logger.info(
+                    "Verified source content reused workspace_id=%s job_id=%s",
+                    job.workspace_id,
+                    job.id,
+                )
+                return extraction
             extraction, chunks = await self._create_extraction_and_chunks(
                 session,
                 job=job,
@@ -175,7 +244,10 @@ class IngestionService:
                 filename=filename,
                 document_converter=document_converter,
             )
-            await session.commit()
+            if not defer_source_link:
+                await self._link_source_extraction(session, job, extraction)
+            if not defer_source_link:
+                await session.commit()
         if self.embeddings:
             await self.embeddings.index(session, chunks=chunks)
         derived_knowledge = await self._uses_derived_knowledge(session, job=job)
@@ -183,7 +255,12 @@ class IngestionService:
         # documents and attachments receive reusable retrieval cards.
         active_chunk_cards = chunk_cards or self.chunk_cards
         if derived_knowledge and active_chunk_cards:
-            await active_chunk_cards.describe(session, chunks=chunks, document_title=filename)
+            await active_chunk_cards.describe(
+                session,
+                chunks=chunks,
+                document_title=filename,
+                commit=not defer_source_link,
+            )
         now = datetime.now(UTC)
         extraction.status, extraction.completed_at = "indexed", now
         job.status, job.completed_at, job.error_code = "indexed", now, None
@@ -198,6 +275,151 @@ class IngestionService:
             logger.info("Document extraction indexed scope=system operation_id=%s", job.id)
         return extraction
 
+    @staticmethod
+    async def _record_source_checksum(
+        session: AsyncSession, job: ExtractionJob, source_checksum: str | None
+    ) -> None:
+        if source_checksum is None:
+            return
+        if job.note_version_id:
+            version = await session.get(NoteVersion, job.note_version_id)
+            if version is not None:
+                version.content_checksum = source_checksum
+        elif job.attachment_id:
+            attachment = await session.get(Attachment, job.attachment_id)
+            if attachment is not None:
+                attachment.content_checksum = source_checksum
+
+    @staticmethod
+    async def _link_source_extraction(
+        session: AsyncSession, job: ExtractionJob, extraction: ContentExtraction
+    ) -> None:
+        if job.note_version_id:
+            version = await session.get(NoteVersion, job.note_version_id)
+            if version is not None:
+                version.content_extraction_id = extraction.id
+                version.content_checksum = extraction.source_checksum
+                version.extraction_status = "indexed"
+        elif job.attachment_id:
+            attachment = await session.get(Attachment, job.attachment_id)
+            if attachment is not None:
+                attachment.content_extraction_id = extraction.id
+                attachment.content_checksum = extraction.source_checksum
+                attachment.content_revision_id = job.source_revision_id
+
+    async def publish_source_extraction(
+        self, session: AsyncSession, *, job: ExtractionJob, extraction: ContentExtraction
+    ) -> None:
+        """Publish verified bytes to the source's current metadata revision."""
+        await self._link_source_extraction(session, job, extraction)
+        if job.source_checksum is None or extraction.source_checksum != job.source_checksum:
+            return
+        if job.note_version_id:
+            version = await session.get(NoteVersion, job.note_version_id)
+            if version is None:
+                return
+            current = await session.scalar(
+                select(NoteVersion)
+                .where(NoteVersion.note_id == version.note_id)
+                .order_by(NoteVersion.created_at.desc(), NoteVersion.id.desc())
+                .limit(1)
+            )
+            if current is not None and current.content_checksum == job.source_checksum:
+                current.content_extraction_id = extraction.id
+                current.extraction_status = "indexed"
+        elif job.attachment_id:
+            attachment = await session.get(Attachment, job.attachment_id)
+            current_job = await session.scalar(
+                select(ExtractionJob)
+                .where(ExtractionJob.attachment_id == job.attachment_id)
+                .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
+                .limit(1)
+            )
+            if (
+                attachment is not None
+                and current_job is not None
+                and attachment.content_checksum == job.source_checksum
+                and current_job.source_checksum == job.source_checksum
+            ):
+                attachment.content_extraction_id = extraction.id
+                attachment.content_revision_id = current_job.source_revision_id
+
+    @staticmethod
+    async def _find_reusable_extraction(
+        session: AsyncSession, *, job: ExtractionJob, source_checksum: str | None
+    ) -> ContentExtraction | None:
+        if source_checksum is None:
+            return None
+        query = select(ContentExtraction)
+        if job.note_version_id:
+            version = await session.get(NoteVersion, job.note_version_id)
+            if version is None:
+                return None
+            query = query.join(
+                NoteVersion, ContentExtraction.note_version_id == NoteVersion.id
+            ).where(NoteVersion.note_id == version.note_id)
+        elif job.attachment_id:
+            query = query.where(ContentExtraction.attachment_id == job.attachment_id)
+        else:
+            return None
+        query = (
+            query.join(
+                ExtractionJob,
+                (ExtractionJob.source_revision_id == ContentExtraction.source_revision_id)
+                & (
+                    ExtractionJob.note_version_id == ContentExtraction.note_version_id
+                    if job.note_version_id
+                    else ExtractionJob.attachment_id == ContentExtraction.attachment_id
+                ),
+            )
+            .join(ContentChunk, ContentChunk.content_extraction_id == ContentExtraction.id)
+            .where(
+                ContentExtraction.status == "indexed",
+                ContentExtraction.extracted_text.is_not(None),
+                ContentExtraction.source_checksum == source_checksum,
+                ContentExtraction.source_mime_type == job.mime_type,
+                ContentExtraction.extractor_version == job.extractor_version,
+                ExtractionJob.mime_type == job.mime_type,
+                ExtractionJob.workspace_id == job.workspace_id,
+                ExtractionJob.status == "indexed",
+                ContentChunk.workspace_id == job.workspace_id,
+            )
+            .order_by(ContentExtraction.completed_at.desc(), ContentExtraction.id.desc())
+            .limit(1)
+        )
+        return await session.scalar(query)
+
+    @staticmethod
+    async def _find_current_extraction(
+        session: AsyncSession, *, job: ExtractionJob, source_checksum: str | None
+    ) -> ContentExtraction | None:
+        if source_checksum is None:
+            return None
+        extraction_id: str | None = None
+        if job.note_version_id:
+            version = await session.get(NoteVersion, job.note_version_id)
+            extraction_id = version.content_extraction_id if version else None
+        elif job.attachment_id:
+            attachment = await session.get(Attachment, job.attachment_id)
+            extraction_id = attachment.content_extraction_id if attachment else None
+        if extraction_id is None:
+            return None
+        extraction = await session.get(ContentExtraction, extraction_id)
+        if (
+            extraction is None
+            or extraction.status != "indexed"
+            or extraction.source_checksum != source_checksum
+            or extraction.source_mime_type != job.mime_type
+            or extraction.extractor_version != job.extractor_version
+        ):
+            return None
+        chunk_id = await session.scalar(
+            select(ContentChunk.id)
+            .where(ContentChunk.content_extraction_id == extraction.id)
+            .limit(1)
+        )
+        return extraction if chunk_id is not None else None
+
     async def get_resumable_checkpoint(
         self, session: AsyncSession, job: ExtractionJob
     ) -> ContentExtraction | None:
@@ -207,6 +429,84 @@ class IngestionService:
         self, session: AsyncSession, job: ExtractionJob
     ) -> bool:
         return await self._uses_derived_knowledge(session, job=job)
+
+    async def has_reusable_content(
+        self, session: AsyncSession, *, job: ExtractionJob, raw: bytes
+    ) -> bool:
+        """Check for verified compatible derivation before loading provider credentials."""
+        source_checksum = checksum(raw)
+        return (
+            await self._find_current_extraction(
+                session, job=job, source_checksum=source_checksum
+            )
+        ) is not None or (
+            await self._find_reusable_extraction(
+                session, job=job, source_checksum=source_checksum
+            )
+        ) is not None
+
+    async def reuse_verified_content(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        note_version_id: str | None,
+        attachment_id: str | None,
+        source_revision_id: str,
+        mime_type: str,
+        extractor_version: str,
+        raw: bytes,
+    ) -> bool:
+        """Bind verified same-source content to a revision without creating derivation work."""
+        if (note_version_id is None) == (attachment_id is None):
+            raise ValueError("exactly_one_source_required")
+        source_checksum = checksum(raw)
+        if note_version_id:
+            version = await session.get(NoteVersion, note_version_id)
+            if version is None:
+                return False
+            current_source = version.content_extraction_id
+            query = select(ContentExtraction).join(
+                NoteVersion, ContentExtraction.note_version_id == NoteVersion.id
+            ).where(NoteVersion.note_id == version.note_id)
+        else:
+            attachment = await session.get(Attachment, attachment_id)
+            if attachment is None:
+                return False
+            current_source = attachment.content_extraction_id
+            query = select(ContentExtraction).where(ContentExtraction.attachment_id == attachment_id)
+        query = (
+            query.join(ContentChunk, ContentChunk.content_extraction_id == ContentExtraction.id)
+            .where(
+                ContentExtraction.status == "indexed",
+                ContentExtraction.extracted_text.is_not(None),
+                ContentExtraction.source_checksum == source_checksum,
+                ContentExtraction.source_mime_type == mime_type,
+                ContentExtraction.extractor_version == extractor_version,
+                ContentChunk.workspace_id == workspace_id,
+            )
+            .order_by(ContentExtraction.completed_at.desc(), ContentExtraction.id.desc())
+            .limit(1)
+        )
+        extraction = await session.get(ContentExtraction, current_source) if current_source else None
+        if (
+            extraction is None
+            or extraction.status != "indexed"
+            or extraction.source_checksum != source_checksum
+            or extraction.source_mime_type != mime_type
+            or extraction.extractor_version != extractor_version
+        ):
+            extraction = await session.scalar(query)
+        if extraction is None:
+            return False
+        if note_version_id:
+            version.content_checksum = source_checksum
+            version.content_extraction_id = extraction.id
+        else:
+            attachment.content_checksum = source_checksum
+            attachment.content_revision_id = source_revision_id
+            attachment.content_extraction_id = extraction.id
+        return True
 
     async def discard_resumable_checkpoint(
         self, session: AsyncSession, job: ExtractionJob
@@ -314,6 +614,8 @@ class IngestionService:
             note_version_id=job.note_version_id,
             attachment_id=job.attachment_id,
             source_revision_id=job.source_revision_id,
+            source_checksum=job.source_checksum,
+            source_mime_type=job.mime_type,
             status="chunking",
             extracted_text=document.text,
             section_map=[

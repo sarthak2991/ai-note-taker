@@ -5,7 +5,8 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select
+from ai_kit.documents import checksum
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
@@ -223,14 +224,9 @@ class WorkspaceService:
         await session.flush()
         version = self._record_version(session, note, item, section_sources=section_sources)
         await session.flush()
-        await self.ingestion.enqueue(
-            session,
-            workspace_id=workspace.id,
-            note_version_id=version.id,
-            attachment_id=None,
-            source_revision_id=version.drive_revision_id,
-            mime_type=item.mime_type,
-            ocr_tier=_user_ocr_tier(user),
+        await self._verify_note_source(
+            session, user=user, note=note, version=version, item=item,
+            raw=await self._drive_item_content(token, item),
         )
         await session.commit()
         self._log("Note creation completed", workspace, user, note.id)
@@ -281,14 +277,8 @@ class WorkspaceService:
         self._cache_drive_item(attachment, item)
         session.add(attachment)
         await session.flush()
-        await self.ingestion.enqueue(
-            session,
-            workspace_id=workspace.id,
-            note_version_id=None,
-            attachment_id=attachment.id,
-            source_revision_id=item.revision_id or item.id,
-            mime_type=item.mime_type,
-            ocr_tier=_user_ocr_tier(user),
+        await self._verify_attachment_source(
+            session, user=user, attachment=attachment, item=item, raw=content,
         )
         await session.commit()
         self._log("File upload completed", workspace, user, item.id)
@@ -345,16 +335,10 @@ class WorkspaceService:
             )
         self._cache_drive_item(attachment, item)
 
-        if await self._attachment_revision_is_new(session, attachment, item):
-            await self.ingestion.enqueue(
-                session,
-                workspace_id=workspace.id,
-                note_version_id=None,
-                attachment_id=attachment.id,
-                source_revision_id=self._item_revision(item, fallback=item.id),
-                mime_type=item.mime_type,
-                ocr_tier=_user_ocr_tier(user),
-            )
+        await self._verify_attachment_source(
+            session, user=user, attachment=attachment, item=item,
+            raw=await self._drive_item_content(token, item),
+        )
         await session.commit()
         self._log("Drive file import queued", workspace, user, attachment.id)
         return await self._attachment_with_extraction_status(session, attachment, item)
@@ -455,9 +439,14 @@ class WorkspaceService:
         token, _ = await self._drive_context(session, user, workspace)
         item = await self.drive.get_item(token, attachment.drive_file_id)
         self._cache_drive_item(attachment, item)
-        await session.commit()
         if item.trashed:
             raise WorkspaceItemNotFoundError("Attachment is trashed.")
+        if supports_ingestion_mime_type(item.mime_type):
+            await self._verify_attachment_source(
+                session, user=user, attachment=attachment, item=item,
+                raw=await self._drive_item_content(token, item),
+            )
+        await session.commit()
         return await self._attachment_with_extraction_status(session, attachment, item)
 
     async def get_attachment_content(
@@ -468,10 +457,13 @@ class WorkspaceService:
         workspace: Workspace,
         attachment_id: str,
     ) -> AttachmentContentView:
-        """Return extracted text only when it matches the current Drive revision."""
+        """Return extracted text only when it matches verified source bytes."""
         attachment = await self.get_attachment(
             session, user=user, workspace=workspace, attachment_id=attachment_id
         )
+        attachment_record = await session.get(Attachment, attachment.id)
+        if attachment_record is None:
+            raise WorkspaceItemNotFoundError("Attachment not found.")
         current_revision = attachment.revision_id or (
             attachment.modified_at.isoformat()
             if attachment.modified_at is not None
@@ -479,12 +471,8 @@ class WorkspaceService:
         )
         extraction = None
         if attachment.extraction_status == "indexed":
-            extraction = await session.scalar(
-                select(ContentExtraction).where(
-                    ContentExtraction.attachment_id == attachment.id,
-                    ContentExtraction.source_revision_id == current_revision,
-                    ContentExtraction.status == "indexed",
-                )
+            extraction = await self._indexed_attachment_extraction(
+                session, attachment_record, current_revision
             )
         self._log("Attachment content viewed", workspace, user, attachment.id)
         return AttachmentContentView(
@@ -1122,13 +1110,7 @@ class WorkspaceService:
         )
         if version is None:
             raise WorkspaceContentError("This note has not been indexed yet.")
-        extraction = await session.scalar(
-            select(ContentExtraction).where(
-                ContentExtraction.note_version_id == version.id,
-                ContentExtraction.source_revision_id == version.drive_revision_id,
-                ContentExtraction.status == "indexed",
-            )
-        )
+        extraction = await self._indexed_note_extraction(session, version)
         if extraction is None or extraction.extracted_text is None:
             raise WorkspaceContentError("This note has not been indexed yet.")
         return NoteView(
@@ -1198,14 +1180,9 @@ class WorkspaceService:
                 )
             version = self._record_version(session, note, item, section_sources=section_sources)
             await session.flush()
-            await self.ingestion.enqueue(
-                session,
-                workspace_id=workspace.id,
-                note_version_id=version.id,
-                attachment_id=None,
-                source_revision_id=version.drive_revision_id,
-                mime_type=item.mime_type,
-                ocr_tier=_user_ocr_tier(user),
+            await self._verify_note_source(
+                session, user=user, note=note, version=version, item=item,
+                raw=await self._drive_item_content(token, item),
             )
         self._cache_drive_item(note, item)
         note.updated_at = datetime.now(UTC)
@@ -1293,7 +1270,7 @@ class WorkspaceService:
         }
         notes_added = attachments_added = notes_updated = attachments_updated = 0
         notes_to_index: list[tuple[Note, DriveItem, NoteVersion | None]] = []
-        attachments_to_index: list[tuple[Attachment, DriveItem]] = []
+        attachments_to_index: list[tuple[Attachment, DriveItem, bool]] = []
         for item in items:
             if is_conversation_file(item):
                 continue
@@ -1313,12 +1290,11 @@ class WorkspaceService:
                 existing_note.knowledge_scope = scope
                 existing_note.scope_folder_id = folder_id
                 existing_note.deleted_at = datetime.now(UTC) if item.trashed else None
-                if not item.trashed:
+                if not item.trashed and supports_ingestion_mime_type(item.mime_type):
                     version = await self._note_version(session, existing_note, item)
                     if version is None:
                         notes_to_index.append((existing_note, item, None))
-                        notes_updated += 1
-                    elif await self._job_needs_retry(session, note_version_id=version.id):
+                    else:
                         notes_to_index.append((existing_note, item, version))
                 continue
             existing_attachment = known_attachments.get(item.id)
@@ -1328,11 +1304,8 @@ class WorkspaceService:
                 existing_attachment.knowledge_scope = scope
                 existing_attachment.scope_folder_id = folder_id
                 existing_attachment.deleted_at = datetime.now(UTC) if item.trashed else None
-                if not item.trashed and await self._attachment_revision_is_new(
-                    session, existing_attachment, item
-                ):
-                    attachments_to_index.append((existing_attachment, item))
-                    attachments_updated += 1
+                if not item.trashed and supports_ingestion_mime_type(item.mime_type):
+                    attachments_to_index.append((existing_attachment, item, False))
                 continue
             if item.trashed:
                 continue
@@ -1347,32 +1320,35 @@ class WorkspaceService:
             )
             self._cache_drive_item(attachment, item)
             session.add(attachment)
-            if not item.trashed:
-                attachments_to_index.append((attachment, item))
+            if not item.trashed and supports_ingestion_mime_type(item.mime_type):
+                attachments_to_index.append((attachment, item, True))
             attachments_added += 1
         await session.flush()
         for note, item, existing_version in notes_to_index:
+            previous_version = existing_version or await session.scalar(
+                select(NoteVersion)
+                .where(NoteVersion.note_id == note.id)
+                .order_by(NoteVersion.created_at.desc(), NoteVersion.id.desc())
+                .limit(1)
+            )
+            prior_checksum = previous_version.content_checksum if previous_version else None
             version = existing_version or self._record_version(session, note, item)
-            await session.flush()
-            await self.ingestion.enqueue(
-                session,
-                workspace_id=workspace.id,
-                note_version_id=version.id,
-                attachment_id=None,
-                source_revision_id=version.drive_revision_id,
-                mime_type=item.mime_type,
-                ocr_tier=_user_ocr_tier(user),
+            source_raw = await self._drive_item_content(token, item)
+            source_checksum = checksum(source_raw)
+            await self._verify_note_source(
+                session, user=user, note=note, version=version, item=item, raw=source_raw
             )
-        for attachment, item in attachments_to_index:
-            await self.ingestion.enqueue(
-                session,
-                workspace_id=workspace.id,
-                note_version_id=None,
-                attachment_id=attachment.id,
-                source_revision_id=item.revision_id or item.id,
-                mime_type=item.mime_type,
-                ocr_tier=_user_ocr_tier(user),
+            if previous_version is not None and prior_checksum != source_checksum:
+                notes_updated += 1
+        for attachment, item, is_new in attachments_to_index:
+            prior_checksum = attachment.content_checksum
+            source_raw = await self._drive_item_content(token, item)
+            source_checksum = checksum(source_raw)
+            await self._verify_attachment_source(
+                session, user=user, attachment=attachment, item=item, raw=source_raw
             )
+            if not is_new and prior_checksum != source_checksum:
+                attachments_updated += 1
         await session.commit()
         self._log("Drive synchronization completed", workspace, user, root.drive_file_id)
         await self.ensure_drive_change_subscription(session, user=user, workspace=workspace)
@@ -1509,6 +1485,8 @@ class WorkspaceService:
         if version is None:
             version = self._record_version(session, note, item)
             await session.flush()
+        source_checksum = checksum(await self._drive_item_content(token, item))
+        version.content_checksum = source_checksum
         job = await self.ingestion.enqueue(
             session,
             workspace_id=workspace.id,
@@ -1516,6 +1494,7 @@ class WorkspaceService:
             attachment_id=None,
             source_revision_id=version.drive_revision_id,
             mime_type=item.mime_type,
+            source_checksum=source_checksum,
             ocr_tier=_user_ocr_tier(user),
         )
         await self.ingestion.requeue(session, job=job)
@@ -1556,6 +1535,10 @@ class WorkspaceService:
         if not supports_ingestion_mime_type(item.mime_type):
             raise WorkspaceContentError("This attachment type does not support extraction.")
         self._cache_drive_item(attachment, item)
+        source_checksum = checksum(await self._drive_item_content(token, item))
+        attachment.content_checksum = source_checksum
+        attachment.content_extraction_id = None
+        attachment.content_revision_id = None
         job = await self.ingestion.enqueue(
             session,
             workspace_id=workspace.id,
@@ -1563,6 +1546,7 @@ class WorkspaceService:
             attachment_id=attachment.id,
             source_revision_id=self._item_revision(item, fallback=item.id),
             mime_type=item.mime_type,
+            source_checksum=source_checksum,
             ocr_tier=_user_ocr_tier(user),
         )
         await self.ingestion.requeue(session, job=job)
@@ -1584,13 +1568,8 @@ class WorkspaceService:
             self._cached_drive_item(attachment, default_mime_type=view.mime_type),
             fallback=f"unknown:{attachment.drive_file_id}",
         )
-        extraction = await session.scalar(
-            select(ContentExtraction).where(
-                ContentExtraction.attachment_id == attachment.id,
-                ContentExtraction.source_revision_id == revision,
-                ContentExtraction.status == "indexed",
-                ContentExtraction.extracted_text.is_not(None),
-            )
+        extraction = await self._indexed_attachment_extraction(
+            session, attachment, revision, require_text=True
         )
         if extraction is not None:
             return view
@@ -1618,13 +1597,8 @@ class WorkspaceService:
             return await self.reindex_note(
                 session, user=user, workspace=workspace, note_id=note_id
             )
-        extraction = await session.scalar(
-            select(ContentExtraction).where(
-                ContentExtraction.note_version_id == version.id,
-                ContentExtraction.source_revision_id == version.drive_revision_id,
-                ContentExtraction.status == "indexed",
-                ContentExtraction.extracted_text.is_not(None),
-            )
+        extraction = await self._indexed_note_extraction(
+            session, version, require_text=True
         )
         if extraction is not None:
             return view
@@ -2011,17 +1985,65 @@ class WorkspaceService:
             )
         )
 
-    async def _attachment_revision_is_new(
-        self, session: AsyncSession, attachment: Attachment, item: DriveItem
-    ) -> bool:
-        revision = self._item_revision(item, fallback=f"unknown:{attachment.drive_file_id}")
-        job = await session.scalar(
-            select(ExtractionJob).where(
-                ExtractionJob.attachment_id == attachment.id,
-                ExtractionJob.source_revision_id == revision,
-            )
-        )
-        return job is None or job.status != "indexed"
+    @staticmethod
+    async def _indexed_note_extraction(
+        session: AsyncSession,
+        version: NoteVersion,
+        *,
+        expected_revision: str | None = None,
+        require_text: bool = False,
+    ) -> ContentExtraction | None:
+        revision = expected_revision or version.drive_revision_id
+        if revision != version.drive_revision_id:
+            return None
+        if version.content_extraction_id:
+            if version.content_checksum is None:
+                return None
+            filters = [
+                ContentExtraction.id == version.content_extraction_id,
+                ContentExtraction.source_checksum == version.content_checksum,
+            ]
+        elif version.content_checksum is None:
+            filters = [
+                ContentExtraction.note_version_id == version.id,
+                ContentExtraction.source_revision_id == revision,
+            ]
+        else:
+            return None
+        filters.append(ContentExtraction.status == "indexed")
+        if require_text:
+            filters.append(ContentExtraction.extracted_text.is_not(None))
+        return await session.scalar(select(ContentExtraction).where(*filters))
+
+    @staticmethod
+    async def _indexed_attachment_extraction(
+        session: AsyncSession,
+        attachment: Attachment,
+        expected_revision: str,
+        *,
+        require_text: bool = False,
+    ) -> ContentExtraction | None:
+        if attachment.content_extraction_id:
+            if (
+                attachment.content_checksum is None
+                or attachment.content_revision_id != expected_revision
+            ):
+                return None
+            filters = [
+                ContentExtraction.id == attachment.content_extraction_id,
+                ContentExtraction.source_checksum == attachment.content_checksum,
+            ]
+        elif attachment.content_checksum is None:
+            filters = [
+                ContentExtraction.attachment_id == attachment.id,
+                ContentExtraction.source_revision_id == expected_revision,
+            ]
+        else:
+            return None
+        filters.append(ContentExtraction.status == "indexed")
+        if require_text:
+            filters.append(ContentExtraction.extracted_text.is_not(None))
+        return await session.scalar(select(ContentExtraction).where(*filters))
 
     @staticmethod
     async def _job_needs_retry(session: AsyncSession, *, note_version_id: str) -> bool:
@@ -2034,6 +2056,63 @@ class WorkspaceService:
         if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
             return (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
         return await self.drive.download(token, item.id)
+
+    async def _verify_note_source(
+        self, session: AsyncSession, *, user: User, note: Note,
+        version: NoteVersion, item: DriveItem, raw: bytes,
+    ) -> bool:
+        source_checksum = checksum(raw)
+        version.content_checksum = source_checksum
+        await session.flush()
+        if await self.ingestion.reuse_verified_content(
+            session, workspace_id=note.workspace_id, note_version_id=version.id,
+            attachment_id=None, source_revision_id=version.drive_revision_id,
+            mime_type=item.mime_type,
+            extractor_version=self.ingestion.extractor_version_for(
+                item.mime_type, _user_ocr_tier(user)
+            ), raw=raw,
+        ):
+            version.extraction_status = "indexed"
+            return True
+        version.content_extraction_id = None
+        job = await self.ingestion.enqueue(
+            session, workspace_id=note.workspace_id, note_version_id=version.id,
+            attachment_id=None, source_revision_id=version.drive_revision_id,
+            mime_type=item.mime_type, source_checksum=source_checksum,
+            ocr_tier=_user_ocr_tier(user),
+        )
+        if job.status in {"indexed", "failed_retryable"}:
+            await self.ingestion.requeue(session, job=job)
+        return False
+
+    async def _verify_attachment_source(
+        self, session: AsyncSession, *, user: User, attachment: Attachment,
+        item: DriveItem, raw: bytes,
+    ) -> bool:
+        source_checksum = checksum(raw)
+        source_revision_id = self._item_revision(item, fallback=item.id)
+        attachment.content_checksum = source_checksum
+        await session.flush()
+        if await self.ingestion.reuse_verified_content(
+            session, workspace_id=attachment.workspace_id, note_version_id=None,
+            attachment_id=attachment.id, source_revision_id=source_revision_id,
+            mime_type=item.mime_type,
+            extractor_version=self.ingestion.extractor_version_for(
+                item.mime_type, _user_ocr_tier(user)
+            ), raw=raw,
+        ):
+            return True
+        attachment.content_extraction_id = None
+        attachment.content_revision_id = None
+        job = await self.ingestion.enqueue(
+            session, workspace_id=attachment.workspace_id, note_version_id=None,
+            attachment_id=attachment.id, source_revision_id=source_revision_id,
+            mime_type=item.mime_type, source_checksum=source_checksum,
+            ocr_tier=_user_ocr_tier(user),
+        )
+        if job.status in {"indexed", "failed_retryable"}:
+            await self.ingestion.requeue(session, job=job)
+        return False
 
     async def _note_with_extraction_status(
         self,
@@ -2052,33 +2131,19 @@ class WorkspaceService:
             if version is None:
                 version = self._record_version(session, note, item)
                 await session.flush()
-            extraction = await session.scalar(
-                select(ContentExtraction).where(
-                    ContentExtraction.note_version_id == version.id,
-                    ContentExtraction.source_revision_id == revision,
-                    ContentExtraction.status == "indexed",
+            extraction = await self._indexed_note_extraction(session, version, expected_revision=revision)
+            if user is not None and (content is not None or extraction is None):
+                raw = content.encode("utf-8") if content is not None else await self._drive_item_content(
+                    await self.onboarding.get_drive_access_token(session, user=user), item
                 )
-            )
-            if extraction is None:
-                job = await self.ingestion.enqueue(
-                    session,
-                    workspace_id=note.workspace_id,
-                    note_version_id=version.id,
-                    attachment_id=None,
-                    source_revision_id=revision,
-                    mime_type=item.mime_type,
-                    ocr_tier=_user_ocr_tier(user) if user is not None else DEFAULT_OCR_TIER,
+                indexed = await self._verify_note_source(
+                    session, user=user, note=note, version=version, item=item, raw=raw
                 )
-                if job.status in {"failed_retryable", "indexed"}:
-                    await self.ingestion.requeue(session, job=job)
-                enqueued = job.status in {"pending", "extracting"}
-                if enqueued and user is not None:
+                enqueued = True
+                if not indexed:
                     logger.info(
-                        "Note revision auto queued household_id=%s actor_email=%s note_id=%s revision_id=%s",
-                        note.workspace_id,
-                        user.email.strip().casefold(),
-                        note.id,
-                        revision,
+                        "Note content ingestion queued workspace_id=%s actor_email=%s note_id=%s",
+                        note.workspace_id, user.email.strip().casefold(), note.id,
                     )
         job = (
             await session.scalar(
@@ -2087,9 +2152,10 @@ class WorkspaceService:
             if version is not None
             else None
         )
+        extraction = await self._indexed_note_extraction(session, version) if version else None
         return replace(
             self._note_view(note, item, content),
-            extraction_status=self._extraction_status(item, job),
+            extraction_status="indexed" if extraction is not None else self._extraction_status(item, job),
             extraction_error_code=job.error_code if job else None,
             section_sources=version.section_sources if version else None,
         ), enqueued
@@ -2098,6 +2164,7 @@ class WorkspaceService:
         self, session: AsyncSession, attachment: Attachment, item: DriveItem
     ) -> AttachmentView:
         revision = self._item_revision(item, fallback=item.id)
+        extraction = await self._indexed_attachment_extraction(session, attachment, revision)
         job = await session.scalar(
             select(ExtractionJob).where(
                 ExtractionJob.attachment_id == attachment.id,
@@ -2106,7 +2173,7 @@ class WorkspaceService:
         )
         return replace(
             self._attachment_view(attachment, item),
-            extraction_status=self._extraction_status(item, job),
+            extraction_status="indexed" if extraction is not None else self._extraction_status(item, job),
             extraction_error_code=job.error_code if job else None,
         )
 

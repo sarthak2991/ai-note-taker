@@ -340,7 +340,21 @@ class RetrievalService:
             await session.execute(
                 select(ContentChunk, ContentEmbedding, Note, NoteVersion)
                 .join(ContentExtraction, ContentExtraction.id == ContentChunk.content_extraction_id)
-                .join(NoteVersion, NoteVersion.id == ContentExtraction.note_version_id)
+                .join(
+                    NoteVersion,
+                    or_(
+                        and_(
+                            NoteVersion.content_extraction_id == ContentExtraction.id,
+                            NoteVersion.content_checksum == ContentExtraction.source_checksum,
+                        ),
+                        and_(
+                            NoteVersion.content_extraction_id.is_(None),
+                            NoteVersion.content_checksum.is_(None),
+                            ContentExtraction.note_version_id == NoteVersion.id,
+                            ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
+                        ),
+                    ),
+                )
                 .join(Note, Note.id == NoteVersion.note_id)
                 .outerjoin(
                     ContentEmbedding,
@@ -356,14 +370,28 @@ class RetrievalService:
                     Note.deleted_at.is_(None),
                     Note.drive_trashed.is_(False),
                     NoteVersion.drive_revision_id.in_(revisions_by_note_id.values()),
+                    ContentExtraction.status == "indexed",
                 )
             )
         )
-        attachment_rows = list(
+        attachment_rows = [] if not revisions_by_attachment_id else list(
             await session.execute(
-                select(ContentChunk, ContentEmbedding, Attachment, ContentExtraction)
+                select(ContentChunk, ContentEmbedding, Attachment, Attachment)
                 .join(ContentExtraction, ContentExtraction.id == ContentChunk.content_extraction_id)
-                .join(Attachment, Attachment.id == ContentExtraction.attachment_id)
+                .join(
+                    Attachment,
+                    or_(
+                        and_(
+                            Attachment.content_extraction_id == ContentExtraction.id,
+                            Attachment.content_checksum == ContentExtraction.source_checksum,
+                        ),
+                        and_(
+                            Attachment.content_extraction_id.is_(None),
+                            Attachment.content_checksum.is_(None),
+                            ContentExtraction.attachment_id == Attachment.id,
+                        ),
+                    ),
+                )
                 .outerjoin(
                     ContentEmbedding,
                     (ContentEmbedding.content_chunk_id == ContentChunk.id)
@@ -374,10 +402,28 @@ class RetrievalService:
                 )
                 .where(
                     ContentChunk.workspace_id == workspace_id,
-                    Attachment.id.in_(revisions_by_attachment_id),
+                    or_(
+                        *(
+                            or_(
+                                and_(
+                                    Attachment.id == attachment_id,
+                                    Attachment.content_revision_id == revision_id,
+                                    Attachment.content_extraction_id == ContentExtraction.id,
+                                    Attachment.content_checksum == ContentExtraction.source_checksum,
+                                ),
+                                and_(
+                                    Attachment.id == attachment_id,
+                                    Attachment.content_extraction_id.is_(None),
+                                    Attachment.content_checksum.is_(None),
+                                    ContentExtraction.attachment_id == Attachment.id,
+                                    ContentExtraction.source_revision_id == revision_id,
+                                ),
+                            )
+                            for attachment_id, revision_id in revisions_by_attachment_id.items()
+                        )
+                    ),
                     Attachment.deleted_at.is_(None),
                     Attachment.drive_trashed.is_(False),
-                    ContentExtraction.source_revision_id.in_(revisions_by_attachment_id.values()),
                     ContentExtraction.status == "indexed",
                 )
             )
@@ -434,7 +480,18 @@ class RetrievalService:
             Note.deleted_at.is_(None),
             Note.drive_trashed.is_(False),
             ContentExtraction.status == "indexed",
-            ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
+            or_(
+                and_(
+                    NoteVersion.content_extraction_id == ContentExtraction.id,
+                    NoteVersion.content_checksum == ContentExtraction.source_checksum,
+                ),
+                and_(
+                    NoteVersion.content_extraction_id.is_(None),
+                    NoteVersion.content_checksum.is_(None),
+                    ContentExtraction.note_version_id == NoteVersion.id,
+                    ContentExtraction.source_revision_id == NoteVersion.drive_revision_id,
+                ),
+            ),
         ]
         if viewer_user_id is not None:
             note_filters.append(
@@ -462,7 +519,16 @@ class RetrievalService:
             await session.execute(
                 select(ContentChunk, ContentEmbedding, Note, NoteVersion)
                 .join(ContentExtraction, ContentExtraction.id == ContentChunk.content_extraction_id)
-                .join(NoteVersion, NoteVersion.id == ContentExtraction.note_version_id)
+                .join(
+                    NoteVersion,
+                    or_(
+                        NoteVersion.content_extraction_id == ContentExtraction.id,
+                        and_(
+                            NoteVersion.content_extraction_id.is_(None),
+                            ContentExtraction.note_version_id == NoteVersion.id,
+                        ),
+                    ),
+                )
                 .join(Note, Note.id == NoteVersion.note_id)
                 .join(
                     latest_note_versions,
@@ -497,6 +563,19 @@ class RetrievalService:
             Attachment.deleted_at.is_(None),
             Attachment.drive_trashed.is_(False),
             ContentExtraction.status == "indexed",
+            or_(
+                and_(
+                    Attachment.content_extraction_id == ContentExtraction.id,
+                    Attachment.content_checksum == ContentExtraction.source_checksum,
+                    Attachment.content_revision_id.is_not(None),
+                ),
+                and_(
+                    Attachment.content_extraction_id.is_(None),
+                    Attachment.content_checksum.is_(None),
+                    ContentExtraction.attachment_id == Attachment.id,
+                    ContentExtraction.source_revision_id == ExtractionJob.source_revision_id,
+                ),
+            ),
         ]
         if viewer_user_id is not None:
             attachment_filters.append(
@@ -510,12 +589,25 @@ class RetrievalService:
             if note_only
             else list(
                 await session.execute(
-                    select(ContentChunk, ContentEmbedding, Attachment, ExtractionJob)
+                    select(ContentChunk, ContentEmbedding, Attachment, Attachment)
                     .join(
                         ContentExtraction,
                         ContentExtraction.id == ContentChunk.content_extraction_id,
                     )
-                    .join(Attachment, Attachment.id == ContentExtraction.attachment_id)
+                    .join(
+                        Attachment,
+                        or_(
+                            and_(
+                                Attachment.content_extraction_id == ContentExtraction.id,
+                                Attachment.content_checksum == ContentExtraction.source_checksum,
+                            ),
+                            and_(
+                                Attachment.content_extraction_id.is_(None),
+                                Attachment.content_checksum.is_(None),
+                                ContentExtraction.attachment_id == Attachment.id,
+                            ),
+                        ),
+                    )
                     .join(
                         latest_attachment_jobs,
                         latest_attachment_jobs.c.attachment_id == Attachment.id,
@@ -524,8 +616,12 @@ class RetrievalService:
                         ExtractionJob,
                         (ExtractionJob.attachment_id == Attachment.id)
                         & (ExtractionJob.created_at == latest_attachment_jobs.c.created_at)
-                        & (
-                            ExtractionJob.source_revision_id == ContentExtraction.source_revision_id
+                        & or_(
+                            ExtractionJob.status == "indexed",
+                            and_(
+                                Attachment.content_extraction_id == ContentExtraction.id,
+                                Attachment.content_checksum == ExtractionJob.source_checksum,
+                            ),
                         ),
                     )
                     .outerjoin(
@@ -726,7 +822,11 @@ class RetrievalService:
                     revision_id=(
                         revision.drive_revision_id
                         if source_type == "note"
-                        else revision.source_revision_id
+                        else (
+                            revision.content_revision_id
+                            if hasattr(revision, "content_revision_id")
+                            else revision.source_revision_id
+                        )
                     ),
                     text=chunk.text,
                     score=scores_by_id[chunk_id],

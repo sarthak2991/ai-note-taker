@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from ai_kit.documents import checksum
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -15,6 +16,7 @@ from ai_notes.db.models import (
     ApprovalRequest,
     Attachment,
     Base,
+    ContentChunk,
     ContentExtraction,
     DriveChangeSubscription,
     DriveRoot,
@@ -40,6 +42,8 @@ from ai_notes.services.conversation_store import (
     CONVERSATION_FILE_MARKER,
     decode_conversations,
 )
+from ai_notes.services.ingestion import IngestionService
+from ai_notes.services.retrieval import RetrievalService
 from ai_notes.services.workspace import (
     WorkspaceConflictError,
     WorkspaceContentError,
@@ -402,14 +406,22 @@ async def test_note_read_does_not_requeue_current_indexed_revision(
     await db_session.execute(
         ExtractionJob.__table__.delete().where(ExtractionJob.note_version_id == version.id)
     )
-    db_session.add(
-        ContentExtraction(
-            note_version_id=version.id,
-            source_revision_id=version.drive_revision_id,
-            status="indexed",
-            extracted_text="# Current",
-        )
+    extraction = ContentExtraction(
+        note_version_id=version.id,
+        source_revision_id=version.drive_revision_id,
+        source_checksum=checksum(b"# Current"),
+        source_mime_type=GOOGLE_DOCUMENT_MIME_TYPE,
+        extractor_version=IngestionService.extractor_version_for(GOOGLE_DOCUMENT_MIME_TYPE),
+        status="indexed",
+        extracted_text="# Current",
     )
+    db_session.add(extraction)
+    await db_session.flush()
+    db_session.add(ContentChunk(
+        workspace_id=workspace.id, content_extraction_id=extraction.id, ordinal=0,
+        text="# Current", section_path=[], character_start=0, character_end=9,
+        content_checksum=checksum("# Current"), search_text="# Current",
+    ))
     await db_session.commit()
 
     await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
@@ -513,6 +525,58 @@ async def test_update_note_rejects_freshly_trashed_drive_item_without_writes(
 
 
 @pytest.mark.anyio
+async def test_update_note_rejects_stale_drive_revision_before_write(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    created = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Plan.md",
+        content="# Original",
+    )
+    expected_revision = created.revision_id
+    await drive.update_google_document(
+        "drive-token", created.drive_file_id, content="# External edit"
+    )
+    current_content = drive.content[created.drive_file_id]
+    write_count = drive.counter
+
+    with pytest.raises(WorkspaceConflictError, match="note changed"):
+        await service.update_note(
+            db_session,
+            user=user,
+            workspace=workspace,
+            note_id=created.id,
+            content="# Stale overwrite",
+            expected_revision_id=expected_revision,
+        )
+
+    assert drive.counter == write_count
+    assert drive.content[created.drive_file_id] == current_content
+    assert len(
+        list(
+            await db_session.scalars(
+                select(NoteVersion.id).where(NoteVersion.note_id == created.id)
+            )
+        )
+    ) == 1
+    assert len(
+        list(
+            await db_session.scalars(
+                select(ExtractionJob).where(ExtractionJob.note_version_id.is_not(None))
+            )
+        )
+    ) == 1
+
+
+@pytest.mark.anyio
 async def test_app_created_google_notes_strip_source_ids_but_keep_provenance(
     db_session: AsyncSession,
 ) -> None:
@@ -587,6 +651,47 @@ async def test_selected_drive_file_is_registered_and_queued_for_ingestion(
     )
     assert job is not None
     assert job.mime_type == 'application/pdf'
+    assert job.source_checksum == checksum(b'PDF')
+
+
+@pytest.mark.anyio
+async def test_direct_import_reuses_content_after_metadata_revision(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    item = await drive.create_file(
+        "token", parent_id="root", name="Stable.md", mime_type="text/markdown",
+        content=b"# Stable\n\nThe evidence remains available.",
+    )
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    first = await service.import_drive_file(
+        db_session, user=user, workspace=workspace, drive_file_id=item.id,
+    )
+    job = await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.attachment_id == first.id)
+    )
+    assert job is not None
+    extraction = await IngestionService().index_native_job(
+        db_session, job=job, raw=drive.content[item.id]
+    )
+    await db_session.commit()
+    await drive.update_metadata("token", item.id, name="Renamed.md")
+
+    second = await service.import_drive_file(
+        db_session, user=user, workspace=workspace, drive_file_id=item.id,
+    )
+    jobs = list(await db_session.scalars(
+        select(ExtractionJob).where(ExtractionJob.attachment_id == first.id)
+    ))
+    attachment = await db_session.get(Attachment, first.id)
+
+    assert second.extraction_status == "indexed"
+    assert len(jobs) == 1
+    assert attachment is not None and attachment.content_extraction_id == extraction.id
 
 
 @pytest.mark.anyio
@@ -1110,10 +1215,20 @@ async def test_attachment_viewer_returns_authorized_current_extracted_content(
     extraction = ContentExtraction(
         attachment_id=attachment.id,
         source_revision_id=current_revision,
+        source_checksum=checksum(b"source bytes are not returned"),
+        source_mime_type="application/pdf",
+        extractor_version=IngestionService.extractor_version_for("application/pdf"),
         status="indexed",
         extracted_text="# Current source\n\nRendered as Markdown.",
     )
     db_session.add(extraction)
+    await db_session.flush()
+    body = "# Current source\n\nRendered as Markdown."
+    db_session.add(ContentChunk(
+        workspace_id=workspace.id, content_extraction_id=extraction.id, ordinal=0,
+        text=body, section_path=[], character_start=0, character_end=len(body),
+        content_checksum=checksum(body), search_text=body,
+    ))
     db_session.add(
         ExtractionJob(
             workspace_id=workspace.id,
@@ -1451,6 +1566,178 @@ async def test_manual_sync_reindexes_changed_known_drive_items(db_session: Async
     )
     assert len(attachment_jobs) == 2
     assert {job.status for job in attachment_jobs} == {"pending"}
+
+
+@pytest.mark.anyio
+async def test_manual_sync_preserves_index_when_drive_revision_has_same_content(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Stable.md", content="Same content"
+    )
+    attachment = await service.upload_file(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Stable.txt",
+        mime_type="text/plain",
+        content=b"Same attachment content",
+    )
+    original_note_revision = note.revision_id
+    original_attachment_revision = drive.items[attachment.id].revision_id
+    note_version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == note.id)
+    )
+    attachment_record = await db_session.scalar(
+        select(Attachment).where(Attachment.drive_file_id == attachment.id)
+    )
+    assert note_version is not None
+    assert attachment_record is not None
+    note_version.content_checksum = checksum(b"Same content")
+    attachment_record.content_checksum = checksum(b"Same attachment content")
+    note_job = await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.note_version_id == note_version.id)
+    )
+    attachment_job = await db_session.scalar(
+        select(ExtractionJob).where(ExtractionJob.attachment_id == attachment_record.id)
+    )
+    assert note_job is not None
+    assert attachment_job is not None
+    note_job.status = attachment_job.status = "indexed"
+    indexed_note = ContentExtraction(
+        note_version_id=note_version.id,
+        source_revision_id=note_version.drive_revision_id,
+        source_checksum=checksum(b"Same content"),
+        extractor_version="test",
+        status="indexed",
+        extracted_text="Same content",
+        content_checksum=checksum("Same content"),
+    )
+    indexed_attachment = ContentExtraction(
+        attachment_id=attachment_record.id,
+        source_revision_id=original_attachment_revision,
+        source_checksum=checksum(b"Same attachment content"),
+        extractor_version="test",
+        status="indexed",
+        extracted_text="Same attachment content",
+        content_checksum=checksum("Same attachment content"),
+    )
+    db_session.add_all((indexed_note, indexed_attachment))
+    await db_session.flush()
+    note_version.content_extraction_id = indexed_note.id
+    attachment_record.content_extraction_id = indexed_attachment.id
+    indexed_chunks = [
+        ContentChunk(
+            workspace_id=workspace.id,
+            content_extraction_id=extraction.id,
+            ordinal=0,
+            text=body,
+            section_path=[],
+            character_start=0,
+            character_end=len(body),
+            content_checksum=checksum(body),
+            search_text=body,
+        )
+        for extraction, body in (
+            (indexed_note, "Same content"),
+            (indexed_attachment, "Same attachment content"),
+        )
+    ]
+    db_session.add_all(indexed_chunks)
+    await db_session.commit()
+
+    # Drive metadata edits advance revision IDs without changing the source bytes.
+    await drive.update_metadata("drive-token", note.drive_file_id, name="Renamed.md")
+    await drive.update_metadata("drive-token", attachment.id, name="Renamed.txt")
+    current_note_revision = drive.items[note.drive_file_id].revision_id
+    current_attachment_revision = drive.items[attachment.id].revision_id
+    result = await service.sync(db_session, user=user, workspace=workspace)
+
+    note_versions = list(
+        await db_session.scalars(select(NoteVersion).where(NoteVersion.note_id == note.id))
+    )
+    note_jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(
+                ExtractionJob.note_version_id.in_([v.id for v in note_versions])
+            )
+        )
+    )
+    await db_session.refresh(indexed_note)
+    await db_session.refresh(indexed_attachment)
+    remaining_indexed_chunks = list(
+        await db_session.scalars(
+            select(ContentChunk).where(
+                ContentChunk.content_extraction_id.in_((indexed_note.id, indexed_attachment.id))
+            )
+        )
+    )
+    attachment_jobs = list(
+        await db_session.scalars(
+            select(ExtractionJob).where(ExtractionJob.attachment_id == attachment_record.id)
+        )
+    )
+
+    current_version = next(v for v in note_versions if v.drive_revision_id == current_note_revision)
+    current_note_job = next(
+        job for job in note_jobs if job.source_revision_id == current_note_revision
+    )
+    current_attachment_job = next(
+        job for job in attachment_jobs if job.source_revision_id == current_attachment_revision
+    )
+    ingestion = IngestionService()
+    current_note_extraction = await ingestion.index_job(
+        db_session, job=current_note_job, raw=b"Same content", filename="Renamed.md"
+    )
+    current_attachment_extraction = await ingestion.index_job(
+        db_session,
+        job=current_attachment_job,
+        raw=b"Same attachment content",
+        filename="Renamed.txt",
+    )
+    await db_session.refresh(current_version)
+    await db_session.refresh(attachment_record)
+
+    assert original_note_revision != drive.items[note.drive_file_id].revision_id
+    assert original_attachment_revision != drive.items[attachment.id].revision_id
+    assert result.notes_updated == 0
+    assert result.attachments_updated == 0
+    assert len(note_versions) == 2
+    assert len(note_jobs) == 2
+    assert len(attachment_jobs) == 2
+    assert current_version.content_checksum == checksum(b"Same content")
+    assert current_version.content_extraction_id == current_note_extraction.id
+    assert attachment_record.content_checksum == checksum(b"Same attachment content")
+    assert attachment_record.content_extraction_id == current_attachment_extraction.id
+    assert indexed_note.status == indexed_attachment.status == "indexed"
+    assert indexed_note.content_checksum == checksum("Same content")
+    assert indexed_attachment.content_checksum == checksum("Same attachment content")
+    assert {chunk.id for chunk in remaining_indexed_chunks} == {
+        chunk.id for chunk in indexed_chunks
+    }
+
+    class TestEncoder:
+        def encode(self, text: str) -> tuple[float, ...]:
+            return (1.0, float(len(text)))
+
+    retrieval = RetrievalService(encoder=TestEncoder(), model_name="test", model_revision="v1")
+    results = await retrieval.retrieve(
+        db_session,
+        workspace_id=workspace.id,
+        prompt="Same content",
+        revisions_by_note_id={note.id: current_note_revision},
+        revisions_by_attachment_id={attachment_record.id: current_attachment_revision},
+    )
+    assert {result.text for result in results} == {
+        "Same content",
+        "Same attachment content",
+    }
 
 
 @pytest.mark.anyio

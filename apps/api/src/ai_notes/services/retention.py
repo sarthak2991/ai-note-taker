@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, delete, exists, or_, select
+from sqlalchemy import and_, delete, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from ai_notes.db.models import (
+    Attachment,
     ApprovalRequest,
     ContentExtraction,
     ExtractionJob,
@@ -53,6 +54,11 @@ class RetentionService:
         )
         if candidate_ids:
             await session.execute(
+                update(NoteVersion)
+                .where(NoteVersion.content_extraction_id.in_(candidate_ids))
+                .values(content_extraction_id=None)
+            )
+            await session.execute(
                 delete(ContentExtraction).where(ContentExtraction.id.in_(candidate_ids))
             )
         # The cleanup worker only prunes its own privacy-safe activity records.
@@ -91,6 +97,8 @@ class RetentionService:
         newer_attachment_extraction = aliased(ContentExtraction)
         active_job = aliased(ExtractionJob)
         pending_approval = aliased(ApprovalRequest)
+        current_version = aliased(NoteVersion)
+        newer_current_version = aliased(NoteVersion)
 
         newer_indexed = exists(
             select(newer_extraction.id).where(
@@ -112,6 +120,22 @@ class RetentionService:
             select(pending_approval.id).where(
                 pending_approval.status == "pending",
                 pending_approval.expected_drive_revision_id == candidate_version.drive_revision_id,
+            )
+        )
+        has_current_note_reference = exists(
+            select(current_version.id).where(
+                current_version.content_extraction_id == ContentExtraction.id,
+                ~exists(
+                    select(newer_current_version.id).where(
+                        newer_current_version.note_id == current_version.note_id,
+                        newer_current_version.created_at > current_version.created_at,
+                    )
+                ),
+            )
+        )
+        has_current_attachment_reference = exists(
+            select(Attachment.id).where(
+                Attachment.content_extraction_id == ContentExtraction.id
             )
         )
         newer_attachment_indexed = exists(
@@ -137,6 +161,8 @@ class RetentionService:
             .outerjoin(candidate_version, ContentExtraction.note_version_id == candidate_version.id)
             .where(
                 ContentExtraction.status == "indexed",
+                ~has_current_note_reference,
+                ~has_current_attachment_reference,
                 or_(
                     and_(
                         ContentExtraction.note_version_id.is_not(None),

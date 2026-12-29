@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_notes.db.models import (
@@ -19,6 +19,7 @@ from ai_notes.db.models import (
     ChunkCard,
     ContentChunk,
     ContentExtraction,
+    ExtractionJob,
 )
 
 logger = logging.getLogger(__name__)
@@ -217,7 +218,12 @@ class ChunkCardService:
         self.batch_size = batch_size
 
     async def describe(
-        self, session: AsyncSession, *, chunks: list[ContentChunk], document_title: str
+        self,
+        session: AsyncSession,
+        *,
+        chunks: list[ContentChunk],
+        document_title: str,
+        commit: bool = True,
     ) -> None:
         pending = []
         filename_title = Path(document_title).stem
@@ -273,7 +279,9 @@ class ChunkCardService:
                         topics=list(card.topics),
                     )
                 )
-            await session.commit()
+            await session.flush()
+            if commit:
+                await session.commit()
 
         await describe_chunk_cards(
             self.provider,
@@ -491,14 +499,52 @@ class CardContextBuilder:
         # chunks remain first-class retrieval and creation evidence.
         if attachment_revisions:
             rows = await session.execute(
-                select(ContentChunk, ChunkCard, Attachment, ContentExtraction)
+                select(ContentChunk, ChunkCard, Attachment, ExtractionJob)
                 .join(ChunkCard, ChunkCard.content_chunk_id == ContentChunk.id)
                 .join(ContentExtraction, ContentExtraction.id == ContentChunk.content_extraction_id)
-                .join(Attachment, Attachment.id == ContentExtraction.attachment_id)
+                .join(
+                    Attachment,
+                    or_(
+                        Attachment.content_extraction_id == ContentExtraction.id,
+                        and_(
+                            Attachment.content_extraction_id.is_(None),
+                            ContentExtraction.attachment_id == Attachment.id,
+                        ),
+                    ),
+                )
+                .outerjoin(
+                    ExtractionJob,
+                    (ExtractionJob.attachment_id == Attachment.id)
+                    & (ExtractionJob.status == "indexed")
+                    & (ExtractionJob.source_revision_id == ContentExtraction.source_revision_id),
+                )
                 .where(
                     *base,
-                    Attachment.id.in_(attachment_revisions),
-                    ContentExtraction.source_revision_id.in_(attachment_revisions.values()),
+                    or_(
+                        *(
+                            and_(
+                                Attachment.id == attachment_id,
+                                or_(
+                                    and_(
+                                        Attachment.content_extraction_id == ContentExtraction.id,
+                                        Attachment.content_revision_id == revision_id,
+                                    ),
+                                    and_(
+                                        Attachment.content_extraction_id.is_(None),
+                                        ExtractionJob.source_revision_id == revision_id,
+                                    ),
+                                ),
+                            )
+                            for attachment_id, revision_id in attachment_revisions.items()
+                        )
+                    ),
+                    or_(
+                        Attachment.content_extraction_id == ContentExtraction.id,
+                        and_(
+                            Attachment.content_extraction_id.is_(None),
+                            ExtractionJob.id.is_not(None),
+                        ),
+                    ),
                     ContentExtraction.status == "indexed",
                 )
             )
@@ -509,9 +555,9 @@ class CardContextBuilder:
                     None,
                     attachment.id,
                     "attachment",
-                    extraction.source_revision_id or "",
+                    attachment_revisions[attachment.id],
                 )
-                for chunk, card, attachment, extraction in rows
+                for chunk, card, attachment, job in rows
             )
         return result
 

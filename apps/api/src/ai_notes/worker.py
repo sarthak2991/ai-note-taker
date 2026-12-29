@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from ai_kit.documents import (
     GOOGLE_DOCUMENT_MIME_TYPE,
+    checksum,
     DocumentConversionAuthenticationError,
     DocumentConversionError,
     DocumentConversionRetryableError,
@@ -72,17 +73,6 @@ logger = logging.getLogger(__name__)
 _RETRYABLE_HTTP_STATUS_CODES = {408, 500, 502, 503, 504}
 _NON_RETRYABLE_HTTP_STATUS_CODES = {400, 401, 403, 429}
 _HTTP_STATUS_PATTERN = re.compile(r"(?:\b(?:status|status_code)\D+|\()([45]\d{2})\b")
-
-
-def _drive_revision(item: DriveItem, *, fallback: str) -> str:
-    """Use the same stable revision fallback as workspace ingestion."""
-    revision_id = item.revision_id
-    if revision_id:
-        return str(revision_id)
-    modified_at = item.modified_at
-    if modified_at is not None:
-        return modified_at.isoformat()
-    return fallback
 
 
 class WorkerWakeQueue(Protocol):
@@ -352,31 +342,34 @@ class ExtractionWorker:
                     return
                 actor_email = source.user.email.strip().casefold()
                 await self._ensure_database_revision(session, job, stage="preflight")
-                if await self._skip_if_already_indexed(session, job, actor_email=actor_email):
-                    return
                 token = await self.onboarding.get_drive_access_token(session, user=source.user)
                 item = await self.drive.get_item(token, source.drive_file_id)
                 if is_conversation_file(item):
                     await self._fail_permanently(session, job, "conversation_file_excluded", actor_email)
                     return
-                revision = _drive_revision(
-                    item,
-                    # Note versions use the job's persisted fallback when Drive
-                    # exposes neither a revision nor modified time. Attachments
-                    # historically use the Drive file ID as their fallback.
-                    fallback=job.source_revision_id if job.note_version_id else item.id,
-                )
-                if (
-                    item.trashed
-                    or revision != job.source_revision_id
-                    or item.mime_type != job.mime_type
-                ):
+                if item.trashed or item.mime_type != job.mime_type:
                     raise SourceRevisionSupersededError("download")
                 checkpoint_getter = getattr(self.ingestion, "get_resumable_checkpoint", None)
                 checkpoint = (
                     await checkpoint_getter(session, job)
                     if callable(checkpoint_getter)
                     else None
+                )
+                raw = (
+                    (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
+                    if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
+                    else await self.drive.download(token, item.id)
+                )
+                if job.source_checksum is not None and checksum(raw) != job.source_checksum:
+                    raise SourceRevisionSupersededError("checksum")
+                if job.source_checksum is None:
+                    await self._record_legacy_source_checksum(session, job, checksum(raw))
+                await self._ensure_database_revision(session, job, stage="download")
+                has_reusable_content = getattr(self.ingestion, "has_reusable_content", None)
+                reusable = bool(
+                    raw is not None
+                    and callable(has_reusable_content)
+                    and await has_reusable_content(session, job=job, raw=raw)
                 )
                 requires_cards_getter = getattr(self.ingestion, "requires_card_generation", None)
                 requires_cards = (
@@ -386,12 +379,13 @@ class ExtractionWorker:
                 )
                 chunk_cards = (
                     await self.chunk_card_service_factory(session, source.user, workspace_id)
-                    if requires_cards and self.chunk_card_service_factory
+                    if not reusable and requires_cards and self.chunk_card_service_factory
                     else None
                 )
                 configured_chunk_cards = getattr(self.ingestion, "chunk_cards", None)
                 if (
-                    requires_cards
+                    not reusable
+                    and requires_cards
                     and chunk_cards is None
                     and configured_chunk_cards is None
                     and self.chunk_card_service_factory is not None
@@ -399,19 +393,13 @@ class ExtractionWorker:
                     raise IngestionCredentialError("missing_provider_key")
                 document_converter = (
                     await self.document_converter_factory(session, source.user, workspace_id, job)
-                    if checkpoint is None
+                    if not reusable
+                    and checkpoint is None
                     and item.mime_type == "application/pdf"
                     and self.document_converter_factory
                     else None
                 )
-                raw = None
-                if checkpoint is None:
-                    raw = (
-                        (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
-                        if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
-                        else await self.drive.download(token, item.id)
-                    )
-                await self.ingestion.index_job(
+                extraction = await self.ingestion.index_job(
                     session,
                     job=job,
                     raw=raw,
@@ -419,8 +407,19 @@ class ExtractionWorker:
                     actor_email=actor_email,
                     chunk_cards=chunk_cards,
                     document_converter=document_converter,
+                    defer_source_link=True,
                 )
+                latest_raw = (
+                    (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
+                    if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
+                    else await self.drive.download(token, item.id)
+                )
+                if checksum(latest_raw) != checksum(raw):
+                    raise SourceRevisionSupersededError("checksum")
                 await self._ensure_database_revision(session, job, stage="finalize")
+                await self.ingestion.publish_source_extraction(
+                    session, job=job, extraction=extraction
+                )
                 await session.commit()
                 logger.info(
                     "Extraction job completed workspace_id=%s actor_email=%s job_id=%s",
@@ -437,7 +436,7 @@ class ExtractionWorker:
                     .where(ExtractionJob.id == log_job_id, ExtractionJob.status == "extracting")
                     .values(
                         status="superseded",
-                        error_code="source_revision_changed",
+                        error_code="source_content_changed",
                         claimed_at=None,
                         completed_at=datetime.now(UTC),
                     )
@@ -502,31 +501,71 @@ class ExtractionWorker:
     async def _ensure_database_revision(
         session: AsyncSession, job: ExtractionJob, *, stage: str
     ) -> None:
-        """Reject jobs superseded by a newer revision already recorded in Postgres."""
+        """Reject jobs whose source bytes have been superseded in Postgres."""
         if job.note_version_id:
             expected = await session.get(NoteVersion, job.note_version_id)
-            if expected is None or expected.drive_revision_id != job.source_revision_id:
+            if expected is None:
                 raise SourceRevisionSupersededError(stage)
-            current_id = await session.scalar(
-                select(NoteVersion.id)
+            current = await session.scalar(
+                select(NoteVersion)
                 .where(NoteVersion.note_id == expected.note_id)
                 .order_by(NoteVersion.created_at.desc(), NoteVersion.id.desc())
                 .limit(1)
             )
-            if current_id != job.note_version_id:
+            if current is None or (
+                job.source_checksum is not None and current.content_checksum != job.source_checksum
+            ):
                 raise SourceRevisionSupersededError(stage)
             return
         if job.attachment_id:
-            current_revision = await session.scalar(
-                select(ExtractionJob.source_revision_id)
+            attachment = await session.get(Attachment, job.attachment_id)
+            current_job = await session.scalar(
+                select(ExtractionJob)
                 .where(ExtractionJob.attachment_id == job.attachment_id)
                 .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
                 .limit(1)
             )
-            if current_revision != job.source_revision_id:
+            if attachment is None or current_job is None or (
+                job.source_checksum is not None
+                and (
+                    attachment.content_checksum != job.source_checksum
+                    or current_job.source_checksum != job.source_checksum
+                )
+            ):
                 raise SourceRevisionSupersededError(stage)
             return
         raise SourceRevisionSupersededError(stage)
+
+    @staticmethod
+    async def _record_legacy_source_checksum(
+        session: AsyncSession, job: ExtractionJob, source_checksum: str
+    ) -> None:
+        """Give pre-migration jobs a source snapshot before paid derivation."""
+        job.source_checksum = source_checksum
+        if job.note_version_id:
+            version = await session.get(NoteVersion, job.note_version_id)
+            if version is None:
+                return
+            current = await session.scalar(
+                select(NoteVersion)
+                .where(NoteVersion.note_id == version.note_id)
+                .order_by(NoteVersion.created_at.desc(), NoteVersion.id.desc())
+                .limit(1)
+            )
+            if current is not None and current.content_checksum is None:
+                current.content_checksum = source_checksum
+        elif job.attachment_id:
+            attachment = await session.get(Attachment, job.attachment_id)
+            current_job = await session.scalar(
+                select(ExtractionJob)
+                .where(ExtractionJob.attachment_id == job.attachment_id)
+                .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
+                .limit(1)
+            )
+            if attachment is not None and attachment.content_checksum is None:
+                attachment.content_checksum = source_checksum
+            if current_job is not None and current_job.source_checksum is None:
+                current_job.source_checksum = source_checksum
 
     @staticmethod
     async def _skip_if_already_indexed(
