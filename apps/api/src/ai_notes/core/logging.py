@@ -17,14 +17,20 @@ class RequestLogCapture:
         self.path = Path(path)
         self.stream = stream
         self._lock = Lock()
+        self._closed = False
 
     def append(self, line: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             self.stream.write(line + "\n")
             self.stream.flush()
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self.stream.close()
 
 
