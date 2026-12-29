@@ -245,8 +245,10 @@ ai-note-taker/
   its proposal previews show readable Markdown and MathML text while the edit fields retain the source.
   Changed fields on selected MCP App proposals, including Add section choices, are saved before
   confirmation; a failed save stops the confirmation path. Workspace proposal previews, the MCP
-  App, and the browser fallback parse Markdown with the same packaged JavaScript core. The browser
-  pages build text-only DOM nodes, while the workspace maps the shared nodes to React. Native
+  App, and the browser fallback parse Markdown with the same packaged JavaScript core and use the
+  mirrored `proposal-presentation-core.js` for section matching, before/after comparisons, and
+  fallback summary copy. The MCP App compares stored `before.content` with the proposed patch. The
+  browser pages build text-only DOM nodes, while the workspace maps shared results to React. Native
   proposal previews retain the plain-text fallback.
   The secure browser route remains the fallback and uses the opaque browser capability in its URL,
   so the originating invocation can return a usable link. Service-level idempotency still reuses
@@ -679,6 +681,10 @@ ai-note-taker/
   same dependency-free parser inside the Vercel mobile project root; its focused test enforces
   byte-for-byte parity with the API asset. `ProposalMarkdown.tsx` maps safe nodes to React, while
   the API review pages use the DOM adapter. `apps/mobile/metro.config.js` allows monorepo imports.
+- `apps/api/src/ai_notes/static/proposal-presentation-core.js` and its mobile-root mirror provide
+  dependency-free section matching, comparison results, and proposal summary copy. The API packages
+  its copy for both review pages; `proposal-preview.ts` adapts it for WorkspacePanel, and a parity
+  test keeps both deployable files identical.
 - `apps/mobile/src/components/InternalToolsPanel.tsx` groups operational logs, ingestion inspection,
   and allowlisted Docker maintenance behind mobile-friendly internal-tool tabs; each list uses
   bounded server-side pagination, including per-document ingestion chunks.

@@ -15,6 +15,9 @@ print(ast.literal_eval(next(n for n in function.body if isinstance(n, ast.Return
 `, path.join(root, 'apps/api/src/ai_notes/mcp/server.py')], { encoding: 'utf8' }).replace(
     '__PROPOSAL_MARKDOWN_CORE__',
     readFileSync(path.join(root, 'apps/api/src/ai_notes/static/proposal-markdown-core.js'), 'utf8'),
+  ).replace(
+    '__PROPOSAL_PRESENTATION_CORE__',
+    readFileSync(path.join(root, 'apps/api/src/ai_notes/static/proposal-presentation-core.js'), 'utf8'),
   );
   expect(html).not.toContain('innerHTML');
 
@@ -101,6 +104,7 @@ print(ast.literal_eval(next(n for n in function.body if isinstance(n, ast.Return
           operation: 'update_note',
           preview: '## Summary\n\nOriginal preview',
           content: 'Original content',
+          before: { name: 'Plan', content: '# Plan\n## Summary\nExisting summary.\n# Next\nKeep this.' },
           patches: [{ operation: 'add', section: 'Summary', content: 'Original content' }],
         } }],
       },
@@ -115,6 +119,9 @@ print(ast.literal_eval(next(n for n in function.body if isinstance(n, ast.Return
   await page.setContent(html);
 
   await expect(page.locator('article p')).toHaveText('Summary\n\nOriginal preview');
+  await expect(page.locator('article')).toContainText('Current section');
+  await expect(page.locator('article')).toContainText('Resulting section');
+  await expect(page.locator('article .comparison')).toContainText('Existing summary.');
   await page.getByRole('checkbox').check();
   await page.getByRole('button', { name: 'Edit' }).click();
   await page.getByRole('textbox', { name: 'Proposed content' }).fill('Edited content');

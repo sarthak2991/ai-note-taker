@@ -396,12 +396,15 @@ async def test_browser_capability_serves_html_and_expires(
     assert "Resulting section" in page
     assert "function bodyText(value)" in page
     assert "AINotesProposalMarkdown.renderDOM" in page
+    assert "AINotesProposalPresentation.buildSectionComparison" in page
+    assert "function buildSectionComparison" in page
     assert "document.createTextNode(node.value)" in page
     assert "innerHTML" not in page
     assert "script-src 'nonce-" in response.headers["content-security-policy"]
     assert ".comparison-label{display:block;margin-bottom:6px" in page
     assert ".comparison-body{font-size:12px;line-height:17px" in page
     assert "__NONCE__" not in page
+    assert "__PROPOSAL_PRESENTATION_CORE__" not in page
     assert "script-src 'nonce-" in response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store, private"
 

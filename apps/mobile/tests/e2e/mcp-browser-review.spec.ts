@@ -19,6 +19,9 @@ print(ast.literal_eval(value))
 `, path.join(root, 'apps/api/src/ai_notes/api/routes/mcp_review.py')], { encoding: 'utf8' }).replace(
     '__PROPOSAL_MARKDOWN_CORE__',
     readFileSync(path.join(root, 'apps/api/src/ai_notes/static/proposal-markdown-core.js'), 'utf8'),
+  ).replace(
+    '__PROPOSAL_PRESENTATION_CORE__',
+    readFileSync(path.join(root, 'apps/api/src/ai_notes/static/proposal-presentation-core.js'), 'utf8'),
   );
   const base = '/api/v1/mcp/reviews/capability';
   await page.goto('about:blank');

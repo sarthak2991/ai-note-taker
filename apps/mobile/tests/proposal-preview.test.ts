@@ -16,6 +16,8 @@ describe('buildProposalPreview', () => {
       currentContentAvailable: true,
       currentSection: null,
       resultingSection: '# New material\nFirst paragraph.',
+      currentSummary: 'Section does not exist yet.',
+      resultingSummary: null,
     });
   });
 
@@ -32,6 +34,8 @@ describe('buildProposalPreview', () => {
       currentContentAvailable: true,
       currentSection: '## Summary\nOld summary.\n### Details\nOld details.',
       resultingSection: '## Summary\nRevised summary.',
+      currentSummary: '## Summary\nOld summary.\n### Details\nOld details.',
+      resultingSummary: null,
     });
   });
 
@@ -74,6 +78,8 @@ describe('buildProposalPreview', () => {
       currentContentAvailable: true,
       currentSection: '## Summary\nOld summary.',
       resultingSection: null,
+      currentSummary: '## Summary\nOld summary.',
+      resultingSummary: 'This section will be absent.',
     });
   });
 
@@ -90,6 +96,8 @@ describe('buildProposalPreview', () => {
       currentContentAvailable: true,
       currentSection: '## Summary\nCurrent summary.',
       resultingSection: '## Summary\nCurrent summary.\nNew summary.',
+      currentSummary: '## Summary\nCurrent summary.',
+      resultingSummary: null,
     });
 
     for (const operation of ['replace', 'remove'] as const) {
@@ -121,6 +129,8 @@ describe('buildProposalPreview', () => {
       currentContentAvailable: false,
       currentSection: null,
       resultingSection: null,
+      currentSummary: 'Current note content is unavailable.',
+      resultingSummary: 'Current note content is unavailable.',
     });
   });
 });
