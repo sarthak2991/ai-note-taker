@@ -1563,10 +1563,10 @@ class AssistantService:
     def _update_extraction_completion_tokens(
         self, sources: list[GroundingSource]
     ) -> int:
-        """Size extraction output from its source text within provider limits."""
+        """Apply a 500-token per-batch floor within provider limits."""
         return min(
             self._update_extraction_provider_cap(),
-            self._update_extraction_desired_tokens(sources),
+            max(500, self._update_extraction_desired_tokens(sources)),
         )
 
     def _fragment_update_extraction_sources(

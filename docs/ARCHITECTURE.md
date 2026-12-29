@@ -177,8 +177,10 @@ ai-note-taker/
   extraction calls receive selected items and the shared instruction only, packed with the
   assistant's serialized-request token budget while reserving each batch's computed output cap.
   The desired output is derived from source characters as
-  `max(1, ceil(ceil(characters / 4) * 0.4))` tokens, then capped by the active provider's completion
-  limit. Sources whose individual desired output exceeds that limit are split into deterministic
+  `max(1, ceil(ceil(characters / 4) * 0.4))` tokens; each batch reserves the greater of that estimate
+  and 500 completion tokens, capped by the active provider's completion limit (so providers capped
+  below 500 retain their lower cap). The same per-batch allowance is used for packing and generation.
+  Sources whose individual desired output exceeds that limit are split into deterministic
   fragments before batching; batches are kept within the same aggregate output limit. Fragment
   responses are validated against their exact refs, then cleaned text and destinations are merged
   in original item order. The model receives the corresponding approximate character allowance at

@@ -1978,9 +1978,9 @@ async def test_update_extraction_batches_sources_with_budgeted_structured_result
     assert len(packed_calls) == 1
     assert packed_calls[0][0] == expected_sources
     assert len(provider.calls) == 2
-    assert [call["max_completion_tokens"] for call in provider.calls] == [4, 2]
-    assert "within 16 characters" in str(provider.calls[0]["instructions"])
-    assert "within 8 characters" in str(provider.calls[1]["instructions"])
+    assert [call["max_completion_tokens"] for call in provider.calls] == [500, 500]
+    assert "within 2000 characters" in str(provider.calls[0]["instructions"])
+    assert "within 2000 characters" in str(provider.calls[1]["instructions"])
     for call in provider.calls:
         prompt_material = " ".join(
             [str(call.get("prompt", "")), *(str(value) for value in call.get("instructions", []))]
@@ -2066,7 +2066,12 @@ async def test_update_extraction_output_budget_uses_batch_characters_and_provide
         additional_sources=expected_sources,
     )
 
-    assert [call["max_completion_tokens"] for call in provider.calls] == [1, 2, 1_000, 30_000]
+    assert [call["max_completion_tokens"] for call in provider.calls] == [
+        500,
+        500,
+        1_000,
+        30_000,
+    ]
     assert [
         next(
             instruction
@@ -2075,8 +2080,8 @@ async def test_update_extraction_output_budget_uses_batch_characters_and_provide
         )
         for call in provider.calls
     ] == [
-        "Keep this batch's approximate total output within 4 characters (about 1 output tokens at 4 characters per token).",
-        "Keep this batch's approximate total output within 8 characters (about 2 output tokens at 4 characters per token).",
+        "Keep this batch's approximate total output within 2000 characters (about 500 output tokens at 4 characters per token).",
+        "Keep this batch's approximate total output within 2000 characters (about 500 output tokens at 4 characters per token).",
         "Keep this batch's approximate total output within 4000 characters (about 1000 output tokens at 4 characters per token).",
         "Keep this batch's approximate total output within 120000 characters (about 30000 output tokens at 4 characters per token).",
     ]
@@ -2094,6 +2099,105 @@ async def test_update_extraction_output_budget_uses_batch_characters_and_provide
         additional_sources=[expected_sources[2]],
     )
     assert capped_provider.calls[0]["max_completion_tokens"] == 900
+
+
+def test_content_selection_extraction_completion_budget_has_500_token_floor() -> None:
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=SimpleNamespace(max_completion_tokens=2_000),  # type: ignore[arg-type]
+    )
+    small_source = GroundingSource(
+        ref="small-selection",
+        note_id=None,
+        attachment_id=None,
+        drive_file_id="mcp-host-selected-content",
+        name="Small selection",
+        revision_id="selection-1",
+        source_type="host_selected_content",
+        content="x" * 1_000,
+    )
+
+    assert service._update_extraction_desired_tokens([small_source]) == 100
+    assert service._update_extraction_completion_tokens([small_source]) == 500
+
+
+def test_content_selection_extraction_completion_budget_uses_larger_estimate() -> None:
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=SimpleNamespace(max_completion_tokens=2_000),  # type: ignore[arg-type]
+    )
+    larger_source = GroundingSource(
+        ref="larger-selection",
+        note_id=None,
+        attachment_id=None,
+        drive_file_id="mcp-host-selected-content",
+        name="Larger selection",
+        revision_id="selection-2",
+        source_type="host_selected_content",
+        content="x" * 8_000,
+    )
+
+    assert service._update_extraction_desired_tokens([larger_source]) == 800
+    assert service._update_extraction_completion_tokens([larger_source]) == 800
+
+
+def test_content_selection_extraction_budget_respects_provider_cap_below_floor() -> None:
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=SimpleNamespace(max_completion_tokens=300),  # type: ignore[arg-type]
+    )
+    source = GroundingSource(
+        ref="capped-selection",
+        note_id=None,
+        attachment_id=None,
+        drive_file_id="mcp-host-selected-content",
+        name="Capped selection",
+        revision_id="selection-3",
+        source_type="host_selected_content",
+        content="x" * 1_000,
+    )
+
+    assert service._update_extraction_desired_tokens([source]) == 100
+    assert service._update_extraction_completion_tokens([source]) == 300
+
+
+def test_content_selection_batches_use_floor_estimate_for_provider_cap() -> None:
+    provider = SimpleNamespace(max_completion_tokens=750)
+    service = AssistantService(
+        workspace_service=FakeWorkspaceService(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+    )
+    sources = [
+        GroundingSource(
+            ref=f"batch-selection-{index}",
+            note_id=None,
+            attachment_id=None,
+            drive_file_id="mcp-host-selected-content",
+            name=f"Selection {index}",
+            revision_id="selection-batch",
+            source_type="host_selected_content",
+            content="x" * 1_000,
+        )
+        for index in range(2)
+    ]
+
+    batches = service._source_batches(
+        provider,  # type: ignore[arg-type]
+        sources,
+        prompt="Extract useful content from each selection.",
+        instructions=[],
+        conversation_context=[],
+        completion_tokens_for_sources=service._update_extraction_completion_tokens,
+        completion_tokens_required_for_sources=service._update_extraction_desired_tokens,
+        route=AssistantRoute.EXTRACT_UPDATE_TARGETS,
+    )
+
+    assert [[source.ref for source in batch] for batch in batches] == [
+        ["batch-selection-0", "batch-selection-1"],
+    ]
+    assert [
+        service._update_extraction_completion_tokens(batch) for batch in batches
+    ] == [500]
 
 
 @pytest.mark.anyio
@@ -2166,10 +2270,13 @@ async def test_update_extraction_chunks_large_single_source_and_merges_fragments
             128,
             max(
                 1,
-                math.ceil(
-                    math.ceil(sum(len(source.content or "") for source in call["sources"]) / 4)
-                    * 0.4
-                ),
+                    max(
+                        500,
+                        math.ceil(
+                            math.ceil(sum(len(source.content or "") for source in call["sources"]) / 4)
+                            * 0.4
+                        ),
+                    ),
             ),
         )
         for call in provider.calls
@@ -2245,9 +2352,12 @@ async def test_update_extraction_chunks_batch_under_provider_cap_and_preserves_s
             64,
             max(
                 1,
-                math.ceil(
-                    math.ceil(sum(len(source.content or "") for source in call["sources"]) / 4)
-                    * 0.4
+                max(
+                    500,
+                    math.ceil(
+                        math.ceil(sum(len(source.content or "") for source in call["sources"]) / 4)
+                        * 0.4
+                    ),
                 ),
             ),
         )
@@ -2329,7 +2439,7 @@ async def test_update_extraction_retries_mismatched_multi_source_batch_individua
 
     assert [len(call["sources"]) for call in provider.calls] == [2, 1, 1]
     assert all(call["prompt"] == "Apply this instruction." for call in provider.calls)
-    assert [call["max_completion_tokens"] for call in provider.calls] == [2, 2, 2]
+    assert [call["max_completion_tokens"] for call in provider.calls] == [500, 500, 500]
     assert [source.ref for source in provider.calls[1]["sources"]] == ["item-a"]
     assert [source.ref for source in provider.calls[2]["sources"]] == ["item-b"]
     assert extracted.item_contents == (
