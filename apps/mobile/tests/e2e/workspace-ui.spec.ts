@@ -517,12 +517,85 @@ test.describe('workspace UI contract', () => {
       });
     });
 
-    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await page.reload();
+    await expect(page.getByText('Assistant', { exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Set up in Claude ↗' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Open ChatGPT ↗' })).toBeVisible();
     await expect(page.getByLabel('MCP server URL https://notes.example.test/mcp')).toBeVisible();
     await page.getByRole('button', { name: 'Copy MCP URL' }).click();
     await expect(page.getByRole('button', { name: 'Copied MCP URL' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await expect(page.getByText('Connect your notes to an AI assistant', { exact: true })).toHaveCount(0);
+  });
+
+  test('keeps OCR tier selection unavailable without a configured LlamaParse key', async ({ page }) => {
+    let preferenceUpdates = 0;
+    await page.route('**/api/v1/assistant/credentials/llamaparse', async (route) => {
+      await json(route, { configured: false });
+    });
+    await page.route('**/api/v1/assistant/user/ai-preferences', async (route) => {
+      if (route.request().method() === 'PUT') preferenceUpdates += 1;
+      await json(route, {
+        schema_version: 1,
+        revision: 1,
+        llm: { enabled_models: {} },
+        ocr: { tier: 'fast' },
+        available_models: [],
+      });
+    });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    const tierButton = page.getByRole('button', { name: 'Cost-effective · 3 credits/page' });
+    await expect(tierButton).toBeDisabled();
+    expect(preferenceUpdates).toBe(0);
+  });
+
+  test('saves OCR tier immediately with current model preferences and adopts the confirmed response', async ({ page }) => {
+    const preferenceUpdates: Array<Record<string, unknown>> = [];
+    await page.route('**/api/v1/assistant/credentials/llamaparse', async (route) => {
+      await json(route, { configured: true });
+    });
+    await page.route('**/api/v1/assistant/user/ai-preferences', async (route) => {
+      if (route.request().method() === 'PUT') {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        preferenceUpdates.push(body);
+        await json(route, {
+          schema_version: 1,
+          revision: preferenceUpdates.length + 1,
+          llm: { enabled_models: { gemini: [geminiModels[0]] } },
+          ocr: { tier: preferenceUpdates.length === 1 ? 'agentic' : 'agentic' },
+          available_models: [
+            { provider: 'gemini', model: geminiModels[0], supports_vision: false, configured: true, enabled: true },
+          ],
+        });
+        return;
+      }
+      await json(route, {
+        schema_version: 1,
+        revision: 1,
+        llm: { enabled_models: { gemini: [geminiModels[0]] } },
+        ocr: { tier: 'fast' },
+        available_models: [
+          { provider: 'gemini', model: geminiModels[0], supports_vision: false, configured: true, enabled: true },
+        ],
+      });
+    });
+
+    await page.getByRole('button', { name: 'Configure keys' }).click();
+    await page.getByRole('button', { name: 'Cost-effective · 3 credits/page' }).click();
+    await expect.poll(() => preferenceUpdates).toHaveLength(1);
+    expect(preferenceUpdates[0]).toMatchObject({
+      schema_version: 1,
+      revision: 1,
+      llm: { enabled_models: { gemini: [geminiModels[0]] } },
+      ocr: { tier: 'cost_effective' },
+    });
+    await expect(page.getByText('AI preferences saved.', { exact: true })).toBeVisible();
+
+    await page.getByRole('button', { name: `Disable gemini ${geminiModels[0]}` }).click();
+    await expect.poll(() => preferenceUpdates).toHaveLength(2);
+    expect(preferenceUpdates[1]).toMatchObject({ ocr: { tier: 'agentic' } });
   });
 
   test('shows only configured provider models and locks configured key inputs', async ({ page }) => {

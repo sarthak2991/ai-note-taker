@@ -46,9 +46,11 @@ import { buildProposalPreview, markdownSectionHeadings, type SectionPatchOperati
 import { markdownText } from './markdown-text';
 import { MarkdownText } from './MarkdownText';
 import { ProposalMarkdown } from './ProposalMarkdown';
+import { McpSetupCard } from './McpSetupCard';
 
 type Props = {
   sessionToken: string;
+  mcpUrl: string | null;
 };
 
 type PendingNoteAction = {
@@ -86,7 +88,7 @@ function draftNoteTitle(filename: string): string {
   return stem || 'Untitled note';
 }
 
-export function WorkspacePanel({ sessionToken }: Props) {
+export function WorkspacePanel({ sessionToken, mcpUrl }: Props) {
   const reducedMotion = useReducedMotion();
   const pageAnimation = pageModalAnimation(reducedMotion);
   const { notify, reportError } = useNotifications();
@@ -876,6 +878,7 @@ export function WorkspacePanel({ sessionToken }: Props) {
 
       <View style={styles.assistant}>
         <Text style={styles.subheading}>Assistant</Text>
+        <McpSetupCard mcpUrl={mcpUrl} />
         <Text style={styles.helper}>
           {selectedNoteIds.length
             ? `Grounding requests in ${selectedNoteIds.map((id) => notes.find((note) => note.id === id)?.name).filter(Boolean).join(', ')}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`

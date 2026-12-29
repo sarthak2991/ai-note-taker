@@ -208,6 +208,7 @@ export default function App() {
             <View style={styles.workspacePanel}>
               <WorkspacePanel
                 sessionToken={google.state.signIn.session_token}
+                mcpUrl={state.kind === 'ready' ? state.health.mcp_url ?? null : null}
               />
               <InternalToolsPanel sessionToken={google.state.signIn.session_token} />
             </View>
