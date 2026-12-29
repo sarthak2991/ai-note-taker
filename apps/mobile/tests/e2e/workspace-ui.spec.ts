@@ -519,6 +519,14 @@ test.describe('workspace UI contract', () => {
 
     await page.reload();
     await expect(page.getByText('Assistant', { exact: true })).toBeVisible();
+    const assistantOrder = await page.locator('body').evaluate((body) => {
+      const nodes = Array.from(body.querySelectorAll('*'));
+      const firstExactTextIndex = (value: string) => nodes.findIndex((node) => node.textContent?.trim() === value);
+      return ['Q&A', 'Create', 'Update', 'AI CONNECTORS'].map(firstExactTextIndex);
+    });
+    expect(assistantOrder[0]).toBeLessThan(assistantOrder[1]);
+    expect(assistantOrder[1]).toBeLessThan(assistantOrder[2]);
+    expect(assistantOrder[2]).toBeLessThan(assistantOrder[3]);
     await expect(page.getByRole('link', { name: 'Set up in Claude ↗' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Open ChatGPT ↗' })).toBeVisible();
     await expect(page.getByLabel('MCP server URL https://notes.example.test/mcp')).toBeVisible();

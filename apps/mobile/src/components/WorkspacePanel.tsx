@@ -796,7 +796,6 @@ export function WorkspacePanel({ sessionToken, mcpUrl }: Props) {
     ? markdownSectionHeadings(textValue(recordValue(editingProposal.before)?.content))
     : [];
   const editingAddSection = editingApproval?.operation === 'update_note' && editingPatch?.operation === 'add';
-
   return (
     <View style={styles.panel}>
       <View style={styles.headingRow}>
@@ -879,7 +878,6 @@ export function WorkspacePanel({ sessionToken, mcpUrl }: Props) {
 
       <View style={styles.assistant}>
         <Text style={styles.subheading}>Assistant</Text>
-        <McpSetupCard mcpUrl={mcpUrl} />
         <Text style={styles.helper}>
           {selectedNoteIds.length
             ? `Grounding requests in ${selectedNoteIds.map((id) => notes.find((note) => note.id === id)?.name).filter(Boolean).join(', ')}${selectedAttachmentIds.length ? ' and selected attachments.' : '.'}`
@@ -977,6 +975,7 @@ export function WorkspacePanel({ sessionToken, mcpUrl }: Props) {
           <SmallButton label={assistantFlowLabels.create} onPress={() => beginNoteAction('/create')} secondary={pendingNoteAction?.route !== '/create'} />
           <SmallButton label={assistantFlowLabels.update} onPress={() => beginNoteAction('/update')} secondary={pendingNoteAction?.route !== '/update'} />
         </View>
+        <McpSetupCard mcpUrl={mcpUrl} />
         {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').length ? (
           <View>
             <Text style={styles.helper}>Optional draft context</Text>
