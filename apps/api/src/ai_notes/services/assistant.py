@@ -6,7 +6,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from sqlalchemy import select, update
@@ -3261,6 +3261,44 @@ class AssistantService:
             verification="unverified",
         )
 
+    @staticmethod
+    def _citation_document_key(citation: Citation) -> str:
+        """Return the stable document identity used by response citations."""
+        if citation.source_type == "web" and citation.url:
+            parsed = urlsplit(citation.url)
+            hostname = (parsed.hostname or "").casefold()
+            try:
+                port = parsed.port
+            except ValueError:
+                return f"web:{parsed._replace(fragment='').geturl()}"
+            if port in {80, 443}:
+                port = None
+            netloc = hostname if port is None else f"{hostname}:{port}"
+            normalized_url = urlunsplit(
+                (parsed.scheme.casefold(), netloc, parsed.path, parsed.query, "")
+            )
+            return f"web:{normalized_url}"
+        if citation.drive_file_id:
+            return f"drive:{citation.drive_file_id}"
+        if citation.note_id:
+            return f"note:{citation.note_id}"
+        if citation.attachment_id:
+            return f"attachment:{citation.attachment_id}"
+        return f"ref:{citation.source_ref}"
+
+    @classmethod
+    def _deduplicate_citations(cls, citations: list[Citation]) -> list[Citation]:
+        """Keep the first validated citation for each displayed document."""
+        seen_documents: set[str] = set()
+        deduplicated: list[Citation] = []
+        for citation in citations:
+            key = cls._citation_document_key(citation)
+            if key in seen_documents:
+                continue
+            seen_documents.add(key)
+            deduplicated.append(citation)
+        return deduplicated
+
     async def _persist_result(
         self,
         session: AsyncSession,
@@ -3324,6 +3362,7 @@ class AssistantService:
                         line_end=source.line_end,
                     )
                 )
+            citations = self._deduplicate_citations(citations)
             run.result_metadata = {
                 **(run.result_metadata or {}),
                 "citation_count": len(citations),

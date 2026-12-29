@@ -3875,6 +3875,30 @@ async def test_note_question_persists_audit_and_validated_citation_without_trans
     assert workspace_service.conversation_messages == {}
 
 
+def test_response_citations_deduplicate_by_document_identity() -> None:
+    first = Citation(
+        "chunk-note-1", "note-1", None, "note", "drive-1", "Project plan", "revision-1"
+    )
+    duplicate = Citation(
+        "chunk-note-2", "note-1", None, "note", "drive-1", "Project plan", "revision-1"
+    )
+    same_name_other_document = Citation(
+        "chunk-note-3", "note-2", None, "note", "drive-2", "Project plan", "revision-1"
+    )
+    web = Citation(
+        "web-1", None, None, "web", None, "OAuth", None,
+        url="https://Example.com/oauth#section-a", verification="unverified",
+    )
+    duplicate_web = Citation(
+        "web-2", None, None, "web", None, "OAuth", None,
+        url="https://example.com/oauth#section-b", verification="unverified",
+    )
+
+    assert AssistantService._deduplicate_citations(
+        [first, duplicate, same_name_other_document, web, duplicate_web]
+    ) == [first, same_name_other_document, web]
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("approve", "filter_to_second"), [(True, False), (False, False), (True, True)]

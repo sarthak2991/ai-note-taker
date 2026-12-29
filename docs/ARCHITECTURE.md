@@ -743,7 +743,9 @@ path and complete sections, dynamically packing requests from their serialized p
 and a per-card completion cap, and uses hybrid retrieval
 for current selected sources or workspace-wide indexed revisions. Workspace results
 are re-checked through Drive-backed access before becoming model context. Attachment
-citations preserve their Drive identity; PDF page-level citation mapping remains deferred.
+citations preserve their Drive identity; PDF page-level citation mapping remains deferred. The
+assistant response deduplicates read-answer citations by Drive document identity, typed
+note/attachment identity, or normalized web URL while proposal source refs remain chunk-level.
 When an OpenAI-compatible client raises `LengthFinishReasonError` before LangChain returns its raw
 response, the provider adapter records the safe `length` finish reason, classifies the attempt as
 `provider_truncated`, and lets BestFit continue to the next eligible provider. HTTP 200 responses
@@ -1020,7 +1022,8 @@ flowchart TD
     Q -->|Notes: direct note chunks plus attachment knowledge retrieval| PP
     Q -->|General: bounded conversation context| PP
     Q -->|Combined: grounded and general drafts, then cited synthesis| PP
-    S -->|answer, citations, or preview| M
+    S -->|answer, citations, or preview| SDC[Document-level citation response]
+    SDC -->|answer, citations, or preview| M
     M -->|tap Drive citation: note_id or attachment_id| CV[Read-only citation viewer]
     CV -->|note_id: authorized GET /notes/{note_id}| API
     CV -->|attachment_id: authorized GET /notes/attachments/{attachment_id}| API
