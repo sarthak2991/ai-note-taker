@@ -2061,54 +2061,83 @@ class WorkspaceService:
         self, session: AsyncSession, *, user: User, note: Note,
         version: NoteVersion, item: DriveItem, raw: bytes,
     ) -> bool:
-        source_checksum = checksum(raw)
-        version.content_checksum = source_checksum
-        await session.flush()
-        if await self.ingestion.reuse_verified_content(
-            session, workspace_id=note.workspace_id, note_version_id=version.id,
-            attachment_id=None, source_revision_id=version.drive_revision_id,
-            mime_type=item.mime_type,
-            extractor_version=self.ingestion.extractor_version_for(
-                item.mime_type, _user_ocr_tier(user)
-            ), raw=raw,
-        ):
+        indexed = await self._verify_source_content(
+            session,
+            user=user,
+            source=version,
+            workspace_id=note.workspace_id,
+            source_revision_id=version.drive_revision_id,
+            item=item,
+            raw=raw,
+        )
+        if indexed:
             version.extraction_status = "indexed"
             return True
         version.content_extraction_id = None
-        job = await self.ingestion.enqueue(
-            session, workspace_id=note.workspace_id, note_version_id=version.id,
-            attachment_id=None, source_revision_id=version.drive_revision_id,
-            mime_type=item.mime_type, source_checksum=source_checksum,
-            ocr_tier=_user_ocr_tier(user),
-        )
-        if job.status in {"indexed", "failed_retryable"}:
-            await self.ingestion.requeue(session, job=job)
         return False
 
     async def _verify_attachment_source(
         self, session: AsyncSession, *, user: User, attachment: Attachment,
         item: DriveItem, raw: bytes,
     ) -> bool:
-        source_checksum = checksum(raw)
         source_revision_id = self._item_revision(item, fallback=item.id)
-        attachment.content_checksum = source_checksum
-        await session.flush()
-        if await self.ingestion.reuse_verified_content(
-            session, workspace_id=attachment.workspace_id, note_version_id=None,
-            attachment_id=attachment.id, source_revision_id=source_revision_id,
-            mime_type=item.mime_type,
-            extractor_version=self.ingestion.extractor_version_for(
-                item.mime_type, _user_ocr_tier(user)
-            ), raw=raw,
-        ):
+        indexed = await self._verify_source_content(
+            session,
+            user=user,
+            source=attachment,
+            workspace_id=attachment.workspace_id,
+            source_revision_id=source_revision_id,
+            item=item,
+            raw=raw,
+        )
+        if indexed:
             return True
         attachment.content_extraction_id = None
         attachment.content_revision_id = None
+
+        return False
+
+    async def _verify_source_content(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        source: NoteVersion | Attachment,
+        workspace_id: str,
+        source_revision_id: str | None,
+        item: DriveItem,
+        raw: bytes,
+    ) -> bool:
+        source_checksum = checksum(raw)
+        source.content_checksum = source_checksum
+        await session.flush()
+        ocr_tier = _user_ocr_tier(user)
+        if isinstance(source, NoteVersion):
+            note_version_id = source.id
+            attachment_id = None
+        else:
+            note_version_id = None
+            attachment_id = source.id
+        if await self.ingestion.reuse_verified_content(
+            session,
+            workspace_id=workspace_id,
+            note_version_id=note_version_id,
+            attachment_id=attachment_id,
+            source_revision_id=source_revision_id,
+            mime_type=item.mime_type,
+            extractor_version=self.ingestion.extractor_version_for(item.mime_type, ocr_tier),
+            raw=raw,
+        ):
+            return True
         job = await self.ingestion.enqueue(
-            session, workspace_id=attachment.workspace_id, note_version_id=None,
-            attachment_id=attachment.id, source_revision_id=source_revision_id,
-            mime_type=item.mime_type, source_checksum=source_checksum,
-            ocr_tier=_user_ocr_tier(user),
+            session,
+            workspace_id=workspace_id,
+            note_version_id=note_version_id,
+            attachment_id=attachment_id,
+            source_revision_id=source_revision_id,
+            mime_type=item.mime_type,
+            source_checksum=source_checksum,
+            ocr_tier=ocr_tier,
         )
         if job.status in {"indexed", "failed_retryable"}:
             await self.ingestion.requeue(session, job=job)

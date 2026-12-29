@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -35,6 +36,7 @@ from ai_notes.services.ingestion import (
     IngestionService,
     IngestionCredentialError,
     LlamaParseDocumentConverter,
+    SourceRevisionSupersededError,
     chunk_document,
     extract_native_text,
     extract_pdf_document,
@@ -255,25 +257,29 @@ class FakeWorkerDrive:
         fails: bool = False,
         mime_type: str = "text/markdown",
         modified_at: datetime | None = None,
+        trashed: bool = False,
+        error: GoogleDriveError | None = None,
     ) -> None:
         self.raw = raw
         self.revision_id = revision_id
         self.fails = fails
         self.mime_type = mime_type
         self.modified_at = modified_at
+        self.trashed = trashed
+        self.error = error
         self.item_reads = 0
         self.download_reads = 0
 
     async def get_item(self, token: str, file_id: str) -> DriveItem:
         self.item_reads += 1
-        if self.fails:
-            raise GoogleDriveError("unavailable")
+        if self.fails or self.error is not None:
+            raise self.error or GoogleDriveError("unavailable")
         return DriveItem(
             id=file_id,
             name="source.md",
             mime_type=self.mime_type,
             parent_ids=(),
-            trashed=False,
+            trashed=self.trashed,
             modified_at=self.modified_at,
             revision_id=self.revision_id,
         )
@@ -339,6 +345,116 @@ async def _worker_job(db_session: AsyncSession) -> ExtractionJob:
     )
     await db_session.commit()
     return job
+
+
+async def _worker_attachment_job(db_session: AsyncSession) -> tuple[Attachment, ExtractionJob]:
+    user = User(google_subject="attachment-worker-user", email="attachment-worker@example.com")
+    workspace = Workspace(name="Attachment Worker")
+    db_session.add_all((user, workspace))
+    await db_session.flush()
+    attachment = Attachment(
+        workspace_id=workspace.id,
+        drive_file_id="drive-worker-attachment",
+        created_by_user_id=user.id,
+        drive_mime_type="text/markdown",
+        content_checksum="queued-checksum",
+    )
+    db_session.add(attachment)
+    await db_session.flush()
+    job = await IngestionService().enqueue(
+        db_session,
+        workspace_id=workspace.id,
+        note_version_id=None,
+        attachment_id=attachment.id,
+        source_revision_id="attachment-revision-1",
+        mime_type="text/markdown",
+        source_checksum="queued-checksum",
+    )
+    await db_session.commit()
+    return attachment, job
+
+
+def _assert_supersession_log(
+    caplog: pytest.LogCaptureFixture, *, stage: str, reason: str
+) -> None:
+    assert f"stage={stage} reason={reason}" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_worker_database_revision_check_reports_missing_note_version(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+    version = await db_session.get(NoteVersion, job.note_version_id)
+    assert version is not None
+    await db_session.delete(version)
+    await db_session.flush()
+
+    with pytest.raises(SourceRevisionSupersededError) as caught:
+        await ExtractionWorker._ensure_database_revision(db_session, job, stage="preflight")
+
+    assert caught.value.reason == "note_version_missing"
+
+
+@pytest.mark.anyio
+async def test_worker_database_revision_check_reports_missing_current_note_version(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = await _worker_job(db_session)
+
+    async def no_current_version(*_: object, **__: object) -> None:
+        return None
+
+    monkeypatch.setattr(db_session, "scalar", no_current_version)
+    with pytest.raises(SourceRevisionSupersededError) as caught:
+        await ExtractionWorker._ensure_database_revision(db_session, job, stage="preflight")
+
+    assert caught.value.reason == "current_note_version_missing"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("condition", "reason"),
+    [
+        ("attachment_missing", "attachment_missing"),
+        ("current_job_missing", "current_attachment_job_missing"),
+        ("attachment_checksum_mismatch", "attachment_checksum_mismatch"),
+        ("current_job_checksum_mismatch", "newer_attachment_job_checksum_changed"),
+    ],
+)
+async def test_worker_database_revision_check_reports_precise_attachment_cause(
+    db_session: AsyncSession,
+    condition: str,
+    reason: str,
+) -> None:
+    attachment, job = await _worker_attachment_job(db_session)
+    if condition == "attachment_missing":
+        await db_session.delete(attachment)
+        await db_session.flush()
+    elif condition == "current_job_missing":
+        await db_session.delete(job)
+        await db_session.flush()
+    elif condition == "attachment_checksum_mismatch":
+        attachment.content_checksum = "different-checksum"
+        await db_session.flush()
+    else:
+        current_job = await IngestionService().enqueue(
+            db_session,
+            workspace_id=job.workspace_id,
+            note_version_id=None,
+            attachment_id=attachment.id,
+            source_revision_id="attachment-revision-2",
+            mime_type="text/markdown",
+            source_checksum="different-checksum",
+        )
+        current_job.created_at = datetime.now(UTC) + timedelta(seconds=1)
+        await db_session.flush()
+
+    with pytest.raises(SourceRevisionSupersededError) as caught:
+        await ExtractionWorker._ensure_database_revision(db_session, job, stage="preflight")
+
+    assert caught.value.reason == reason
 
 
 @pytest.mark.anyio
@@ -548,6 +664,133 @@ async def test_worker_does_not_retry_bad_request_drive_failure(db_session: Async
     await db_session.refresh(job)
     assert job.status == "failed_permanent"
     assert job.error_code == "request_not_retryable"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("drive_options", "reason"),
+    [
+        ({"trashed": True}, "source_trashed"),
+        ({"mime_type": "application/pdf"}, "mime_type_changed"),
+    ],
+)
+async def test_worker_logs_observed_drive_metadata_supersession_reason(
+    db_session: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
+    drive_options: dict[str, object],
+    reason: str,
+) -> None:
+    job = await _worker_job(db_session)
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=FakeWorkerDrive(raw=b"", **drive_options),  # type: ignore[arg-type]
+    )
+
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        assert await worker.run_once() is True
+
+    await db_session.refresh(job)
+    assert job.status == "superseded"
+    _assert_supersession_log(caplog, stage="metadata_lookup", reason=reason)
+
+
+@pytest.mark.anyio
+async def test_worker_distinguishes_bytes_changed_before_publication(
+    db_session: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    job = await _worker_job(db_session)
+    queued_raw = b"# Worker\n\nQueued source bytes."
+    version = await db_session.get(NoteVersion, job.note_version_id)
+    assert version is not None
+    version.content_checksum = checksum(queued_raw)
+    job.source_checksum = checksum(queued_raw)
+    await db_session.commit()
+
+    class ChangesAfterFirstDownload(FakeWorkerDrive):
+        async def download(self, token: str, file_id: str) -> bytes:
+            self.download_reads += 1
+            if self.download_reads == 1:
+                return queued_raw
+            return b"# Worker\n\nBytes changed while processing."
+
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=ChangesAfterFirstDownload(raw=queued_raw),  # type: ignore[arg-type]
+    )
+
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        assert await worker.run_once() is True
+
+    await db_session.refresh(job)
+    assert job.status == "superseded"
+    _assert_supersession_log(
+        caplog, stage="finalize", reason="source_changed_during_processing"
+    )
+
+
+@pytest.mark.anyio
+async def test_worker_does_not_assume_drive_404_means_source_was_deleted(
+    db_session: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    job = await _worker_job(db_session)
+    drive = FakeWorkerDrive(
+        raw=b"",
+        error=GoogleDriveError("Google Drive operation failed (404)."),
+    )
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=drive,  # type: ignore[arg-type]
+    )
+
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        assert await worker.run_once() is True
+
+    await db_session.refresh(job)
+    assert job.status == "superseded"
+    assert "source_deleted" not in caplog.text
+    _assert_supersession_log(
+        caplog, stage="metadata_lookup", reason="source_not_found_or_inaccessible"
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("failure_read", "stage"), [(1, "download"), (2, "final_download")])
+async def test_worker_logs_404_at_content_fetch_stage(
+    db_session: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
+    failure_read: int,
+    stage: str,
+) -> None:
+    job = await _worker_job(db_session)
+
+    class MissingDuringFetch(FakeWorkerDrive):
+        async def download(self, token: str, file_id: str) -> bytes:
+            self.download_reads += 1
+            if self.download_reads == failure_read:
+                raise GoogleDriveError("Google Drive operation failed (404).")
+            return b"# Worker\n\nCurrent source bytes."
+
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        drive=MissingDuringFetch(raw=b"# Worker\n\nCurrent source bytes."),  # type: ignore[arg-type]
+    )
+
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        assert await worker.run_once() is True
+
+    await db_session.refresh(job)
+    assert job.status == "superseded"
+    _assert_supersession_log(caplog, stage=stage, reason="source_not_found_or_inaccessible")
 
 
 @pytest.mark.anyio
@@ -764,6 +1007,7 @@ async def test_worker_source_lookup_failure_is_retried_without_escaping() -> Non
 @pytest.mark.anyio
 async def test_worker_rolls_back_when_database_revision_changes_before_commit(
     db_session: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     job = await _worker_job(db_session)
     worker = ExtractionWorker(
@@ -773,7 +1017,8 @@ async def test_worker_rolls_back_when_database_revision_changes_before_commit(
         drive=FakeWorkerDrive(raw=b"# Worker\n\nDo not index this."),  # type: ignore[arg-type]
     )
 
-    assert await worker.run_once() is True
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        assert await worker.run_once() is True
     await db_session.refresh(job)
     extraction = await db_session.scalar(
         select(ContentExtraction).where(ContentExtraction.note_version_id == job.note_version_id)
@@ -782,6 +1027,9 @@ async def test_worker_rolls_back_when_database_revision_changes_before_commit(
     assert job.status == "superseded"
     assert job.error_code == "source_content_changed"
     assert extraction is None
+    _assert_supersession_log(
+        caplog, stage="finalize", reason="newer_note_version_checksum_changed"
+    )
 
 
 @pytest.mark.anyio
@@ -840,6 +1088,7 @@ async def test_legacy_job_indexes_bytes_despite_drive_revision_change(
 @pytest.mark.anyio
 async def test_worker_rejects_changed_content_with_unchanged_drive_revision(
     db_session: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     job = await _worker_job(db_session)
     version = await db_session.get(NoteVersion, job.note_version_id)
@@ -859,7 +1108,8 @@ async def test_worker_rejects_changed_content_with_unchanged_drive_revision(
         ),  # type: ignore[arg-type]
     )
 
-    assert await worker.run_once() is True
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        assert await worker.run_once() is True
     await db_session.refresh(job)
     extraction = await db_session.scalar(
         select(ContentExtraction).where(ContentExtraction.note_version_id == job.note_version_id)
@@ -868,6 +1118,9 @@ async def test_worker_rejects_changed_content_with_unchanged_drive_revision(
     assert job.status == "superseded"
     assert job.error_code == "source_content_changed"
     assert extraction is None
+    _assert_supersession_log(
+        caplog, stage="checksum", reason="source_checksum_mismatch"
+    )
 
 
 @pytest.mark.anyio

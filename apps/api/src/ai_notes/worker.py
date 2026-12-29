@@ -343,25 +343,41 @@ class ExtractionWorker:
                 actor_email = source.user.email.strip().casefold()
                 await self._ensure_database_revision(session, job, stage="preflight")
                 token = await self.onboarding.get_drive_access_token(session, user=source.user)
-                item = await self.drive.get_item(token, source.drive_file_id)
+                try:
+                    item = await self.drive.get_item(token, source.drive_file_id)
+                except GoogleDriveError as error:
+                    if 404 in _exception_status_codes(error):
+                        raise SourceRevisionSupersededError(
+                            "metadata_lookup", "source_not_found_or_inaccessible"
+                        ) from error
+                    raise
                 if is_conversation_file(item):
                     await self._fail_permanently(session, job, "conversation_file_excluded", actor_email)
                     return
-                if item.trashed or item.mime_type != job.mime_type:
-                    raise SourceRevisionSupersededError("download")
+                if item.trashed:
+                    raise SourceRevisionSupersededError("metadata_lookup", "source_trashed")
+                if item.mime_type != job.mime_type:
+                    raise SourceRevisionSupersededError("metadata_lookup", "mime_type_changed")
                 checkpoint_getter = getattr(self.ingestion, "get_resumable_checkpoint", None)
                 checkpoint = (
                     await checkpoint_getter(session, job)
                     if callable(checkpoint_getter)
                     else None
                 )
-                raw = (
-                    (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
-                    if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
-                    else await self.drive.download(token, item.id)
-                )
+                try:
+                    raw = (
+                        (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
+                        if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
+                        else await self.drive.download(token, item.id)
+                    )
+                except GoogleDriveError as error:
+                    if 404 in _exception_status_codes(error):
+                        raise SourceRevisionSupersededError(
+                            "download", "source_not_found_or_inaccessible"
+                        ) from error
+                    raise
                 if job.source_checksum is not None and checksum(raw) != job.source_checksum:
-                    raise SourceRevisionSupersededError("checksum")
+                    raise SourceRevisionSupersededError("checksum", "source_checksum_mismatch")
                 if job.source_checksum is None:
                     await self._record_legacy_source_checksum(session, job, checksum(raw))
                 await self._ensure_database_revision(session, job, stage="download")
@@ -409,13 +425,22 @@ class ExtractionWorker:
                     document_converter=document_converter,
                     defer_source_link=True,
                 )
-                latest_raw = (
-                    (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
-                    if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
-                    else await self.drive.download(token, item.id)
-                )
+                try:
+                    latest_raw = (
+                        (await self.drive.get_google_document_markdown(token, item.id)).encode("utf-8")
+                        if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE
+                        else await self.drive.download(token, item.id)
+                    )
+                except GoogleDriveError as error:
+                    if 404 in _exception_status_codes(error):
+                        raise SourceRevisionSupersededError(
+                            "final_download", "source_not_found_or_inaccessible"
+                        ) from error
+                    raise
                 if checksum(latest_raw) != checksum(raw):
-                    raise SourceRevisionSupersededError("checksum")
+                    raise SourceRevisionSupersededError(
+                        "finalize", "source_changed_during_processing"
+                    )
                 await self._ensure_database_revision(session, job, stage="finalize")
                 await self.ingestion.publish_source_extraction(
                     session, job=job, extraction=extraction
@@ -443,11 +468,13 @@ class ExtractionWorker:
                 )
                 await session.commit()
                 logger.info(
-                    "Extraction job superseded workspace_id=%s actor_email=%s job_id=%s stage=%s",
+                    "Extraction job superseded workspace_id=%s actor_email=%s job_id=%s "
+                    "stage=%s reason=%s",
                     workspace_id,
                     actor_email,
                     log_job_id,
-                    str(error),
+                    error.stage,
+                    error.reason,
                 )
             except IngestionCredentialError as error:
                 await self._fail_permanently(session, job, str(error), actor_email)
@@ -505,17 +532,19 @@ class ExtractionWorker:
         if job.note_version_id:
             expected = await session.get(NoteVersion, job.note_version_id)
             if expected is None:
-                raise SourceRevisionSupersededError(stage)
+                raise SourceRevisionSupersededError(stage, "note_version_missing")
             current = await session.scalar(
                 select(NoteVersion)
                 .where(NoteVersion.note_id == expected.note_id)
                 .order_by(NoteVersion.created_at.desc(), NoteVersion.id.desc())
                 .limit(1)
             )
-            if current is None or (
-                job.source_checksum is not None and current.content_checksum != job.source_checksum
-            ):
-                raise SourceRevisionSupersededError(stage)
+            if current is None:
+                raise SourceRevisionSupersededError(stage, "current_note_version_missing")
+            if job.source_checksum is not None and current.content_checksum != job.source_checksum:
+                if current.id != expected.id:
+                    raise SourceRevisionSupersededError(stage, "newer_note_version_checksum_changed")
+                raise SourceRevisionSupersededError(stage, "note_version_checksum_mismatch")
             return
         if job.attachment_id:
             attachment = await session.get(Attachment, job.attachment_id)
@@ -525,16 +554,23 @@ class ExtractionWorker:
                 .order_by(ExtractionJob.created_at.desc(), ExtractionJob.id.desc())
                 .limit(1)
             )
-            if attachment is None or current_job is None or (
-                job.source_checksum is not None
-                and (
-                    attachment.content_checksum != job.source_checksum
-                    or current_job.source_checksum != job.source_checksum
-                )
-            ):
-                raise SourceRevisionSupersededError(stage)
+            if attachment is None:
+                raise SourceRevisionSupersededError(stage, "attachment_missing")
+            if current_job is None:
+                raise SourceRevisionSupersededError(stage, "current_attachment_job_missing")
+            if job.source_checksum is not None:
+                if current_job.id != job.id and current_job.source_checksum != job.source_checksum:
+                    raise SourceRevisionSupersededError(
+                        stage, "newer_attachment_job_checksum_changed"
+                    )
+                if attachment.content_checksum != job.source_checksum:
+                    raise SourceRevisionSupersededError(stage, "attachment_checksum_mismatch")
+                if current_job.source_checksum != job.source_checksum:
+                    raise SourceRevisionSupersededError(
+                        stage, "current_attachment_job_checksum_mismatch"
+                    )
             return
-        raise SourceRevisionSupersededError(stage)
+        raise SourceRevisionSupersededError(stage, "source_reference_absent")
 
     @staticmethod
     async def _record_legacy_source_checksum(

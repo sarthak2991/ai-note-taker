@@ -66,7 +66,12 @@ INGESTION_WAKE_CHANNEL = "ai_notes_ingestion_wake"
 
 
 class SourceRevisionSupersededError(Exception):
-    """The source changed while a worker was deriving its search artifacts."""
+    """The queued source is no longer the current source revision."""
+
+    def __init__(self, stage: str, reason: str) -> None:
+        super().__init__(reason)
+        self.stage = stage
+        self.reason = reason
 
 
 class IngestionCredentialError(RuntimeError):

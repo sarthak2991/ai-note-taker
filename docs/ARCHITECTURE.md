@@ -128,7 +128,10 @@ ai-note-taker/
   extraction/chunks before paid derivation, resumes completed stages, uses database checksum
   checks before publish, retries classified transient failures up to three attempts, and treats
   provider authentication failures as terminal without fallback retries
-  with bounded exponential backoff. Its distinct PostgreSQL role can read only
+  with bounded exponential backoff. Superseded jobs log both the detection stage and the
+  observed cause, such as a trashed file, a changed source MIME type, changed bytes,
+  or a newer database source checksum. A Drive 404 is recorded as not found or inaccessible
+  because it does not prove deletion. Its distinct PostgreSQL role can read only
   source/job/derived-index data plus encrypted Google OAuth connections and the
   source owner's encrypted Groq and LlamaParse credentials required for Drive refresh,
   card generation, and PDF conversion.
@@ -917,7 +920,7 @@ flowchart TD
     W --> WORKERIMG[ML worker image: OCR and embeddings]
     W -->|backend OAuth token and one source fetch| D
     D -->|current source bytes and revision| W
-    W -->|database revision changed: rollback output, mark superseded, and exit| J
+    W -->|source missing, trashed, or changed: rollback output, mark superseded, log observed cause| J
     J -->|committed PostgreSQL notify| W
     W -->|listener/session failure: correlated log, capped backoff, and bounded durable recheck| WB[Worker recovery loop]
     RW[Low-privilege retention worker] -->|every 6h: stale derived-index batches| PG
