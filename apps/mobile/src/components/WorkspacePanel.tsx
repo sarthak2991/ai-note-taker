@@ -975,7 +975,6 @@ export function WorkspacePanel({ sessionToken, mcpUrl }: Props) {
           <SmallButton label={assistantFlowLabels.create} onPress={() => beginNoteAction('/create')} secondary={pendingNoteAction?.route !== '/create'} />
           <SmallButton label={assistantFlowLabels.update} onPress={() => beginNoteAction('/update')} secondary={pendingNoteAction?.route !== '/update'} />
         </View>
-        <McpSetupCard mcpUrl={mcpUrl} />
         {approvals.filter((value) => value.status === 'pending' && value.operation === 'create_note').length ? (
           <View>
             <Text style={styles.helper}>Optional draft context</Text>
@@ -1077,6 +1076,7 @@ export function WorkspacePanel({ sessionToken, mcpUrl }: Props) {
             <Text style={styles.helper}>{approval.error_message ?? 'Submit a fresh proposal to try again.'}</Text>
           </View>
         ))}
+        <McpSetupCard mcpUrl={mcpUrl} />
         {editingApproval ? (
           <Modal animationType="slide" onRequestClose={() => setEditingApproval(null)} transparent visible>
             <View style={styles.editPanelBackdrop}>

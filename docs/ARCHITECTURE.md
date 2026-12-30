@@ -667,7 +667,8 @@ ai-note-taker/
   milestones in the composer, including multi-note Update proposal counts. The client ignores unknown
   progress labels and requires a terminal result event; candidate retrieval and other long actions
   continue to show contextual progress.
-  When the health response publishes a canonical MCP URL, the same Assistant section renders
+  Pending proposal approvals render below the Q&A, Create, and Update controls, before the connector
+  setup. When the health response publishes a canonical MCP URL, the same Assistant section renders
   `McpSetupCard` beside the composer with Claude and ChatGPT setup actions plus a copyable URL;
   Key settings does not duplicate connector setup.
   Note rows open a full-viewport Markdown reader with local loading/error states and stale-response protection. Its header places Open conversations beside Close, with long titles shrinking and truncating to keep both actions visible; the conversation control does not appear in the note content. Approved linked conversations are accessed from an explicit right-anchored drawer; opening a card expands its messages inline, with at most one card expanded at a time.
