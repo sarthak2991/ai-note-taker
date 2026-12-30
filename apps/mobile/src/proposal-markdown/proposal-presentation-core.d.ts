@@ -7,6 +7,8 @@ export type SectionProposalComparison = {
   resultingSection: string | null;
   currentSummary: string;
   resultingSummary: string | null;
+  currentExcerpt: string | null;
+  proposedReplacement: string | null;
 };
 
 export function buildSectionComparison(input: {
@@ -14,6 +16,7 @@ export function buildSectionComparison(input: {
   section: string;
   patchContent: string | null;
   currentContent: string | null;
+  textAnchor?: string | null;
 }): SectionProposalComparison;
 export function sectionHeadings(content: string | null): string[];
 export function proposalSummary(input: { section?: string | null; name?: string | null; fallbackName?: string | null }): string;

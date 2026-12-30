@@ -13,6 +13,8 @@ export type SectionProposalPreview = {
   resultingSection: string | null;
   currentSummary: string;
   resultingSummary: string | null;
+  currentExcerpt: string | null;
+  proposedReplacement: string | null;
 };
 
 /** Keep the component-facing API while delegating comparison semantics to the shared core. */
@@ -21,6 +23,7 @@ export function buildProposalPreview(input: {
   section: string;
   patchContent: string | null;
   currentContent: string | null;
+  textAnchor?: string | null;
 }): SectionProposalPreview {
   return buildSectionComparison(input);
 }

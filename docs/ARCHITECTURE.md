@@ -93,8 +93,11 @@ ai-note-taker/
   request routes remain available alongside authenticated POST SSE routes for single requests
   and multi-note updates; the SSE routes stream only service milestone labels and proposal counts.
   Terminal stream failures emit a safe error event and write a privacy-safe backend error log with
-  the request ID, exception class, bounded provider diagnostic when available, and stack frames
-  without exception text, even though the transport response may already be HTTP 200.
+  the request ID, exception class, and complete traceback frames (function, file, and line only),
+  without exception text. They also write a separate `ERROR` operational event with the fixed
+  message `Assistant stream failed after headers`, normalized actor email, request details, and
+  the actual HTTP 200 transport status through a fresh database session, even if the request
+  session has failed.
 - `apps/api/src/ai_notes/services/best_fit_chunk_cards.py` selects the smallest eligible
   per-model chunk-card adapter and retries eligible providers after quota or runtime failures.
   It keeps authentication failures terminal, splits batches only after provider attempts fail,
@@ -252,7 +255,12 @@ ai-note-taker/
   confirmation; a failed save stops the confirmation path. Workspace proposal previews, the MCP
   App, and the browser fallback parse Markdown with the same packaged JavaScript core and use the
   mirrored `proposal-presentation-core.js` for section matching, before/after comparisons, and
-  fallback summary copy. The MCP App compares stored `before.content` with the proposed patch. The
+  fallback summary copy. Update proposals resolve heading paths uniquely against the indexed raw note
+  before approval; unresolved paths never fall back to a retrieved chunk excerpt as editable text.
+  Flat-note patches carry a unique exact `text_anchor` before span and an after-content value. Approval
+  checks the stored Drive revision again; structural patches may rebase only when their unique target
+  remains unchanged, while text anchors require the original revision and exact span. The MCP App
+  compares stored `before.content` with the proposed patch. The
   browser pages build text-only DOM nodes, while the workspace maps shared results to React. Native
   proposal previews retain the plain-text fallback.
   The secure browser route remains the fallback and uses the opaque browser capability in its URL,
@@ -815,7 +823,8 @@ flowchart TD
     API -->|POST SSE request-scoped progress queue| AS[Assistant stream stages]
     AS -->|approved labels and Update counts only| M
     AS -->|terminal failure: safe error event with request ID| M
-    AS -->|terminal failure: exception class and request ID| L
+    AS -->|terminal failure: exception class and full frame locations, no exception text| L
+    AS -->|terminal failure: fixed ERROR event with HTTP 200 and request context| OE
     M -->|configured canonical MCP URL in Assistant section| MC[AI connector setup card]
     MC -->|Claude/ChatGPT setup or copy URL| H
     M --> IT[Tabbed internal tools]
@@ -913,13 +922,17 @@ flowchart TD
     S --> R[Read one direct RULES.md]
     R --> UC[Extract target notes and actionable content]
     UC --> MAP[Internal semantic/lexical mapping; 8 note chunks; 0.70 threshold]
-    MAP --> INVERT[Invert to note-section groups; omit scores from provider context]
+    MAP --> CANON[Resolve each mapped path to one full raw indexed heading span; retain flat note chunks as evidence]
+    CANON -->|missing or ambiguous heading path| EH
+    CANON --> INVERT[Group canonical sections; omit scores from provider context]
     INVERT --> PACK[Measure serialized Update calls; pack whole mapped document chunks]
     PACK -->|oversized section: preserve section context, carry full patch draft, validate each response, union citations| CONT[Sequential section continuation]
     PACK --> C[Provider update proposal]
     CONT -->|one final patch per section| C
-    C -->|cited section patches + source provenance| A
-    C -->|missing supporting citations: reject before approval| EH
+    C -->|cited section patches + source provenance| PATCH[Bind patches to cited canonical source and apply atomically]
+    PATCH -->|resolved before/after and matching revision| A
+    PATCH -->|missing, ambiguous, overlapping, or ungrounded target| EH
+    A -->|approval: recheck revision and exact target; no anchor rebase| NUG
     C -->|no suitable target| GN[Update or propose shared General note]
     GN --> A
     S -->|persist section source refs with note revision| PG
@@ -1342,6 +1355,7 @@ stateDiagram-v2
     RuleCombine --> Approval: single-batch CREATE or UPDATE proposal
     Approval --> Decision: create or update proposal group with editable preview
     Approval --> Decision: check proposals, edit optional content, confirm unchecked rejection
+    Decision --> Decision: unmatched Replace shows a bounded current-note excerpt and proposed content with a cannot-apply warning
     Approval --> Decision: GET lists pending workspace approvals
     Decision --> AddSectionChoice: edit an Add proposal
     Decision --> RejectGroup: clear group; confirm reject all pending proposals without Drive write

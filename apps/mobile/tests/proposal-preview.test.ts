@@ -18,6 +18,8 @@ describe('buildProposalPreview', () => {
       resultingSection: '# New material\nFirst paragraph.',
       currentSummary: 'Section does not exist yet.',
       resultingSummary: null,
+      currentExcerpt: null,
+      proposedReplacement: null,
     });
   });
 
@@ -36,6 +38,8 @@ describe('buildProposalPreview', () => {
       resultingSection: '## Summary\nRevised summary.',
       currentSummary: '## Summary\nOld summary.\n### Details\nOld details.',
       resultingSummary: null,
+      currentExcerpt: null,
+      proposedReplacement: null,
     });
   });
 
@@ -80,6 +84,8 @@ describe('buildProposalPreview', () => {
       resultingSection: null,
       currentSummary: '## Summary\nOld summary.',
       resultingSummary: 'This section will be absent.',
+      currentExcerpt: null,
+      proposedReplacement: null,
     });
   });
 
@@ -98,6 +104,8 @@ describe('buildProposalPreview', () => {
       resultingSection: '## Summary\nCurrent summary.\nNew summary.',
       currentSummary: '## Summary\nCurrent summary.',
       resultingSummary: null,
+      currentExcerpt: null,
+      proposedReplacement: null,
     });
 
     for (const operation of ['replace', 'remove'] as const) {
@@ -118,6 +126,37 @@ describe('buildProposalPreview', () => {
     expect(markdownSectionHeadings('# Plan\n## Summary\n# Timeline\n# Plan')).toEqual(['Plan', 'Timeline']);
   });
 
+  it('shows exact before and after text for a flat-note anchor without trimming content', () => {
+    expect(buildProposalPreview({
+      operation: 'replace',
+      section: 'Status detail',
+      patchContent: 'Approved.  ',
+      textAnchor: 'Status: Pending',
+      currentContent: '  Project status\nStatus: Pending\nKeep trailing text.  ',
+    })).toMatchObject({
+      applicable: true,
+      currentSection: 'Status: Pending',
+      resultingSection: 'Approved.  ',
+      resultingSummary: null,
+    });
+  });
+
+  it('does not preview ambiguous anchors or duplicate heading targets as applicable', () => {
+    expect(buildProposalPreview({
+      operation: 'replace',
+      section: 'Status note',
+      patchContent: 'Approved.',
+      textAnchor: 'Status: Pending',
+      currentContent: 'Status: Pending\nStatus: Pending',
+    })).toMatchObject({ applicable: false, resultingSection: null });
+    expect(buildProposalPreview({
+      operation: 'remove',
+      section: 'Status',
+      patchContent: '',
+      currentContent: '# Status\nOne\n# Status\nTwo',
+    })).toMatchObject({ applicable: false, currentSection: null });
+  });
+
   it('does not claim an add is applicable when the current note content is unavailable', () => {
     expect(buildProposalPreview({
       operation: 'add',
@@ -131,6 +170,8 @@ describe('buildProposalPreview', () => {
       resultingSection: null,
       currentSummary: 'Current note content is unavailable.',
       resultingSummary: 'Current note content is unavailable.',
+      currentExcerpt: null,
+      proposedReplacement: null,
     });
   });
 });

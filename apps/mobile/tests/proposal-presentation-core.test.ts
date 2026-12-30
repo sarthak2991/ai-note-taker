@@ -10,6 +10,8 @@ type PresentationCore = {
     resultingSection: string | null;
     currentSummary: string;
     resultingSummary: string | null;
+    currentExcerpt: string | null;
+    proposedReplacement: string | null;
   };
   sectionHeadings(content: string | null): string[];
   proposalSummary(input: { section?: string | null; name?: string | null; fallbackName?: string | null }): string;
@@ -54,6 +56,28 @@ describe('shared proposal presentation core', () => {
       currentSummary: 'Current note content is unavailable.',
       resultingSummary: 'Current note content is unavailable.',
     });
+  });
+
+  it('shows a bounded excerpt and replacement when flattened content cannot match a section', () => {
+    const flattened = `${'Earlier material. '.repeat(220)}## Arrays & Hashing ### 1. [Contains Duplicate](https://example.test) - [ ] **Status:** Unsolved${' Later material. '.repeat(220)}`;
+    const preview = core.buildSectionComparison({
+      operation: 'replace',
+      section: 'Arrays & Hashing > Contains Duplicate',
+      patchContent: 'The proposed duplicate check uses a set.',
+      currentContent: flattened,
+    });
+
+    expect(preview).toMatchObject({
+      applicable: false,
+      currentContentAvailable: true,
+      currentSection: null,
+      resultingSection: null,
+      currentSummary: expect.stringContaining('showing the current note excerpt'),
+      resultingSummary: 'This change cannot be applied because the section does not exist.',
+      proposedReplacement: 'The proposed duplicate check uses a set.',
+    });
+    expect(preview.currentExcerpt).toContain('Contains Duplicate');
+    expect(preview.currentExcerpt!.length).toBeLessThanOrEqual(2402);
   });
 
   it('shares top-level heading and title summaries', () => {

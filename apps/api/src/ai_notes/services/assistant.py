@@ -3459,11 +3459,26 @@ class AssistantService:
             if source is None:
                 raise GenerativeAiError("Groq targeted a note outside the selected context.")
         before_content = source.content if source else None
+        before_revision_id = source.revision_id if source else None
         if route == AssistantRoute.UPDATE_NOTE and proposal.target_id:
             indexed_target = await self.workspace_service.get_note_update_grounding(
                 session, user=user, workspace=workspace, note_id=proposal.target_id
             )
             before_content = indexed_target.content
+            before_revision_id = indexed_target.revision_id
+            if source is None or source.revision_id != indexed_target.revision_id:
+                raise AssistantConflictError(
+                    "The indexed note changed while the update proposal was being generated."
+                )
+            if proposal.patches:
+                # Resolve every target against the same indexed raw snapshot now, before
+                # any durable review record or transcript entry can be written.
+                self._validate_update_patch_targets(
+                    proposal=proposal,
+                    sources=sources,
+                    raw_content=before_content or "",
+                )
+                self._apply_section_patches(before_content or "", proposal.patches)
         proposals = self._independently_approvable_proposals(proposal)
         run.result_metadata = {
             **(run.result_metadata or {}),
@@ -3481,7 +3496,7 @@ class AssistantService:
                 stored["before"] = {
                     "name": source.name,
                     "content": before_content,
-                    "revision_id": source.revision_id,
+                    "revision_id": before_revision_id,
                 }
             approvals.append(
                 ApprovalRequest(
@@ -3491,7 +3506,7 @@ class AssistantService:
                     operation=individual_proposal.operation,
                     target_type="note" if individual_proposal.target_id else "workspace",
                     target_id=individual_proposal.target_id or workspace.id,
-                    expected_drive_revision_id=source.revision_id if source else None,
+                    expected_drive_revision_id=before_revision_id,
                     proposal=stored,
                 )
             )
@@ -4403,17 +4418,31 @@ class AssistantService:
                         )
                     continue
                 seen_paths: set[tuple[str, ...]] = set()
+                seen_flat_chunks: set[str] = set()
                 for section_index, chunk in enumerate(chunks, start=1):
-                    if chunk.section_path in seen_paths:
-                        continue
-                    seen_paths.add(chunk.section_path)
-                    section = self._markdown_section_for_path(
-                        note.content or "", chunk.section_path
-                    )
-                    content = section or chunk.text
+                    if chunk.section_path:
+                        if chunk.section_path in seen_paths:
+                            continue
+                        seen_paths.add(chunk.section_path)
+                        section = self._canonical_update_section(
+                            note.content or "", chunk.section_path
+                        )
+                        # A chunk excerpt is evidence, never an editable substitute
+                        # for an unresolved Markdown heading path.
+                        if section is None:
+                            continue
+                        content = section
+                    else:
+                        # Empty paths identify flat-note chunks, not one shared section.
+                        if chunk.chunk_id in seen_flat_chunks:
+                            continue
+                        seen_flat_chunks.add(chunk.chunk_id)
+                        content = chunk.text
                     section_mappings: list[UpdateChunkMapping] = []
                     for note_chunk in chunks:
                         if note_chunk.section_path != chunk.section_path:
+                            continue
+                        if not chunk.section_path and note_chunk.chunk_id != chunk.chunk_id:
                             continue
                         section_mappings.extend(mappings_by_note_chunk.get(note_chunk.chunk_id, []))
                     mapped_documents: list[tuple[str, RetrievedChunk]] = []
@@ -4989,6 +5018,92 @@ class AssistantService:
             raise GenerativeAiError("Groq cited an unknown source in a proposal.")
 
     @staticmethod
+    def _validate_update_patch_targets(
+        *,
+        proposal: GeneratedProposal,
+        sources: list[GroundingSource],
+        raw_content: str,
+    ) -> None:
+        """Bind generated edits to exact target-note content shown to the provider."""
+        note_sources = [
+            source
+            for source in sources
+            if source.note_id == proposal.target_id and source.source_type != "update_evidence_registry"
+        ]
+        if not note_sources:
+            raise AssistantConflictError("The update target has no verified note source.")
+
+        visible_spans: dict[tuple[int, int, int], set[str]] = {}
+        for source in note_sources:
+            if source.section_path:
+                matches = AssistantService._markdown_section_matches(
+                    raw_content, source.section_path
+                )
+                if len(matches) == 1:
+                    visible_spans.setdefault(matches[0], set()).add(source.ref)
+
+        for patch in proposal.patches:
+            if not patch.section.strip():
+                raise AssistantConflictError("An update patch requires a semantic section label.")
+            if patch.operation not in {"add", "replace", "remove"}:
+                raise AssistantConflictError("An update patch has an unsupported operation.")
+            if (patch.operation == "remove" and patch.content.strip()) or (
+                patch.operation != "remove" and not patch.content.strip()
+            ):
+                raise AssistantConflictError("An update patch has invalid after content.")
+            if patch.text_anchor is not None:
+                anchor = patch.text_anchor
+                if len(anchor) < 8 or raw_content.count(anchor) != 1:
+                    raise AssistantConflictError("A text anchor is missing or ambiguous.")
+                if not any(
+                    not source.section_path
+                    and source.ref in patch.source_refs
+                    and anchor in source.content
+                    for source in note_sources
+                ):
+                    raise AssistantConflictError(
+                        "A text anchor must come from a cited flat note source."
+                    )
+                continue
+
+            section_path = AssistantService._section_path(patch.section)
+            if not section_path:
+                raise AssistantConflictError(
+                    "A patch requires a canonical heading path or cited text anchor."
+                )
+            matches = AssistantService._markdown_section_matches(raw_content, section_path)
+            if len(matches) > 1:
+                raise AssistantConflictError("A proposed heading path is ambiguous.")
+            if matches:
+                if (
+                    matches[0] not in visible_spans
+                    or not (set(patch.source_refs) & visible_spans[matches[0]])
+                ):
+                    raise AssistantConflictError(
+                        "The proposed heading must cite its mapped editable source."
+                    )
+            elif patch.operation == "add":
+                parent_path = section_path[:-1]
+                if parent_path:
+                    parent_matches = AssistantService._markdown_section_matches(
+                        raw_content, parent_path
+                    )
+                    if (
+                        len(parent_matches) != 1
+                        or parent_matches[0] not in visible_spans
+                        or not (set(patch.source_refs) & visible_spans[parent_matches[0]])
+                    ):
+                        raise AssistantConflictError(
+                            "The proposed parent heading was not supplied as an editable source."
+                        )
+                elif not (set(patch.source_refs) & {source.ref for source in note_sources}):
+                    raise AssistantConflictError(
+                        "A new top-level heading must cite a verified target-note source."
+                    )
+            else:
+                raise AssistantConflictError("A proposed target heading is missing.")
+
+    @staticmethod
     def _proposal_dict(proposal: GeneratedProposal) -> dict[str, object]:
         return {
             "operation": proposal.operation,
@@ -5005,6 +5120,7 @@ class AssistantService:
                     "operation": patch.operation,
                     "content": patch.content,
                     "source_refs": list(patch.source_refs),
+                    "text_anchor": patch.text_anchor,
                 }
                 for patch in proposal.patches
             ],
@@ -5060,6 +5176,7 @@ class AssistantService:
                     str(item["operation"]),
                     str(item.get("content", "")),
                     tuple(ref for ref in item.get("source_refs", []) if isinstance(ref, str)),
+                    item.get("text_anchor") if isinstance(item.get("text_anchor"), str) else None,
                 )
                 for item in value.get("patches", [])
                 if isinstance(item, dict)
@@ -5074,66 +5191,106 @@ class AssistantService:
 
     @staticmethod
     def _apply_section_patches(content: str, patches: tuple[SectionPatch, ...]) -> str:
-        """Apply validated Markdown heading patches without allowing arbitrary document edits."""
-        result = content
+        """Resolve every target against one raw snapshot, then apply from right to left."""
+        resolved: list[tuple[int, int, SectionPatch, str]] = []
         for patch in patches:
-            section_path = tuple(
-                part.strip().lstrip("#").strip()
-                for part in patch.section.split(">")
-                if part.strip().lstrip("#").strip()
-            )
-            match = AssistantService._markdown_section_span(result, section_path)
-            if patch.operation == "add":
-                if match is not None:
-                    # A section Add appends to the selected heading; it never replaces
-                    # the section body. The stored before snapshot guards stale rebases.
-                    start, end, _level = match
-                    existing = result[start:end].rstrip()
-                    result = f"{result[:start]}{existing}\n{patch.content.strip()}\n{result[end:]}"
-                    continue
-                suffix = "\n\n" if result.strip() else ""
+            if patch.text_anchor is not None:
+                anchor = patch.text_anchor
+                if len(anchor) < 8:
+                    raise AssistantConflictError("A text anchor is too short to resolve safely.")
+                first = content.find(anchor)
+                if first < 0 or content.find(anchor, first + 1) >= 0:
+                    raise AssistantConflictError("A text anchor is missing or ambiguous.")
+                resolved.append((first, first + len(anchor), patch, "anchor"))
+                continue
+
+            section_path = AssistantService._section_path(patch.section)
+            if not section_path:
+                raise AssistantConflictError("A patch requires a heading path or exact text anchor.")
+            matches = AssistantService._markdown_section_matches(content, section_path)
+            if len(matches) > 1:
+                raise AssistantConflictError("A proposed target heading is ambiguous.")
+            match = matches[0] if matches else None
+            if patch.operation == "add" and match is None:
                 parent = (
-                    AssistantService._markdown_section_span(result, section_path[:-1])
+                    AssistantService._markdown_section_span(content, section_path[:-1])
                     if len(section_path) > 1
                     else None
                 )
-                level = parent[2] + 1 if parent is not None else 1
-                if parent is not None:
-                    insertion = parent[1]
-                    prefix = result[:insertion].rstrip()
-                    suffix = "\n\n" if prefix else ""
-                    new_section = (
-                        f"{'#' * level} {section_path[-1]}\n{patch.content.strip()}\n"
-                    )
-                    result = result[:insertion].rstrip() + suffix + new_section + result[insertion:]
-                else:
-                    headings = section_path or (patch.section.strip().lstrip("#").strip(),)
-                    new_sections = "\n".join(
-                        f"{'#' * (index + 1)} {heading}"
-                        + (f"\n{patch.content.strip()}" if index == len(headings) - 1 else "")
-                        for index, heading in enumerate(headings)
-                    )
-                    result = f"{result.rstrip()}{suffix}{new_sections}\n"
+                if len(section_path) > 1 and parent is None:
+                    raise AssistantConflictError("A proposed parent heading is missing or ambiguous.")
+                insertion = parent[1] if parent else len(content)
+                level = parent[2] + 1 if parent else 1
+                title = section_path[-1]
+                new_section = f"{'#' * level} {title}\n{patch.content.strip()}\n"
+                resolved.append((insertion, insertion, patch, f"new:{new_section}"))
             elif match is None:
-                raise AssistantConflictError("A proposed target section no longer exists.")
-            elif patch.operation == "remove":
-                start, end, _level = match
-                result = result[:start] + result[end:]
+                raise AssistantConflictError("A proposed target heading is missing or ambiguous.")
             else:
                 start, end, level = match
-                heading = section_path[-1]
-                replacement = f"{'#' * level} {heading}\n{patch.content.strip()}\n"
-                result = result[:start] + replacement + result[end:]
-        return result.strip() + "\n"
+                if patch.operation == "add":
+                    replacement = f"{content[start:end].rstrip()}\n{patch.content.strip()}\n"
+                    resolved.append((start, end, patch, f"replace:{replacement}"))
+                elif patch.operation == "remove":
+                    resolved.append((start, end, patch, "replace:"))
+                else:
+                    title = section_path[-1]
+                    replacement = f"{'#' * level} {title}\n{patch.content.strip()}\n"
+                    resolved.append((start, end, patch, f"replace:{replacement}"))
+
+        ordered = sorted(resolved, key=lambda item: (item[0], item[1]))
+        for left, right in zip(ordered, ordered[1:]):
+            left_is_insert = left[0] == left[1]
+            right_is_insert = right[0] == right[1]
+            boundary_conflict = (
+                left_is_insert
+                and right[3].startswith("replace:")
+                and left[0] in {right[0], right[1]}
+                and right[2].operation != "add"
+            ) or (
+                right_is_insert
+                and left[3].startswith("replace:")
+                and right[0] in {left[0], left[1]}
+                and left[2].operation != "add"
+            )
+            if (
+                left[1] > right[0]
+                or (left_is_insert and right_is_insert and left[0] == right[0])
+                or boundary_conflict
+            ):
+                raise AssistantConflictError("Selected patches have overlapping targets.")
+
+        result = content
+        for start, end, patch, mode in sorted(resolved, key=lambda item: item[0], reverse=True):
+            if mode == "anchor":
+                replacement = patch.content if patch.operation == "replace" else (
+                    patch.text_anchor + patch.content if patch.operation == "add" else ""
+                )
+            elif mode.startswith("new:"):
+                separator = "\n\n" if start and content[:start].strip() else ""
+                replacement = separator + mode[4:]
+            else:
+                replacement = mode[len("replace:"):]
+            result = result[:start] + replacement + result[end:]
+        if any(patch.text_anchor is not None for patch in patches):
+            return result
+        return result.strip() + "\n" if result.strip() else ""
 
     @staticmethod
-    def _markdown_section_span(
-        content: str, section_path: tuple[str, ...]
-    ) -> tuple[int, int, int] | None:
-        """Find the exact Markdown heading path and its subtree span."""
-        if not section_path:
-            return None
+    def _section_path(section: str) -> tuple[str, ...]:
+        return tuple(
+            part.strip().lstrip("#").strip()
+            for part in section.split(">")
+            if part.strip().lstrip("#").strip()
+        )
 
+    @staticmethod
+    def _markdown_section_matches(
+        content: str, section_path: tuple[str, ...]
+    ) -> list[tuple[int, int, int]]:
+        """Return every matching heading subtree; callers must handle ambiguity."""
+        if not section_path:
+            return []
         headings: list[tuple[int, int, int, str, tuple[str, ...]]] = []
         ancestors: list[tuple[int, str]] = []
         for match in re.finditer(r"(?m)^(?P<marks>#{1,6})\s+(?P<title>.+?)\s*#*\s*$", content):
@@ -5144,20 +5301,35 @@ class AssistantService:
             path = tuple(name for _depth, name in ancestors) + (title,)
             headings.append((match.start(), match.end(), level, title, path))
             ancestors.append((level, title))
-
         target = tuple(part.casefold() for part in section_path)
+        matches: list[tuple[int, int, int]] = []
         for index, (start, _header_end, level, _title, path) in enumerate(headings):
             candidate = tuple(part.casefold() for part in path)
-            matches = candidate == target if len(target) > 1 else candidate[-1:] == target
-            if not matches:
+            matched = candidate == target if len(target) > 1 else candidate[-1:] == target
+            if not matched:
                 continue
-            end = len(content)
-            for next_heading in headings[index + 1 :]:
-                if next_heading[2] <= level:
-                    end = next_heading[0]
-                    break
-            return start, end, level
-        return None
+            end = next(
+                (next_heading[0] for next_heading in headings[index + 1:] if next_heading[2] <= level),
+                len(content),
+            )
+            matches.append((start, end, level))
+        return matches
+
+    @staticmethod
+    def _canonical_update_section(content: str, section_path: tuple[str, ...]) -> str | None:
+        matches = AssistantService._markdown_section_matches(content, section_path)
+        if len(matches) != 1:
+            return None
+        start, end, _level = matches[0]
+        return content[start:end]
+
+    @staticmethod
+    def _markdown_section_span(
+        content: str, section_path: tuple[str, ...]
+    ) -> tuple[int, int, int] | None:
+        """Return a target only when its Markdown path resolves uniquely."""
+        matches = AssistantService._markdown_section_matches(content, section_path)
+        return matches[0] if len(matches) == 1 else None
 
     @staticmethod
     def _section_sources_after_patches(
@@ -5211,8 +5383,26 @@ class AssistantService:
         ):
             raise AssistantConflictError("The target note changed after this proposal was created.")
         for patch in proposal.patches:
+            if patch.text_anchor is not None:
+                raise AssistantConflictError(
+                    "A text-anchored proposal must be reviewed against its original revision."
+                )
             base_section = AssistantService._section_snapshot(base_content, patch.section)
             current_section = AssistantService._section_snapshot(current_content, patch.section)
+            section_path = AssistantService._section_path(patch.section)
+            if patch.operation in {"replace", "remove"} and base_section is None:
+                raise AssistantConflictError("A proposed target heading is missing or ambiguous.")
+            if patch.operation == "add" and base_section is None and section_path:
+                parent_path = section_path[:-1]
+                if parent_path:
+                    base_parent = AssistantService._section_snapshot(base_content, ">".join(parent_path))
+                    current_parent = AssistantService._section_snapshot(
+                        current_content, ">".join(parent_path)
+                    )
+                    if base_parent is None or base_parent != current_parent:
+                        raise AssistantConflictError(
+                            "A proposed parent heading changed after this proposal was created."
+                        )
             unchanged = current_section == base_section
             if not unchanged:
                 raise AssistantConflictError(
@@ -5221,11 +5411,7 @@ class AssistantService:
 
     @staticmethod
     def _section_snapshot(content: str, section: str) -> str | None:
-        section_path = tuple(
-            part.strip().lstrip("#").strip()
-            for part in section.split(">")
-            if part.strip().lstrip("#").strip()
-        )
+        section_path = AssistantService._section_path(section)
         match = AssistantService._markdown_section_span(content, section_path)
         return content[match[0] : match[1]] if match else None
 

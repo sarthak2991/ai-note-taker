@@ -28,13 +28,15 @@
       .filter(Boolean);
     if (!target.length) return null;
     const headings = markdownHeadings(content);
-    const headingIndex = headings.findIndex((heading) => {
+    const matchingHeadings = headings.filter((heading) => {
       const path = heading.path.map((part) => part.toLocaleLowerCase());
       return target.length === 1
         ? path[path.length - 1] === target[0]
         : path.join('\u0000') === target.join('\u0000');
     });
-    if (headingIndex < 0) return null;
+    if (matchingHeadings.length > 1) return { ambiguous: true };
+    if (!matchingHeadings.length) return null;
+    const headingIndex = headings.indexOf(matchingHeadings[0]);
     const heading = headings[headingIndex];
     const nextHeading = headings.slice(headingIndex + 1).find((candidate) => candidate.level <= heading.level);
     return { heading, end: nextHeading ? nextHeading.index : content.length };
@@ -74,18 +76,47 @@
     return { current, result };
   }
 
-  function buildSectionComparison({ operation, section, patchContent, currentContent }) {
+  function unmatchedSectionExcerpt(content, section) {
+    const limit = 2400;
+    if (content.length <= limit) return content;
+    const target = String(section || '').split('>').pop().trim().replace(/^#+/, '').trim();
+    const foundAt = target ? content.toLocaleLowerCase().indexOf(target.toLocaleLowerCase()) : -1;
+    const start = foundAt < 0 ? 0 : Math.max(0, foundAt - Math.floor(limit / 2));
+    const end = Math.min(content.length, start + limit);
+    return `${start > 0 ? '…' : ''}${content.slice(start, end)}${end < content.length ? '…' : ''}`;
+  }
+
+  function buildSectionComparison({ operation, section, patchContent, currentContent, textAnchor = null }) {
     const title = String(section || '').trim().replace(/^#+/, '').trim();
     const currentContentAvailable = currentContent !== null && currentContent !== undefined;
     const source = currentContentAvailable ? String(currentContent) : '';
-    const match = currentContentAvailable ? findSection(source, section) : null;
-    const currentSection = match ? source.slice(match.heading.index, match.end).trimEnd() : null;
-    const content = patchContent == null ? '' : String(patchContent).trim();
+    const anchor = typeof textAnchor === 'string' ? textAnchor : null;
+    const anchorCount = anchor ? source.split(anchor).length - 1 : 0;
+    const match = currentContentAvailable && !anchor ? findSection(source, section) : null;
+    const currentSection = match && !match.ambiguous ? source.slice(match.heading.index, match.end).trimEnd() : null;
+    const currentTarget = anchor && anchorCount === 1 ? anchor : currentSection;
+    const content = patchContent == null
+      ? ''
+      : anchor ? String(patchContent) : String(patchContent).trim();
     let resultingSection = null;
-    let applicable = currentContentAvailable;
+    let currentExcerpt = null;
+    let proposedReplacement = null;
+    let applicable = currentContentAvailable
+      && (!anchor || (anchor.length >= 8 && anchorCount === 1))
+      && !(match && match.ambiguous);
 
-    if (operation === 'add') {
-      if (currentContentAvailable) resultingSection = currentSection
+    if (anchor) {
+      if (applicable) {
+        if (operation === 'add') resultingSection = `${anchor}${patchContent == null ? '' : String(patchContent)}`;
+        else if (operation === 'replace') resultingSection = content;
+        else if (operation === 'remove') resultingSection = null;
+        else applicable = false;
+      } else {
+        currentExcerpt = currentContentAvailable ? unmatchedSectionExcerpt(source, anchor) : null;
+        proposedReplacement = operation === 'remove' ? null : content;
+      }
+    } else if (operation === 'add') {
+      if (applicable && currentContentAvailable) resultingSection = currentSection
         ? `${currentSection.trimEnd()}\n${content}`
         : `# ${title}\n${content}`;
     } else if (operation === 'remove') {
@@ -93,18 +124,30 @@
     } else if (operation === 'replace') {
       applicable = currentSection !== null;
       if (currentSection) resultingSection = `${currentSection.split(/\r?\n/, 1)[0] || ''}\n${content}`;
+      else if (currentContentAvailable) {
+        currentExcerpt = unmatchedSectionExcerpt(source, title);
+        proposedReplacement = content;
+      }
     } else {
       applicable = false;
     }
 
-    const summary = sectionComparisonSummary(operation, currentContentAvailable, currentSection);
+    const summary = sectionComparisonSummary(operation, currentContentAvailable, currentTarget);
+    if (match && match.ambiguous) summary.result = 'This change cannot be applied because the heading path is ambiguous.';
+    if (anchor && operation === 'remove' && applicable) summary.result = 'This text will be absent.';
     return {
       applicable,
       currentContentAvailable,
-      currentSection,
+      currentSection: currentTarget,
       resultingSection,
-      currentSummary: summary.current,
-      resultingSummary: resultingSection === null ? summary.result : null,
+      currentSummary: currentExcerpt
+        ? `Target section “${title || 'selected section'}” was not found; showing the current note excerpt.`
+        : summary.current,
+      resultingSummary: resultingSection === null
+        ? (!applicable && anchor ? 'This exact text anchor is missing, ambiguous, or too short.' : summary.result)
+        : null,
+      currentExcerpt,
+      proposedReplacement,
     };
   }
 

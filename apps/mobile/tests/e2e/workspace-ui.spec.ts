@@ -1078,6 +1078,33 @@ test.describe('workspace UI contract', () => {
     await expect(removeRow.getByTestId('proposal-resulting-section')).toHaveText('This section will be absent.');
   });
 
+  test('shows flattened note text and replacement while warning that the patch cannot apply', async ({ page }) => {
+    const flattenedContent = '## Arrays & Hashing ### 1. [Contains Duplicate](https://example.test) - [ ] **Status:** Unsolved';
+    const patchContent = 'The proposed duplicate check uses a set.';
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      await json(route, [{
+        ...pendingApproval,
+        proposal: {
+          ...pendingApproval.proposal,
+          before: { name: 'Problem notes', content: flattenedContent },
+          patches: [{ operation: 'replace', section: 'Arrays & Hashing > Contains Duplicate', content: patchContent }],
+        },
+      }]);
+    });
+    await page.reload();
+
+    const row = page.getByRole('checkbox', { name: /Contains Duplicate/ }).locator('..');
+    await expect(row.getByText('Current note excerpt', { exact: true })).toBeVisible();
+    await expect(row.getByTestId('proposal-current-section')).toContainText('Arrays & Hashing');
+    await expect(row.getByTestId('proposal-current-section')).toContainText('Contains Duplicate');
+    await expect(row.getByTestId('proposal-current-section')).toContainText('Status: Unsolved');
+    await expect(row.getByText('Proposed replacement content', { exact: true })).toBeVisible();
+    await expect(row.getByTestId('proposal-resulting-section')).toContainText(patchContent);
+    await expect(row.getByTestId('proposal-cannot-apply-warning')).toHaveText(
+      'This change cannot be applied because the section does not exist.',
+    );
+  });
+
   test('keeps Create proposal review free of a Current section and editable', async ({ page }) => {
     const createApproval = {
       ...pendingApproval,

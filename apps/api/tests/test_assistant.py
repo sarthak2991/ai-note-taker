@@ -43,6 +43,7 @@ from ai_notes.db.models import (
     ContentChunk,
     ContentEmbedding,
     NoteConversationLink,
+    OperationalEvent,
     User,
     Workspace,
 )
@@ -843,6 +844,7 @@ async def test_assistant_stream_emits_progress_and_logs_safe_error_events(
         and "request_id=stream-request-123" in record.getMessage()
         and "exception_type=RuntimeError" in record.getMessage()
         and "stack=" in record.getMessage()
+        and "@" in record.getMessage()
         for record in failure_records
     )
     assert all("private prompt text" not in record.getMessage() for record in failure_records)
@@ -851,7 +853,15 @@ async def test_assistant_stream_emits_progress_and_logs_safe_error_events(
 @pytest.mark.anyio
 async def test_assistant_stream_route_returns_terminal_sse_and_keeps_replay_guard(
     db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import ai_notes.api.routes.assistant as assistant_routes
+
+    monkeypatch.setattr(
+        assistant_routes,
+        "session_factory",
+        async_sessionmaker(db_session.bind, expire_on_commit=False),
+    )
     user, workspace = await context(db_session)
     user_id, workspace_id = user.id, workspace.id
     app = create_app()
@@ -865,6 +875,8 @@ async def test_assistant_stream_route_returns_terminal_sse_and_keeps_replay_guar
             calls += 1
             if prompt == "trigger safe failure":
                 raise AssistantError("private provider details")
+            if prompt == "trigger unexpected failure":
+                raise RuntimeError("private traceback details")
             await progress("Generating answer", None, None)  # type: ignore[operator]
             return AssistantReply(
                 "conversation-1",
@@ -880,11 +892,13 @@ async def test_assistant_stream_route_returns_terminal_sse_and_keeps_replay_guar
     async def override_session():
         yield db_session
 
-    async def override_auth() -> AuthContext:
+    async def override_auth(request: Request) -> AuthContext:
         refreshed_user = await db_session.get(User, user_id)
         refreshed_workspace = await db_session.get(Workspace, workspace_id)
         assert refreshed_user is not None
         assert refreshed_workspace is not None
+        request.state.actor_email = f" {refreshed_user.email.upper()} "
+        request.state.household_id = refreshed_workspace.id
         return AuthContext(user=refreshed_user, workspace=refreshed_workspace)
 
     app.dependency_overrides[get_session] = override_session
@@ -908,6 +922,11 @@ async def test_assistant_stream_route_returns_terminal_sse_and_keeps_replay_guar
                 headers={"Idempotency-Key": "stream-route-failure"},
                 json={"prompt": "trigger safe failure", "note_ids": []},
             )
+            unexpected = await client.post(
+                "/api/v1/assistant/requests/stream",
+                headers={"Idempotency-Key": "stream-route-unexpected"},
+                json={"prompt": "trigger unexpected failure", "note_ids": []},
+            )
     finally:
         app.dependency_overrides.clear()
 
@@ -920,7 +939,103 @@ async def test_assistant_stream_route_returns_terminal_sse_and_keeps_replay_guar
     assert failed.status_code == 200
     assert 'event: error\ndata: {"code":"invalid_request"' in failed.text
     assert "private provider details" not in failed.text
-    assert calls == 2
+    assert unexpected.status_code == 200
+    assert 'event: error\ndata: {"code":"internal_error"' in unexpected.text
+    assert '"message":"Something went wrong. Please try again shortly."' in unexpected.text
+    assert "private traceback details" not in unexpected.text
+    assert calls == 3
+
+    unexpected_request_id = unexpected.headers["x-request-id"]
+    event = await db_session.scalar(
+        select(OperationalEvent).where(OperationalEvent.request_id == unexpected_request_id)
+    )
+    assert event is not None
+    assert event.service == "api"
+    assert event.level == "ERROR"
+    assert event.message == "Assistant stream failed after headers"
+    assert event.api_path == "/api/v1/assistant/requests/stream"
+    assert event.method == "POST"
+    assert event.status_code == 200
+    assert event.actor_email == user.email.strip().casefold()
+
+
+@pytest.mark.anyio
+async def test_assistant_update_stream_records_only_unexpected_failure_as_error(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ai_notes.api.routes.assistant as assistant_routes
+
+    monkeypatch.setattr(
+        assistant_routes,
+        "session_factory",
+        async_sessionmaker(db_session.bind, expire_on_commit=False),
+    )
+    user, workspace = await context(db_session)
+    user_id, workspace_id = user.id, workspace.id
+    app = create_app()
+
+    class Operations:
+        async def submit_update_flow(self, *_: object, prompt: str, **__: object) -> list[object]:
+            if prompt == "trigger unexpected update failure":
+                raise RuntimeError("private update failure details")
+            return []
+
+    async def override_session():
+        yield db_session
+
+    async def override_auth(request: Request) -> AuthContext:
+        refreshed_user = await db_session.get(User, user_id)
+        refreshed_workspace = await db_session.get(Workspace, workspace_id)
+        assert refreshed_user is not None
+        assert refreshed_workspace is not None
+        request.state.actor_email = f" {refreshed_user.email.upper()} "
+        request.state.household_id = refreshed_workspace.id
+        return AuthContext(user=refreshed_user, workspace=refreshed_workspace)
+
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_auth_context] = override_auth
+    app.dependency_overrides[get_assistant_service] = lambda: Operations()
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            succeeded = await client.post(
+                "/api/v1/assistant/requests/updates/stream",
+                json={"prompt": "Update these notes.", "note_ids": []},
+            )
+            failed = await client.post(
+                "/api/v1/assistant/requests/updates/stream",
+                json={"prompt": "trigger unexpected update failure", "note_ids": []},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert succeeded.status_code == 200
+    assert 'event: result\ndata: {"results":[]}' in succeeded.text
+    assert failed.status_code == 200
+    assert 'event: error\ndata: {"code":"internal_error"' in failed.text
+    assert '"message":"Something went wrong. Please try again shortly."' in failed.text
+    assert "private update failure details" not in failed.text
+
+    success_error_event = await db_session.scalar(
+        select(OperationalEvent).where(
+            OperationalEvent.request_id == succeeded.headers["x-request-id"],
+            OperationalEvent.level == "ERROR",
+        )
+    )
+    failure_event = await db_session.scalar(
+        select(OperationalEvent).where(
+            OperationalEvent.request_id == failed.headers["x-request-id"]
+        )
+    )
+    assert success_error_event is None
+    assert failure_event is not None
+    assert failure_event.level == "ERROR"
+    assert failure_event.message == "Assistant stream failed after headers"
+    assert failure_event.api_path == "/api/v1/assistant/requests/updates/stream"
+    assert failure_event.method == "POST"
+    assert failure_event.status_code == 200
+    assert failure_event.actor_email == user.email.strip().casefold()
 
 
 @pytest.mark.anyio
@@ -4209,7 +4324,11 @@ async def test_update_uses_indexed_attachment_chunks_as_add_section_evidence(
                 preview="Add source-backed details.",
                 reason="The selected document contains new information.",
                 source_refs=("chunk-attachment-chunk-attachment-1",),
-                patches=(SectionPatch("Decisions", "add", "Approve the launch."),),
+                patches=(
+                    SectionPatch(
+                        "Decisions", "add", "Approve the launch.", ("source-1",)
+                    ),
+                ),
             ),
         )
     )
@@ -4294,7 +4413,9 @@ async def test_update_retrieves_selected_attachments_with_the_update_query(
                 preview="Update from the selected source.",
                 reason="The selected source supports the update.",
                 source_refs=("chunk-attachment-chunk-attachment-1",),
-                patches=(SectionPatch("Plan", "replace", "Ship on Friday."),),
+                patches=(
+                    SectionPatch("Plan", "replace", "Ship on Friday.", ("source-1",)),
+                ),
             ),
         )
     )
@@ -4420,6 +4541,7 @@ async def test_update_falls_back_to_selected_attachment_core_and_supporting_chun
                 for source in self.sources
                 if "Core fallback evidence." in source.content
             )
+            target_source = next(source for source in self.sources if source.note_id == "note-1")
             return GeneratedResult(
                 kind="proposal",
                 proposal=GeneratedProposal(
@@ -4432,7 +4554,12 @@ async def test_update_falls_back_to_selected_attachment_core_and_supporting_chun
                     reason="The selected attachment supports the update.",
                     source_refs=(cited_source.ref,),
                     patches=(
-                        SectionPatch("Plan", "replace", "Update with verified evidence."),
+                        SectionPatch(
+                            "Plan",
+                            "replace",
+                            "Update with verified evidence.",
+                            (target_source.ref, cited_source.ref),
+                        ),
                     ),
                 ),
             )
@@ -4523,7 +4650,11 @@ async def test_update_inverts_multiple_document_chunks_into_one_note_section_sou
                     "chunk-attachment-chunk-attachment-1",
                     "chunk-attachment-chunk-attachment-2",
                 ),
-                patches=(SectionPatch("Plan", "replace", "Ship with both decisions."),),
+                patches=(
+                    SectionPatch(
+                        "Plan", "replace", "Ship with both decisions.", ("source-1",)
+                    ),
+                ),
             ),
         )
     )
@@ -5110,8 +5241,34 @@ async def test_write_proposal_requires_approval_then_executes(
 async def test_section_patches_create_independent_approvals_for_one_note(
     db_session: AsyncSession,
 ) -> None:
+    class TwoSectionRetrieval(FakeWorkspaceRetrievalService):
+        async def retrieve(
+            self,
+            *_: object,
+            revisions_by_note_id: dict[str, str],
+            revisions_by_attachment_id: dict[str, str] | None = None,
+            prompt: str,
+            **__: object,
+        ) -> list[RetrievedChunk]:
+            return [
+                _update_flow_chunk(
+                    "chunk-plan", note_id=note_id, text="Plan evidence.",
+                    section_path=("Plan",),
+                    score=0.95,
+                )
+                for note_id in revisions_by_note_id
+            ] + [
+                _update_flow_chunk(
+                    "chunk-timeline", note_id=note_id, text="Timeline evidence.",
+                    section_path=("Timeline",),
+                    score=0.94,
+                )
+                for note_id in revisions_by_note_id
+            ]
+
     user, workspace = await context(db_session)
     workspace_service = FakeWorkspaceService()
+    workspace_service.content = "# Plan\nShip the assistant.\n# Timeline\nCurrent timeline."
     service = AssistantService(
         workspace_service=workspace_service,  # type: ignore[arg-type]
         provider=FakeProvider(
@@ -5127,13 +5284,16 @@ async def test_section_patches_create_independent_approvals_for_one_note(
                     reason="Requested update.",
                     source_refs=("source-1",),
                     patches=(
-                        SectionPatch("Plan", "replace", "Updated plan."),
-                        SectionPatch("Timeline", "replace", "Updated timeline."),
+                        SectionPatch("Plan", "replace", "Updated plan.", ("source-1",)),
+                        SectionPatch(
+                            "Timeline", "replace", "Updated timeline.",
+                            ("source-1-section-2",),
+                        ),
                     ),
                 ),
             )
         ),
-        retrieval_service=FakeWorkspaceRetrievalService(),  # type: ignore[arg-type]
+        retrieval_service=TwoSectionRetrieval(),  # type: ignore[arg-type]
     )
 
     result = await service.submit(
@@ -5181,7 +5341,9 @@ async def test_section_patches_create_independent_approvals_for_one_note(
     rejected_after = await db_session.get(ApprovalRequest, rejected.id)
     assert accepted_after is not None and accepted_after.status == "executed"
     assert rejected_after is not None and rejected_after.status == "rejected"
-    assert workspace_service.executed == [("update_note", ("note-1", "# Plan\nUpdated plan.\n"))]
+    assert workspace_service.executed == [
+        ("update_note", ("note-1", "# Plan\nUpdated plan.\n# Timeline\nCurrent timeline.\n"))
+    ]
     links = list(await db_session.scalars(select(NoteConversationLink)))
     assert len(links) == 1
     assert links[0].note_id == "note-1"

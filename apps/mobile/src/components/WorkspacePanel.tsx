@@ -1434,6 +1434,7 @@ function ProposalSelectionRow({
   const patch = recordValue(patches[0]);
   const patchSection = textValue(patch?.section);
   const patchContent = textValue(patch?.content);
+  const textAnchor = textValue(patch?.text_anchor);
   const patchOperation = patch?.operation;
   const sectionAction = patchOperation === 'add' || patchOperation === 'remove' || patchOperation === 'replace'
     ? patchOperation
@@ -1449,6 +1450,7 @@ function ProposalSelectionRow({
       section: patchSection,
       patchContent,
       currentContent: textValue(before?.content),
+      textAnchor,
     })
     : null;
   const proposedContent = approval.operation === 'create_note'
@@ -1496,16 +1498,23 @@ function ProposalSelectionRow({
         {sectionPreview ? (
           <View style={styles.sectionPreview}>
             <View style={[styles.proposalChange, styles.sectionProposalChange]}>
-              <Text style={styles.comparisonLabel}>Current section</Text>
+              <Text style={styles.comparisonLabel}>{textAnchor ? 'Current text' : sectionPreview.currentExcerpt ? 'Current note excerpt' : 'Current section'}</Text>
               {sectionPreview.currentSection
                 ? <View testID="proposal-current-section"><ProposalMarkdown value={sectionPreview.currentSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
-                : <Text style={styles.comparisonBody} testID="proposal-current-section">{sectionPreview.currentSummary}</Text>}
+                : sectionPreview.currentExcerpt
+                  ? <View testID="proposal-current-section"><ProposalMarkdown value={sectionPreview.currentExcerpt} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                  : <Text style={styles.comparisonBody} testID="proposal-current-section">{sectionPreview.currentSummary}</Text>}
             </View>
             <View style={[styles.proposalChange, styles.sectionProposalChange]}>
-              <Text style={[styles.comparisonLabel, styles.resultingSectionLabel]}>Resulting section</Text>
+              <Text style={[styles.comparisonLabel, styles.resultingSectionLabel]}>{textAnchor ? 'Resulting text' : sectionPreview.proposedReplacement ? 'Proposed replacement content' : 'Resulting section'}</Text>
               {sectionPreview.resultingSection
                 ? <View testID="proposal-resulting-section"><ProposalMarkdown value={sectionPreview.resultingSection} style={styles.comparisonBody} compactHeadingSpacing /></View>
-                : <Text style={styles.comparisonBody} testID="proposal-resulting-section">{sectionPreview.resultingSummary}</Text>}
+                : sectionPreview.proposedReplacement
+                  ? <View testID="proposal-resulting-section"><ProposalMarkdown value={sectionPreview.proposedReplacement} style={styles.comparisonBody} compactHeadingSpacing /></View>
+                  : <Text style={styles.comparisonBody} testID="proposal-resulting-section">{sectionPreview.resultingSummary}</Text>}
+              {sectionPreview.proposedReplacement && sectionPreview.resultingSummary
+                ? <Text style={styles.helper} testID="proposal-cannot-apply-warning">{sectionPreview.resultingSummary}</Text>
+                : null}
             </View>
           </View>
         ) : (

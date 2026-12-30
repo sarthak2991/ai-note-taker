@@ -282,5 +282,5 @@ class LangChainGenerativeAiProvider:
         proposal = None
         if getattr(output, "proposal", None):
             value = output.proposal
-            proposal = GeneratedProposal(value.operation, value.target_id, value.name, value.content, tuple(value.tag_ids), value.preview, value.reason, tuple(value.source_refs), tuple(SectionPatch(item.section, item.operation, item.content) for item in value.patches))
+            proposal = GeneratedProposal(value.operation, value.target_id, value.name, value.content, tuple(value.tag_ids), value.preview, value.reason, tuple(value.source_refs), tuple(SectionPatch(item.section, item.operation, item.content, tuple(item.source_refs), item.text_anchor) for item in value.patches))
         return GeneratedResult(kind=output.kind, answer=output.answer, citations=tuple(GeneratedCitation(item.source_ref, item.name, str(item.url) if item.url else None) for item in output.citations), proposal=proposal, metadata={key: value for key, value in usage.items() if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and isinstance(value, int)} | {"model": self.model} | ({"finish_reason": finish_reason} if isinstance(finish_reason, str) else {}))

@@ -130,6 +130,7 @@ class SectionPatch:
     operation: str
     content: str
     source_refs: tuple[str, ...] = ()
+    text_anchor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,7 @@ class _SectionPatchOutput(BaseModel):
     operation: str = Field(pattern="^(add|replace|remove)$")
     content: str = ""
     source_refs: list[str] = Field(default_factory=list)
+    text_anchor: str | None = Field(default=None, min_length=8, max_length=20_000)
 
 
 class _AssistantOutput(BaseModel):
@@ -346,6 +348,7 @@ class GroqChatProvider(OpenAICompatibleJsonClient):
                         value.operation,
                         value.content,
                         tuple(value.source_refs),
+                        value.text_anchor,
                     )
                     for value in output.proposal.patches
                 ),

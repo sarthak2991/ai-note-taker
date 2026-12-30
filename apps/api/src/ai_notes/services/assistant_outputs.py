@@ -22,6 +22,7 @@ class SectionPatchOutput(BaseModel):
     operation: Literal["add", "replace", "remove"]
     content: str = Field(default="", max_length=200_000)
     source_refs: list[str] = Field(default_factory=list, max_length=500)
+    text_anchor: str | None = Field(default=None, min_length=8, max_length=20_000)
 
 
 class ProposalOutput(BaseModel):
