@@ -435,6 +435,95 @@ async def test_update_preflight_does_not_requeue_current_indexed_revision(
 
 
 @pytest.mark.anyio
+async def test_update_grounding_uses_live_raw_markdown_instead_of_collapsed_extraction(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    raw_markdown = "# Plan\n\n## Status\nOwner: Dev\nStatus: Pending\n"
+    note = await service.create_note(
+        db_session, user=user, workspace=workspace, name="Plan.md", content=raw_markdown
+    )
+    version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == note.id)
+    )
+    assert version is not None
+    extraction = ContentExtraction(
+        note_version_id=version.id,
+        source_revision_id=version.drive_revision_id,
+        source_checksum=checksum(raw_markdown.encode("utf-8")),
+        source_mime_type="text/markdown",
+        extractor_version="test",
+        status="indexed",
+        extracted_text="# Plan ## Status Owner: Dev Status: Pending",
+    )
+    db_session.add(extraction)
+    await db_session.flush()
+    version.content_extraction_id = extraction.id
+    await db_session.commit()
+
+    grounded = await service.get_note_update_grounding(
+        db_session, user=user, workspace=workspace, note_id=note.id
+    )
+
+    assert grounded.revision_id == version.drive_revision_id
+    assert grounded.content == raw_markdown
+    assert "## Status\nOwner: Dev\nStatus: Pending" in (grounded.content or "")
+
+
+@pytest.mark.anyio
+async def test_update_grounding_rejects_live_revision_newer_than_indexed_revision(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await workspace_context(db_session)
+    drive = FakeDrive()
+    service = WorkspaceService(
+        onboarding=FakeOnboarding(drive),  # type: ignore[arg-type]
+        drive_gateway=drive,  # type: ignore[arg-type]
+    )
+    note = await service.create_note(
+        db_session,
+        user=user,
+        workspace=workspace,
+        name="Stale.md",
+        content="# Indexed revision\n",
+    )
+    version = await db_session.scalar(
+        select(NoteVersion).where(NoteVersion.note_id == note.id)
+    )
+    assert version is not None
+    extraction = ContentExtraction(
+        note_version_id=version.id,
+        source_revision_id=version.drive_revision_id,
+        source_checksum=checksum(b"# Indexed revision\n"),
+        source_mime_type="text/markdown",
+        extractor_version="test",
+        status="indexed",
+        extracted_text="# Indexed revision",
+    )
+    db_session.add(extraction)
+    await db_session.flush()
+    version.content_extraction_id = extraction.id
+    await db_session.commit()
+    live = await drive.update_content(
+        "drive-token",
+        note.drive_file_id,
+        content=b"# New live revision\n",
+        mime_type="text/markdown",
+    )
+    assert live.revision_id != version.drive_revision_id
+
+    with pytest.raises(WorkspaceConflictError):
+        await service.get_note_update_grounding(
+            db_session, user=user, workspace=workspace, note_id=note.id
+        )
+
+
+@pytest.mark.anyio
 async def test_note_read_reactivates_failed_current_revision_job_without_duplicate(
     db_session: AsyncSession,
 ) -> None:

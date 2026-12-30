@@ -255,8 +255,12 @@ ai-note-taker/
   confirmation; a failed save stops the confirmation path. Workspace proposal previews, the MCP
   App, and the browser fallback parse Markdown with the same packaged JavaScript core and use the
   mirrored `proposal-presentation-core.js` for section matching, before/after comparisons, and
-  fallback summary copy. Update proposals resolve heading paths uniquely against the indexed raw note
-  before approval; unresolved paths never fall back to a retrieved chunk excerpt as editable text.
+  fallback summary copy. Update grounding reads the live authorized Drive Markdown/UTF-8 note and
+  requires its revision to match the latest indexed NoteVersion; normalized extraction remains for
+  retrieval only. Update proposals resolve heading paths uniquely against that raw note before
+  approval; unresolved paths retain their retrieved excerpt as flat evidence, and any
+  resulting text edit still requires a unique exact anchor in the current raw note. Update drafting
+  rejects registry-only evidence before making a provider call.
   Flat-note patches carry a unique exact `text_anchor` before span and an after-content value. Approval
   checks the stored Drive revision again; structural patches may rebase only when their unique target
   remains unchanged, while text anchors require the original revision and exact span. The MCP App
@@ -1165,9 +1169,16 @@ stateDiagram-v2
     UpdateFallback --> UpdateWorkspaceSearch: retrieve authorized workspace note candidates per document chunk at score ≥ 0.70 without count limit
     ScopeFilter --> UpdateWorkspaceSearch: no documents; retrieve workspace note chunks at hybrid score ≥ 0.75
     UpdateWorkspaceSearch --> UpdateMapper: explicit note IDs restrict targets; map document evidence at 50/50 score ≥ 0.70
-    UpdateWorkspaceSearch --> UpdateGroups: no documents; selected note IDs restrict matching workspace targets
-    UpdateMapper --> UpdateGroups: invert mapped chunks by section; pack unmapped chunks as separate update sources; explicit targets may Add without a map
-    UpdateGroups --> GroqJudge: one bounded proposal per resolved note target
+    UpdateWorkspaceSearch --> UpdateRevisionCheck: no documents; selected note IDs restrict matching workspace targets
+    UpdateMapper --> UpdateRevisionCheck: invert mapped chunks by section; pack unmapped chunks as separate update sources; explicit targets may Add without a map
+    UpdateRevisionCheck{Live Drive note revision matches latest indexed NoteVersion?} -->|yes| UpdateGroups[Build update grounding from live raw note content]
+    UpdateRevisionCheck -->|no| UpdateStaleRevision[Return source-indexing conflict; no provider call]
+    UpdateGroups --> UpdatePathCheck{Indexed heading path resolves uniquely against current raw note?}
+    UpdatePathCheck -->|yes| UpdateProviderGuard
+    UpdatePathCheck -->|no| UpdateFlatEvidence[Keep retrieved excerpt as flat evidence; exact raw-note anchor required for edits]
+    UpdateFlatEvidence --> UpdateProviderGuard{Provider-facing update evidence remains?}
+    UpdateProviderGuard -->|yes| GroqJudge[Draft one bounded proposal per resolved note target]
+    UpdateProviderGuard -->|no| UpdateNoMatch[Safe no-current-evidence error; no provider call]
     UpdateWorkspaceSearch --> UpdateNoMatch: no note matches; return a safe clear error, no General fallback
     ScopeFilter --> UpdateSourceError: image selected; reject unsupported update source
     GroqJudge --> ActionBudget: 400 completion tokens per extracted update item (~1600 characters)

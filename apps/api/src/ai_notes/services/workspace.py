@@ -1097,9 +1097,11 @@ class WorkspaceService:
         workspace: Workspace,
         note_id: str,
     ) -> NoteView:
-        """Return the latest indexed note text without a Drive read for update drafting."""
+        """Return the live raw note text for its latest indexed Drive revision."""
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
-        item = self._cached_drive_item(note, default_mime_type="text/markdown")
+        token, _ = await self._drive_context(session, user, workspace)
+        item = await self.drive.get_item(token, note.drive_file_id)
+        self._cache_drive_item(note, item)
         if item.trashed:
             raise WorkspaceItemNotFoundError("Note not found.")
         version = await session.scalar(
@@ -1113,6 +1115,24 @@ class WorkspaceService:
         extraction = await self._indexed_note_extraction(session, version)
         if extraction is None or extraction.extracted_text is None:
             raise WorkspaceContentError("This note has not been indexed yet.")
+        if not version.drive_revision_id or item.revision_id != version.drive_revision_id:
+            raise WorkspaceConflictError(
+                "This note changed after its latest indexed revision. Wait for indexing to finish."
+            )
+        if item.mime_type == GOOGLE_DOCUMENT_MIME_TYPE:
+            content = await self.drive.get_google_document_markdown(token, note.drive_file_id)
+        else:
+            raw = await self.drive.download(token, note.drive_file_id)
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise WorkspaceContentError("This file is not editable text.") from error
+        logger.info(
+            "Update grounding loaded raw note workspace_id=%s actor_email=%s note_id=%s",
+            workspace.id,
+            user.email.strip().casefold(),
+            note.id,
+        )
         return NoteView(
             id=note.id,
             drive_file_id=note.drive_file_id,
@@ -1124,7 +1144,7 @@ class WorkspaceService:
             revision_id=version.drive_revision_id,
             knowledge_scope=note.knowledge_scope,
             scope_folder_id=note.scope_folder_id,
-            content=extraction.extracted_text,
+            content=content,
             extraction_status="indexed",
             section_sources=version.section_sources,
         )

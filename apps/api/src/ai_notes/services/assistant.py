@@ -72,6 +72,7 @@ from ai_notes.services.workspace import (
     AttachmentView,
     NoteView,
     WorkspaceContentError,
+    WorkspaceConflictError,
     WorkspaceItemNotFoundError,
     WorkspaceService,
 )
@@ -3461,9 +3462,14 @@ class AssistantService:
         before_content = source.content if source else None
         before_revision_id = source.revision_id if source else None
         if route == AssistantRoute.UPDATE_NOTE and proposal.target_id:
-            indexed_target = await self.workspace_service.get_note_update_grounding(
-                session, user=user, workspace=workspace, note_id=proposal.target_id
-            )
+            try:
+                indexed_target = await self.workspace_service.get_note_update_grounding(
+                    session, user=user, workspace=workspace, note_id=proposal.target_id
+                )
+            except WorkspaceConflictError as error:
+                raise AssistantConflictError(
+                    "The indexed note changed while the update proposal was being generated."
+                ) from error
             before_content = indexed_target.content
             before_revision_id = indexed_target.revision_id
             if source is None or source.revision_id != indexed_target.revision_id:
@@ -3631,6 +3637,10 @@ class AssistantService:
         provider_sources = [
             source for source in sources if source.source_type != "update_evidence_registry"
         ]
+        if not provider_sources:
+            raise NoWorkspaceEvidenceError(
+                "No current indexed note or document content is available for this update."
+            )
         results: list[GeneratedResult] = []
         ordinary_sources: list[GroundingSource] = []
         oversized_sources: list[GroundingSource] = []
@@ -4149,15 +4159,23 @@ class AssistantService:
         selected_notes: list[tuple[int, NoteView]] = []
         total = 0
         for index, note_id in enumerate(note_ids, start=1):
-            note = (
-                await self.workspace_service.get_note_update_grounding(
-                    session, user=user, workspace=workspace, note_id=note_id
+            try:
+                note = (
+                    await self.workspace_service.get_note_update_grounding(
+                        session, user=user, workspace=workspace, note_id=note_id
+                    )
+                    if route == AssistantRoute.UPDATE_NOTE
+                    else await self.workspace_service.get_note(
+                        session, user=user, workspace=workspace, note_id=note_id
+                    )
                 )
-                if route == AssistantRoute.UPDATE_NOTE
-                else await self.workspace_service.get_note(
-                    session, user=user, workspace=workspace, note_id=note_id
-                )
-            )
+            except WorkspaceConflictError as error:
+                if route != AssistantRoute.UPDATE_NOTE:
+                    raise
+                raise AssistantIndexingError(
+                    "The selected note changed after its latest indexed revision. "
+                    "Wait for indexing to finish before updating it."
+                ) from error
             if require_indexed and note.extraction_status != "indexed":
                 logger.info(
                     "Create source indexing pending workspace_id=%s actor_email=%s source_id=%s "
@@ -4427,17 +4445,22 @@ class AssistantService:
                         section = self._canonical_update_section(
                             note.content or "", chunk.section_path
                         )
-                        # A chunk excerpt is evidence, never an editable substitute
-                        # for an unresolved Markdown heading path.
+                        # Preserve the excerpt as flat evidence when its indexed
+                        # heading path no longer resolves; approval still requires
+                        # a unique text anchor against the current raw note.
                         if section is None:
-                            continue
-                        content = section
+                            content = chunk.text
+                            source_section_path: tuple[str, ...] = ()
+                        else:
+                            content = section
+                            source_section_path = chunk.section_path
                     else:
                         # Empty paths identify flat-note chunks, not one shared section.
                         if chunk.chunk_id in seen_flat_chunks:
                             continue
                         seen_flat_chunks.add(chunk.chunk_id)
                         content = chunk.text
+                        source_section_path = ()
                     section_mappings: list[UpdateChunkMapping] = []
                     for note_chunk in chunks:
                         if note_chunk.section_path != chunk.section_path:
@@ -4458,7 +4481,7 @@ class AssistantService:
                         seen_document_chunks.add(mapping.document_chunk.chunk_id)
                         mapped_documents.append((resolved[0], mapping.document_chunk))
                     grouped_content = _format_update_target_content(
-                        section_path=chunk.section_path,
+                        section_path=source_section_path,
                         section_content=content,
                         mapped_documents=mapped_documents,
                     )
@@ -4474,7 +4497,7 @@ class AssistantService:
                             name=note.name,
                             revision_id=note.revision_id,
                             content=grouped_content,
-                            section_path=chunk.section_path,
+                            section_path=source_section_path,
                             line_start=chunk.line_start,
                             line_end=chunk.line_end,
                             parent_ids=note.parent_ids,

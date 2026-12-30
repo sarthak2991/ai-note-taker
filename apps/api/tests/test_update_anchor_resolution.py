@@ -7,7 +7,11 @@ import pytest
 
 from ai_notes.integrations.generative_ai import GeneratedProposal, GroundingSource, SectionPatch
 from ai_notes.services.assistant_routes import AssistantRoute
-from ai_notes.services.assistant import AssistantConflictError, AssistantService
+from ai_notes.services.assistant import (
+    AssistantConflictError,
+    AssistantService,
+    NoWorkspaceEvidenceError,
+)
 from ai_notes.services.retrieval import RetrievedChunk
 from ai_notes.services.workspace import NoteView
 
@@ -42,6 +46,32 @@ def test_backend_resolves_full_raw_canonical_section_for_provider_context() -> N
     section = AssistantService._canonical_update_section(source, ("Project", "Status"))
 
     assert section == "## Status\nOwner: Dev\nStatus: Pending\nNext: review\n"
+
+
+def test_actual_neetcode_heading_path_resolves_in_multiline_markdown() -> None:
+    section_path = (
+        "NeetCode 150 — Practice Sheet(testing)",
+        "Arrays & Hashing",
+        "1. [Contains Duplicate](https://leetcode.com/problems/contains-duplicate/)",
+    )
+    raw_markdown = (
+        "# NeetCode 150 — Practice Sheet(testing)\n\n"
+        "## Arrays & Hashing\n\n"
+        "### 1. [Contains Duplicate](https://leetcode.com/problems/contains-duplicate/)\n"
+        "Status: Complete\n\n"
+        "### 2. [Valid Anagram](https://leetcode.com/problems/valid-anagram/)\n"
+        "Status: In progress\n"
+    )
+
+    matches = AssistantService._markdown_section_matches(raw_markdown, section_path)
+    section = AssistantService._canonical_update_section(raw_markdown, section_path)
+
+    assert len(matches) == 1
+    assert section == (
+        "### 1. [Contains Duplicate](https://leetcode.com/problems/contains-duplicate/)\n"
+        "Status: Complete\n\n"
+    )
+    assert "Status: Complete" in section
 
 
 def test_invalid_or_ambiguous_heading_path_is_not_an_editable_section() -> None:
@@ -348,15 +378,16 @@ async def test_update_sources_keep_raw_section_and_distinct_flat_chunks() -> Non
         target_note_ids={"note-1"},
     )
 
-    assert len(sources) == 3
+    assert len(sources) == 4
     structural = next(source for source in sources if source.section_path)
     assert structural.section_path == ("Project", "Status")
     assert "Owner: Dev\nStatus: Pending\nNext: review" in structural.content
-    assert "This excerpt is not an editable section." not in "\n".join(
-        source.content for source in sources
+    stale_source = next(
+        source for source in sources if "This excerpt is not an editable section." in source.content
     )
+    assert stale_source.section_path == ()
     flat_sources = [source for source in sources if not source.section_path]
-    assert len(flat_sources) == 2
+    assert len(flat_sources) == 3
     flat_content = {
         source.content.split("section content:\n", 1)[-1].split("\n\n", 1)[0]
         for source in flat_sources
@@ -364,4 +395,45 @@ async def test_update_sources_keep_raw_section_and_distinct_flat_chunks() -> Non
     assert flat_content == {
         "Owner: Asha\nStatus: Pending",
         "Owner: Dev\nStatus: Pending",
+        "This excerpt is not an editable section.",
     }
+
+
+@pytest.mark.anyio
+async def test_update_proposal_rejects_registry_only_sources_without_provider_call() -> None:
+    class Provider:
+        calls = 0
+
+        async def generate(self, **_: object) -> object:
+            self.calls += 1
+            raise AssertionError("provider must not be called without usable update sources")
+
+    provider = Provider()
+    service = AssistantService(
+        workspace_service=SimpleNamespace(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        retrieval_service=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    registry = GroundingSource(
+        ref="source-registry",
+        note_id="note-1",
+        drive_file_id="drive-note-1",
+        name="Plan.md",
+        revision_id="revision-1",
+        content="Citation registry only.",
+        source_type="update_evidence_registry",
+    )
+
+    with pytest.raises(NoWorkspaceEvidenceError):
+        await service._generate_update_proposal(
+            provider=provider,  # type: ignore[arg-type]
+            prompt="Update the plan.",
+            sources=[registry],
+            instructions=[],
+            safety_identifier="test",
+            api_key=None,
+            api_keys={},
+            conversation_context=[],
+        )
+
+    assert provider.calls == 0
