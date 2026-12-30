@@ -752,6 +752,9 @@ active descendants. Sync creates notes only for app-created files; every other s
 registered as an attachment, including native Google Docs, Markdown, and plain text. The migration
 promotes previously synced non-app-created notes while retaining source, extraction, job, chunk,
 embedding, card, relationship, and provenance IDs.
+Note content updates write to Drive and cache its revision without inserting a NoteVersion.
+A subsequent Drive sync or note read records and queues the new revision for indexing;
+until then, the latest indexed revision remains behind the live Drive revision.
 
 ## Application State Flow
 

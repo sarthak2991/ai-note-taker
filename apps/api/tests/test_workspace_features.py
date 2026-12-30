@@ -330,13 +330,13 @@ async def test_note_lifecycle_uses_drive_and_records_versions(db_session: AsyncS
     assert created.name == "Plan"
     assert updated.name == "Roadmap.md"
     assert trashed.trashed is True
-    assert len(versions) == 2
+    assert len(versions) == 1
     note_jobs = list(
         await db_session.scalars(
             select(ExtractionJob).where(ExtractionJob.note_version_id.is_not(None))
         )
     )
-    assert len(note_jobs) == 2
+    assert len(note_jobs) == 1
     assert {job.status for job in note_jobs} == {"pending"}
     assert await db_session.scalar(
         select(Attachment).where(Attachment.drive_file_id == uploaded.id)

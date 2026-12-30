@@ -1198,12 +1198,8 @@ class WorkspaceService:
                     content=persisted_content.encode("utf-8"),
                     mime_type="text/markdown",
                 )
-            version = self._record_version(session, note, item, section_sources=section_sources)
-            await session.flush()
-            await self._verify_note_source(
-                session, user=user, note=note, version=version, item=item,
-                raw=await self._drive_item_content(token, item),
-            )
+            # Reconciliation or a later note read records the new Drive revision.
+            # Creating it here can race a Drive change sync after the write.
         self._cache_drive_item(note, item)
         note.updated_at = datetime.now(UTC)
         await session.commit()
