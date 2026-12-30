@@ -5,6 +5,7 @@ import logging
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from time import perf_counter
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
@@ -47,7 +48,8 @@ from ai_notes.services.user_ai_preferences import (
     parse_user_ai_preferences,
 )
 from ai_notes.services.workspace import WorkspaceItemNotFoundError
-from ai_notes.db.models import AssistantRequestReplay
+from ai_notes.db.models import AssistantRequestReplay, OperationalEvent
+from ai_notes.db.session import session_factory
 
 router = APIRouter(tags=["assistant"])
 logger = logging.getLogger(__name__)
@@ -111,6 +113,7 @@ async def _assistant_event_stream(
     session: DatabaseSession | None = None,
 ) -> StreamingResponse:
     """Run one assistant operation and stream only approved progress metadata."""
+    stream_started_at = perf_counter()
     events: asyncio.Queue[tuple[str, object]] = asyncio.Queue(maxsize=32)
     replay_completed = False
 
@@ -137,7 +140,6 @@ async def _assistant_event_stream(
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            _record_provider_failure(request, error)
             household_id = getattr(request.state, "household_id", None)
             actor_email = getattr(request.state, "actor_email", None)
             scope_fields = (
@@ -146,17 +148,19 @@ async def _assistant_event_stream(
             )
             request_id = getattr(request.state, "request_id", "-")
             stack = ";".join(
-                f"{frame.filename}:{frame.lineno}"
+                f"{frame.name}@{frame.filename}:{frame.lineno}"
                 for frame in traceback.extract_tb(error.__traceback__)
-            )[-2000:]
-            detail = getattr(request.state, "operational_message", "-")
+            )
             logger.error(
-                "Assistant stream failed %s request_id=%s exception_type=%s detail=%s stack=%s",
+                "Assistant stream failed %s request_id=%s exception_type=%s stack=%s",
                 scope_fields,
                 request_id,
                 type(error).__name__,
-                detail,
                 stack.rstrip() or "-",
+            )
+            await _persist_assistant_stream_failure(
+                request,
+                duration_ms=round((perf_counter() - stream_started_at) * 1000),
             )
             if replay is not None and session is not None and not replay_completed:
                 try:
@@ -206,6 +210,46 @@ async def _assistant_event_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+async def _persist_assistant_stream_failure(request: Request, *, duration_ms: int) -> None:
+    """Index an SSE failure whose HTTP response has already started successfully."""
+    actor_email = getattr(request.state, "actor_email", None)
+    normalized_actor = actor_email.strip().casefold() if isinstance(actor_email, str) else None
+    request_id = getattr(request.state, "request_id", None) or "-"
+    household_id = getattr(request.state, "household_id", None)
+    scope_fields = (
+        f"household_id={household_id} actor_email={normalized_actor}"
+        if household_id and normalized_actor else "scope=system"
+    )
+    try:
+        async with session_factory() as event_session:
+            event_session.add(
+                OperationalEvent(
+                    service="api",
+                    level="ERROR",
+                    message="Assistant stream failed after headers",
+                    api_path=request.url.path,
+                    method=request.method,
+                    status_code=200,
+                    duration_ms=duration_ms,
+                    request_id=request_id,
+                    actor_email=normalized_actor,
+                )
+            )
+            await event_session.commit()
+    except Exception as error:
+        stack = ";".join(
+            f"{frame.name}@{frame.filename}:{frame.lineno}"
+            for frame in traceback.extract_tb(error.__traceback__)
+        )
+        logger.error(
+            "Assistant stream event persistence failed %s request_id=%s exception_type=%s stack=%s",
+            scope_fields,
+            request_id,
+            type(error).__name__,
+            stack or "-",
+        )
 
 
 def _request_hash(payload: AssistantRequest) -> str:
