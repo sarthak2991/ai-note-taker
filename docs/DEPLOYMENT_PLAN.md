@@ -308,7 +308,6 @@ First deployment, after DNS resolves and production assets are available:
 ```bash
 cd /srv/ai-note-taker
 docker compose --env-file .env.production -f compose.production.yaml build
-docker compose --env-file .env.production -f compose.production.yaml run --rm api alembic -c alembic.ini upgrade head
 docker compose --env-file .env.production -f compose.production.yaml up -d
 curl --fail https://api.<domain>/api/v1/health
 docker compose --env-file .env.production -f compose.production.yaml ps
@@ -329,10 +328,15 @@ controller behavior in this order:
 cd /srv/ai-note-taker
 git pull
 docker compose --env-file .env.production -f compose.production.yaml build api
-docker compose --env-file .env.production -f compose.production.yaml run --rm api alembic -c alembic.ini upgrade head
+docker compose --env-file .env.production -f compose.production.yaml run --rm migrate
 docker compose --env-file .env.production -f compose.production.yaml up -d --no-deps --force-recreate api
 curl --fail https://api.<domain>/api/v1/health
 ```
+
+The one-time `migrate` service applies pending Alembic revisions after PostgreSQL
+is healthy. A full `up` starts the API and workers only after it succeeds. The
+existing API-only deployment command uses `--no-deps`, so it runs `migrate`
+explicitly first. Building an image alone does not connect to the database.
 
 ### VM deployment controller
 

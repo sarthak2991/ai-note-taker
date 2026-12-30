@@ -66,12 +66,24 @@ services:
     networks:
       - backend
 
+  migrate:
+    <<: [*api-image, *runtime-environment]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "-c", "alembic.ini", "upgrade", "head"]
+    networks:
+      - backend
+
   api:
     <<: [*api-image, *runtime-environment]
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       model-init:
         condition: service_completed_successfully
     volumes:
@@ -92,6 +104,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       model-init:
         condition: service_completed_successfully
     volumes:
@@ -109,6 +123,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     command: ["python", "-m", "ai_notes.retention_worker"]
     environment:
       AI_NOTES_AUTO_CREATE_SCHEMA: "false"
@@ -127,6 +143,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     command: ["python", "-m", "ai_notes.mcp_expiry_worker"]
     environment:
       AI_NOTES_AUTO_CREATE_SCHEMA: "false"
@@ -144,6 +162,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     command: ["python", "-m", "ai_notes.drive_sync_scheduler"]
     environment:
       AI_NOTES_AUTO_CREATE_SCHEMA: "false"

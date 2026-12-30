@@ -29,6 +29,8 @@ while true; do
 
   if [[ "${action}" == build ]]; then
     command=(docker compose --env-file .env.production -f compose.production.yaml build --quiet "${service}")
+  elif [[ "${service}" == api ]]; then
+    command=(bash -c 'docker compose --env-file .env.production -f compose.production.yaml run --rm migrate && docker compose --env-file .env.production -f compose.production.yaml up --detach --no-deps --force-recreate api')
   else
     command=(docker compose --env-file .env.production -f compose.production.yaml up --detach --no-deps --force-recreate "${service}")
   fi
