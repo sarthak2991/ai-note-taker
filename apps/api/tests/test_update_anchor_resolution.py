@@ -166,6 +166,13 @@ def test_unique_heading_supports_add_replace_and_remove(
     assert apply("# Status\nDraft.\n", SectionPatch("Status", operation, patch_content)) == expected
 
 
+def test_replace_does_not_duplicate_matching_heading_in_patch_content() -> None:
+    assert apply(
+        "# Plan\n## Status\nDraft.\n",
+        SectionPatch("Plan > Status", "replace", "## Status\nApproved."),
+    ) == "# Plan\n## Status\nApproved.\n"
+
+
 def test_add_to_duplicated_heading_path_is_rejected_as_ambiguous() -> None:
     source = "# Project\n## Status\nFirst.\n\n# Archive\n## Status\nSecond.\n"
 
@@ -397,6 +404,118 @@ async def test_update_sources_keep_raw_section_and_distinct_flat_chunks() -> Non
         "Owner: Dev\nStatus: Pending",
         "This excerpt is not an editable section.",
     }
+
+
+@pytest.mark.anyio
+async def test_nested_heading_sources_deduplicate_overlap_and_keep_child_document_evidence() -> None:
+    shared_text = "Shared note text for the child section."
+    raw_content = (
+        "# Project\n## Parent\nParent context.\n"
+        f"### Child\n{shared_text}\nChild detail.\n"
+    )
+    vector = (1.0, 0.0)
+    chunks = [
+        RetrievedChunk(
+            chunk_id="parent-section",
+            note_id="note-1",
+            attachment_id=None,
+            source_type="note",
+            drive_file_id="drive-note-1",
+            name="Plan.md",
+            revision_id="revision-1",
+            text=f"Parent context.\n{shared_text}\nChild detail.",
+            section_path=("Project", "Parent"),
+            line_start=2,
+            line_end=5,
+            embedding=vector,
+        ),
+        RetrievedChunk(
+            chunk_id="child-section",
+            note_id="note-1",
+            attachment_id=None,
+            source_type="note",
+            drive_file_id="drive-note-1",
+            name="Plan.md",
+            revision_id="revision-1",
+            text=f"{shared_text}\nChild detail.",
+            section_path=("Project", "Parent", "Child"),
+            line_start=4,
+            line_end=5,
+            embedding=vector,
+        ),
+    ]
+
+    class WorkspaceStub:
+        async def get_note_update_grounding(self, *_: object, **__: object) -> NoteView:
+            return NoteView(
+                id="note-1",
+                drive_file_id="drive-note-1",
+                name="Plan.md",
+                mime_type="text/markdown",
+                parent_ids=(),
+                trashed=False,
+                modified_at=datetime(2026, 1, 1),
+                revision_id="revision-1",
+                content=raw_content,
+                extraction_status="indexed",
+            )
+
+    class RetrievalStub:
+        def encode_query(self, _: str) -> tuple[float, float]:
+            return vector
+
+        async def retrieve(
+            self,
+            *_: object,
+            revisions_by_note_id: dict[str, str],
+            **__: object,
+        ) -> list[RetrievedChunk]:
+            return chunks if revisions_by_note_id else []
+
+    mapped_document = GroundingSource(
+        ref="document-evidence-1",
+        note_id=None,
+        drive_file_id="drive-source-1",
+        name="Evidence.md",
+        revision_id="document-revision-1",
+        content=shared_text,
+        section_path=("Evidence",),
+    )
+    service = AssistantService(
+        workspace_service=WorkspaceStub(),  # type: ignore[arg-type]
+        provider=SimpleNamespace(provider_name="test"),  # type: ignore[arg-type]
+        retrieval_service=RetrievalStub(),  # type: ignore[arg-type]
+    )
+
+    sources = await service._sources(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        user=SimpleNamespace(id="user-1", email="person@example.com"),  # type: ignore[arg-type]
+        workspace=SimpleNamespace(id="workspace-1"),  # type: ignore[arg-type]
+        note_ids=["note-1"],
+        attachment_ids=[],
+        prompt="Update the child section",
+        grounding_scope="selected",
+        route=AssistantRoute.UPDATE_NOTE,
+        target_note_ids={"note-1"},
+        additional_sources=[mapped_document],
+    )
+
+    parent = next(source for source in sources if source.section_path == ("Project", "Parent"))
+    child = next(
+        source
+        for source in sources
+        if source.section_path == ("Project", "Parent", "Child")
+    )
+    heading_sources = [parent, child]
+    note_text = "\n".join(
+        source.content.split("\nMAPPED DOCUMENT CHUNKS:", 1)[0]
+        for source in heading_sources
+    )
+    assert note_text.count(shared_text) == 1
+    assert child.section_path == ("Project", "Parent", "Child")
+    assert "DOCUMENT SOURCE document-evidence-1" in child.content
+    assert f"Original text:\n{shared_text}" in child.content
+    assert any(source.ref == "document-evidence-1" for source in sources)
 
 
 @pytest.mark.anyio

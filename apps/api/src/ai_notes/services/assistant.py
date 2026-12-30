@@ -4437,6 +4437,15 @@ class AssistantService:
                     continue
                 seen_paths: set[tuple[str, ...]] = set()
                 seen_flat_chunks: set[str] = set()
+                canonical_path_keys = {
+                    tuple(part.casefold() for part in candidate.section_path)
+                    for candidate in chunks
+                    if candidate.section_path
+                    and self._canonical_update_section(
+                        note.content or "", candidate.section_path
+                    )
+                    is not None
+                }
                 for section_index, chunk in enumerate(chunks, start=1):
                     if chunk.section_path:
                         if chunk.section_path in seen_paths:
@@ -4452,7 +4461,15 @@ class AssistantService:
                             content = chunk.text
                             source_section_path: tuple[str, ...] = ()
                         else:
-                            content = section
+                            normalized_path = tuple(
+                                part.casefold() for part in chunk.section_path
+                            )
+                            has_retrieved_ancestor = any(
+                                len(ancestor) < len(normalized_path)
+                                and normalized_path[: len(ancestor)] == ancestor
+                                for ancestor in canonical_path_keys
+                            )
+                            content = "" if has_retrieved_ancestor else section
                             source_section_path = chunk.section_path
                     else:
                         # Empty paths identify flat-note chunks, not one shared section.
@@ -5258,7 +5275,11 @@ class AssistantService:
                     resolved.append((start, end, patch, "replace:"))
                 else:
                     title = section_path[-1]
-                    replacement = f"{'#' * level} {title}\n{patch.content.strip()}\n"
+                    body = patch.content.strip()
+                    first_line, separator, remainder = body.partition("\n")
+                    if separator and first_line.strip().casefold() == f"{'#' * level} {title}".casefold():
+                        body = remainder.strip()
+                    replacement = f"{'#' * level} {title}\n{body}\n"
                     resolved.append((start, end, patch, f"replace:{replacement}"))
 
         ordered = sorted(resolved, key=lambda item: (item[0], item[1]))

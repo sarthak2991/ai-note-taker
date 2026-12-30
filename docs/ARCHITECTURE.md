@@ -255,7 +255,8 @@ ai-note-taker/
   confirmation; a failed save stops the confirmation path. Workspace proposal previews, the MCP
   App, and the browser fallback parse Markdown with the same packaged JavaScript core and use the
   mirrored `proposal-presentation-core.js` for section matching, before/after comparisons, and
-  fallback summary copy. Update grounding reads the live authorized Drive Markdown/UTF-8 note and
+  fallback summary copy. Replace previews and approval normalize a matching leading target heading
+  in patch content so the resulting section has one heading. Update grounding reads the live authorized Drive Markdown/UTF-8 note and
   requires its revision to match the latest indexed NoteVersion; normalized extraction remains for
   retrieval only. Update proposals resolve heading paths uniquely against that raw note before
   approval; unresolved paths retain their retrieved excerpt as flat evidence, and any
@@ -396,7 +397,10 @@ ai-note-taker/
   blank; the mobile UI lets users select up to ten sources and may leave update targets empty;
   `/update` retrieves workspace-wide, permission-checked note-section candidates using a 50/50
   semantic and lexical score, filters at `0.75` without a count limit, and resolves one or
-  more target notes. Source chunks map to target chunks at a combined score of at least `0.70`, while
+  more target notes. When retrieved canonical child paths are covered by a retrieved ancestor
+  path in the same note, the child source keeps its path and mapped document evidence while
+  omitting repeated canonical note text. Source chunks map to target chunks at a combined score
+  of at least `0.70`, while
   section-level source provenance is persisted on note versions to prevent reuse. Image-bearing
   updates are rejected. Live assistant POST streams receive a per-request progress callback and
   queue, so concurrent Q&A, Create, and Update requests cannot mix events. Only approved stage labels

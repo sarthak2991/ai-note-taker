@@ -123,7 +123,14 @@
       applicable = currentSection !== null;
     } else if (operation === 'replace') {
       applicable = currentSection !== null;
-      if (currentSection) resultingSection = `${currentSection.split(/\r?\n/, 1)[0] || ''}\n${content}`;
+      if (currentSection) {
+        const heading = currentSection.split(/\r?\n/, 1)[0] || '';
+        const [firstLine, ...rest] = content.split(/\r?\n/);
+        const body = rest.length && firstLine.trim().toLocaleLowerCase() === heading.trim().toLocaleLowerCase()
+          ? rest.join('\n').trim()
+          : content;
+        resultingSection = `${heading}\n${body}`;
+      }
       else if (currentContentAvailable) {
         currentExcerpt = unmatchedSectionExcerpt(source, title);
         proposedReplacement = content;

@@ -40,6 +40,16 @@ describe('shared proposal presentation core', () => {
     });
   });
 
+  it('shows a replacement heading once when the edit includes that heading', () => {
+    const preview = core.buildSectionComparison({
+      operation: 'replace',
+      section: 'Plan > Status',
+      patchContent: '## Status\nApproved.',
+      currentContent: '# Plan\n## Status\nDraft.',
+    });
+    expect(preview.resultingSection).toBe('## Status\nApproved.');
+  });
+
   it('returns consistent copy for missing and unavailable sections', () => {
     expect(core.buildSectionComparison({
       operation: 'remove', section: 'Missing', patchContent: '', currentContent: '# Note',
