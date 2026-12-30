@@ -789,7 +789,9 @@ async def test_multi_update_progress_reports_completed_proposal_counts(
 
 
 @pytest.mark.anyio
-async def test_assistant_stream_emits_progress_and_safe_error_events() -> None:
+async def test_assistant_stream_emits_progress_and_logs_safe_error_events(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     from starlette.requests import Request
 
     async def receive() -> dict[str, object]:
@@ -804,6 +806,7 @@ async def test_assistant_stream_emits_progress_and_safe_error_events() -> None:
         },
         receive,
     )
+    request.state.request_id = "stream-request-123"
 
     async def succeeds(progress: object) -> AssistantResponse:
         await progress("Generating answer", None, None)  # type: ignore[operator]
@@ -826,10 +829,23 @@ async def test_assistant_stream_emits_progress_and_safe_error_events() -> None:
     async def fails(_progress: object) -> AssistantResponse:
         raise RuntimeError("private prompt text")
 
+    caplog.set_level("ERROR", logger="ai_notes.api.routes.assistant")
     failed_response = await _assistant_event_stream(request=request, operation=fails)
     failed_body = "".join([part async for part in failed_response.body_iterator])
     assert '"message":"Something went wrong. Please try again shortly."' in failed_body
+    assert '"request_id":"stream-request-123"' in failed_body
     assert "private prompt text" not in failed_body
+    failure_records = [
+        record for record in caplog.records if record.name == "ai_notes.api.routes.assistant"
+    ]
+    assert any(
+        "Assistant stream failed" in record.getMessage()
+        and "request_id=stream-request-123" in record.getMessage()
+        and "exception_type=RuntimeError" in record.getMessage()
+        and "stack=" in record.getMessage()
+        for record in failure_records
+    )
+    assert all("private prompt text" not in record.getMessage() for record in failure_records)
 
 
 @pytest.mark.anyio

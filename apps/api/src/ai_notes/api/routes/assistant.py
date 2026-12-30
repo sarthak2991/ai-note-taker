@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 
@@ -136,12 +137,32 @@ async def _assistant_event_stream(
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            _record_provider_failure(request, error)
+            household_id = getattr(request.state, "household_id", None)
+            actor_email = getattr(request.state, "actor_email", None)
+            scope_fields = (
+                f"household_id={household_id} actor_email={actor_email}"
+                if household_id and actor_email else "scope=system"
+            )
+            request_id = getattr(request.state, "request_id", "-")
+            stack = ";".join(
+                f"{frame.filename}:{frame.lineno}"
+                for frame in traceback.extract_tb(error.__traceback__)
+            )[-2000:]
+            detail = getattr(request.state, "operational_message", "-")
+            logger.error(
+                "Assistant stream failed %s request_id=%s exception_type=%s detail=%s stack=%s",
+                scope_fields,
+                request_id,
+                type(error).__name__,
+                detail,
+                stack.rstrip() or "-",
+            )
             if replay is not None and session is not None and not replay_completed:
                 try:
                     await _release_request_replay(session, replay)
                 except Exception:
                     pass
-            _record_provider_failure(request, error)
             try:
                 _raise_api_error(error)
             except HTTPException as api_error:

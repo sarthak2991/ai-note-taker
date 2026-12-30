@@ -92,6 +92,9 @@ ai-note-taker/
   exposes grounded assistant requests and approval decisions. The existing JSON assistant
   request routes remain available alongside authenticated POST SSE routes for single requests
   and multi-note updates; the SSE routes stream only service milestone labels and proposal counts.
+  Terminal stream failures emit a safe error event and write a privacy-safe backend error log with
+  the request ID, exception class, bounded provider diagnostic when available, and stack frames
+  without exception text, even though the transport response may already be HTTP 200.
 - `apps/api/src/ai_notes/services/best_fit_chunk_cards.py` selects the smallest eligible
   per-model chunk-card adapter and retries eligible providers after quota or runtime failures.
   It keeps authentication failures terminal, splits batches only after provider attempts fail,
@@ -811,6 +814,8 @@ flowchart TD
     OE -->|allowlisted internal users only| M
     API -->|POST SSE request-scoped progress queue| AS[Assistant stream stages]
     AS -->|approved labels and Update counts only| M
+    AS -->|terminal failure: safe error event with request ID| M
+    AS -->|terminal failure: exception class and request ID| L
     M -->|configured canonical MCP URL in Assistant section| MC[AI connector setup card]
     MC -->|Claude/ChatGPT setup or copy URL| H
     M --> IT[Tabbed internal tools]
