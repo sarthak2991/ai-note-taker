@@ -1592,7 +1592,9 @@ class WorkspaceService:
         """Ensure the live note revision has durable work without restarting active work."""
         view = await self.get_note(session, user=user, workspace=workspace, note_id=note_id)
         note = await self._note(session, workspace.id, note_id, user_id=user.id)
-        version = await self._note_version(session, note, self._cached_drive_item(note))
+        version = await self._note_version(
+            session, note, self._cached_drive_item(note, default_mime_type="text/markdown")
+        )
         if version is None:
             return await self.reindex_note(
                 session, user=user, workspace=workspace, note_id=note_id

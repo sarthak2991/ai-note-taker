@@ -387,7 +387,7 @@ async def test_note_read_requeues_current_revision_when_index_is_stale_idempoten
 
 
 @pytest.mark.anyio
-async def test_note_read_does_not_requeue_current_indexed_revision(
+async def test_update_preflight_does_not_requeue_current_indexed_revision(
     db_session: AsyncSession,
 ) -> None:
     user, workspace = await workspace_context(db_session)
@@ -424,8 +424,11 @@ async def test_note_read_does_not_requeue_current_indexed_revision(
     ))
     await db_session.commit()
 
-    await service.get_note(db_session, user=user, workspace=workspace, note_id=note.id)
+    ensured = await service.ensure_note_ingestion(
+        db_session, user=user, workspace=workspace, note_id=note.id
+    )
 
+    assert ensured.extraction_status == "indexed"
     assert await db_session.scalar(
         select(ExtractionJob).where(ExtractionJob.note_version_id == version.id)
     ) is None
