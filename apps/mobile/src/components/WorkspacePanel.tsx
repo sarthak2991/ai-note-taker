@@ -34,6 +34,7 @@ import { pageModalAnimation } from '../navigation/transitions';
 import { useReducedMotion } from '../navigation/use-reduced-motion';
 import { colors, radius, spacing } from '../theme';
 import { useNotifications } from '../notifications';
+import { PublicApiError } from '../notification-model';
 import { groupProposalApprovals, proposalGroupKey, pruneSelection } from './approval-actions';
 import { assistantProgressHistory } from './assistant-progress';
 import {
@@ -716,7 +717,19 @@ export function WorkspacePanel({ sessionToken, mcpUrl }: Props) {
           );
           await refresh();
         } catch (error) {
-          reportError(error, 'Apply selected changes');
+          if (rejectAll && error instanceof PublicApiError && error.status === 409) {
+            try {
+              const currentApprovals = await listApprovals(sessionToken);
+              setApprovals(currentApprovals);
+              setSelectedApprovalIds((current) => pruneSelection(current, currentApprovals));
+              setMessage('The proposal group changed. Review the refreshed proposals and confirm again.');
+            } catch (refreshError) {
+              reportError(refreshError, 'Refresh proposals');
+              setMessage('Could not refresh proposals. Reload approvals before trying again.');
+            }
+          } else {
+            reportError(error, 'Apply selected changes');
+          }
           setBusy(false);
           setBusyMessage('');
         }

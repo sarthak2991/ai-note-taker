@@ -1394,6 +1394,37 @@ test.describe('workspace UI contract', () => {
     await expect(page.getByRole('button', { name: 'Select all' })).toHaveCount(0);
   });
 
+  test('refreshes a stale Clear group and asks the user to review before confirming again', async ({ page }) => {
+    const secondApproval = {
+      ...pendingApproval,
+      id: 'approval-2',
+      proposal: {
+        ...pendingApproval.proposal,
+        patches: [{ operation: 'replace', section: 'Timeline', content: 'Updated timeline' }],
+      },
+    };
+    let approvalReads = 0;
+    let decisionRequests = 0;
+    await page.route('**/api/v1/assistant/approvals', async (route) => {
+      approvalReads += 1;
+      await json(route, approvalReads === 1 ? [pendingApproval, secondApproval] : [pendingApproval]);
+    });
+    await page.route('**/api/v1/assistant/approvals/group-decision', async (route) => {
+      decisionRequests += 1;
+      await json(route, { message: 'This item changed. Refresh and try again.' }, 409);
+    });
+    await page.reload();
+
+    await expect(page.getByRole('button', { name: 'Select all' })).toBeVisible();
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: /Clear( group)?/i }).click();
+
+    await expect(page.getByText('The proposal group changed. Review the refreshed proposals and confirm again.')).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Select proposal Timeline' })).toHaveCount(0);
+    await expect.poll(() => approvalReads).toBe(2);
+    expect(decisionRequests).toBe(1);
+  });
+
   test('shows note loading, ignores an older note response, and closes the reader', async ({ page }) => {
     const secondNote = {
       ...notes[0],

@@ -588,7 +588,9 @@ ai-note-taker/
   the API integration owns note prompts and proposal validation.
 - `apps/api/alembic/` contains the migration environment, onboarding schema, and
   complete MVP persistence migration. Local SQLite may auto-create tables;
-  deployed PostgreSQL uses Alembic.
+  deployed PostgreSQL uses Alembic. Production Compose runs a one-time `migrate`
+  service after PostgreSQL is healthy, before API and worker startup. The VM
+  controller also runs it before an API-only restart.
 - `apps/api/src/ai_notes/api/routes/health.py` exposes service readiness and the
   canonical MCP endpoint only when MCP is enabled and fully configured, without
   touching user data or external services.
@@ -649,7 +651,8 @@ ai-note-taker/
   Pending create and update proposals share checkbox selection, optional
   editing, and explicit confirmation that applies selected proposals while rejecting unchecked
   proposals. Clear group confirms rejection of every pending proposal and uses a database-only
-  group decision without writing to Drive. Add edits can append under a selected existing section or create a new heading, while
+  group decision without writing to Drive. If that decision returns 409, the client reloads approvals
+  and asks the user to review the current group and confirm again; it never retries automatically. Add edits can append under a selected existing section or create a new heading, while
   Replace edits preserve whole-section replacement. Each update-note group writes once with revision checks.
   The assistant composer
   supports an explicit Enter send button with a synchronous in-flight lock and a per-submission
@@ -1378,6 +1381,8 @@ stateDiagram-v2
     Approval --> Decision: GET lists pending workspace approvals
     Decision --> AddSectionChoice: edit an Add proposal
     Decision --> RejectGroup: clear group; confirm reject all pending proposals without Drive write
+    RejectGroup --> RefreshGroup: 409 group changed; reload approvals; no retry
+    RefreshGroup --> Decision: user reviews current proposals and confirms again explicitly
     AddSectionChoice --> AppendSection: choose an existing top-level heading
     AddSectionChoice --> CreateSection: enter a new heading
     AppendSection --> Decision: append content; union section provenance refs

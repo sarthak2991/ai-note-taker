@@ -5481,6 +5481,67 @@ async def test_empty_group_selection_rejects_all_without_writing_to_drive(
 
 
 @pytest.mark.anyio
+async def test_stale_empty_group_selection_conflicts_when_same_note_proposal_arrives(
+    db_session: AsyncSession,
+) -> None:
+    user, workspace = await context(db_session)
+    workspace_service = FakeWorkspaceService()
+    before = {"name": "Plan.md", "content": workspace_service.content, "revision_id": "revision-1"}
+
+    def update_approval(section: str) -> ApprovalRequest:
+        return ApprovalRequest(
+            workspace_id=workspace.id,
+            requested_by_user_id=user.id,
+            operation="update_note",
+            target_type="note",
+            target_id="note-1",
+            expected_drive_revision_id="revision-1",
+            proposal={
+                "operation": "update_note",
+                "target_id": "note-1",
+                "name": None,
+                "content": None,
+                "tag_ids": [],
+                "preview": "",
+                "reason": "",
+                "source_refs": [],
+                "patches": [{"section": section, "operation": "replace", "content": "Updated."}],
+                "before": before,
+            },
+        )
+
+    reviewed = [update_approval("Plan"), update_approval("Timeline")]
+    db_session.add_all(reviewed)
+    await db_session.commit()
+    db_session.add(update_approval("Decision"))
+    await db_session.commit()
+    service = AssistantService(
+        workspace_service=workspace_service,  # type: ignore[arg-type]
+        provider=FakeProvider(GeneratedResult(kind="answer", answer="unused")),
+    )
+
+    with pytest.raises(AssistantConflictError, match="proposal group changed"):
+        await service.decide_approval_group(
+            db_session,
+            user=user,
+            workspace=workspace,
+            reviewed_approval_ids=[approval.id for approval in reviewed],
+            selected_approval_ids=[],
+        )
+
+    statuses = await db_session.scalars(
+        select(ApprovalRequest.status).where(
+            ApprovalRequest.workspace_id == workspace.id,
+            ApprovalRequest.target_id == "note-1",
+        )
+    )
+    assert list(statuses) == ["pending"] * 3
+    assert workspace_service.executed == []
+    assert workspace_service.get_note_calls == []
+    assert workspace_service.update_grounding_calls == []
+
+
+@pytest.mark.anyio
 async def test_empty_create_selection_rejects_proposal_without_writing_to_drive(
     db_session: AsyncSession,
 ) -> None:
