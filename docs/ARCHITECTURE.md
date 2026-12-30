@@ -99,7 +99,8 @@ ai-note-taker/
   the actual HTTP 200 transport status through a fresh database session, even if the request
   session has failed.
 - `apps/api/src/ai_notes/services/best_fit_chunk_cards.py` selects the smallest eligible
-  per-model chunk-card adapter and retries eligible providers after quota or runtime failures.
+  per-model chunk-card adapter and retries eligible providers after quota, runtime, or
+  incomplete card-response failures.
   It keeps authentication failures terminal, splits batches only after provider attempts fail,
   and tags each card with the provider that produced it.
 - `apps/api/src/ai_notes/services/ingestion.py` provides provider-neutral native
@@ -973,6 +974,8 @@ flowchart TD
     S -->|snapshot Parse v2 tier; Re-index requeues with fresh attempts and committed worker wake| J
     W -->|source-owner key; snapshotted Parse v2 tier, default Fast| DL[LlamaParse]
     DL -->|remove doc tags/layout whitespace; chunk, embed, and attribute cards to selected provider + model| PG
+    W -->|generate cards; incomplete provider response triggers fallback| CP[Best-fit card providers]
+    CP -->|complete cards for each requested chunk| PG
     LL[Local lab CLI] -->|live privacy-safe stage progress| LC[Console logs]
     LL -->|explicit inspect-db-retrieval action and DB URL| IDR[Read-only DB retrieval inspector]
     IDR -->|workspace, viewer/operator scope, current note and attachment revisions; optional selected attachments| PG

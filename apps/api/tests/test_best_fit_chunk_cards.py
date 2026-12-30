@@ -1,7 +1,11 @@
+import json
+
+import httpx
 import pytest
 
 from ai_notes.integrations.groq_chunk_cards import (
     ChunkCardQuotaError,
+    GroqChunkCardProvider,
     ProviderAuthenticationError,
 )
 from ai_notes.services.best_fit_chunk_cards import BestFitChunkCardProvider
@@ -69,6 +73,122 @@ async def test_best_fit_falls_back_after_provider_failure() -> None:
     assert fallback.calls == [["one"]]
     assert cards[0]["_provider"] == "fallback"
     assert cards[0]["_model"] == "fallback-model"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("returned_chunk_id", [None, "unrelated"])
+async def test_best_fit_falls_back_after_http_success_with_incomplete_chunk_ids(
+    returned_chunk_id: str | None,
+) -> None:
+    async def respond(_: httpx.Request) -> httpx.Response:
+        cards = [] if returned_chunk_id is None else [
+            {
+                "chunk_id": returned_chunk_id,
+                "description": "Wrong chunk response",
+                "importance": "core",
+                "coverage_roles": ["fact"],
+            }
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": json.dumps({"cards": cards})}}
+                ],
+                "usage": {"total_tokens": 10},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    first = GroqChunkCardProvider(
+        api_key="test-key",
+        models=["test-model"],
+        base_url="https://provider.test/v1",
+        timeout_seconds=10,
+        tokens_per_minute=100_000,
+        tokens_per_day=1_000_000,
+        requests_per_minute=100,
+        requests_per_day=1_000,
+        output_tokens_per_chunk=100,
+        target_input_tokens=100_000,
+        client=client,
+        provider_name="first",
+    )
+    fallback = FakeCardProvider("fallback", 200_000)
+    selector = BestFitChunkCardProvider([first, fallback])
+
+    try:
+        cards = await selector.describe_chunks(
+            chunks=[{"chunk_id": "expected", "heading": "Heading", "text": "Evidence"}]
+        )
+    finally:
+        await client.aclose()
+
+    assert cards[0]["chunk_id"] == "expected"
+    assert cards[0]["_provider"] == "fallback"
+    assert cards[0]["_model"] == "fallback-model"
+    assert fallback.calls == [["expected"]]
+
+
+@pytest.mark.anyio
+async def test_best_fit_raises_quota_error_when_all_providers_return_wrong_chunk_ids() -> None:
+    request_count = 0
+
+    async def respond(_: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "cards": [
+                                        {
+                                            "chunk_id": "unrelated",
+                                            "description": "Wrong chunk response",
+                                            "importance": "core",
+                                            "coverage_roles": ["fact"],
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"total_tokens": 10},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    providers = [
+        GroqChunkCardProvider(
+            api_key="test-key",
+            models=["test-model"],
+            base_url="https://provider.test/v1",
+            timeout_seconds=10,
+            tokens_per_minute=100_000,
+            tokens_per_day=1_000_000,
+            requests_per_minute=100,
+            requests_per_day=1_000,
+            output_tokens_per_chunk=100,
+            client=client,
+            provider_name=name,
+        )
+        for name in ("first", "second")
+    ]
+
+    try:
+        with pytest.raises(ChunkCardQuotaError):
+            await BestFitChunkCardProvider(providers).describe_chunks(
+                chunks=[{"chunk_id": "expected", "heading": "Heading", "text": "Evidence"}]
+            )
+    finally:
+        await client.aclose()
+
+    assert request_count == 2
 
 
 @pytest.mark.anyio

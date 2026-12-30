@@ -12,6 +12,14 @@ from ai_notes.integrations.groq_chunk_cards import (
 logger = logging.getLogger(__name__)
 
 
+class _InvalidChunkCardResponse(RuntimeError):
+    def __init__(self, *, reason: str, expected: int, received: int) -> None:
+        super().__init__("chunk_card_response_invalid")
+        self.reason = reason
+        self.expected = expected
+        self.received = received
+
+
 class BestFitChunkCardProvider:
     """Choose the smallest eligible card provider, then fall back on retryable failures."""
 
@@ -58,12 +66,25 @@ class BestFitChunkCardProvider:
             eligible.append((self._capacity(provider, len(chunks)), index, provider))
         for _, _, provider in sorted(eligible, key=lambda value: (value[0], value[1])):
             try:
-                cards = await provider.describe_chunks(chunks=chunks)
+                cards = self._validated_response(
+                    await provider.describe_chunks(chunks=chunks), chunks
+                )
                 return [{**card, "_provider": provider.provider_name} for card in cards]
             except ProviderAuthenticationError:
                 raise
             except (ChunkCardQuotaError, RuntimeError) as error:
                 errors.append(error)
+                if isinstance(error, _InvalidChunkCardResponse):
+                    logger.warning(
+                        "Chunk card provider response rejected scope=system "
+                        "operation_id=chunk_card_generation provider=%s model=%s "
+                        "reason=%s expected_cards=%s received_cards=%s",
+                        getattr(provider, "provider_name", "unknown"),
+                        getattr(provider, "model", "unknown"),
+                        error.reason,
+                        error.expected,
+                        error.received,
+                    )
                 logger.warning(
                     "Chunk card provider fallback scope=system "
                     "operation_id=chunk_card_generation provider=%s model=%s error_type=%s",
@@ -80,6 +101,56 @@ class BestFitChunkCardProvider:
                 *(await self.describe_chunks(chunks=chunks[midpoint:])),
             ]
         raise ChunkCardQuotaError(60) from (errors[-1] if errors else None)
+
+    @staticmethod
+    def _validated_response(
+        cards: object, chunks: list[dict[str, object]]
+    ) -> list[dict[str, object]]:
+        """Reject successful replies that do not cover the requested chunks exactly."""
+        expected_ids = [str(chunk["chunk_id"]) for chunk in chunks]
+        if not isinstance(cards, list):
+            raise _InvalidChunkCardResponse(
+                reason="not_a_list", expected=len(expected_ids), received=0
+            )
+        if any(not isinstance(card, dict) for card in cards):
+            raise _InvalidChunkCardResponse(
+                reason="invalid_card", expected=len(expected_ids), received=len(cards)
+            )
+
+        received_cards = [card for card in cards if isinstance(card, dict)]
+        received_ids = [card.get("chunk_id") for card in received_cards]
+        expected_set = set(expected_ids)
+        if any(
+            not isinstance(chunk_id, str) or chunk_id not in expected_set
+            for chunk_id in received_ids
+        ):
+            raise _InvalidChunkCardResponse(
+                reason="mismatched_ids", expected=len(expected_ids), received=len(cards)
+            )
+        if len(set(received_ids)) != len(received_ids):
+            raise _InvalidChunkCardResponse(
+                reason="duplicate_ids", expected=len(expected_ids), received=len(cards)
+            )
+        if set(received_ids) != expected_set:
+            raise _InvalidChunkCardResponse(
+                reason="incomplete_ids", expected=len(expected_ids), received=len(cards)
+            )
+        for card in received_cards:
+            roles = card.get("coverage_roles")
+            topics = card.get("topics", [])
+            if (
+                not isinstance(card.get("description"), str)
+                or not card["description"]
+                or not isinstance(card.get("importance"), str)
+                or not isinstance(roles, (list, tuple))
+                or any(not isinstance(role, str) for role in roles)
+                or not isinstance(topics, (list, tuple))
+                or any(not isinstance(topic, str) for topic in topics)
+            ):
+                raise _InvalidChunkCardResponse(
+                    reason="incomplete_fields", expected=len(expected_ids), received=len(cards)
+                )
+        return received_cards
 
     @staticmethod
     def _capacity(provider: object, chunk_count: int) -> int:

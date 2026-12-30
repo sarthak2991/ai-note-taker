@@ -323,7 +323,6 @@ class GroqChunkCardProvider:
         return [
             {**card.model_dump(), "_model": model}
             for card in output.cards
-            if card.chunk_id in {str(chunk["chunk_id"]) for chunk in chunks}
         ]
 
 

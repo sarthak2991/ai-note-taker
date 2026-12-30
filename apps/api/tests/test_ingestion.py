@@ -28,6 +28,7 @@ from ai_notes.db.models import (
 from ai_notes.integrations.google_drive import DriveItem, GoogleDriveError
 from ai_notes.integrations.groq_chunk_cards import ChunkCardQuotaError
 from ai_notes.services.chunk_cards import CardContextBuilder, ChunkCardService, describe_chunk_cards
+from ai_notes.services.best_fit_chunk_cards import BestFitChunkCardProvider
 from ai_notes.services.ingestion import (
     DocumentConversionAuthenticationError,
     llamaparse_extractor_version,
@@ -508,6 +509,55 @@ async def test_worker_generates_imported_document_cards_with_source_owner_provid
     assert len(provider.batches) == 1
     assert len(cards) == 1
     assert cards[0].model_name == "fake_cards"
+
+
+@pytest.mark.anyio
+async def test_worker_persists_actual_provider_after_incomplete_provider_fallback(
+    db_session: AsyncSession,
+) -> None:
+    job = await _worker_job(db_session)
+
+    class IncompleteCardProvider(FakeChunkCardProvider):
+        provider_name = "incomplete"
+
+        async def describe_chunks(
+            self, *, chunks: list[dict[str, object]]
+        ) -> list[dict[str, object]]:
+            return [
+                {
+                    "chunk_id": "unrelated",
+                    "description": "Wrong chunk response",
+                    "importance": "core",
+                    "coverage_roles": ["fact"],
+                }
+            ]
+
+    fallback = FakeChunkCardProvider()
+    fallback.provider_name = "fallback"
+
+    async def chunk_cards_for_user(
+        session: AsyncSession, user: User, workspace_id: str
+    ) -> ChunkCardService:
+        return ChunkCardService(
+            provider=BestFitChunkCardProvider([IncompleteCardProvider(), fallback])
+        )
+
+    worker = ExtractionWorker(
+        sessions=async_sessionmaker(db_session.bind, expire_on_commit=False),  # type: ignore[arg-type]
+        onboarding=FakeWorkerOnboarding(),  # type: ignore[arg-type]
+        ingestion=IngestionService(),
+        chunk_card_service_factory=chunk_cards_for_user,
+        drive=FakeWorkerDrive(raw=b"# Imported\n\nFallback provider card."),  # type: ignore[arg-type]
+    )
+
+    assert await worker.run_once() is True
+    await db_session.refresh(job)
+    cards = (await db_session.scalars(select(ChunkCard))).all()
+
+    assert job.status == "indexed"
+    assert len(cards) == 1
+    assert cards[0].model_name == "fallback"
+    assert cards[0].model_revision == "test-cards"
 
 
 @pytest.mark.anyio
